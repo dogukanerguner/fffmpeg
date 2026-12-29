@@ -6,8 +6,8 @@
 //!
 //! ## What it does
 //!
-//! * 4:2:0 progressive video with 8 or 10 bits, Constrained Baseline, Main, High and
-//!   High 10 profile,
+//! * 4:2:0, 4:2:2 and 4:4:4 progressive video with 8 or 10 bits, Constrained Baseline, Main,
+//!   High, High 10, High 4:2:2 and High 4:4:4 Predictive profile, lossless with `qp` 0,
 //!   Annex B or length-prefixed output with `avcC` extradata, VUI with timing,
 //!   sample aspect ratio and colour description.
 //! * I, P and B pictures, the middle one of two or more B pictures as a reference
@@ -32,7 +32,7 @@
 //!
 //! ## What it does not do
 //!
-//! Interlaced coding, 4:2:2 / 4:4:4, partitions below 8x8 in inter macroblocks,
+//! Interlaced coding, partitions below 8x8 in inter macroblocks,
 //! temporal direct prediction, several slices per picture, HRD signalling and filler data
 //! (`nal-hrd`).
 //!
@@ -124,7 +124,16 @@ pub const PRIORITY: i32 = 15;
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         encoder: Some(make_encoder),
-        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Yuv420p10le, PixelFormat::Gray8, PixelFormat::Gray10le],
+        pix_fmts: &[
+            PixelFormat::Yuv420p,
+            PixelFormat::Yuv422p,
+            PixelFormat::Yuv444p,
+            PixelFormat::Yuv420p10le,
+            PixelFormat::Yuv422p10le,
+            PixelFormat::Yuv444p10le,
+            PixelFormat::Gray8,
+            PixelFormat::Gray10le,
+        ],
         priority: PRIORITY,
         ..CodecDesc::new(
             CodecId::H264,

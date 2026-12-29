@@ -7,9 +7,10 @@ use super::pixel;
 use super::px::*;
 use super::transform::*;
 use crate::bits::ue_len;
-use crate::cabac::CabacCost;
+use crate::cabac::{CabacCost, FEW_CTX, NUM_CTX};
 use crate::state::*;
-use crate::syntax::{part_geom, write_mb_cabac, CabacMbState};
+use crate::syntax::{categories, part_geom, write_mb_cabac, CabacMbState};
+use fffmpeg_h264::tables::ZIGZAG8;
 
 type Mv = [i16; 2];
 
@@ -190,29 +191,36 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     fn mc_block<const P: u8>(&mut self, at: [usize; 4], r0: (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
         if P & LUMA != 0 {
-            self.mc_luma_block(at, r0, r1);
+            self.mc_luma_block(0, at, r0, r1);
         }
         if P & CHROMA != 0 {
             self.mc_chroma_block(at, r0, r1);
         }
     }
 
+    /// Luma, or plane `pl` of 4:4:4 video.
     #[inline(always)]
-    fn mc_luma_block(&mut self, [x, y, w, h]: [usize; 4], (r, mv): (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
+    fn mc_luma_block(
+        &mut self,
+        pl: usize,
+        [x, y, w, h]: [usize; 4],
+        (r, mv): (&Recon, Mv),
+        r1: Option<(&Recon, Mv, i32)>,
+    ) {
         let (px, py) = ((self.mbx * 16 + x) as i32, (self.mby * 16 + y) as i32);
         // SAFETY: the block is inside the macroblock; reference positions respect the
         // motion vector limits, so they are inside the padded planes; `tmp` holds two
         // 16x16 blocks.
         unsafe {
-            let dst = self.rec[0].add(y * self.rs + x);
+            let dst = self.rec[pl].add(y * self.rs + x);
             match r1 {
-                None => mc_luma(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, dst, self.rs),
+                None => mc_luma(r, pl, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, dst, self.rs),
                 Some((rb, mvb, wt)) => {
                     // Straight from the planes where the positions are full or half
                     // sample ones.
                     let t = self.tmp.0.as_mut_ptr();
-                    let (a, sa) = ref_ptr(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, t);
-                    let (b, sb) = ref_ptr(rb, px * 4 + mvb[0] as i32, py * 4 + mvb[1] as i32, w, h, t.add(256));
+                    let (a, sa) = ref_ptr(r, pl, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, t);
+                    let (b, sb) = ref_ptr(rb, pl, px * 4 + mvb[0] as i32, py * 4 + mvb[1] as i32, w, h, t.add(256));
                     self.bipred(dst, self.rs, a, sa, b, sb, w, h, wt);
                 }
             }
@@ -223,8 +231,21 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     fn mc_chroma_block(&mut self, [x, y, w, h]: [usize; 4], (r, mv): (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
         let f = self.f;
+        if f.p.full() {
+            for pl in 1..3 {
+                self.mc_luma_block(pl, [x, y, w, h], (r, mv), r1);
+            }
+            return;
+        }
         let (px, py) = (self.mbx * 16 + x, self.mby * 16 + y);
-        let (cx, cy, cw, ch) = ((px / 2) as isize, (py / 2) as isize, w / 2, h / 2);
+        // Vectors count eighths of the rows of 4:2:0 chroma, quarters with 4:2:2.
+        let tall = f.p.mb_ch == 16;
+        let (v, vs) = if tall { (1, 1) } else { (2, 0) };
+        let (cx, cy, cw, ch) = ((px / 2) as isize, (py / v) as isize, w / 2, h / v);
+        let at = |mv: Mv| {
+            let my = (mv[1] as i32) << vs;
+            (cx + (mv[0] >> 3) as isize, cy + (my >> 3) as isize, (mv[0] & 7) as i32, my & 7)
+        };
         let wi = match cw {
             8 => 0,
             4 => 1,
@@ -234,19 +255,18 @@ impl<'a> MbEnc<'a> {
         for pl in 0..2 {
             // SAFETY: as in `mc_luma_block`.
             unsafe {
-                let dst = self.rec[1 + pl].add(y / 2 * self.rsc + x / 2);
-                let src =
-                    (if pl == 0 { &r.u } else { &r.v }).at(cx + (mv[0] >> 3) as isize, cy + (mv[1] >> 3) as isize);
-                f.dsp.put_chroma(wi, dst, src, cs, ch as i32, (mv[0] & 7) as i32, (mv[1] & 7) as i32);
+                let dst = self.rec[1 + pl].add(y / v * self.rsc + x / 2);
+                let (sx, sy, mx, my) = at(mv);
+                let src = (if pl == 0 { &r.u } else { &r.v }).at(sx, sy);
+                f.dsp.put_chroma(wi, dst, src, cs, ch as i32, mx, my);
                 if let Some((rb, mvb, wt)) = r1 {
-                    let src = (if pl == 0 { &rb.u } else { &rb.v })
-                        .at(cx + (mvb[0] >> 3) as isize, cy + (mvb[1] >> 3) as isize);
-                    let (mx, my) = ((mvb[0] & 7) as i32, (mvb[1] & 7) as i32);
+                    let (sx, sy, mx, my) = at(mvb);
+                    let src = (if pl == 0 { &rb.u } else { &rb.v }).at(sx, sy);
                     if wt == 32 {
                         f.dsp.avg_chroma(wi, dst, src, cs, ch as i32, mx, my);
                     } else {
                         // The second prediction is made in place of the first.
-                        let (mut first, mut second) = (Al([0 as Px; 64]), Al([0 as Px; 64]));
+                        let (mut first, mut second) = (Al([0 as Px; 128]), Al([0 as Px; 128]));
                         let (u, t) = (first.0.as_mut_ptr(), second.0.as_mut_ptr());
                         pixel::copy(u, 8, dst, self.rsc, cw, ch);
                         f.dsp.put_chroma(wi, dst, src, cs, ch as i32, mx, my);
@@ -267,12 +287,13 @@ impl<'a> MbEnc<'a> {
             if P & if pl == 0 { LUMA } else { CHROMA } == 0 {
                 continue;
             }
-            let (c, stride) = if pl == 0 { (1, self.rs) } else { (2, self.rsc) };
+            let (c, stride) = if pl == 0 { (1, self.rs) } else { (16 / self.f.p.mb_cw, self.rsc) };
+            let v = if pl == 0 { 1 } else { 16 / self.f.p.mb_ch };
             let wi = (w / c == 8) as usize + 2 * (w / c == 4) as usize;
             // SAFETY: the block, 16, 8 or 4 samples wide, is inside the macroblock.
             unsafe {
-                let p = self.rec[pl].add(y / c * stride + x / c);
-                self.f.dsp.weight(wi, p, stride, h / c, *wt);
+                let p = self.rec[pl].add(y / v * stride + x / c);
+                self.f.dsp.weight(wi, p, stride, h / v, *wt);
             }
         }
     }
@@ -319,8 +340,8 @@ impl<'a> MbEnc<'a> {
         unsafe {
             let t = self.tmp.0.as_mut_ptr();
             let (ra, rb) = (f.refs[0][r[0] as usize], f.refs[1][r[1] as usize]);
-            let (a, sa) = ref_ptr(ra, px + mv[0][0] as i32, py + mv[0][1] as i32, w, h, t);
-            let (b, sb) = ref_ptr(rb, px + mv[1][0] as i32, py + mv[1][1] as i32, w, h, t.add(256));
+            let (a, sa) = ref_ptr(ra, 0, px + mv[0][0] as i32, py + mv[0][1] as i32, w, h, t);
+            let (b, sb) = ref_ptr(rb, 0, px + mv[1][0] as i32, py + mv[1][1] as i32, w, h, t.add(256));
             let d = t.add(512);
             self.bipred(d, 16, a, sa, b, sb, w, h, wt);
             pixel::satd(self.src[0].add(y * self.ss + x), self.ss, d, 16, w, h)
@@ -366,10 +387,60 @@ impl<'a> MbEnc<'a> {
     /// (unless `dry`) reconstruct. Returns the luma coded block pattern; a `dry` run
     /// leaves everything else alone and stops as soon as it is known not to be 0.
     pub(crate) fn enc_luma_inter(&mut self, md: &mut MbData, t8: bool, dry: bool) -> u8 {
+        self.enc_plane_inter(0, &mut md.luma, t8, dry)
+    }
+
+    /// The same for Cb or Cr of 4:4:4 video (`pl` 1 and 2).
+    pub(crate) fn enc_more_inter(&mut self, pl: usize, t8: bool, dry: bool) -> u8 {
+        self.enc_plane_inter(pl, &mut self.more()[pl - 1].luma, t8, dry)
+    }
+
+    /// [`Self::enc_plane_inter`] without loss.
+    fn raw_plane_inter(&mut self, pl: usize, luma: &mut [i16; 256], t8: bool, dry: bool) -> u8 {
+        if dry {
+            // SAFETY: the macroblock is inside both planes.
+            let sad = unsafe { pixel::sad(self.src[pl], self.ss, self.rec[pl], self.rs, 16, 16) };
+            return if sad == 0 { 0 } else { 15 };
+        }
+        let st = self.f.st;
+        let (mut cbp, mut nzmask) = (0, 0u16);
+        for (b, lv) in luma.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let (x, y) = (b & 1, b >> 1);
+            let r = self.raw::<64>(pl, 8 * x, 8 * y, 8, Along::No);
+            let any = r != [0; 64];
+            cbp |= (any as u8) << b;
+            if t8 {
+                for (l, &at) in lv.iter_mut().zip(&ZIGZAG8) {
+                    *l = r[at as usize];
+                }
+                self.set_nnz8(pl, b, lv, r.iter().filter(|&&l| l != 0).count() as u32);
+                nzmask |= (any as u16 * 0x33) << (x * 2 + y * 8);
+                continue;
+            }
+            for (k, lv) in lv.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                let nz;
+                (*lv, nz) = Self::raw_levels(&r, 8, 4 * (k & 1), 4 * (k >> 1), 0);
+                let (x, y) = (2 * x + (k & 1), 2 * y + (k >> 1));
+                self.counts(pl).set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
+                nzmask |= ((nz != 0) as u16) << (y * 4 + x);
+            }
+        }
+        if pl == 0 {
+            st.nzmask.set(st.g.mb(self.mbx, self.mby), nzmask);
+        }
+        cbp
+    }
+
+    #[inline(always)]
+    fn enc_plane_inter(&mut self, pl: usize, luma: &mut [i16; 256], t8: bool, dry: bool) -> u8 {
+        if self.f.p.lossless {
+            return self.raw_plane_inter(pl, luma, t8, dry);
+        }
         let f = self.f;
         let st = f.st;
-        let mut q = qparams(self.qp, false);
-        let mut dead = f.qt.dead4[self.qp as usize];
+        let (nnz, cats, qp) = (self.counts(pl), categories(pl), self.qp_of(pl));
+        let mut q = qparams(qp, false);
+        let mut dead = f.qt.dead4[qp as usize];
         if dry && f.p.skip_bias != 16 {
             // As if a little less rounded to nothing than the plain quantiser drops.
             q.bias = (1u32 << q.shift) / 64 * f.p.skip_bias;
@@ -381,16 +452,13 @@ impl<'a> MbEnc<'a> {
         let mut score8 = [0u32; 4];
         // Rate-distortion optimised quantisation has already dropped what is not worth it.
         let dec8 = if self.rdoq { 0 } else { 4 };
-        let (zs4, zs8) = if f.bare > 0 && !dry {
-            (u32::MAX, u32::MAX)
-        } else {
-            (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize])
-        };
+        let (zs4, zs8) =
+            if f.bare > 0 && !dry { (u32::MAX, u32::MAX) } else { (f.qt.zsad4[qp as usize], f.qt.zsad8[qp as usize]) };
         // For the skip test of the fastest presets it is enough that they very likely do.
         let zq = if dry { zs4 * f.p.skip_sad } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
         // SAFETY: the macroblock is inside both planes.
-        let sad8 = unsafe { pixel::sad_quads(self.src[0], self.ss, self.rec[0], self.rs) };
+        let sad8 = unsafe { pixel::sad_quads(self.src[pl], self.ss, self.rec[pl], self.rs) };
         if dry && sad8.iter().any(|&s| s > zs4.saturating_mul(f.p.skip_limit)) {
             return 15;
         }
@@ -400,7 +468,7 @@ impl<'a> MbEnc<'a> {
                 return 0;
             }
             // SAFETY: as above.
-            alive = unsafe { pixel::alive_quads(self.src[0], self.ss, self.rec[0], self.rs, dead) };
+            alive = unsafe { pixel::alive_quads(self.src[pl], self.ss, self.rec[pl], self.rs, dead) };
             if alive == 0 {
                 return 0;
             }
@@ -412,16 +480,16 @@ impl<'a> MbEnc<'a> {
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
                 if sad8[b] <= zs8 {
-                    md.luma[64 * b..64 * b + 64].fill(0);
+                    luma[64 * b..64 * b + 64].fill(0);
                     continue;
                 }
                 let c = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
                 let mask = unsafe {
-                    let src = self.src[0].add(y * 8 * self.ss + x * 8);
-                    self.tq8(src, self.rec[0].add(y * 8 * self.rs + x * 8), c, &q, self.rdoq && !dry)
+                    let src = self.src[pl].add(y * 8 * self.ss + x * 8);
+                    self.tq8(src, self.rec[pl].add(y * 8 * self.rs + x * 8), c, &q, self.rdoq && !dry, cats[3])
                 };
-                let lv = &mut md.luma[64 * b..64 * b + 64];
+                let lv = &mut luma[64 * b..64 * b + 64];
                 if mask == 0 {
                     lv.fill(0);
                     continue;
@@ -442,20 +510,20 @@ impl<'a> MbEnc<'a> {
                 let mut score = 0;
                 if sad8[b] <= zq || alive & (1 << b) == 0 {
                     if !dry {
-                        md.luma[64 * b..64 * b + 64].fill(0);
+                        luma[64 * b..64 * b + 64].fill(0);
                     }
                     continue;
                 }
                 let c8 = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
                 let (_, mask) = unsafe {
-                    let src = self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8);
-                    let rec = self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8);
-                    self.tq4::<false>((src, self.ss), (rec, self.rs), c8, &q, self.rdoq && !dry, 2)
+                    let src = self.src[pl].add((b >> 1) * 8 * self.ss + (b & 1) * 8);
+                    let rec = self.rec[pl].add((b >> 1) * 8 * self.rs + (b & 1) * 8);
+                    self.tq4::<false>((src, self.ss), (rec, self.rs), c8, &q, self.rdoq && !dry, cats[2])
                 };
                 if mask == 0 {
                     if !dry {
-                        md.luma[64 * b..64 * b + 64].fill(0);
+                        luma[64 * b..64 * b + 64].fill(0);
                     }
                     continue;
                 }
@@ -468,12 +536,12 @@ impl<'a> MbEnc<'a> {
                         score += decimate_score(&lv, crate::pixel::nonzero16(&lv) as u64, &DECIMATE4);
                     }
                     if !dry {
-                        md.luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
+                        luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
                     }
                 }
                 if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
                     if !dry {
-                        md.luma[64 * b..64 * b + 64].fill(0);
+                        luma[64 * b..64 * b + 64].fill(0);
                     }
                 } else {
                     cbp |= 1 << b;
@@ -486,7 +554,7 @@ impl<'a> MbEnc<'a> {
         }
         if cbp != 0 && total < if dry { f.p.skip_score } else { dec8 * 3 / 2 } {
             if !dry {
-                md.luma.fill(0);
+                luma.fill(0);
             }
             cbp = 0;
         }
@@ -497,33 +565,35 @@ impl<'a> MbEnc<'a> {
         for b in 0..4 {
             let (bx, by) = (b & 1, b >> 1);
             if t8 {
-                let lv = &md.luma[64 * b..64 * b + 64];
+                let lv = &luma[64 * b..64 * b + 64];
                 let nz = if cbp & (1 << b) != 0 { count[4 * b] as u32 } else { 0 };
-                self.set_nnz8(b, lv, nz);
+                self.set_nnz8(pl, b, lv, nz);
                 if nz != 0 {
                     nzmask |= 0x33 << (bx * 2 + by * 8);
                     let c = &mut levels.0[b];
                     dequant8(c, &f.qt.v8[q.m], q.div6);
                     // SAFETY: the 8x8 block is inside the plane.
-                    unsafe { f.dsp.idct8_add(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr()) };
+                    unsafe { f.dsp.idct8_add(self.rec[pl].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr()) };
                 }
             } else {
                 for k in 0..4 {
                     let z = 4 * b + k;
                     let (x, y) = (2 * bx + (k & 1), 2 * by + (k >> 1));
                     let nz = if cbp & (1 << b) != 0 { count[z] } else { 0 };
-                    st.nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
+                    nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
                     if nz != 0 {
                         nzmask |= 1 << (y * 4 + x);
                         let c = &mut levels.0[b].as_chunks_mut::<16>().0[k];
                         dequant4(c, &f.qt.v4[q.m], q.div6, false);
                         // SAFETY: the 4x4 block is inside the plane.
-                        unsafe { f.dsp.idct4_add(self.rec[0].add(y * 4 * self.rs + x * 4), self.rs, c.as_mut_ptr()) };
+                        unsafe { f.dsp.idct4_add(self.rec[pl].add(y * 4 * self.rs + x * 4), self.rs, c.as_mut_ptr()) };
                     }
                 }
             }
         }
-        st.nzmask.set(st.g.mb(self.mbx, self.mby), nzmask);
+        if pl == 0 {
+            st.nzmask.set(st.g.mb(self.mbx, self.mby), nzmask);
+        }
         cbp
     }
 
@@ -575,7 +645,16 @@ impl<'a> MbEnc<'a> {
             for x in 0..2 {
                 st.direct8.set(idx + x, (direct || m.pred[2 * y + x] == PRED_DIRECT) as u8);
             }
-            if skip {
+        }
+        if skip {
+            for y in 0..g.c4 {
+                if self.f.p.full() {
+                    let idx = g.b4(self.mbx * 4, self.mby * 4 + y);
+                    st.nnzc[0].set_run::<4>(idx, 0);
+                    st.nnzc[1].set_run::<4>(idx, 0);
+                    continue;
+                }
+                let idx = g.chroma(self.mbx, self.mby, 2 * y);
                 st.nnzc[0].set_run::<2>(idx, 0);
                 st.nnzc[1].set_run::<2>(idx, 0);
             }
@@ -616,6 +695,12 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn enc_inter_residual(&mut self, md: &mut MbData, t8: Option<bool>) {
         let t8 = t8.unwrap_or_else(|| self.choose_t8());
         let cl = self.enc_luma_inter(md, t8, false);
+        if self.f.p.full() {
+            md.cbp = (1..3).fold(cl, |c, pl| c | self.enc_more_inter(pl, t8, false));
+            md.t8x8 = t8 && md.cbp != 0;
+            self.f.st.dcf.set(self.f.st.g.mb(self.mbx, self.mby), 0);
+            return;
+        }
         let cc = self.enc_chroma(md, false);
         md.cbp = cl | (cc << 4);
         md.t8x8 = t8 && cl != 0;
@@ -670,7 +755,8 @@ impl<'a> MbEnc<'a> {
         if let Some(w) = f.wp.get(r) {
             self.weight_block::<CHROMA>(at, w);
         }
-        let [x, y, w, h] = at.map(|v| v / 2);
+        let (c, v) = (16 / f.p.mb_cw, 16 / f.p.mb_ch);
+        let [x, y, w, h] = [at[0] / c, at[1] / v, at[2] / c, at[3] / v];
         // SAFETY: the block is inside the macroblock.
         [1, 2]
             .iter()
@@ -1006,13 +1092,15 @@ impl<'a> MbEnc<'a> {
         // SAFETY: the macroblock is inside all planes.
         let d = unsafe {
             pixel::ssd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16)
-                + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
-                + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
+                + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, f.p.mb_cw, f.p.mb_ch)
+                + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, f.p.mb_cw, f.p.mb_ch)
         };
         if (d as u64) << 8 > self.enough {
             return (d as u64) << 8;
         }
-        let mut c = CabacCost::new(&self.live.states);
+        let n = if f.p.full() { NUM_CTX } else { FEW_CTX };
+        self.states[..n].copy_from_slice(&self.live.states[..n]);
+        let mut c = CabacCost::new(&mut self.states);
         let mut cs = CabacMbState::default();
         write_mb_cabac(&mut c, f.st, md, self.mbx, self.mby, &f.env, 0, &mut cs);
         ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
@@ -1028,6 +1116,8 @@ impl<'a> MbEnc<'a> {
     /// leave the macroblock coded as the winner.
     fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
         let level = self.f.p.rd_level;
+        // (Where skipping is lossless it has been chosen already.)
+        let skip = skip.filter(|_| !self.f.p.lossless);
         let (best, class) = cands.best();
         let mut win = (u64::MAX, 2u8);
         if let Some(sm) = skip {
@@ -1173,6 +1263,13 @@ impl<'a> MbEnc<'a> {
         if !self.f.p.t8x8 || md.cbp & 15 == 0 || j > least.saturating_add(least / self.f.p.t8_near) {
             return (j, t8);
         }
+        if self.f.p.full() {
+            self.mc_motion(m);
+            self.enc_inter_residual(md, Some(!t8));
+            self.settle_inter(md, m, class, pskip);
+            let k = self.rd_cost(md);
+            return if k < j { (k, !t8) } else { (j, t8) };
+        }
         // The other transform; the chroma planes stay as they are.
         // SAFETY: as above.
         unsafe { pixel::copy(self.rec[0], self.rs, pred.0.as_ptr(), 16, 16, 16) };
@@ -1282,32 +1379,47 @@ impl<'a> MbEnc<'a> {
     /// quantise to nothing?
     fn chroma_is_zero(&mut self) -> bool {
         let f = self.f;
+        if f.p.full() {
+            return (1..3).all(|pl| self.enc_more_inter(pl, false, true) == 0);
+        }
+        if f.p.lossless {
+            // SAFETY: the chroma blocks are inside both planes.
+            let sad = |k: usize| unsafe { pixel::sad(self.src[k], self.ssc, self.rec[k], self.rsc, 8, f.p.mb_ch) };
+            return sad(1) + sad(2) == 0;
+        }
         let q = qparams(self.qpc(), false);
-        let mf = &f.qt.mf4[q.m];
+        let (qd, rows) = (self.chroma_dc_q(false), f.p.mb_ch);
+        let mf = &f.qt.mf4[qd.m];
         let zs4 = f.qt.zsad4[self.qpc() as usize];
         for pl in 0..2 {
-            // SAFETY: the 8x8 chroma block is inside both planes.
-            let s8 = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
+            // SAFETY: the chroma block is inside both planes.
+            let s8 = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, rows) };
             // Every DC value is at most the SAD; AC coefficients of blocks within twice
             // `zsad4` hardly ever survive.
-            if s8 <= zs4 * 2 && (s8 as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1)) {
+            if s8 <= zs4 * 2 && (s8 as u64 * mf[0] as u64 + 2 * qd.bias as u64) < (1u64 << (qd.shift + 1)) {
                 continue;
             }
             let mut score = 0;
             let mut c4 = Al([0 as Coef; 64]);
-            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const Px, self.rsc));
-            // SAFETY: the 8x8 chroma block is inside both planes.
-            let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut c4.0, &q, false, 4) };
-            for (b, c) in c4.0.as_chunks::<16>().0.iter().enumerate() {
-                if (mask >> (16 * b)) as u16 != 0 {
-                    score += decimate_ac(c);
+            let mut dc = [0 as Coef; 8];
+            for k in 0..rows / 8 {
+                // SAFETY: the chroma block, one or two of 8x8 samples, is inside both planes.
+                let (d, mask) = unsafe {
+                    let src = (self.src[1 + pl].add(8 * k * self.ssc), self.ssc);
+                    let rec = (self.rec[1 + pl].add(8 * k * self.rsc) as *const Px, self.rsc);
+                    self.tq4::<true>(src, rec, &mut c4.0, &q, false, 4)
+                };
+                dc[4 * k..][..4].copy_from_slice(&d);
+                for (b, c) in c4.0.as_chunks::<16>().0.iter().enumerate() {
+                    if (mask >> (16 * b)) as u16 != 0 {
+                        score += decimate_ac(c);
+                    }
                 }
             }
             if score >= 7 {
                 return false;
             }
-            let h = hadamard2(dc.map(|v| v as i32));
-            if h.iter().any(|&v| quant_dc(v, mf[0] as u32, q.bias, q.shift) != 0) {
+            if self.chroma_dc_levels(&dc, rows / 2, &qd) != [0; 8] {
                 return false;
             }
         }

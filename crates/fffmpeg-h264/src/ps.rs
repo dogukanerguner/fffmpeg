@@ -27,12 +27,16 @@ pub struct Format {
     pub depth: u8,
     /// `chroma_format_idc`: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
     pub chroma: u8,
+    /// 4:4:4 with green, blue and red instead of luma and chroma.
+    pub rgb: bool,
+    /// Macroblocks with the lowest quantiser are lossless: their levels are the residual itself.
+    pub bypass: bool,
 }
 
 impl Format {
-    pub const YUV420P8: Format = Format { depth: 8, chroma: 1 };
+    pub const YUV420P8: Format = Format { depth: 8, chroma: 1, rgb: false, bypass: false };
 
-    /// Anything but 8-bit 4:2:0, the format with a decoding path of its own.
+    /// Anything but 8-bit 4:2:0 without lossless macroblocks, the format with a decoding path of its own.
     pub fn ext(&self) -> bool {
         *self != Format::YUV420P8
     }
@@ -234,17 +238,15 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
     let mut format = Format::YUV420P8;
     if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
         let chroma_format_idc = br.ue();
-        if chroma_format_idc == 3 {
-            br.skip(1);
-        }
+        let separate_planes = chroma_format_idc == 3 && br.read1() != 0;
         let depth_luma = br.ue().saturating_add(8);
         let depth_chroma = br.ue().saturating_add(8);
         let bypass = br.read1();
         if chroma_format_idc > 3 || depth_luma > 14 || depth_chroma > 14 {
             return Err(Error::invalid("H.264 SPS: invalid sample format"));
         }
-        if chroma_format_idc == 3 {
-            return Err(unsupported("4:4:4 chroma subsampling"));
+        if separate_planes {
+            return Err(unsupported("4:4:4 with separately coded colour planes"));
         }
         if chroma_format_idc != 0 && depth_luma != depth_chroma {
             return Err(unsupported("a different bit depth of luma and chroma"));
@@ -252,10 +254,7 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
         if !matches!(depth_luma, 8 | 10 | 12) {
             return Err(unsupported("a bit depth other than 8, 10 or 12"));
         }
-        if bypass != 0 {
-            return Err(unsupported("lossless transform bypass"));
-        }
-        format = Format { depth: depth_luma as u8, chroma: chroma_format_idc as u8 };
+        format = Format { depth: depth_luma as u8, chroma: chroma_format_idc as u8, rgb: false, bypass: bypass != 0 };
         scaling_present = br.read1() != 0;
         if scaling_present {
             scaling = parse_scaling_matrix(br, if chroma_format_idc == 3 { 6 } else { 2 }, None);
@@ -350,7 +349,9 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
             if br.read1() != 0 {
                 color.primaries = br.read(8) as u8;
                 color.transfer = br.read(8) as u8;
-                color.matrix = match br.read(8) {
+                let matrix = br.read(8);
+                format.rgb = matrix == 0 && format.chroma == 3;
+                color.matrix = match matrix {
                     1 => ColorMatrix::Bt709,
                     5 => ColorMatrix::Bt601,
                     6 => ColorMatrix::Smpte170m,

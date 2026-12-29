@@ -45,6 +45,7 @@ pub unsafe fn trellis<const N: usize>(
     assert!(n <= N);
     let half = 1u32 << (shift - 1);
     let cost = |ctx: usize| costs[ctx % NUM_CTX].map(|c| c as i32);
+    let eight = is_8x8(cat);
     let (sigb, lastb, absb) = (SIG_BASE[cat], LAST_BASE[cat], ABS_BASE[cat]);
     let Some(top) = (0..n).rev().find(|&p| mag(p) + half >= 1 << shift) else { return false };
     // SAFETY: an array of eight `i32` is as large as a register.
@@ -68,7 +69,7 @@ pub unsafe fn trellis<const N: usize>(
         let u = mag(p);
         let (sig, last) = if p + 1 < n {
             let (cs, cl) =
-                if cat == 5 { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
+                if eight { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
             (cost(sigb + cs), cost(lastb + cl))
         } else {
             ([0; 2], [0; 2])

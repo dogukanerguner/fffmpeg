@@ -183,12 +183,10 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(mb_w: usize, mb_h: usize, pad: usize) -> Picture {
-        Picture {
-            y: Plane::new(mb_w * 16, mb_h * 16, pad),
-            u: Plane::new(mb_w * 8, mb_h * 8, pad / 2),
-            v: Plane::new(mb_w * 8, mb_h * 8, pad / 2),
-        }
+    /// `mb_c`: columns and rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_c: [usize; 2], pad: usize) -> Picture {
+        let c = || Plane::new(mb_w * mb_c[0], mb_h * mb_c[1], pad * mb_c[0] / 16);
+        Picture { y: Plane::new(mb_w * 16, mb_h * 16, pad), u: c(), v: c() }
     }
 }
 
@@ -203,12 +201,18 @@ impl crate::lookahead::Source for Picture {
         pixel::halve_rows(to, a, b);
     }
 
+    fn mb_c(&self) -> [usize; 2] {
+        // (8 for a picture of no size)
+        [16 * self.u.w / self.y.w.max(1), 16 * self.u.h / self.y.h.max(1)].map(|n| n.max(8))
+    }
+
     #[inline]
     fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32) {
-        let (p, n) = [(&self.y, 16), (&self.u, 8), (&self.v, 8)][plane];
-        assert!((mbx + 1) * n <= p.w && (mby + 1) * n <= p.h);
+        let p = [&self.y, &self.u, &self.v][plane];
+        let [n, h] = if plane == 0 { [16; 2] } else { self.mb_c() };
+        assert!((mbx + 1) * n <= p.w && (mby + 1) * h <= p.h);
         // SAFETY: the block is inside the plane.
-        unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * n) as isize), p.stride, n, n) }
+        unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * h) as isize), p.stride, n, h) }
     }
 }
 
@@ -269,6 +273,8 @@ pub struct Recon {
     pub luma: [Plane; 4],
     pub u: Plane,
     pub v: Plane,
+    /// The half-sample planes of `u` and `v` (only with 4:4:4).
+    pub half: [Vec<Plane>; 2],
     pub poc: i32,
     pub frame_num: u32,
     /// Display index of the picture (for timestamps and ordering).
@@ -294,11 +300,16 @@ impl Recon {
         [(); 4].map(|_| Plane::new(mb_w * 16, mb_h * 16, PAD))
     }
 
-    pub fn new(mb_w: usize, mb_h: usize) -> Recon {
+    /// `mb_c`: columns and rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_c: [usize; 2]) -> Recon {
+        let full = mb_c[0] == 16;
+        let c = || Plane::new(mb_w * mb_c[0], mb_h * mb_c[1], PAD * mb_c[1] / 16);
         Recon {
             luma: Recon::luma_planes(mb_w, mb_h),
-            u: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
-            v: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
+            // (as many rows of chroma as of luma with 4:2:2)
+            u: c(),
+            v: c(),
+            half: [(); 2].map(|_| (0..if full { 3 } else { 0 }).map(|_| c()).collect()),
             poc: 0,
             frame_num: 0,
             display: 0,
@@ -314,6 +325,18 @@ impl Recon {
             refresh: (0, 0),
             is_b: false,
             stats: None,
+        }
+    }
+
+    /// Plane `s` of `[full, horizontal half, vertical half, centre]` of luma (`pl` 0), Cb or Cr;
+    /// chroma has the last three only with 4:4:4.
+    #[inline(always)]
+    pub fn plane(&self, pl: usize, s: usize) -> &Plane {
+        match (pl, s) {
+            (0, _) => &self.luma[s],
+            (1, 0) => &self.u,
+            (_, 0) => &self.v,
+            _ => &self.half[pl - 1][s - 1],
         }
     }
 
@@ -338,7 +361,7 @@ impl Recon {
         let (y0, y1) = of(&self.luma[0], 16, 3);
         self.luma[0].extend_rows(y0, y1);
         for p in [&self.u, &self.v] {
-            let (y0, y1) = of(p, 8, 1);
+            let (y0, y1) = of(p, p.h / rows, if self.half[0].is_empty() { 1 } else { 3 });
             p.extend_rows(y0, y1);
         }
         if hpel {
@@ -356,29 +379,35 @@ impl Recon {
     /// Compute rows `y0..y1` (inside [`Recon::hpel_range`]) of the half-sample planes.
     /// The full-sample plane must be final and border-extended.
     pub fn hpel_rows(&self, y0: isize, y1: isize) {
-        pixel::hpel_filter(&self.luma, y0, y1);
+        pixel::hpel_filter(self.luma.each_ref(), y0, y1);
+        for (pl, h) in self.half.iter().enumerate() {
+            if let [a, b, c] = &h[..] {
+                pixel::hpel_filter([self.plane(1 + pl, 0), a, b, c], y0, y1);
+            }
+        }
     }
 }
 
-/// Fetch the prediction of a `w`x`h` luma block at quarter-sample position
+/// Fetch the prediction of a `w`x`h` block of plane `pl` (luma, or chroma of 4:4:4) at quarter-sample position
 /// (`qx`, `qy`) (absolute, in quarter samples) into `dst`.
 ///
 /// # Safety
 /// `dst` must be valid for `h` rows of `w` samples with `dst_stride`; the position must
 /// respect [`MV_MARGIN`].
 #[inline]
-pub unsafe fn mc_luma(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, dst: *mut Px, dst_stride: usize) {
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mc_luma(r: &Recon, pl: usize, qx: i32, qy: i32, w: usize, h: usize, dst: *mut Px, dst_stride: usize) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let idx = ((qy & 3) * 4 + (qx & 3)) as usize;
-    let stride = r.luma[0].stride;
+    let stride = r.plane(pl, 0).stride;
     let s = HPEL_SEL[idx];
     // SAFETY: positions are within the padded planes per the function contract.
     unsafe {
-        let a = r.luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize);
+        let a = r.plane(pl, s.0 as usize).at(ix + s.1 as isize, iy + s.2 as isize);
         if s.3 == 0xff {
             pixel::copy(dst, dst_stride, a, stride, w, h);
         } else {
-            let b = r.luma[s.3 as usize].at(ix + s.4 as isize, iy + s.5 as isize);
+            let b = r.plane(pl, s.3 as usize).at(ix + s.4 as isize, iy + s.5 as isize);
             pixel::avg(dst, dst_stride, a, b, stride, w, h);
         }
     }
@@ -390,16 +419,16 @@ pub unsafe fn mc_luma(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, dst: *mut
 /// # Safety
 /// As [`mc_luma`]; `tmp` must hold `h` rows of 16 samples (stride 16).
 #[inline(always)]
-pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut Px) -> (*const Px, usize) {
+pub unsafe fn ref_ptr(r: &Recon, pl: usize, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut Px) -> (*const Px, usize) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let idx = ((qy & 3) * 4 + (qx & 3)) as usize;
-    let stride = r.luma[0].stride;
+    let stride = r.plane(pl, 0).stride;
     let s = HPEL_SEL[idx];
-    let a = r.luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize);
+    let a = r.plane(pl, s.0 as usize).at(ix + s.1 as isize, iy + s.2 as isize);
     if s.3 == 0xff {
         (a, stride)
     } else {
-        let b = r.luma[s.3 as usize].at(ix + s.4 as isize, iy + s.5 as isize);
+        let b = r.plane(pl, s.3 as usize).at(ix + s.4 as isize, iy + s.5 as isize);
         // SAFETY: guaranteed by the caller.
         unsafe { pixel::avg(tmp, 16, a, b, stride, w, h) };
         (tmp, 16)

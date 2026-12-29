@@ -509,7 +509,7 @@ pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32
 }
 
 /// See `scalar::hpel_filter`.
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
     let p = &planes[0];
     let stride = p.stride as isize;
     let x0 = -(p.pad as isize - 3);

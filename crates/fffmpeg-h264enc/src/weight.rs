@@ -8,13 +8,13 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// From the sum and the sum of squares of `n` luma and `n / 4` samples of each chroma plane.
+    /// From the sum and the sum of squares of `n[0]` luma samples and `n[1]` of each chroma plane.
     /// These have `more` bits beyond 8; the result is that of 8-bit samples.
-    pub fn new(sums: [[u64; 2]; 3], n: usize, more: u32) -> Stats {
+    pub fn new(sums: [[u64; 2]; 3], n: [usize; 2], more: u32) -> Stats {
         let scale = (1 << more) as f64;
         let mut s = Stats::default();
         for (pl, [sum, sq]) in sums.into_iter().enumerate() {
-            let n = (if pl == 0 { n } else { n / 4 }).max(1) as f64;
+            let n = n[(pl > 0) as usize].max(1) as f64;
             s.mean[pl] = sum as f64 / scale / n;
             s.var[pl] = (sq as f64 / (scale * scale) / n - s.mean[pl] * s.mean[pl]).max(0.0);
         }
@@ -92,7 +92,7 @@ mod tests {
             sums[0][1] += v * v;
             n += 1;
         }
-        Stats::new(sums, n, 0)
+        Stats::new(sums, [n, n / 4], 0)
     }
 
     #[test]

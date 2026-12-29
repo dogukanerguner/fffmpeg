@@ -14,6 +14,12 @@ pub(crate) const WEIGHT: i64 = 2400;
 /// bit: its flag, and that the blocks after it expect more of them (measured: best).
 const CODED: i32 = 1000;
 
+/// Is `cat` a category of 8x8 blocks?
+#[inline(always)]
+pub(crate) fn is_8x8(cat: usize) -> bool {
+    matches!(cat, 5 | 9 | 13)
+}
+
 /// Coding states of the levels of a block, last one first: nothing coded yet, one, two or
 /// more levels of 1, and one, two, three or more larger levels. By state, the contexts of
 /// "larger than 1" and of the bins after it, and the states after a 1 and a larger level.
@@ -38,6 +44,7 @@ pub fn trellis<const N: usize>(
 ) -> bool {
     let half = 1u32 << (shift - 1);
     let cost = |ctx: usize| costs[ctx % NUM_CTX].map(|c| c as i32);
+    let eight = is_8x8(cat);
     let (sigb, lastb, absb) = (SIG_BASE[cat], LAST_BASE[cat], ABS_BASE[cat]);
     // Beyond the last level that rounding to nearest keeps everything is zero.
     let Some(top) = (0..n).rev().find(|&p| mag(p) + half >= 1 << shift) else { return false };
@@ -59,7 +66,7 @@ pub fn trellis<const N: usize>(
         let u = mag(p);
         let (sig, last) = if p + 1 < n {
             let (cs, cl) =
-                if cat == 5 { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
+                if eight { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
             (cost(sigb + cs), cost(lastb + cl))
         } else {
             ([0; 2], [0; 2])
@@ -186,7 +193,7 @@ pub(crate) fn quant_with<const N: usize>(
         return 0;
     }
     let mut lev = [0u16; N];
-    let coded = if cat == 5 { 0 } else { CODED };
+    let coded = if is_8x8(cat) { 0 } else { CODED };
     let mut out = [0 as Coef; N];
     let mut nz = 0;
     if choose(&mag, coded, &mut lev) {

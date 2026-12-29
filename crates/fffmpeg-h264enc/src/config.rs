@@ -5,8 +5,19 @@ use fffmpeg_core::{ColorMatrix, ColorRange, EncoderConfig, Error, Options, Pixel
 /// Bits per sample of the stream for pictures in this format.
 pub fn depth(format: Option<PixelFormat>) -> u32 {
     match format {
-        Some(PixelFormat::Yuv420p10le | PixelFormat::Gray10le) => 10,
+        Some(
+            PixelFormat::Yuv420p10le | PixelFormat::Yuv422p10le | PixelFormat::Yuv444p10le | PixelFormat::Gray10le,
+        ) => 10,
         _ => 8,
+    }
+}
+
+/// Columns and rows of a macroblock's chroma blocks for pictures in this format.
+fn chroma_block(format: Option<PixelFormat>) -> [usize; 2] {
+    match format {
+        Some(PixelFormat::Yuv444p | PixelFormat::Yuv444p10le) => [16, 16],
+        Some(PixelFormat::Yuv422p | PixelFormat::Yuv422p10le) => [8, 16],
+        _ => [8, 8],
     }
 }
 
@@ -16,6 +27,9 @@ pub enum Profile {
     Main,
     High,
     High10,
+    High422,
+    /// High 4:4:4 Predictive.
+    High444,
 }
 
 impl Profile {
@@ -25,6 +39,8 @@ impl Profile {
             Profile::Main => 77,
             Profile::High => 100,
             Profile::High10 => 110,
+            Profile::High422 => 122,
+            Profile::High444 => 244,
         }
     }
 }
@@ -69,6 +85,12 @@ pub struct Params {
     /// Bits per sample. Quantisers are those of the standard here: with more than 8 bits they
     /// go below 0, by [`Params::qp_bd`].
     pub depth: u32,
+    /// The levels are the residual itself (`-qp 0`).
+    pub lossless: bool,
+    /// Columns of a macroblock's chroma blocks: 8, or 16 with 4:4:4.
+    pub mb_cw: usize,
+    /// Rows of a macroblock's chroma blocks: 8 with 4:2:0, 16 with 4:2:2 and 4:4:4.
+    pub mb_ch: usize,
     pub level_idc: u8,
     pub cabac: bool,
     pub t8x8: bool,
@@ -488,9 +510,14 @@ impl Params {
         if width == 0 || height == 0 {
             return Err(Error::arg("libfffh264: picture size is not set"));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        let [mb_cw, mb_ch] = chroma_block(cfg.params.pix_fmt);
+        if width % (16 / mb_cw) != 0 || height % (16 / mb_ch) != 0 {
+            let (what, fix) = match mb_ch {
+                16 => ("width must be even for 4:2:2", "trunc(iw/2)*2:ih"),
+                _ => ("width and height must be even for 4:2:0", "trunc(iw/2)*2:trunc(ih/2)*2"),
+            };
             return Err(Error::arg(format!(
-                "libfffh264: width and height must be even for 4:2:0 H.264 (got {width}x{height}); add e.g. -vf scale=trunc(iw/2)*2:trunc(ih/2)*2"
+                "libfffh264: {what} H.264 (got {width}x{height}); add e.g. -vf scale={fix}"
             )));
         }
         if width > 8192 || height > 8192 {
@@ -500,10 +527,19 @@ impl Params {
         let qp_bd = 6 * (depth as i32 - 8);
         match cfg.params.pix_fmt {
             None
-            | Some(PixelFormat::Yuv420p | PixelFormat::Yuv420p10le | PixelFormat::Gray8 | PixelFormat::Gray10le) => {}
+            | Some(
+                PixelFormat::Yuv420p
+                | PixelFormat::Yuv420p10le
+                | PixelFormat::Yuv422p
+                | PixelFormat::Yuv422p10le
+                | PixelFormat::Yuv444p
+                | PixelFormat::Yuv444p10le
+                | PixelFormat::Gray8
+                | PixelFormat::Gray10le,
+            ) => {}
             Some(f) => {
                 return Err(Error::unsupported(format!(
-                    "libfffh264: pixel format {f} is not supported (only yuv420p and yuv420p10le, and gray coded as these); add -pix_fmt yuv420p"
+                    "libfffh264: pixel format {f} is not supported (only yuv420p, yuv422p and yuv444p, these with 10 bits, and gray coded as 4:2:0); add -pix_fmt yuv420p"
                 )))
             }
         }
@@ -572,8 +608,19 @@ impl Params {
             fps,
             time_base,
             sar: cfg.params.sar,
-            profile: if depth > 8 { Profile::High10 } else { Profile::High },
+            profile: if mb_cw == 16 {
+                Profile::High444
+            } else if mb_ch == 16 {
+                Profile::High422
+            } else if depth > 8 {
+                Profile::High10
+            } else {
+                Profile::High
+            },
             depth,
+            lossless: false,
+            mb_cw,
+            mb_ch,
             level_idc: 0,
             // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
@@ -856,6 +903,16 @@ impl Params {
         }
         if let Some(v) = opt(o, &["profile"]) {
             let v = v.to_ascii_lowercase();
+            if mb_cw == 16 && !matches!(&v[..], "high444" | "high444p" | "244") {
+                return Err(Error::arg(format!(
+                    "libfffh264: profile '{v}' has no 4:4:4 video; use -profile:v high444 or -pix_fmt yuv420p"
+                )));
+            }
+            if mb_ch == 16 && !matches!(&v[..], "high422" | "122" | "high444" | "high444p" | "244") {
+                return Err(Error::arg(format!(
+                    "libfffh264: profile '{v}' has no 4:2:2 video; use -profile:v high422 or -pix_fmt yuv420p"
+                )));
+            }
             if depth > 8
                 && matches!(
                     &v[..],
@@ -878,12 +935,14 @@ impl Params {
                 "main" | "77" => Profile::Main,
                 "high" | "100" => Profile::High,
                 // (the stream says what it needs: 8 bits stay High)
-                "high10" | "110" if depth > 8 => Profile::High10,
-                "high10" | "110" => Profile::High,
+                "high444" | "high444p" | "244" if mb_cw == 16 => Profile::High444,
+                "high422" | "122" | "high444" | "high444p" | "244" if mb_ch == 16 => Profile::High422,
+                "high10" | "110" | "high422" | "122" | "high444" | "high444p" | "244" if depth > 8 => Profile::High10,
+                "high10" | "110" | "high422" | "122" | "high444" | "high444p" | "244" => Profile::High,
                 other => {
                     return Err(Error::unsupported(format!(
-                        "libfffh264: profile '{other}' is not supported (baseline, main, high, high10)"
-                    )))
+                    "libfffh264: profile '{other}' is not supported (baseline, main, high, high10, high422, high444)"
+                )))
                 }
             };
         }
@@ -897,7 +956,7 @@ impl Params {
                 p.t8x8 = false;
             }
             Profile::Main => p.t8x8 = false,
-            Profile::High | Profile::High10 => {}
+            Profile::High | Profile::High10 | Profile::High422 | Profile::High444 => {}
         }
         if !p.t8x8 {
             p.i8x8 = false;
@@ -931,8 +990,13 @@ impl Params {
         } else if !psy && p.mbtree {
             p.crf_offset -= 0.45;
         }
+        if mb_cw == 16 {
+            // With as many chroma samples as luma samples their errors show less, and the default is
+            // meant for 4:2:0 (measured; libx264 does the same).
+            p.chroma_qp_offset = (p.chroma_qp_offset + 5).min(12);
+        }
         // Signal the lowest profile that has the tools in use, like libx264.
-        if !p.t8x8 && depth == 8 {
+        if !p.t8x8 && depth == 8 && mb_ch == 8 {
             p.profile = if p.cabac || p.bframes > 0 { Profile::Main } else { Profile::Baseline };
         }
 
@@ -958,13 +1022,33 @@ impl Params {
         } else {
             RateControl::Crf(23.0)
         };
-        if p.rc == RateControl::Cqp(-qp_bd) || p.rc == RateControl::Crf(-qp_bd as f32) {
-            warn_once(String::from(
-                "[libfffh264] CRF 0 and QP 0 are lossless with libx264; this encoder has no lossless mode and uses its finest quantiser. For a lossless file use -c:v ffv1.",
-            ));
-            // Every picture at the finest quantiser.
+        // As with libx264, whose CRF 0 is this with 8 bits only.
+        let finest = match p.rc {
+            RateControl::Cqp(q) => q == -qp_bd,
+            RateControl::Crf(c) => c < 1.0 - qp_bd as f32,
+            RateControl::Abr(_) => false,
+        };
+        if finest {
+            if let Some(v) =
+                opt(o, &["profile"]).filter(|v| !matches!(&v.to_ascii_lowercase()[..], "high444" | "high444p" | "244"))
+            {
+                return Err(Error::arg(format!(
+                    "libfffh264: profile '{v}' has no lossless coding, which -qp 0 and -crf 0 ask for; use -profile:v high444 or a higher -crf"
+                )));
+            }
+            p.lossless = true;
+            p.profile = Profile::High444;
             p.rc = RateControl::Cqp(-qp_bd);
-            p.pb_factor = 1.0;
+            (p.qmin, p.qmax) = (-qp_bd, -qp_bd);
+            p.chroma_qp_offset = 0;
+            p.aq_strength = 0.0;
+            p.trellis = 0;
+            p.mbtree = false;
+            p.deblock = false;
+            p.fast_pskip = true;
+            // More comparisons save 1 % here and take half as long again (measured).
+            p.rd_level = p.rd_level.min(1);
+            p.modes_rd = 0;
         }
         p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
         p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);
@@ -1117,8 +1201,10 @@ impl Params {
         let fs = (p.mb_w * p.mb_h) as u32;
         let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
         let dpb = fs * crate::headers::dpb_frames(&p);
-        // The limits are for the NAL units of a stream; High has a quarter more, High 10 three times as much.
+        // The limits are for the NAL units of a stream; High has a quarter more, High 10 three times as much,
+        // High 4:2:2 and 4:4:4 four times.
         let kilo = match p.profile {
+            Profile::High422 | Profile::High444 => 4800,
             Profile::High10 => 3600,
             Profile::High => 1500,
             _ => 1200,
@@ -1148,6 +1234,22 @@ impl Params {
             }
         };
         Ok(p)
+    }
+
+    /// Width and height of the chroma planes.
+    pub fn chroma_size(&self) -> (usize, usize) {
+        (self.width * self.mb_cw / 16, self.height * self.mb_ch / 16)
+    }
+
+    /// Columns and rows of a macroblock's chroma blocks.
+    pub fn mb_c(&self) -> [usize; 2] {
+        [self.mb_cw, self.mb_ch]
+    }
+
+    /// Is the video 4:4:4, with chroma planes that are coded as luma is?
+    #[inline(always)]
+    pub fn full(&self) -> bool {
+        self.mb_cw == 16
     }
 
     /// Vertical motion vector limit of the level, in whole samples.

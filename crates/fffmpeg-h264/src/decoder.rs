@@ -210,6 +210,12 @@ pub struct H264Decoder {
 /// are rejected.)
 fn pixel_format(f: Format) -> PixelFormat {
     match (f.chroma, f.depth) {
+        (3, 8) if f.rgb => PixelFormat::Gbrp,
+        (3, 10) if f.rgb => PixelFormat::Gbrp10le,
+        (3, _) if f.rgb => PixelFormat::Gbrp12le,
+        (3, 8) => PixelFormat::Yuv444p,
+        (3, 10) => PixelFormat::Yuv444p10le,
+        (3, _) => PixelFormat::Yuv444p12le,
         (2, 8) => PixelFormat::Yuv422p,
         (2, 10) => PixelFormat::Yuv422p10le,
         (2, _) => PixelFormat::Yuv422p12le,

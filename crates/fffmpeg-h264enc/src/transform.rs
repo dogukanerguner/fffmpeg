@@ -384,6 +384,30 @@ pub fn idct_dequant_chroma_dc(levels: [i16; 4], v0: u8, qp_div6: u32) -> [Coef; 
     out
 }
 
+/// The transform of the DC levels of 4:2:2 chroma, two columns of four in raster order (its own
+/// inverse but for the scale).
+pub fn hadamard2x4(c: [i32; 8]) -> [i32; 8] {
+    let col = |x: usize| {
+        let (a, b, d, e) = (c[x], c[2 + x], c[4 + x], c[6 + x]);
+        [a + b + d + e, a + b - d - e, a - b - d + e, a - b + d - e]
+    };
+    let (l, r) = (col(0), col(1));
+    std::array::from_fn(|i| if i & 1 == 0 { l[i / 2] + r[i / 2] } else { l[i / 2] - r[i / 2] })
+}
+
+/// As [`idct_dequant_chroma_dc`] for 4:2:2 and levels in raster order. `v0` and `qp_div6` are those
+/// of a quantiser three steps coarser than that of the AC levels.
+pub fn idct_dequant_chroma_dc422(levels: [i16; 8], v0: u8, qp_div6: u32) -> [Coef; 8] {
+    let ls = 16 * v0 as i32;
+    hadamard2x4(levels.map(|l| l as i32)).map(|f| {
+        if qp_div6 >= 6 {
+            ((f * ls) << (qp_div6 - 6)) as Coef
+        } else {
+            ((f * ls + (1 << (5 - qp_div6))) >> (6 - qp_div6)) as Coef
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,7 +498,7 @@ mod tests {
     fn roundtrip_4x4_and_8x8() {
         let t = quant_tables();
         let mut seed = 7u64;
-        let dsp = Dsp::best();
+        let dsp = Dsp::best(8);
         for qp in [0u32, 6, 12, 20] {
             let tol = 1 + (1 << (qp / 6));
             for _ in 0..200 {

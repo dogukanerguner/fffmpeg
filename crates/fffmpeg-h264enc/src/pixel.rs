@@ -444,7 +444,7 @@ pub mod scalar {
     /// All columns from `-(pad - 3)` to `w + pad - 3` are produced.
     ///
     /// The full-sample plane must be final and border-extended for rows `y0 - 2 ..= y1 + 2`.
-    pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+    pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
         let p = &planes[0];
         let stride = p.stride as isize;
         let x0 = -(p.pad as isize - 3);
@@ -942,7 +942,7 @@ pub unsafe fn var_sums(a: *const Px, sa: usize, w: usize, h: usize) -> (u32, u32
 }
 
 /// Rows `y0..y1` of the three half-sample planes; see [`scalar::hpel_filter`].
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
     simd::hpel_filter(planes, y0, y1)
 }
 
@@ -1248,8 +1248,8 @@ mod tests {
             x[0].load(&le(&noise(w * h, 33, true)), w * BYTES, w, h);
             x[0].extend_rows(0, h);
         }
-        simd::hpel_filter_with(&p, -40, h as isize + 40, false);
-        scalar::hpel_filter(&q, -40, h as isize + 40);
+        simd::hpel_filter_with(p.each_ref(), -40, h as isize + 40, false);
+        scalar::hpel_filter(q.each_ref(), -40, h as isize + 40);
         for i in 1..4 {
             for y in -40..h as isize + 40 {
                 for x in -(pad as isize - 3)..(w + pad - 3) as isize {
@@ -1272,8 +1272,8 @@ mod tests {
             p[0].extend_rows(0, h);
             q[0].extend_rows(0, h);
             let (y0, y1) = (-(pad as isize - 3), h as isize + pad as isize - 3);
-            hpel_filter(&p, y0, y1);
-            scalar::hpel_filter(&q, y0, y1);
+            hpel_filter(p.each_ref(), y0, y1);
+            scalar::hpel_filter(q.each_ref(), y0, y1);
             for i in 1..4 {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 p[i].store(&mut a, w, h);

@@ -845,7 +845,7 @@ unsafe fn k_alive_quads<H: Lanes>(src: *const u16, ss: usize, pred: *const u16, 
 const BIAS: i16 = 1 << 14;
 
 #[inline(always)]
-unsafe fn k_hpel_filter<F: Lanes>(planes: &[Plane; 4], y0: isize, y1: isize) {
+unsafe fn k_hpel_filter<F: Lanes>(planes: [&Plane; 4], y0: isize, y1: isize) {
     let p = &planes[0];
     let stride = p.stride as isize;
     let x0 = -(p.pad as isize - 3);
@@ -975,7 +975,7 @@ kernels! {
 }
 
 /// See `scalar::hpel_filter`.
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is always there.
     unsafe {
@@ -984,7 +984,7 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
     #[cfg(target_arch = "x86_64")]
     if available() {
         #[target_feature(enable = "avx2")]
-        unsafe fn wide(planes: &[Plane; 4], y0: isize, y1: isize) {
+        unsafe fn wide(planes: [&Plane; 4], y0: isize, y1: isize) {
             // SAFETY: the processor has the instructions.
             unsafe { k_hpel_filter::<arch::Avx>(planes, y0, y1) }
         }
@@ -1114,7 +1114,7 @@ mod x86 {
     }
 
     /// (There is one form of the filter for each processor here.)
-    pub fn hpel_filter_with(planes: &[Plane; 4], y0: isize, y1: isize, _wide: bool) {
+    pub fn hpel_filter_with(planes: [&Plane; 4], y0: isize, y1: isize, _wide: bool) {
         hpel_filter(planes, y0, y1)
     }
 }

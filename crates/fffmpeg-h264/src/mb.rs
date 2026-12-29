@@ -101,6 +101,9 @@ impl Ctx {
         self.nnz8 = [0; 4];
         self.luma_dc_nz = false;
         self.chroma_dc_nz = [false; 2];
+        if X {
+            self.nnzc8 = [[0; 4]; 2];
+        }
         let r = match st {
             SLICE_I => self.decode_intra::<CABAC, IL, X>(t),
             SLICE_P if t >= 5 => self.decode_intra::<CABAC, IL, X>(t - 5),
@@ -114,8 +117,16 @@ impl Ctx {
             self.chroma_dc = [[0; 4]; 2];
             self.luma_dc32 = [0; 16];
             self.chroma_dc32 = [[0; 8]; 2];
+            self.plane_dc32 = [[0; 16]; 2];
         }
         r
+    }
+
+    /// Is the macroblock lossless (`TransformBypassModeFlag`)?
+    #[inline(always)]
+    pub(crate) fn lossless<const X: bool>(&self) -> bool {
+        // (`qp` includes the offset of the bit depth.)
+        X && self.format.bypass && self.qp == 0
     }
 
     fn read_qp_delta<const CABAC: bool, const X: bool>(&mut self) -> R<()> {
@@ -829,6 +840,13 @@ impl Ctx {
         let cbp = self.cbp;
         let coef = self.coef.0.as_mut_ptr();
         let (scan4, scan4_dc, scan8, scan8_cavlc) = (self.scan4, self.scan4_dc, self.scan8, self.scan8_cavlc);
+        // The levels of lossless macroblocks stay what they are.
+        let raw = self.lossless::<X>();
+        let factors = |t: *const i32| if raw { std::ptr::null() } else { t };
+        let full = X && self.format.chroma == 3;
+        if full && CABAC && self.mb_type & MB_T8X8 != 0 {
+            self.only_8x8_neighbours();
+        }
         // DC coded flags of the neighbours for the CABAC coded_block_flag contexts.
         let (ldc, tdc) = if CABAC {
             let un = if intra { 7 } else { 0 };
@@ -857,7 +875,7 @@ impl Ctx {
                 };
                 self.luma_dc_nz = n != 0;
                 if cbp & 15 != 0 {
-                    let qmul = pps.dequant4[0][qp].as_ptr();
+                    let qmul = factors(pps.dequant4[0][qp].as_ptr());
                     for blk in 0..16 {
                         let idx = SCAN8[blk] as usize;
                         let out = coef.add((16 * blk) << X as usize);
@@ -882,10 +900,18 @@ impl Ctx {
                         continue;
                     }
                     if t8 {
-                        let qmul = pps.dequant8[if intra { 0 } else { 1 }][qp].as_ptr();
+                        let qmul = factors(pps.dequant8[if intra { 0 } else { 1 }][qp].as_ptr());
                         let out = coef.add((64 * b8) << X as usize);
                         let idx = SCAN8[4 * b8] as usize;
                         if CABAC {
+                            if full {
+                                // (Only there the flag is in the stream.)
+                                let nc = &self.nnz_cache;
+                                let inc = (nc[idx - 1] != 0) as usize + 2 * (nc[idx - 8] != 0) as usize;
+                                if !self.cabac_cbf::<BMI>(eng, 5, inc) {
+                                    continue;
+                                }
+                            }
                             let n = self.cabac_residual::<BMI, X>(eng, 5, out, scan8.as_ptr(), qmul, 64)?;
                             let n8 = n.min(255) as u8;
                             self.nnz_cache[idx] = n8;
@@ -904,7 +930,7 @@ impl Ctx {
                             self.nnz8[b8] = total as u8;
                         }
                     } else {
-                        let qmul = pps.dequant4[if intra { 0 } else { 3 }][qp].as_ptr();
+                        let qmul = factors(pps.dequant4[if intra { 0 } else { 3 }][qp].as_ptr());
                         for i4 in 0..4 {
                             let blk = 4 * b8 + i4;
                             let idx = SCAN8[blk] as usize;
@@ -926,6 +952,10 @@ impl Ctx {
                 }
             }
 
+            if full {
+                self.residual_plane::<CABAC, BMI>(0, intra, eng, pps, ldc, tdc)?;
+                return self.residual_plane::<CABAC, BMI>(1, intra, eng, pps, ldc, tdc);
+            }
             if X && self.format.chroma == 2 {
                 return self.residual_chroma422::<CABAC, BMI>(intra, eng, pps, ldc, tdc);
             }
@@ -947,7 +977,7 @@ impl Ctx {
                 }
                 if cbp & 0x20 != 0 {
                     for c in 0..2 {
-                        let qmul = pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr();
+                        let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr());
                         for k in 0..4 {
                             let blk = 16 + 4 * c + k;
                             let idx = NNZ_IDX[blk] as usize;
@@ -972,6 +1002,101 @@ impl Ctx {
         Ok(())
     }
 
+    /// The residual of Cb (`c` 0) or Cr of 4:4:4 video, which is coded like that of luma
+    /// (`ldc`, `tdc`: the DC flags of the neighbours).
+    ///
+    /// # Safety
+    /// With `BMI` the CPU must have BMI2 and LZCNT.
+    unsafe fn residual_plane<const CABAC: bool, const BMI: bool>(
+        &mut self,
+        c: usize,
+        intra: bool,
+        eng: &mut Cabac,
+        pps: &crate::ps::Pps,
+        ldc: usize,
+        tdc: usize,
+    ) -> R<()> {
+        let (cbp, qp, cat) = (self.cbp, self.qpc[c] as usize, 6 + 4 * c);
+        let raw = self.lossless::<true>();
+        let factors = |t: *const i32| if raw { std::ptr::null() } else { t };
+        let none = std::ptr::null();
+        let inc = |s: &Ctx, idx: usize| {
+            let nc = &s.nnzc_cache[c];
+            (nc[idx - 1] != 0) as usize + 2 * (nc[idx - 8] != 0) as usize
+        };
+        // SAFETY: `coef` holds 48 blocks of 16, 16 for each plane, and the scans only have
+        // positions inside a block.
+        unsafe {
+            let coef = (self.coef.0.as_mut_ptr() as *mut i32).add(256 * (1 + c));
+            let i16_mb = self.mb_type & MB_I16 != 0;
+            if i16_mb {
+                let dc = self.plane_dc32[c].as_mut_ptr() as *mut i16;
+                let n = if CABAC {
+                    if self.cabac_cbf::<BMI>(eng, cat, ((ldc >> (1 + c)) & 1) + 2 * ((tdc >> (1 + c)) & 1)) {
+                        self.cbp |= 0x200 << c;
+                        self.cabac_residual::<BMI, true>(eng, cat, dc, self.scan4_dc.as_ptr(), none, 16)?
+                    } else {
+                        0
+                    }
+                } else {
+                    self.cavlc_residual::<true>(Nc::NearC(c, 12), dc, self.scan4_dc, none, 16)?
+                };
+                self.chroma_dc_nz[c] = n != 0;
+            }
+            for b8 in 0..4 {
+                if cbp & (1 << b8) == 0 {
+                    continue;
+                }
+                if self.mb_type & MB_T8X8 != 0 {
+                    let qmul = factors(pps.dequant8[2 + 2 * c + !intra as usize][qp].as_ptr());
+                    let out = coef.add(64 * b8) as *mut i16;
+                    let idx = SCAN8[4 * b8] as usize;
+                    if CABAC {
+                        if !self.cabac_cbf::<BMI>(eng, cat + 3, inc(self, idx)) {
+                            continue;
+                        }
+                        let n = self.cabac_residual::<BMI, true>(eng, cat + 3, out, self.scan8.as_ptr(), qmul, 64)?;
+                        let n8 = n.min(255) as u8;
+                        for i in [0, 1, 8, 9] {
+                            self.nnzc_cache[c][idx + i] = n8;
+                        }
+                        self.nnzc8[c][b8] = n8;
+                    } else {
+                        let mut total = 0;
+                        for (i4, scan) in self.scan8_cavlc.iter().enumerate() {
+                            let idx = SCAN8[4 * b8 + i4] as usize;
+                            let n = self.cavlc_residual::<true>(Nc::NearC(c, idx), out, scan, qmul, 16)?;
+                            self.nnzc_cache[c][idx] = n as u8;
+                            total += n;
+                        }
+                        self.nnzc8[c][b8] = total as u8;
+                    }
+                    continue;
+                }
+                let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][qp].as_ptr());
+                // (The DC levels of Intra16x16 blocks have been read.)
+                let first = i16_mb as usize;
+                let scan = &self.scan4[first..];
+                for blk in 4 * b8..4 * b8 + 4 {
+                    let idx = SCAN8[blk] as usize;
+                    let out = coef.add(16 * blk) as *mut i16;
+                    let n = if CABAC {
+                        let cat = cat + 2 - first;
+                        if self.cabac_cbf::<BMI>(eng, cat, inc(self, idx)) {
+                            self.cabac_residual::<BMI, true>(eng, cat, out, scan.as_ptr(), qmul, 16 - first)?
+                        } else {
+                            0
+                        }
+                    } else {
+                        self.cavlc_residual::<true>(Nc::NearC(c, idx), out, scan, qmul, 16 - first)?
+                    };
+                    self.nnzc_cache[c][idx] = n as u8;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The chroma part of [`Ctx::residual_parse`] for 4:2:2 (`ldc`, `tdc`: the DC flags of
     /// the neighbours).
     ///
@@ -990,6 +1115,8 @@ impl Ctx {
             return Ok(());
         }
         let none = std::ptr::null();
+        let raw = self.lossless::<true>();
+        let factors = |t: *const i32| if raw { none } else { t };
         let scan = &self.scan4[1..];
         // SAFETY: the DC arrays hold eight coefficients and `coef` 48 blocks of 16; the
         // scans only have positions inside a block.
@@ -1012,7 +1139,7 @@ impl Ctx {
                 return Ok(());
             }
             for c in 0..2 {
-                let qmul = pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr();
+                let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr());
                 for k in 0..8 {
                     let idx = 12 + (k & 1) + 8 * (k >> 1);
                     let out = (self.coef.0.as_mut_ptr() as *mut i32).add(16 * (16 + 8 * c + k)) as *mut i16;

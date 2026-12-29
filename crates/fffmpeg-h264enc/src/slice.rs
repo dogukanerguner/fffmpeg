@@ -39,7 +39,7 @@ fn wrap_dqp(d: i32, qps: i32) -> i32 {
 /// Write the slice (header and data) as an RBSP. [`resolve_qp`] must have run.
 pub fn write_slice(p: &Params, st: &MbState, h: &SliceHeader, cabac: &mut CabacEncoder) -> Vec<u8> {
     let g = st.g;
-    let env = SliceEnv { slice_type: h.slice_type, num_ref: h.num_ref, t8x8: p.t8x8 };
+    let env = SliceEnv { slice_type: h.slice_type, num_ref: h.num_ref, full: p.full(), t8x8: p.t8x8 };
     let mut w = BitWriter::with_capacity(g.mb_w * g.mb_h * 16 + 64);
     slice_header(&mut w, p, h);
     let qps = 52 + p.qp_bd();
