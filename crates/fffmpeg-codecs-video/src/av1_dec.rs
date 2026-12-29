@@ -54,8 +54,8 @@ const DEFAULT_MAX_PIXELS: u32 = 1 << 28;
 /// Pictures decoded at the same time, if there are as many threads. Left to itself the library
 /// takes the square root of the number of threads: two pictures for four threads. Up to full
 /// HD those do not keep the threads busy; larger ones have enough rows for all, and each
-/// takes a lot of memory.
-const IN_FLIGHT: c_int = 6;
+/// takes a lot of memory. More than four do not make ten threads faster.
+const IN_FLIGHT: c_int = 4;
 const IN_FLIGHT_PIXELS: usize = 1920 * 1088;
 
 /// Owner of a rav1d decoder context.
