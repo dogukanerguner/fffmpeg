@@ -3791,6 +3791,7 @@ fn create_encoder(
         _ => make(&cfg).map_err(open_err)?,
     };
     let mut stream = job.output_stream(enc.params(), tb);
+    stream.params.field_order = cfg.params.field_order;
     if let Frame::Audio(a) = frame {
         // the speakers, when the filters say which (`channelsplit`)
         let p = &mut stream.params;
