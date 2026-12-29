@@ -74,7 +74,6 @@ const INPUT_KNOWN: &[&str] = &[
 const NO_OPS: &[&str] = &[
     "force_fps",
     "thread_queue_size",
-    "max_muxing_queue_size",
     "filter_threads",
     "filter_complex_threads",
     "hwaccel_output_format",
@@ -154,7 +153,9 @@ const OUTPUT_KNOWN: &[&str] = &[
     "start_at_zero",
     "bitexact",
     "vol",
+    "max_interleave_delta",
     "max_muxing_queue_size",
+    "muxing_queue_data_threshold",
     "avoid_negative_ts",
     "output_ts_offset",
     "strict",
@@ -2239,7 +2240,12 @@ impl Drop for CopyRoute {
     }
 }
 
-fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared) -> Result<()> {
+fn run_demuxer(
+    mut inp: InputFile,
+    mut routes: Vec<Vec<Route>>,
+    balance: &crate::balance::Balance,
+    shared: &Shared,
+) -> Result<()> {
     let n = inp.streams.len();
     let only_decoded = |(s, r): (&Stream, &Vec<Route>)| {
         s.params.codec_id == CodecId::RawVideo && r.iter().all(|r| matches!(r, Route::Decode(_)))
@@ -2268,7 +2274,9 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let has_video = inp.streams.iter().enumerate().any(|(i, s)| s.media_type() == MediaType::Video && !done[i]);
     let mut replay: VecDeque<Packet> = VecDeque::new();
     let mut first_ts: Option<i64> = None;
+    let mut spare = 0;
     loop {
+        balance.wait(inp.index, &mut spare);
         if shared.stop.load(Ordering::Relaxed) || done.iter().all(|d| *d) {
             break;
         }
@@ -2992,6 +3000,8 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
 
 struct GraphJob {
     graph: Graph,
+    /// Its place in the [`crate::balance::Balance`], for the frames it makes itself.
+    source: usize,
     complex: bool,
     desc: String,
     in_streams: Vec<Stream>,
@@ -3076,8 +3086,8 @@ fn rebuild_graph(old: &Graph, infos: &[LinkInfo], autoscale: &[bool], reg: &Regi
     Ok(g)
 }
 
-fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
-    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, reinit, autoscale, reg, .. } = job;
+fn run_graph(job: GraphJob, balance: &crate::balance::Balance, shared: &Shared) -> Result<()> {
+    let GraphJob { mut graph, source, desc, in_streams, in_rx, out_tx, out_fmts, reinit, autoscale, reg, .. } = job;
     let n_in = in_rx.len();
     let mut rx: Vec<Option<BatchRx<Frame>>> = in_rx.into_iter().map(Some).collect();
     let mut out_tx: Vec<Option<BatchTx<EncMsg>>> = out_tx.into_iter().map(Some).collect();
@@ -3173,8 +3183,10 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     };
 
     // ---- graphs made only of sources ----
+    let mut spare = 0;
     if n_in == 0 {
         loop {
+            balance.wait(source, &mut spare);
             let active = graph.pull_sources(None)?;
             dispatch(&mut graph, &mut out_tx);
             if !active || graph.all_outputs_done() || shared.stop.load(Ordering::Relaxed) {
@@ -3295,6 +3307,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     }
     // filters that go on after their inputs (an endless `apad`): until the consumers stop
     while graph.has_tails() && !graph.all_outputs_done() && !shared.stop.load(Ordering::Relaxed) {
+        balance.wait(source, &mut spare);
         graph.pull_sources(None)?;
         dispatch(&mut graph, &mut out_tx);
     }
@@ -4289,6 +4302,46 @@ enum TsShift {
     Disabled,
 }
 
+/// A whole number that an option of an output gives.
+fn number(o: &FileOpts, name: &str, stream: Option<crate::cli::StreamIdent>) -> Result<Option<i64>> {
+    let v = match stream {
+        Some(s) => o.get_for(name, s),
+        None => o.get(name),
+    };
+    v.map(|v| {
+        let n = parse_size(v).map(|n| n as i64).filter(|n| *n >= 0);
+        n.ok_or_else(|| Error::arg(format!("invalid value '{v}' for -{name}")))
+    })
+    .transpose()
+}
+
+/// Whether an input can wait.
+fn source_kind(i: &InputFile) -> crate::balance::Kind {
+    use crate::balance::Kind;
+    let scheme = i.url.split_once(':').map_or("", |(s, _)| s);
+    let fifo = || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let t = std::fs::metadata(i.url.strip_prefix("file:").unwrap_or(&i.url)).map(|m| m.file_type());
+            t.is_ok_and(|t| t.is_fifo() || t.is_char_device() || t.is_socket())
+        }
+        #[cfg(not(unix))]
+        false
+    };
+    if ["udp", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "tcp", "unix"].contains(&scheme)
+        || i.format.name == "sdp"
+    {
+        Kind::Live
+    } else if fffmpeg_core::io::is_pipe_url(&i.url) || scheme == "pipe" || scheme == "fd" || fifo() {
+        Kind::Pipe
+    } else if i.readrate > 0.0 {
+        Kind::Paced
+    } else {
+        Kind::File
+    }
+}
+
 /// The current time as ISO 8601 in UTC, as ffmpeg writes `creation_time`.
 fn utc_now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros()) as i64;
@@ -4353,6 +4406,12 @@ impl Sdp {
 }
 
 struct MuxJob {
+    balance: Arc<crate::balance::Balance>,
+    /// `-max_interleave_delta` in microseconds, 0 = no limit.
+    max_delta: i64,
+    /// Per stream: `-max_muxing_queue_size` and `-muxing_queue_data_threshold`. Without the
+    /// first there is no limit (ffmpeg's is 128 packets, once they have 50 MB).
+    queue_limits: Vec<Option<(usize, usize)>>,
     sdp: Option<Arc<Sdp>>,
     url: String,
     index: usize,
@@ -4425,6 +4484,17 @@ struct MuxState {
 }
 
 impl MuxState {
+    /// While streams are missing that the header needs: whether too much waits for them.
+    fn check_queue(&self, i: usize) -> Result<()> {
+        let Some((packets, bytes)) = self.job.queue_limits[i].filter(|_| !self.header_written) else { return Ok(()) };
+        let q = &self.queues[i];
+        if q.len() <= packets || q.iter().map(|p| p.size()).sum::<usize>() <= bytes {
+            return Ok(());
+        }
+        let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+        Err(Error::arg(format!("{c} Too many packets buffered for output stream.")))
+    }
+
     fn try_header(&mut self, force: bool, shared: &Shared) -> Result<()> {
         let n = self.job.nstreams;
         if self.header_written || (!force && !(0..n).all(|i| self.streams[i].is_some() || self.ended[i])) {
@@ -4533,6 +4603,24 @@ impl MuxState {
         }
     }
 
+    /// Whether to write what there is, `total` packets from `lo` on, although the streams
+    /// `missing` have not got there. As in ffmpeg after `-max_interleave_delta`, but only where such a stream may
+    /// really have nothing to say: what comes from the same source is that far ahead of it, or
+    /// it is live. One with an input of its own is waited for: the others do not run away from
+    /// it (see [`crate::balance`]).
+    fn gives_up_waiting(&self, missing: &[usize], total: usize, lo: i64, hi: i64) -> bool {
+        let max = if self.job.max_delta > 0 { self.job.max_delta } else { i64::MAX };
+        if hi.saturating_sub(lo) <= max && total <= 8192 {
+            return false;
+        }
+        let have = |i: &usize| !self.job.sparse[*i] && !self.queues[*i].is_empty() && !missing.contains(i);
+        let have: Vec<usize> = (0..self.job.nstreams).filter(have).collect();
+        let have = self.job.balance.no_reason_to_wait(self.job.index, missing, &have);
+        let last = have.iter().filter_map(|i| self.queues[*i].back().and_then(pkt_us)).max();
+        let waiting: usize = have.iter().map(|i| self.queues[*i].len()).sum();
+        waiting > 8192 || lo != i64::MIN && last.is_some_and(|l| l.saturating_sub(lo) > max)
+    }
+
     fn write_ready(&mut self, force: bool, shared: &Shared) -> Result<()> {
         let n = self.job.nstreams;
         if !self.header_written {
@@ -4541,7 +4629,7 @@ impl MuxState {
         loop {
             // (stream, time in microseconds, the same in nanoseconds: a tick can be shorter)
             let mut best: Option<(usize, i64, i128)> = None;
-            let mut waiting = false;
+            let mut missing = Vec::new();
             let mut total = 0usize;
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             for i in 0..n {
@@ -4563,30 +4651,31 @@ impl MuxState {
                     }
                     None => {
                         if self.final_idx[i].is_some() && !self.ended[i] && !self.job.sparse[i] {
-                            waiting = true;
+                            missing.push(i);
                         }
                     }
                 }
             }
             let Some((i, t, _)) = best else { return Ok(()) };
-            let overflow = total > 8192 || (hi > lo && lo != i64::MIN && hi - lo > 10_000_000);
-            if waiting && !force && !overflow {
+            if !missing.is_empty() && !force && !self.gives_up_waiting(&missing, total, lo, hi) {
                 return Ok(());
             }
-            if self.job.shortest && !force && !overflow {
+            if self.job.shortest && !force {
                 // A packet may only go out once it is known that no other stream ends
                 // before it: every stream still running must have been fed past it.
                 let start = self.queues[i].front().and_then(|p| {
                     p.pts_or_dts().map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS))
                 });
-                let behind = (0..n).any(|j| {
+                let behind = |j: &usize| {
+                    let j = *j;
                     j != i
                         && self.final_idx[j].is_some()
                         && !self.ended[j]
                         && !self.job.sparse[j]
                         && start.is_some_and(|s| self.fed[j].is_none_or(|f| f < s))
-                });
-                if behind {
+                };
+                let behind: Vec<usize> = (0..n).filter(behind).collect();
+                if !behind.is_empty() && !self.gives_up_waiting(&behind, total, lo, hi) {
                     return Ok(());
                 }
             }
@@ -4752,6 +4841,15 @@ impl MuxState {
     }
 }
 
+/// Lets the inputs go that wait for an output, however its muxer ends.
+struct Leaves(Arc<crate::balance::Balance>, usize);
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        self.0.closed(self.1);
+    }
+}
+
 /// A packet that a filter cannot take is left out (as in ffmpeg).
 fn bsf_failed(label: &str, e: &Error) -> Vec<Packet> {
     let why = crate::fail::describe(e).0;
@@ -4761,6 +4859,7 @@ fn bsf_failed(label: &str, e: &Error) -> Vec<Packet> {
 
 fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()> {
     let n = job.nstreams;
+    let _leaves = Leaves(job.balance.clone(), job.index);
     let mut m = MuxState {
         job,
         streams: vec![None; n],
@@ -4810,6 +4909,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                     m.fed[i] = m.fed[i].max(end);
                 }
                 if i < n {
+                    m.job.balance.arrived(m.job.index, i, pkt_us(&p));
                     if let Some(t) = p.pts_or_dts() {
                         let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
                         stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
@@ -4820,6 +4920,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                         }
                         None => m.queues[i].push_back(p),
                     }
+                    m.check_queue(i)?;
                 }
             }
             MuxMsg::End(i, fed_end) => {
@@ -4827,6 +4928,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                     m.queues[i].extend(bsf.run(None).unwrap_or_else(|e| bsf_failed(&m.job.labels[i], &e)));
                 }
                 m.ended[i] = true;
+                m.job.balance.ended(m.job.index, i);
                 if m.job.limiting[i] && !m.job.sparse[i] && !m.cut[i] {
                     // where the stream ends: the end of its last pictures / samples
                     let end_of = |p: &Packet| {
@@ -5205,6 +5307,27 @@ fn run_plan(
     let mut handles = Vec::new();
     let mut mux_handles = Vec::new();
 
+    // who has to wait for whom
+    let mut balance = crate::balance::Plan::new(inputs.iter().map(source_kind).collect(), outputs.len());
+    let graph_sources: Vec<usize> = graphs.iter().map(|_| balance.source()).collect();
+    for g in &graphs {
+        balance.join(g.inputs.iter().map(|(f, _)| *f));
+    }
+    for o in &outputs {
+        for st in &o.streams {
+            let of = match st.source {
+                Source::Stream { file, .. } => vec![file],
+                Source::Graph { graph, .. } => {
+                    graphs[graph].inputs.iter().map(|(f, _)| *f).chain([graph_sources[graph]]).collect()
+                }
+                Source::File(_) => Vec::new(),
+            };
+            balance.stream(o.index, !matches!(st.media, MediaType::Video | MediaType::Audio), of);
+        }
+    }
+    let sh = shared.clone();
+    let balance = balance.finish(move || sh.stop.load(Ordering::Relaxed));
+
     // muxers
     let mut mux_tx: Vec<Sender<Batch<MuxMsg>>> = Vec::new();
     let mut out_stops: Vec<Arc<AtomicI64>> = Vec::new();
@@ -5380,6 +5503,17 @@ fn run_plan(
             o.streams.iter().map(|s| !matches!(s.media, MediaType::Video | MediaType::Audio)).collect();
         mux_jobs.push((
             MuxJob {
+                balance: balance.clone(),
+                max_delta: number(&o.fo, "max_interleave_delta", None)?.unwrap_or(10_000_000),
+                queue_limits: o
+                    .streams
+                    .iter()
+                    .map(|s| {
+                        let of = |name| number(&o.fo, name, Some(s.ident)).map(|v| v.map(|v| v as usize));
+                        let bytes = of("muxing_queue_data_threshold")?.unwrap_or(50 << 20);
+                        Ok(of("max_muxing_queue_size")?.map(|n| (n, bytes)))
+                    })
+                    .collect::<Result<_>>()?,
                 sdp: describes(&o).then(|| sdp.clone()),
                 url: o.url.clone(),
                 index: o.index,
@@ -5682,6 +5816,7 @@ fn run_plan(
             })
             .collect();
         graph_jobs.push(GraphJob {
+            source: graph_sources[graph_jobs.len()],
             reinit,
             autoscale,
             reg,
@@ -5971,7 +6106,8 @@ fn run_plan(
     }
     for job in graph_jobs {
         let name = format!("filter:{}", job.desc);
-        handles.push(spawn(name, &shared, move |sh| run_graph(job, sh)));
+        let b = balance.clone();
+        handles.push(spawn(name, &shared, move |sh| run_graph(job, &b, sh)));
     }
     // True when every output asks for at most a few frames (`-frames:v 1` and friends).
     let few_frames = !cl.outputs.is_empty()
@@ -6153,7 +6289,8 @@ fn run_plan(
     for inp in inputs {
         let r = routes_iter.next().unwrap();
         let name = format!("demux:{}", inp.url);
-        handles.push(spawn(name, &shared, move |sh| run_demuxer(inp, r, sh)));
+        let b = balance.clone();
+        handles.push(spawn(name, &shared, move |sh| run_demuxer(inp, r, &b, sh)));
     }
 
     crate::keys::watch(cl, &shared);
