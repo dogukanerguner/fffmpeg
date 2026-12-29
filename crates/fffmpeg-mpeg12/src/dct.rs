@@ -13,6 +13,9 @@ const W6: i32 = 8867;
 const W7: i32 = 4520;
 const ROW_SHIFT: i32 = 11;
 const COL_SHIFT: i32 = 20;
+const ROW_BIAS: i32 = 1 << (ROW_SHIFT - 1);
+/// The rounding term goes in with the first coefficient, in whole units of it.
+const COL_BIAS: i32 = W4 * ((1 << (COL_SHIFT - 1)) / W4);
 
 /// Whether a row with a DC coefficient only is that times eight. The weight being one short of
 /// 2^14, this differs in the last bit from the full sum. Measured on the pictures of ffmpeg: its
@@ -22,82 +25,289 @@ const DC_ROWS: bool = !cfg!(target_arch = "aarch64");
 
 type Lanes = [i32; 8];
 
-#[inline(always)]
-fn dot(x: [&Lanes; 4], w: [i32; 4]) -> Lanes {
-    std::array::from_fn(|j| {
-        let a = x[0][j].wrapping_mul(w[0]).wrapping_add(x[1][j].wrapping_mul(w[1]));
-        a.wrapping_add(x[2][j].wrapping_mul(w[2]).wrapping_add(x[3][j].wrapping_mul(w[3])))
-    })
-}
-
 /// One pass over the first index. (Damaged streams can hold any coefficient: the sums wrap.)
 #[inline(always)]
 fn pass(m: &[Lanes; 8], bias: i32, shift: i32) -> [Lanes; 8] {
-    let even = [&m[0], &m[2], &m[4], &m[6]];
-    let odd = [&m[1], &m[3], &m[5], &m[7]];
-    let e = [
-        dot(even, [W4, W2, W4, W6]),
-        dot(even, [W4, W6, -W4, -W2]),
-        dot(even, [W4, -W6, -W4, W2]),
-        dot(even, [W4, -W2, W4, -W6]),
-    ];
-    let o = [
-        dot(odd, [W1, W3, W5, W7]),
-        dot(odd, [W3, -W7, -W1, -W5]),
-        dot(odd, [W5, -W1, W7, W3]),
-        dot(odd, [W7, -W5, W3, -W1]),
-    ];
     let mut r = [[0; 8]; 8];
-    for k in 0..4 {
-        for j in 0..8 {
-            let a = e[k][j].wrapping_add(bias);
-            r[k][j] = a.wrapping_add(o[k][j]) >> shift;
-            r[7 - k][j] = a.wrapping_sub(o[k][j]) >> shift;
+    for j in 0..8 {
+        let at = |k: usize, w: i32| m[k][j].wrapping_mul(w);
+        let sum = |a: i32, b: i32, c: i32, d: i32| a.wrapping_add(b).wrapping_add(c.wrapping_add(d));
+        let (a, b) = (at(0, W4).wrapping_add(bias), at(4, W4));
+        let (c, d) = (at(2, W2).wrapping_add(at(6, W6)), at(2, W6).wrapping_sub(at(6, W2)));
+        let (p, q) = (a.wrapping_add(b), a.wrapping_sub(b));
+        let e = [p.wrapping_add(c), q.wrapping_add(d), q.wrapping_sub(d), p.wrapping_sub(c)];
+        let o = [
+            sum(at(1, W1), at(3, W3), at(5, W5), at(7, W7)),
+            sum(at(1, W3), at(3, -W7), at(5, -W1), at(7, -W5)),
+            sum(at(1, W5), at(3, -W1), at(5, W7), at(7, W3)),
+            sum(at(1, W7), at(3, -W5), at(5, W3), at(7, -W1)),
+        ];
+        for k in 0..4 {
+            r[k][j] = e[k].wrapping_add(o[k]) >> shift;
+            r[7 - k][j] = e[k].wrapping_sub(o[k]) >> shift;
         }
     }
     r
 }
 
-/// The residual of one block, by rows.
-#[inline(always)]
-pub(crate) fn idct(block: &[i16; 64]) -> [[i16; 8]; 8] {
-    transform(block, DC_ROWS)
-}
-
+/// The residual of one block, by rows: what the kernels for the processors have to give, too.
 #[inline(always)]
 fn transform(block: &[i16; 64], dc_rows: bool) -> [[i16; 8]; 8] {
-    let m: [Lanes; 8] = std::array::from_fn(|u| std::array::from_fn(|v| i32::from(block[u * 8 + v])));
-    let mut a = pass(&m, 1 << (ROW_SHIFT - 1), ROW_SHIFT);
+    let mut m = [[0i32; 8]; 8];
+    for (m, b) in m.iter_mut().zip(block.chunks_exact(8)) {
+        for (m, b) in m.iter_mut().zip(b) {
+            *m = i32::from(*b);
+        }
+    }
+    let mut a = pass(&m, ROW_BIAS, ROW_SHIFT);
     if dc_rows {
-        let rest: Lanes = std::array::from_fn(|v| m[1..].iter().fold(0, |s, u| s | u[v]));
-        for row in &mut a {
-            for v in 0..8 {
-                row[v] = if rest[v] == 0 { m[0][v] << 3 } else { row[v] };
+        for v in 0..8 {
+            if m[1..].iter().all(|u| u[v] == 0) {
+                a.iter_mut().for_each(|row| row[v] = m[0][v] << 3);
             }
         }
     }
-    let t: [Lanes; 8] = std::array::from_fn(|v| std::array::from_fn(|x| i32::from(a[x][v] as i16)));
-    // the rounding term goes in with the first coefficient, in whole units of it
-    let r = pass(&t, W4 * ((1 << (COL_SHIFT - 1)) / W4), COL_SHIFT);
-    std::array::from_fn(|y| std::array::from_fn(|x| r[y][x] as i16))
+    let mut t = [[0i32; 8]; 8];
+    for x in 0..8 {
+        for v in 0..8 {
+            t[v][x] = i32::from(a[x][v] as i16);
+        }
+    }
+    let r = pass(&t, COL_BIAS, COL_SHIFT);
+    let mut out = [[0i16; 8]; 8];
+    for (o, r) in out.iter_mut().zip(&r) {
+        for (o, r) in o.iter_mut().zip(r) {
+            *o = *r as i16;
+        }
+    }
+    out
 }
 
-/// `out = residual`, limited to samples.
+/// Transform a block and store it (`ADD`: add it to what is there), limited to samples.
+/// `WIDE` promises that the processor has AVX2.
 #[inline(always)]
-pub(crate) fn put(res: &[[i16; 8]; 8], out: &mut [u8], stride: usize) {
-    for (row, r) in out.chunks_mut(stride).zip(res) {
+pub(crate) fn reconstruct<const WIDE: bool, const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if WIDE {
+        #[allow(unsafe_code)]
+        // SAFETY: the caller promises AVX2.
+        return unsafe { x86::reconstruct::<ADD>(block, out, stride) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return arm::reconstruct::<ADD>(block, out, stride);
+    #[allow(unreachable_code)]
+    portable::<ADD>(block, out, stride, DC_ROWS)
+}
+
+#[inline(always)]
+fn portable<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize, dc_rows: bool) {
+    for (row, r) in out.chunks_mut(stride).zip(&transform(block, dc_rows)) {
         for (o, &r) in row[..8].iter_mut().zip(r) {
-            *o = r.clamp(0, 255) as u8;
+            *o = if ADD { i16::from(*o).saturating_add(r) } else { r }.clamp(0, 255) as u8;
         }
     }
 }
 
-/// `out += residual`, limited to samples.
-#[inline(always)]
-pub(crate) fn add(res: &[[i16; 8]; 8], out: &mut [u8], stride: usize) {
-    for (row, r) in out.chunks_mut(stride).zip(res) {
-        for (o, &r) in row[..8].iter_mut().zip(r) {
-            *o = (i16::from(*o).saturating_add(r)).clamp(0, 255) as u8;
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod x86 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// Two rows of eight, first sample by first sample, of `[a | b]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pairs(ab: __m256i) -> __m256i {
+        let turn = _mm256_setr_epi8(
+            0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        );
+        _mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0b11_01_10_00>(ab), turn)
+    }
+
+    /// [`super::pass`] without the shift; `m[k]` holds the rows `k` and `k + 4`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sums(m: [__m256i; 4], bias: i32) -> [__m256i; 8] {
+        let times = |p: __m256i, a: i32, b: i32| _mm256_madd_epi16(p, _mm256_set1_epi32(a & 0xffff | b << 16));
+        let [m04, m15, m26, m37] = [pairs(m[0]), pairs(m[1]), pairs(m[2]), pairs(m[3])];
+        let bias = _mm256_set1_epi32(bias);
+        let p = _mm256_add_epi32(times(m04, W4, W4), bias);
+        let q = _mm256_add_epi32(times(m04, W4, -W4), bias);
+        let (c, d) = (times(m26, W2, W6), times(m26, W6, -W2));
+        let e = [_mm256_add_epi32(p, c), _mm256_add_epi32(q, d), _mm256_sub_epi32(q, d), _mm256_sub_epi32(p, c)];
+        let o = [
+            _mm256_add_epi32(times(m15, W1, W5), times(m37, W3, W7)),
+            _mm256_add_epi32(times(m15, W3, -W1), times(m37, -W7, -W5)),
+            _mm256_add_epi32(times(m15, W5, W7), times(m37, -W1, W3)),
+            _mm256_add_epi32(times(m15, W7, W3), times(m37, -W5, -W1)),
+        ];
+        [
+            _mm256_add_epi32(e[0], o[0]),
+            _mm256_add_epi32(e[1], o[1]),
+            _mm256_add_epi32(e[2], o[2]),
+            _mm256_add_epi32(e[3], o[3]),
+            _mm256_sub_epi32(e[3], o[3]),
+            _mm256_sub_epi32(e[2], o[2]),
+            _mm256_sub_epi32(e[1], o[1]),
+            _mm256_sub_epi32(e[0], o[0]),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+        assert!(stride < 1 << 32 && out.len() >= stride * 7 + 8);
+        // SAFETY: `k` is below 8.
+        let row = |k: usize| unsafe { _mm_loadu_si128(block.as_ptr().add(k * 8).cast()) };
+        let both = |k: usize| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(k)), row(k + 4));
+        let m = [both(0), both(1), both(2), both(3)];
+        let r = sums(m, ROW_BIAS);
+        // the low 16 bits of the shifted sums
+        let low = |v: __m256i| _mm256_srai_epi32::<16>(_mm256_slli_epi32::<{ 16 - ROW_SHIFT }>(v));
+        // rows that have a DC coefficient only
+        let rest = _mm256_or_si256(m[1], _mm256_or_si256(m[2], m[3]));
+        let rest =
+            _mm_or_si128(row(4), _mm_or_si128(_mm256_castsi256_si128(rest), _mm256_extracti128_si256::<1>(rest)));
+        let alone = _mm_cmpeq_epi16(rest, _mm_setzero_si128());
+        let twice = |v: __m128i| _mm256_permute4x64_epi64::<0b01_01_00_00>(_mm256_castsi128_si256(v));
+        let (alone, eight) = (twice(alone), twice(_mm_slli_epi16::<3>(row(0))));
+        // columns x and x + 4 of the rows 0 to 3 and (upper half) 4 to 7
+        let p = |x: usize| _mm256_blendv_epi8(_mm256_packs_epi32(low(r[x]), low(r[x + 4])), eight, alone);
+        let p = [p(0), p(1), p(2), p(3)];
+        let (a, b) = (_mm256_unpacklo_epi16(p[0], p[1]), _mm256_unpackhi_epi16(p[0], p[1]));
+        let (c, d) = (_mm256_unpacklo_epi16(p[2], p[3]), _mm256_unpackhi_epi16(p[2], p[3]));
+        let (a, c) = (_mm256_unpacklo_epi32(a, c), _mm256_unpackhi_epi32(a, c));
+        let (b, d) = (_mm256_unpacklo_epi32(b, d), _mm256_unpackhi_epi32(b, d));
+        // the rows v and v + 4
+        let t = [
+            _mm256_unpacklo_epi64(a, b),
+            _mm256_unpackhi_epi64(a, b),
+            _mm256_unpacklo_epi64(c, d),
+            _mm256_unpackhi_epi64(c, d),
+        ];
+        let r = sums(t, COL_BIAS);
+        let to = out.as_mut_ptr();
+        let line = |y: usize| {
+            let v = _mm256_packs_epi32(_mm256_srai_epi32::<COL_SHIFT>(r[y]), _mm256_srai_epi32::<COL_SHIFT>(r[y + 4]));
+            let v = _mm256_permute4x64_epi64::<0b11_01_10_00>(v);
+            if !ADD {
+                return v;
+            }
+            // SAFETY: eight samples each of the lines y and y + 4, which `out` has.
+            let old = unsafe {
+                _mm_unpacklo_epi64(
+                    _mm_loadl_epi64(to.add(y * stride).cast()),
+                    _mm_loadl_epi64(to.add((y + 4) * stride).cast()),
+                )
+            };
+            _mm256_adds_epi16(_mm256_cvtepu8_epi16(old), v)
+        };
+        for (y, v) in [(0, _mm256_packus_epi16(line(0), line(1))), (2, _mm256_packus_epi16(line(2), line(3)))] {
+            let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            // SAFETY: eight samples each of the lines y, y + 1, y + 4 and y + 5.
+            unsafe {
+                _mm_storel_epi64(to.add(y * stride).cast(), low);
+                _mm_storel_epi64(to.add((y + 1) * stride).cast(), _mm_unpackhi_epi64(low, low));
+                _mm_storel_epi64(to.add((y + 4) * stride).cast(), high);
+                _mm_storel_epi64(to.add((y + 5) * stride).cast(), _mm_unpackhi_epi64(high, high));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod arm {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    /// [`super::pass`] without the shift, for the lower or the upper four lanes.
+    #[inline(always)]
+    fn sums(m: [int16x4_t; 8], bias: i32) -> [int32x4_t; 8] {
+        // SAFETY: NEON is there on every AArch64 processor.
+        unsafe {
+            let a = vmlal_n_s16(vdupq_n_s32(bias), m[0], W4 as i16);
+            let (p, q) = (vmlal_n_s16(a, m[4], W4 as i16), vmlsl_n_s16(a, m[4], W4 as i16));
+            let c = vmlal_n_s16(vmull_n_s16(m[2], W2 as i16), m[6], W6 as i16);
+            let d = vmlsl_n_s16(vmull_n_s16(m[2], W6 as i16), m[6], W2 as i16);
+            let e = [vaddq_s32(p, c), vaddq_s32(q, d), vsubq_s32(q, d), vsubq_s32(p, c)];
+            let sum = |w: [i32; 4]| {
+                let s = vmlal_n_s16(vmull_n_s16(m[1], w[0] as i16), m[3], w[1] as i16);
+                let t = vmlal_n_s16(vmull_n_s16(m[5], w[2] as i16), m[7], w[3] as i16);
+                vaddq_s32(s, t)
+            };
+            let o = [sum([W1, W3, W5, W7]), sum([W3, -W7, -W1, -W5]), sum([W5, -W1, W7, W3]), sum([W7, -W5, W3, -W1])];
+            [
+                vaddq_s32(e[0], o[0]),
+                vaddq_s32(e[1], o[1]),
+                vaddq_s32(e[2], o[2]),
+                vaddq_s32(e[3], o[3]),
+                vsubq_s32(e[3], o[3]),
+                vsubq_s32(e[2], o[2]),
+                vsubq_s32(e[1], o[1]),
+                vsubq_s32(e[0], o[0]),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn halves(m: &[int16x8_t; 8], bias: i32) -> ([int32x4_t; 8], [int32x4_t; 8]) {
+        // SAFETY: NEON is there on every AArch64 processor.
+        unsafe {
+            let [a, b, c, d, e, f, g, h] = *m;
+            let low = [a, b, c, d, e, f, g, h].map(|v| vget_low_s16(v));
+            let high = [a, b, c, d, e, f, g, h].map(|v| vget_high_s16(v));
+            (sums(low, bias), sums(high, bias))
+        }
+    }
+
+    #[inline(always)]
+    pub fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+        const { assert!(!DC_ROWS) };
+        assert!(stride < 1 << 32 && out.len() >= stride * 7 + 8);
+        // SAFETY: NEON is there on every AArch64 processor; the block has eight rows of eight,
+        // and `out` eight samples in each of eight lines.
+        unsafe {
+            let mut m = [vdupq_n_s16(0); 8];
+            for (k, m) in m.iter_mut().enumerate() {
+                *m = vld1q_s16(block.as_ptr().add(k * 8));
+            }
+            let (low, high) = halves(&m, ROW_BIAS);
+            let mut r = m;
+            for x in 0..8 {
+                r[x] = vshrn_high_n_s32::<ROW_SHIFT>(vshrn_n_s32::<ROW_SHIFT>(low[x]), high[x]);
+            }
+            // columns to rows
+            let mut s = r;
+            for i in 0..4 {
+                (s[i * 2], s[i * 2 + 1]) = (vtrn1q_s16(r[i * 2], r[i * 2 + 1]), vtrn2q_s16(r[i * 2], r[i * 2 + 1]));
+            }
+            let turn = |a: int16x8_t, b: int16x8_t| {
+                let (a, b) = (vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b));
+                (vreinterpretq_s64_s32(vtrn1q_s32(a, b)), vreinterpretq_s64_s32(vtrn2q_s32(a, b)))
+            };
+            let ((a0, a2), (a1, a3)) = (turn(s[0], s[2]), turn(s[1], s[3]));
+            let ((b0, b2), (b1, b3)) = (turn(s[4], s[6]), turn(s[5], s[7]));
+            let first = |a: int64x2_t, b: int64x2_t| vreinterpretq_s16_s64(vtrn1q_s64(a, b));
+            let second = |a: int64x2_t, b: int64x2_t| vreinterpretq_s16_s64(vtrn2q_s64(a, b));
+            let t = [
+                first(a0, b0),
+                first(a1, b1),
+                first(a2, b2),
+                first(a3, b3),
+                second(a0, b0),
+                second(a1, b1),
+                second(a2, b2),
+                second(a3, b3),
+            ];
+            let (low, high) = halves(&t, COL_BIAS);
+            for y in 0..8 {
+                let v = vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(low[y]), high[y]);
+                let v = vshrq_n_s16::<{ COL_SHIFT - 16 }>(v);
+                let to = out.as_mut_ptr().add(y * stride);
+                let v = if ADD { vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(v), vld1_u8(to))) } else { v };
+                vst1_u8(to, vqmovun_s16(v));
+            }
         }
     }
 }
@@ -164,10 +374,48 @@ mod tests {
         assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1));
         // 2047 * 8 is 16376, the full sum gives 16375
         let m: [Lanes; 8] = std::array::from_fn(|u| if u == 0 { [2047; 8] } else { [0; 8] });
-        assert_eq!(pass(&m, 1 << (ROW_SHIFT - 1), ROW_SHIFT)[0][0], 16375);
+        assert_eq!(pass(&m, ROW_BIAS, ROW_SHIFT)[0][0], 16375);
         // where no row is alone there is no difference
         let full: [i16; 64] = std::array::from_fn(|i| (i as i16 * 37 % 101) - 50);
         assert_eq!(transform(&full, true), transform(&full, false));
+    }
+
+    /// The kernels give what the portable code gives, with any coefficients.
+    #[test]
+    fn kernels_are_exact() {
+        let mut s = 1u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for round in 0..20_000u32 {
+            let mut block = [0i16; 64];
+            // from few to all coefficients, small, in range, and any
+            for _ in 0..[1, 2, 5, 12, 64, 200][round as usize % 6] {
+                let v = next() as i16 >> [10, 4, 0][round as usize / 6 % 3];
+                block[next() as usize % if round % 5 == 0 { 8 } else { 64 }] = v;
+            }
+            let old: Vec<u8> = (0..8 * 19).map(|_| (next() >> 24) as u8).collect();
+            let both = |add: bool, f: &dyn Fn(&mut [u8])| {
+                let mut out = old.clone();
+                f(&mut out);
+                let mut right = old.clone();
+                match add {
+                    true => portable::<true>(&block, &mut right, 19, DC_ROWS),
+                    false => portable::<false>(&block, &mut right, 19, DC_ROWS),
+                }
+                assert_eq!(out, right, "round {round} {add} {block:?}");
+            };
+            both(true, &|o| reconstruct::<false, true>(&block, o, 19));
+            both(false, &|o| reconstruct::<false, false>(&block, o, 19));
+            #[cfg(target_arch = "x86_64")]
+            if crate::wide() {
+                both(true, &|o| reconstruct::<true, true>(&block, o, 19));
+                both(false, &|o| reconstruct::<true, false>(&block, o, 19));
+            }
+        }
     }
 
     #[test]
@@ -190,7 +438,7 @@ mod tests {
                 assert!((f64::from(c[u * 8 + v]) - exact).abs() < 0.01, "{u},{v}: {} {exact}", c[u * 8 + v]);
             }
             let block: [i16; 64] = std::array::from_fn(|i| c[i].round() as i16);
-            let back = idct(&block);
+            let back = transform(&block, DC_ROWS);
             for (a, b) in x.iter().flatten().zip(back.iter().flatten()) {
                 assert!((a - b).abs() <= 2, "{a} {b}");
             }

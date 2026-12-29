@@ -24,6 +24,7 @@ impl<'a> Source<'a> {
 /// Predict `w * h` samples from the position `(x, y)` in half samples; `average` with what
 /// `out` holds already.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [u8], stride: usize, average: bool) {
     let (hx, hy) = ((x & 1) as usize, (y & 1) as usize);
     let (x, y) = (x >> 1, y >> 1);
@@ -36,7 +37,20 @@ pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [
         let from = &s.data[y as usize * s.stride + x as usize..];
         return blend(from, s.stride, hx, hy, w, h, out, stride, average);
     }
-    // Outside the picture (streams should not): its edge goes on.
+    outside(s, (x, y), (hx, hy), (w, h), out, stride, average);
+}
+
+/// Outside the picture (streams should not): its edge goes on.
+#[cold]
+fn outside(
+    s: Source,
+    (x, y): (i32, i32),
+    (hx, hy): (usize, usize),
+    (w, h): (usize, usize),
+    out: &mut [u8],
+    stride: usize,
+    average: bool,
+) {
     if s.width == 0 || s.height == 0 || s.data.len() < (s.height - 1) * s.stride + s.width {
         return;
     }
@@ -63,52 +77,72 @@ fn blend(
     stride: usize,
     average: bool,
 ) {
-    if w == 16 {
-        blend_n::<16>(from, pitch, hx, hy, h, out, stride, average);
-    } else {
-        blend_n::<8>(from, pitch, hx, hy, h, out, stride, average);
+    match (w == 16, average) {
+        (true, false) => blend_n::<16, false>(from, pitch, (hx, hy), h, out, stride),
+        (true, true) => blend_n::<16, true>(from, pitch, (hx, hy), h, out, stride),
+        (false, false) => blend_n::<8, false>(from, pitch, (hx, hy), h, out, stride),
+        (false, true) => blend_n::<8, true>(from, pitch, (hx, hy), h, out, stride),
     }
 }
 
+/// `N` samples from `at` on.
 #[inline(always)]
-fn row<const N: usize>(d: &[u8], at: usize) -> &[u8; N] {
-    d[at..at + N].try_into().expect("N samples")
+fn row<const N: usize>(d: &[u8], at: usize) -> [u8; N] {
+    *d[at..].first_chunk().expect("N samples")
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn blend_n<const N: usize>(
+fn blend_n<const N: usize, const AVERAGE: bool>(
     from: &[u8],
     pitch: usize,
-    hx: usize,
-    hy: usize,
+    half: (usize, usize),
     h: usize,
     out: &mut [u8],
     stride: usize,
-    average: bool,
 ) {
-    for j in 0..h {
-        let at = j * pitch;
-        let o: &mut [u8; N] = (&mut out[j * stride..j * stride + N]).try_into().expect("N samples");
-        let a = row::<N>(from, at);
-        let p: [u8; N] = match (hx, hy) {
-            (0, 0) => *a,
-            (1, 0) => mean(a, row(from, at + 1)),
-            (0, _) => mean(a, row(from, at + pitch)),
-            _ => {
-                let (b, c, d) = (row::<N>(from, at + 1), row::<N>(from, at + pitch), row::<N>(from, at + pitch + 1));
-                std::array::from_fn(|i| {
-                    ((u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i]) + 2) >> 2) as u8
-                })
+    let lines = out.chunks_mut(stride).take(h).map(|o| o.first_chunk_mut::<N>().expect("N samples"));
+    let store = |o: &mut [u8; N], p: [u8; N]| *o = if AVERAGE { mean(o, &p) } else { p };
+    match half {
+        (0, 0) => lines.zip(from.chunks(pitch)).for_each(|(o, a)| store(o, row(a, 0))),
+        (_, 0) => lines.zip(from.chunks(pitch)).for_each(|(o, a)| store(o, mean(&row(a, 0), &row(a, 1)))),
+        (0, _) => {
+            let mut above = row(from, 0);
+            for (o, a) in lines.zip(from[pitch..].chunks(pitch)) {
+                let below = row(a, 0);
+                store(o, mean(&above, &below));
+                above = below;
             }
-        };
-        *o = if average { mean(o, &p) } else { p };
+        }
+        _ => {
+            let sum = |a: &[u8]| {
+                let (a, b) = (row::<N>(a, 0), row::<N>(a, 1));
+                let mut s = [0u16; N];
+                for i in 0..N {
+                    s[i] = u16::from(a[i]) + u16::from(b[i]);
+                }
+                s
+            };
+            let mut above = sum(from);
+            for (o, a) in lines.zip(from[pitch..].chunks(pitch)) {
+                let below = sum(a);
+                let mut p = [0u8; N];
+                for i in 0..N {
+                    p[i] = ((above[i] + below[i] + 2) >> 2) as u8;
+                }
+                store(o, p);
+                above = below;
+            }
+        }
     }
 }
 
 #[inline(always)]
 fn mean<const N: usize>(a: &[u8; N], b: &[u8; N]) -> [u8; N] {
-    std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8)
+    let mut m = [0; N];
+    for i in 0..N {
+        m[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+    }
+    m
 }
 
 #[cfg(test)]

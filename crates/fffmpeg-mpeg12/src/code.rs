@@ -403,7 +403,7 @@ impl<'a> Coder<'a> {
         let at = band.first * job.across + x;
         if !c.intra {
             // the prediction goes where the reconstruction will be
-            let _ = job.predict(band, at, c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
+            let _ = job.predict::<false>(band, at, c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
         }
         let blocks = [6, 8, 12][usize::from(job.seq.chroma) - 1];
         let mut res = [[[0i16; 8]; 8]; 12];
@@ -704,13 +704,12 @@ impl<'a> Coder<'a> {
         if mpeg2 && sum & 1 == 0 {
             block[63] ^= 1;
         }
-        let residual = dct::idct(&block);
         let (p, from, step) = self.place(band.stride, x, i, split);
         let out = &mut band.planes[p][from..];
         if intra {
-            dct::put(&residual, out, step);
+            dct::reconstruct::<false, false>(&block, out, step);
         } else {
-            dct::add(&residual, out, step);
+            dct::reconstruct::<false, true>(&block, out, step);
         }
     }
 }

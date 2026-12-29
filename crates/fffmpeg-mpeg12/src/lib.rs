@@ -19,6 +19,14 @@ mod slice;
 mod tables;
 mod vlc;
 
+/// Whether the code for AVX2 (with BMI2) is used.
+#[cfg(target_arch = "x86_64")]
+fn wide() -> bool {
+    fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Avx2
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+}
+
 pub use decoder::Mpeg12Decoder;
 pub use encoder::Mpeg12Encoder;
 

@@ -28,16 +28,18 @@ impl<const SIZE: usize> Table<SIZE> {
 }
 
 /// A coefficient: the length of its code with the sign, its run and its level.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct Entry {
     pub len: u8,
     pub run: u8,
     pub level: u8,
 }
 
-/// Runs that are none.
+/// Runs that are none (no code: [`RUN_NONE`]).
 pub(crate) const RUN_END: u8 = 64;
-pub(crate) const RUN_ESCAPE: u8 = 65;
+pub(crate) const RUN_ESCAPE: u8 = 128;
+const RUN_NONE: u8 = 192;
+const NO_CODE: Entry = Entry { len: 0, run: RUN_NONE, level: 0 };
 
 /// Codes that begin with seven zeros are looked up in `long`.
 pub(crate) struct Coefficients {
@@ -47,7 +49,7 @@ pub(crate) struct Coefficients {
 
 impl Coefficients {
     fn new(list: &[(u16, u8, u8, u8)], end: (u16, u8)) -> Coefficients {
-        let mut t = Coefficients { short: [Entry::default(); 1024], long: [Entry::default(); 512] };
+        let mut t = Coefficients { short: [NO_CODE; 1024], long: [NO_CODE; 512] };
         let mut set = |code: u16, len: u8, e: Entry| {
             let table: &mut [Entry] = if len <= 10 { &mut t.short } else { &mut t.long };
             let free = if len <= 10 { 10 - len } else { 16 - len };

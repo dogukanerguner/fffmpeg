@@ -28,6 +28,13 @@ impl Planes {
         Planes { data, stride, lines }
     }
 
+    /// Whether they are what [`Planes::new`] makes of this.
+    pub fn fits(&self, across: usize, down: usize, chroma: u8) -> bool {
+        let (sx, sy) = shifts(chroma);
+        self.stride == [across * 16, across * 16 >> sx, across * 16 >> sx]
+            && self.lines == [down * 16, down * 16 >> sy, down * 16 >> sy]
+    }
+
     pub fn source(&self, p: usize) -> Source<'_> {
         Source { data: &self.data[p], stride: self.stride[p], width: self.stride[p], height: self.lines[p] }
     }
@@ -104,6 +111,23 @@ pub(crate) type Halt<T> = Result<T, Stop>;
 impl Job<'_> {
     /// Decode a slice; `row` is the macroblock row its start code gives.
     pub fn slice(&self, band: &mut Band, row: usize, data: &[u8]) -> Halt<()> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::wide() {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has what `slice_wide` is compiled for.
+            return unsafe { self.slice_wide(band, row, data) };
+        }
+        self.slice_on::<false>(band, row, data)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn slice_wide(&self, band: &mut Band, row: usize, data: &[u8]) -> Halt<()> {
+        self.slice_on::<true>(band, row, data)
+    }
+
+    #[inline(always)]
+    fn slice_on<const WIDE: bool>(&self, band: &mut Band, row: usize, data: &[u8]) -> Halt<()> {
         let mut b = Bits::new(data);
         let b = &mut b;
         let mut st = State { pmv: Default::default(), dc: [0; 3], scale: 0, dirs: 0 };
@@ -123,7 +147,7 @@ impl Job<'_> {
         let mut at = row * self.across + TABLES.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
         loop {
             self.within(band, at)?;
-            self.macroblock(b, &mut st, band, at)?;
+            self.macroblock::<WIDE>(b, &mut st, band, at)?;
             if b.overrun() {
                 return Err(Stop::Damaged);
             }
@@ -143,7 +167,7 @@ impl Job<'_> {
                 }
                 for skipped in at + 1..at + n {
                     self.within(band, skipped)?;
-                    self.skipped(&st, band, skipped)?;
+                    self.skipped::<WIDE>(&st, band, skipped)?;
                     band.done[skipped - band.first * self.across] = true;
                 }
             }
@@ -175,7 +199,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn macroblock(&self, b: &mut Bits, st: &mut State, band: &mut Band, at: usize) -> Halt<()> {
+    fn macroblock<const WIDE: bool>(&self, b: &mut Bits, st: &mut State, band: &mut Band, at: usize) -> Halt<()> {
         let frame = self.pic.structure == FRAME;
         let kind = TABLES.kind(b, self.pic.kind).ok_or(Stop::Damaged)?;
         let has = |flag: u8| kind & flag != 0;
@@ -229,7 +253,7 @@ impl Job<'_> {
                 st.pmv = Default::default();
             }
             st.dirs = if moves { kind & (FORWARD | BACKWARD) } else { FORWARD };
-            self.predict(band, at, st.dirs, mode, &mv, &select, dmv)?;
+            self.predict::<WIDE>(band, at, st.dirs, mode, &mv, &select, dmv)?;
         }
         let blocks = [6, 8, 12][usize::from(self.seq.chroma) - 1];
         let pattern = if has(INTRA) {
@@ -272,11 +296,10 @@ impl Job<'_> {
             let from = line * pitch + (at % self.across * 16 >> sx) + x;
             let out = &mut band.planes[p][from..];
             let pitch = pitch * if split { 2 } else { step };
-            let residual = dct::idct(&block);
             if has(INTRA) {
-                dct::put(&residual, out, pitch);
+                dct::reconstruct::<WIDE, false>(&block, out, pitch);
             } else {
-                dct::add(&residual, out, pitch);
+                dct::reconstruct::<WIDE, true>(&block, out, pitch);
             }
         }
         Ok(())
@@ -287,9 +310,9 @@ impl Job<'_> {
         usize::from(self.pic.structure == crate::header::BOTTOM)
     }
 
-    fn skipped(&self, st: &State, band: &mut Band, at: usize) -> Halt<()> {
+    fn skipped<const WIDE: bool>(&self, st: &State, band: &mut Band, at: usize) -> Halt<()> {
         let select = [[self.parity(); 2]; 2];
-        self.predict(band, at, st.dirs, Mode::Whole, &st.pmv, &select, [0; 2])
+        self.predict::<WIDE>(band, at, st.dirs, Mode::Whole, &st.pmv, &select, [0; 2])
     }
 
     /// Decode vector `r`, `s` (7.6.3.1).
@@ -334,8 +357,9 @@ impl Job<'_> {
         Ok(v)
     }
 
+    /// `WIDE` promises AVX2.
     #[allow(clippy::too_many_arguments)]
-    pub fn predict(
+    pub fn predict<const WIDE: bool>(
         &self,
         band: &mut Band,
         at: usize,
@@ -358,12 +382,12 @@ impl Job<'_> {
             match (frame, mode) {
                 (true, Mode::Whole) => {
                     let t = Target { x, y: row * 16, h: 16, step: 1, parity: 0 };
-                    self.block(band, self.refs[s], None, mv[0], t, average)?;
+                    self.block::<WIDE>(band, self.refs[s], None, mv[0], t, average)?;
                 }
                 (true, Mode::Two) => {
                     for parity in 0..2 {
                         let t = Target { x, y: row * 8, h: 8, step: 2, parity };
-                        self.block(band, self.refs[s], Some(select[parity][s]), mv[parity], t, average)?;
+                        self.block::<WIDE>(band, self.refs[s], Some(select[parity][s]), mv[parity], t, average)?;
                     }
                 }
                 (true, Mode::DualPrime) => {
@@ -371,25 +395,32 @@ impl Job<'_> {
                         let t = Target { x, y: row * 8, h: 8, step: 2, parity };
                         // the distance of the other field (table 7-11)
                         let far = if (parity == 0) == self.pic.top_first { 1 } else { 3 };
-                        self.block(band, self.refs[s], Some(parity), mv[0], t, false)?;
-                        self.block(band, self.refs[s], Some(1 - parity), dual(mv[0], far, parity, dmv), t, true)?;
+                        self.block::<WIDE>(band, self.refs[s], Some(parity), mv[0], t, false)?;
+                        self.block::<WIDE>(
+                            band,
+                            self.refs[s],
+                            Some(1 - parity),
+                            dual(mv[0], far, parity, dmv),
+                            t,
+                            true,
+                        )?;
                     }
                 }
                 (false, Mode::Whole) => {
                     let t = Target { x, y: row * 16, h: 16, step: 2, parity: mine };
-                    self.block(band, self.field(s, select[0][s]), Some(select[0][s]), mv[0], t, average)?;
+                    self.block::<WIDE>(band, self.field(s, select[0][s]), Some(select[0][s]), mv[0], t, average)?;
                 }
                 (false, Mode::Two) => {
                     for r in 0..2 {
                         let t = Target { x, y: row * 16 + r * 8, h: 8, step: 2, parity: mine };
-                        self.block(band, self.field(s, select[r][s]), Some(select[r][s]), mv[r], t, average)?;
+                        self.block::<WIDE>(band, self.field(s, select[r][s]), Some(select[r][s]), mv[r], t, average)?;
                     }
                 }
                 (false, Mode::DualPrime) => {
                     let t = Target { x, y: row * 16, h: 16, step: 2, parity: mine };
-                    self.block(band, self.field(s, mine), Some(mine), mv[0], t, false)?;
+                    self.block::<WIDE>(band, self.field(s, mine), Some(mine), mv[0], t, false)?;
                     let other = dual(mv[0], 1, mine, dmv);
-                    self.block(band, self.field(s, 1 - mine), Some(1 - mine), other, t, true)?;
+                    self.block::<WIDE>(band, self.field(s, 1 - mine), Some(1 - mine), other, t, true)?;
                 }
             }
             average = true;
@@ -405,8 +436,7 @@ impl Job<'_> {
         }
     }
 
-    #[inline(always)]
-    fn block(
+    fn block<const WIDE: bool>(
         &self,
         band: &mut Band,
         from: Option<&Planes>,
@@ -416,6 +446,35 @@ impl Job<'_> {
         average: bool,
     ) -> Halt<()> {
         let from = from.ok_or(Stop::Damaged)?;
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            #[allow(unsafe_code)]
+            // SAFETY: the caller promises AVX2.
+            unsafe {
+                self.block_wide(band, from, parity, mv, t, average)
+            };
+            return Ok(());
+        }
+        self.block_on(band, from, parity, mv, t, average);
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn block_wide(
+        &self,
+        band: &mut Band,
+        from: &Planes,
+        parity: Option<usize>,
+        mv: [i32; 2],
+        t: Target,
+        average: bool,
+    ) {
+        self.block_on(band, from, parity, mv, t, average);
+    }
+
+    #[inline(always)]
+    fn block_on(&self, band: &mut Band, from: &Planes, parity: Option<usize>, mv: [i32; 2], t: Target, average: bool) {
         for p in 0..3 {
             let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.seq.chroma) };
             let v = [if sx > 0 { mv[0] / 2 } else { mv[0] }, if sy > 0 { mv[1] / 2 } else { mv[1] }];
@@ -439,7 +498,6 @@ impl Job<'_> {
                 average,
             );
         }
-        Ok(())
     }
 
     #[inline(always)]
@@ -488,41 +546,47 @@ impl Job<'_> {
         mut sum: i32,
         block: &mut [i16; 64],
     ) -> Halt<()> {
+        // (a copy stays in registers)
+        let mut r = *b;
         loop {
-            let e = table.peek(b);
+            r.fill();
+            let e = table.peek(&r);
+            n += usize::from(e.run);
             let (level, negative);
-            if e.run < RUN_END && e.len > 0 {
-                let bits = b.get(u32::from(e.len));
-                n += usize::from(e.run);
-                (level, negative) = (i32::from(e.level), bits & 1 != 0);
+            if n < 64 {
+                r.drop(u32::from(e.len) - 1);
+                (level, negative) = (i32::from(e.level), r.peek(1) != 0);
+                r.drop(1);
             } else if e.run == RUN_END {
-                b.skip(u32::from(e.len));
+                r.drop(u32::from(e.len));
                 break;
             } else if e.run == RUN_ESCAPE {
-                b.skip(u32::from(e.len));
-                n += b.get(6) as usize;
+                r.drop(u32::from(e.len));
+                n = n - usize::from(RUN_ESCAPE) + r.get(6) as usize;
                 let v = if self.seq.mpeg2 {
-                    (b.get(12) as i32) << 20 >> 20
+                    (r.get(12) as i32) << 20 >> 20
                 } else {
-                    match b.get(8) as i8 {
-                        0 => b.get(8) as i32,
-                        -128 => b.get(8) as i32 - 256,
+                    match r.get(8) as i8 {
+                        0 => r.get(8) as i32,
+                        -128 => r.get(8) as i32 - 256,
                         v => i32::from(v),
                     }
                 };
                 (level, negative) = (v.abs(), v < 0);
+                if n > 63 {
+                    return Err(Stop::Damaged);
+                }
             } else {
                 return Err(Stop::Damaged);
             }
-            if n > 63 {
-                return Err(Stop::Damaged);
-            }
             let twice = level * 2 + i32::from(OTHER);
-            let v = self.finish((twice * i32::from(weight[n]) * scale) >> 5, negative);
-            block[usize::from(self.scan.place[n])] = v as i16;
+            let v = self.finish((twice * i32::from(weight[n & 63]) * scale) >> 5, negative);
+            block[usize::from(self.scan.place[n & 63] & 63)] = v as i16;
             sum ^= v;
             n += 1;
         }
+        r.fill();
+        *b = r;
         if self.seq.mpeg2 && sum & 1 == 0 {
             block[63] ^= 1;
         }

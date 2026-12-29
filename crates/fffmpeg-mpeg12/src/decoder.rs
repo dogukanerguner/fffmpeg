@@ -3,7 +3,7 @@ use crate::bits::Bits;
 use crate::header::{Matrices, Picture, Scan, Sequence, BOTTOM, FRAME};
 use crate::slice::{bands, shifts, Job, Planes, Stop};
 use fffmpeg_core::{
-    CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, Plane, Rational, Result, VideoFrame,
+    CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, Plane, Rational, Result, Samples, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -12,6 +12,9 @@ use std::sync::Arc;
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(Mpeg12Decoder::new(params, opts)?))
 }
+
+/// Pictures kept to be used again.
+const USED: usize = 8;
 
 /// What a frame takes along to the output.
 #[derive(Clone, Default)]
@@ -25,7 +28,8 @@ struct Stamp {
 
 /// A frame that is not complete yet.
 struct Current {
-    planes: Planes,
+    /// (nobody else has it as long as it is here)
+    planes: Arc<Planes>,
     stamp: Stamp,
     /// The fields that are there, as in [`Picture::structure`].
     fields: u8,
@@ -40,6 +44,8 @@ pub struct Mpeg12Decoder {
     matrices: Matrices,
     /// The last two I or P frames in coding order; the later one is `refs[1]`.
     refs: [Option<Arc<Planes>>; 2],
+    /// Pictures that were given out, to use again when they are free.
+    used: Vec<Arc<Planes>>,
     current: Option<Current>,
     /// Pictures shown before the first I picture of this group do without the one before it.
     closed: bool,
@@ -81,6 +87,7 @@ impl Mpeg12Decoder {
             seq: None,
             matrices: Matrices::default(),
             refs: [None, None],
+            used: Vec::new(),
             current: None,
             closed: false,
             held: None,
@@ -200,7 +207,7 @@ impl Mpeg12Decoder {
                 _ => 2,
             };
             self.current = Some(Current {
-                planes: Planes::new(across, down, seq.chroma),
+                planes: self.planes(across, down, seq.chroma),
                 stamp: std::mem::take(stamp),
                 fields: 0,
                 kind: pic.kind,
@@ -217,12 +224,14 @@ impl Mpeg12Decoder {
             _ => [self.refs[1].as_deref(), None],
         };
         // the first field is a reference of the second one, which goes into the same frame
-        let partner = (second && pic.kind == 2).then(|| cur.planes.clone());
+        let partner = (second && pic.kind == 2).then(|| Planes::clone(&cur.planes));
         let scan = Scan::new(pic.alternate, &self.matrices);
         let job = Job { seq: &seq, pic, scan: &scan, refs, partner: partner.as_ref(), across, down };
-        let whole = run(&job, &mut cur, slices, self.parallel && across * down >= 400, self.pool.as_ref());
+        let Some(planes) = Arc::get_mut(&mut cur.planes) else { return Ok(()) };
+        let parallel = self.parallel && across * down >= 400;
+        let whole = run(&job, planes, &mut cur.done, slices, parallel, self.pool.as_ref());
         if !whole {
-            conceal(&job, &mut cur);
+            conceal(&job, planes, &cur.done);
         }
         let complete = cur.fields == FRAME;
         self.current = Some(cur);
@@ -239,13 +248,24 @@ impl Mpeg12Decoder {
     /// The frame in work is done: show it or keep it as a reference.
     fn end_frame(&mut self) {
         let (Some(cur), Some(seq)) = (self.current.take(), self.seq) else { return };
+        let mut planes = cur.planes;
+        if cur.fields != FRAME {
+            // the other field did not come
+            let lines = Arc::get_mut(&mut planes).map(|p| (&mut p.data, p.stride));
+            for (plane, stride) in lines.into_iter().flat_map(|(d, s)| d.iter_mut().zip(s)) {
+                let missing = usize::from(cur.fields != BOTTOM);
+                plane.chunks_mut(stride).skip(missing).step_by(2).for_each(|line| line.fill(128));
+            }
+        }
+        let f = self.frame(&seq, &planes, &cur.stamp);
+        if self.used.len() == USED {
+            self.used.remove(0);
+        }
+        self.used.push(planes.clone());
         if cur.kind == 3 {
-            let f = self.frame(&seq, cur.planes, &cur.stamp);
             self.out.push_back(Ok(f));
             return;
         }
-        let planes = Arc::new(cur.planes);
-        let f = self.frame(&seq, copy(&planes), &cur.stamp);
         self.refs = [self.refs[1].take(), Some(planes)];
         if seq.low_delay {
             self.out.push_back(Ok(f));
@@ -254,14 +274,29 @@ impl Mpeg12Decoder {
         }
     }
 
-    fn frame(&self, seq: &Sequence, p: Planes, stamp: &Stamp) -> Frame {
+    /// Room for a picture, with anything in it.
+    fn planes(&mut self, across: usize, down: usize, chroma: u8) -> Arc<Planes> {
+        let free = self.used.iter_mut().position(|p| Arc::get_mut(p).is_some());
+        if let Some(p) = free.map(|i| self.used.remove(i)) {
+            if p.fits(across, down, chroma) {
+                return p;
+            }
+        }
+        Arc::new(Planes::new(across, down, chroma))
+    }
+
+    fn frame(&self, seq: &Sequence, p: &Arc<Planes>, stamp: &Stamp) -> Frame {
         let p0 = &self.params;
         let mut f = VideoFrame { planes: Vec::new(), ..VideoFrame::new(seq.format(), 0, 0) };
         (f.width, f.height) = (seq.width, seq.height);
         let (_, sy) = shifts(seq.chroma);
-        for (i, (mut data, stride)) in p.data.into_iter().zip(p.stride).enumerate() {
-            data.truncate(stride * if i == 0 { seq.height } else { seq.height.div_ceil(1 << sy) });
-            f.planes.push(Plane { data: data.into(), stride });
+        for (i, (data, stride)) in p.data.iter().zip(p.stride).enumerate() {
+            let size = data.len().min(stride * if i == 0 { seq.height } else { seq.height.div_ceil(1 << sy) });
+            #[allow(unsafe_code)]
+            // SAFETY: the picture is only written to (and its planes are only replaced) through
+            // `Arc::get_mut`, so not as long as the frame has it.
+            let data = unsafe { Samples::lent(data.as_ptr(), size, p.clone()) };
+            f.planes.push(Plane { data, stride });
         }
         f.pts = stamp.pts;
         f.duration = stamp.duration;
@@ -276,26 +311,18 @@ impl Mpeg12Decoder {
     }
 }
 
-fn copy(p: &Planes) -> Planes {
-    let data = std::array::from_fn(|i| {
-        let mut v = fffmpeg_core::planepool::take(p.data[i].len());
-        v.extend_from_slice(&p.data[i]);
-        v
-    });
-    Planes { data, stride: p.stride, lines: p.lines }
-}
-
 /// Decode the slices; false if something is missing.
 fn run(
     job: &Job,
-    cur: &mut Current,
+    planes: &mut Planes,
+    done: &mut [bool],
     slices: &[(usize, &[u8])],
     parallel: bool,
     pool: Option<&rayon::ThreadPool>,
 ) -> bool {
     if parallel && slices.windows(2).all(|w| w[0].0 <= w[1].0) {
         let outside = {
-            let work: Vec<_> = bands(&mut cur.planes, &mut cur.done, job.across, 1, job.seq.chroma, job.pic.structure)
+            let work: Vec<_> = bands(planes, done, job.across, 1, job.seq.chroma, job.pic.structure)
                 .into_iter()
                 .map(|band| {
                     let from = slices.partition_point(|s| s.0 < band.first);
@@ -316,32 +343,34 @@ fn run(
             }
         };
         if !outside {
-            return cur.done.iter().all(|d| *d);
+            return done.iter().all(|d| *d);
         }
-        cur.done.fill(false);
+        done.fill(false);
     }
-    for mut band in bands(&mut cur.planes, &mut cur.done, job.across, job.down, job.seq.chroma, job.pic.structure) {
+    for mut band in bands(planes, done, job.across, job.down, job.seq.chroma, job.pic.structure) {
         for &(row, data) in slices {
             let _ = job.slice(&mut band, row, data);
         }
     }
-    cur.done.iter().all(|d| *d)
+    done.iter().all(|d| *d)
 }
 
-/// Macroblocks that are missing are taken from the reference.
-fn conceal(job: &Job, cur: &mut Current) {
-    let Some(from) = job.refs[0] else { return };
+/// Macroblocks that are missing are taken from the reference, or are grey.
+fn conceal(job: &Job, planes: &mut Planes, done: &[bool]) {
     let (sx, sy) = shifts(job.seq.chroma);
     let (step, parity) =
         if job.pic.structure == FRAME { (1, 0) } else { (2, usize::from(job.pic.structure == BOTTOM)) };
-    for (at, _) in cur.done.iter().enumerate().filter(|d| !*d.1) {
+    for (at, _) in done.iter().enumerate().filter(|d| !*d.1) {
         for p in 0..3 {
             let (sx, sy) = if p == 0 { (0, 0) } else { (sx, sy) };
             let (x, w) = (at % job.across * 16 >> sx, 16 >> sx);
             for line in 0..16 >> sy {
                 let line = ((at / job.across * 16 >> sy) + line) * step + parity;
-                let a = line * from.stride[p] + x;
-                cur.planes.data[p][a..a + w].copy_from_slice(&from.data[p][a..a + w]);
+                let a = line * planes.stride[p] + x;
+                match job.refs[0] {
+                    Some(from) => planes.data[p][a..a + w].copy_from_slice(&from.data[p][a..a + w]),
+                    None => planes.data[p][a..a + w].fill(128),
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Reading and writing bits, the most significant one first.
 
 /// Reads past the end give zeros; [`Bits::overrun`] tells.
+#[derive(Clone, Copy)]
 pub(crate) struct Bits<'a> {
     data: &'a [u8],
     next: usize,
@@ -24,13 +25,31 @@ impl<'a> Bits<'a> {
             self.next += bytes as usize;
             self.have += bytes * 8;
         } else {
-            while self.have <= 56 {
-                let b = self.data.get(self.next).copied().unwrap_or(0);
-                self.cache |= u64::from(b) << (56 - self.have);
-                self.next += 1;
-                self.have += 8;
-            }
+            self.refill_at_end();
         }
+    }
+
+    #[cold]
+    fn refill_at_end(&mut self) {
+        while self.have <= 56 {
+            let b = self.data.get(self.next).copied().unwrap_or(0);
+            self.cache |= u64::from(b) << (56 - self.have);
+            self.next += 1;
+            self.have += 8;
+        }
+    }
+
+    /// Have 56 bits at least.
+    #[inline(always)]
+    pub fn fill(&mut self) {
+        self.refill();
+    }
+
+    /// Drop up to 32 bits without filling up.
+    #[inline(always)]
+    pub fn drop(&mut self, n: u32) {
+        self.cache <<= n;
+        self.have -= n;
     }
 
     /// The next `n` bits (1 to 32), which stay.
