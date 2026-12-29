@@ -55,6 +55,8 @@
 //! are tested against their scalar references, the encoder against the decoder.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::manual_clamp)]
+// Sample and coefficient types are aliases that stand for others in `deep`.
+#![allow(clippy::unnecessary_cast, clippy::modulo_one)]
 pub mod bits;
 pub mod cabac;
 pub mod config;
