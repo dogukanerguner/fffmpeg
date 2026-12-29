@@ -9,6 +9,8 @@
   ffmpeg's but for a few ties. `stats_mode=diff` counts the pixels ffmpeg counts.
 - Conversion and scaling to `yuv420p16le`, `yuv422p16le`, `yuv444p16le` and `gray16le` give swscale's samples (chroma made from RGB was
   up to a few thousand of 65535 off).
+- `scale,split[a][b];[a]palettegen[p];[b][p]paletteuse`, the usual way to a good GIF: the scaler makes RGB at once, as in ffmpeg,
+  instead of 4:2:0 on the way (37.7 dB instead of 30.1 on a test clip).
 - `noise`, `gblur` and `cas` work with 16 bits on deep pictures. `vibrance` rounds as ffmpeg's does (up to 38 % of the samples
   were off by one), and `gblur` and `cas` have its last bit too.
 - `gradients`: the types `circular`, `spiral` and `square` have ffmpeg's shape. `rgbtestsrc=complement=1`. `mandelbrot` colours

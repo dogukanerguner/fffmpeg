@@ -589,7 +589,9 @@ impl Vibrance {
 
 impl VideoFilter for Vibrance {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(crate::common::fmts(&[GBR8, GBR_DEEP]))
+        // (the first of these is taken for YUV, the first with alpha for YUV with alpha)
+        use PixelFormat::{Abgr, Argb, Bgr24, Bgra, Rgb24, Rgba};
+        Some(fmts(&[&[Rgb24, Bgr24, Argb, Rgba, Abgr, Bgra], GBR8, GBR_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let max = peak(frame.format) as f32;

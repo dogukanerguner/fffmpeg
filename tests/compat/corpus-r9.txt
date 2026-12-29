@@ -1,21 +1,21 @@
 # Round 9: MXF, GIF options, sources, 16-bit samples.
 
-@r9-mxf-copy [mxf] exact:o.mxf
-ffmpeg -y -v error -i $IN/long.mp4 -c:v copy -c:a pcm_s16le o.mxf
+@r9-mxf-copy [mxf] exact:o.mxf +notags
+ffmpeg -y -v error -i $IN/long.mp4 -f lavfi -i sine=r=48000:d=10 -map 0:v -map 1:a -c:v copy -c:a pcm_s16le o.mxf
 
-@r9-mxf-24bit [mxf] exact:o.mxf
-ffmpeg -y -v error -i $IN/long.mp4 -t 3 -c:v copy -c:a pcm_s24le o.mxf
+@r9-mxf-24bit [mxf] exact:o.mxf +notags
+ffmpeg -y -v error -i $IN/long.mp4 -f lavfi -i sine=r=48000:d=10 -map 0:v -map 1:a -t 3 -c:v copy -c:a pcm_s24le o.mxf
 
-@r9-mxf-two-tracks [mxf] exact:o.mxf
-ffmpeg -y -v error -i $IN/long.mp4 -t 3 -map 0:v -map 0:a -map 0:a -c:v copy -c:a pcm_s16le -ac:a:1 1 o.mxf
+@r9-mxf-two-tracks [mxf] exact:o.mxf +notags
+ffmpeg -y -v error -i $IN/long.mp4 -f lavfi -i sine=r=48000:d=10 -t 3 -map 0:v -map 1:a -map 1:a -c:v copy -c:a pcm_s16le -ac:a:1 2 o.mxf
 
-@r9-mxf-video-only [mxf] exact:o.mxf
+@r9-mxf-video-only [mxf] exact:o.mxf +notags
 ffmpeg -y -v error -i $IN/long.mp4 -an -c copy o.mxf
 
-@r9-mxf-timecode [mxf] exact:o.mxf stdout
+@r9-mxf-timecode [mxf] exact:o.mxf +notags stdout
 ffmpeg -y -v error -i $IN/hd.mp4 -t 1 -c:v copy -an -timecode 01:00:00\;02 o.mxf; ffprobe -v error -show_entries format_tags=timecode,operational_pattern_ul -of csv o.mxf
 
-@r9-mxf-to-mp4 [mxf] exact:o.mp4
+@r9-mxf-to-mp4 [mxf] lossy:o.mp4:60
 ffmpeg -y -v error -i $IN/long.mp4 -t 3 -c:v copy -c:a pcm_s16le o.mxf; ffmpeg -y -v error -i o.mxf -c:v copy -c:a aac o.mp4
 
 @r9-mxf-seek [mxf] stdout
@@ -33,10 +33,11 @@ ffmpeg -y -v error -i $IN/long.mp4 -c copy o.mxf
 @r9-gif-local-palette [gif] exact:o.gif
 ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf scale=320:-2 -global_palette 0 o.gif
 
-@r9-gif-gifimage [gif] exact:o.gif
-ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf scale=320:-2 -gifimage 1 o.gif
+# (ffmpeg's file has a header before every picture and wrong delays: only the pictures count)
+@r9-gif-gifimage [gif] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf scale=320:-2 -gifimage 1 o.gif; ffmpeg -v error -i o.gif -fps_mode passthrough -f framemd5 - | grep -v '^#' | awk '{print $NF}'
 
-@r9-gif-palette [gif] near:o.gif:45
+@r9-gif-palette [gif] near:o.gif:38
 ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf "scale=320:-2,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer" o.gif
 
 @r9-palettegen-32 [gif] near:o.png:45

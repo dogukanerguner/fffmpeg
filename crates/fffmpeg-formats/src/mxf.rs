@@ -374,6 +374,8 @@ struct MxfMuxer {
     tracks: Vec<OutTrack>,
     rate: Rational,
     timecode: Timecode,
+    /// `-timecode`
+    start_label: Option<String>,
     created: [u8; 8],
     umid: [u8; 32],
     /// Pictures waiting for their sound.
@@ -395,12 +397,13 @@ struct VideoInfo {
     format: PixelFormat,
 }
 
-pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
+pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     Ok(Box::new(MxfMuxer {
         out,
         tracks: Vec::new(),
         rate: Rational::new(25, 1),
         timecode: Timecode { start: 0, base: 25, drop: false },
+        start_label: opts.get("timecode").map(str::to_string),
         created: [0; 8],
         umid: [0; 32],
         waiting: VecDeque::new(),
@@ -457,7 +460,12 @@ impl VideoInfo {
             _ => 0x3000_00,
         };
         VideoInfo {
-            coding: ul(0x060e2b34_0401010a_04010202_01000000 | coding),
+            // (the label of the intra 4:4:4 profile is of a later version of the registry)
+            coding: ul(if coding == 0x3240_01 {
+                0x060e2b34_0401010d_04010202_01324001
+            } else {
+                0x060e2b34_0401010a_04010202_01000000 | coding
+            }),
             interlaced: sps.width_mbs > 0 && !sps.frame_mbs_only,
             profile: sps.profile,
             level: sps.level,
@@ -713,17 +721,18 @@ impl MxfMuxer {
         s.u32(0x3301, d.depth.into());
         s.u32(0x3302, 1 << d.log2_cw);
         s.u32(0x3308, 1 << d.log2_ch);
-        s.u8(0x3303, if d.log2_ch > 0 { 0xff } else { 0 });
+        // (the chroma of H.264 lies at the left unless it says otherwise)
+        s.u8(0x3303, 6);
         s.u16(0x3307, 0);
         let up = d.depth.saturating_sub(8);
-        let (black, white, levels) = if p.color.range == ColorRange::Full {
-            (0, (256 << up) - 1, 256 << up)
-        } else {
-            (16 << up, 235 << up, (224 << up) + 1)
+        let levels: Option<[u32; 3]> = match p.color.range {
+            ColorRange::Unspecified => None,
+            ColorRange::Limited => Some([16 << up, 235 << up, (224 << up) + 1]),
+            ColorRange::Full => Some([0, (256 << up) - 1, 256 << up]),
         };
-        s.u32(0x3304, black);
-        s.u32(0x3305, white);
-        s.u32(0x3306, levels);
+        for (tag, v) in [0x3304, 0x3305, 0x3306].into_iter().zip(levels.into_iter().flatten()) {
+            s.u32(tag, v);
+        }
         s.u8(0x320c, info.interlaced.into());
         // The first line of the picture in the signal, for both fields.
         let lines: [u32; 2] = match (h, info.interlaced) {
@@ -956,7 +965,7 @@ impl Muxer for MxfMuxer {
         let tag = |name: &str| {
             metadata.get_ci(name).or_else(|| streams.iter().find_map(|s| s.metadata.get_ci(name))).map(str::to_string)
         };
-        self.timecode = match tag("timecode") {
+        self.timecode = match self.start_label.take().or_else(|| tag("timecode")) {
             None => Timecode { start: 0, base, drop: false },
             Some(t) => Timecode::parse(&t, base)
                 .ok_or_else(|| Error::arg(format!("mxf: invalid timecode '{t}' for {base} frames per second")))?,

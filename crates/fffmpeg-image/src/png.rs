@@ -187,8 +187,7 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
             break;
         }
         let body_start = pos + 8;
-        let Some(body_end) =
-            body_start.checked_add(len).filter(|&e| e.checked_add(4).is_some_and(|x| x <= data.len()))
+        let Some(body_end) = body_start.checked_add(len).filter(|&e| e.checked_add(4).is_some_and(|x| x <= data.len()))
         else {
             // Truncated file: keep what is left of the image data.
             if &ty == b"IDAT" && hdr.is_some() && body_start < data.len() {

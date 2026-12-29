@@ -983,9 +983,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
 * **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
   read both alike.
-* **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known.
-* **`palettegen`** divides the colours as ffmpeg does. Of palettes with 256 entries 9 to 65 differed on five test clips (115 with
-  noise and `stats_mode=diff`), nearly all by one or two steps of 255; of 64 entries, 2 to 14. With the same palette, `paletteuse`
+* **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg
+  writes a file header before every picture, whose delays are then wrong; ours is one animation with the same pictures.
+* **`palettegen`** divides the colours as ffmpeg does. Of palettes with 256 entries 9 to 106 differed on six test clips (115 with
+  noise and `stats_mode=diff`), most by one or two steps of 255; of 64 entries, 2 to 14. The result is as close to the source. With the same palette, `paletteuse`
   gives ffmpeg's pixels without dither and with `bayer` but for ties between two near colours (up to 0.6 % of the
   pixels); with error diffusion one such tie changes the pixels after it (0.05 to 28 %).
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear

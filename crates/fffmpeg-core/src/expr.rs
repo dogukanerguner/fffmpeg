@@ -422,8 +422,7 @@ impl<'a> Parser<'a> {
         }
         // SI postfixes
         if let Some(&c) = self.s.get(self.i) {
-            let next_is_ident =
-                |s: &[u8], i: usize| s.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+            let next_is_ident = |s: &[u8], i: usize| s.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
             let mul = match c {
                 b'k' | b'K' => Some(1e3),
                 b'M' => Some(1e6),
