@@ -600,6 +600,15 @@ machines; above 1 is slower), ours / x264:
 | `slower` | 12.03 / 13.54 | 8.63 / 9.91 | 10.30 / 15.39 | 6.11 / 10.72 |
 | `veryslow` | 16.66 / 24.15 | 11.68 / 18.34 | 14.34 / 27.43 | 8.30 / 20.45 |
 
+With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at equal quality (CRF 18–33, 14 clips reduced to 640x360 and
+960x540, PSNR / SSIM), and encoding time as above (geometric mean of five clips in 720p and 1080p at CRF 25):
+
+| | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---|---|---|---|---|---|
+| bits | −35 / −36 % | −15 / −12 % | −5 / −5 % | −1 / −3 % | −3 / +1 % | −7 / −4 % | −11 / −7 % |
+| x86-64 (EPYC 7763), one thread / all | 1.84 / 1.63 | 1.21 / 1.05 | 0.98 / 0.94 | 0.90 / 0.83 | 0.87 / 0.78 | 0.94 / 0.84 | 0.98 / 0.90 |
+| arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
+
 ### Things ffmpeg does not have
 
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
@@ -1051,7 +1060,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (4:4:4, lossless, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
-  not bit-exact with ffmpeg on B-frames.
+  not bit-exact with ffmpeg on B-frames. Streams with 10 bits decode faster than with ffmpeg on arm64, but on x86-64 they take 1.2 to 1.4 times
+  as long with four threads and 1.4 to 1.6 times with one (EPYC 7763, 1080p).
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.

@@ -485,7 +485,7 @@ fn option_errors_and_forced_key_pictures() {
     };
     fails(&["-preset", "warp"], "ultrafast");
     fails(&["-tune", "speed"], "zerolatency");
-    fails(&["-profile:v", "high10"], "baseline");
+    fails(&["-profile:v", "high422"], "baseline");
     fails(&["-level", "9.9"], "level");
     fails(&["-crf", "abc"], "crf");
     fails(&["-x264-params", "nonsense=1"], "nonsense");
