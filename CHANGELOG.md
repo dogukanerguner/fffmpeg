@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Change of default: JPEG and MJPEG come out at ffmpeg's size when no quality is given** (0.97 to 1.03 times on the test clips;
+  before, 1.5 times for a picture and 3.4 times for a video, at higher quality). As in ffmpeg the encoder then aims at 200 kbit/s
+  or `-b:v`, between `-qmin` and `-qmax`; most videos end at the coarsest quantiser. **Give `-q:v 2` to `-q:v 5` for good
+  quality**; files made with `-q:v` have not changed.
+- **Change of default: `h264_videotoolbox` and `hevc_videotoolbox` without options do what ffmpeg's do**: VideoToolbox chooses the
+  bit rate, a key frame every 12 pictures, no B pictures (before: constant quality, 250, B pictures). `-c:v libx265` and
+  `-c:v hevc` keep constant quality.
+- `libsvtav1` on macOS: no more crash at the end of an encode ("Semaphore object deallocated while in use", a fault of SVT-AV1
+  that also ends ffmpeg now and then). On every system an encoder dropped after an error now lets the library finish first.
 - **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
   ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
   1.5 to 2.6 times as large as ffmpeg's. `-gifflags` works. For a palette made for the pictures use `palettegen` and

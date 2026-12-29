@@ -33,6 +33,7 @@ mod formats;
 mod huff;
 #[doc(hidden)]
 pub mod kernel;
+mod rate;
 mod tables;
 
 pub use decoder::{probe_info, ImageInfo};
@@ -239,13 +240,19 @@ impl Decoder for MjpegDecoder {
 
 /// The `mjpeg` encoder.
 ///
-/// Options: `q` (ffmpeg `-q:v`, 1..31, default 3), `quality` (libjpeg scale, 1..100),
+/// Options: `q` (ffmpeg `-q:v`, 1..31), `quality` (libjpeg scale, 1..100); without either the
+/// quantiser follows ffmpeg's rate control (200 kbit/s or `b`, within `qmin` and `qmax`), and
+/// pictures are coded one after the other, each in parallel rows. Further
 /// `huffman` (`optimal` | `default`), `restart_rows` (restart marker every N MCU rows,
 /// default 0 = none), `thread_type` (`frame` (default): pictures are encoded concurrently
 /// with a delay of up to `threads - 1` frames; `slice`: no delay).
 pub struct MjpegEncoder {
     params: CodecParameters,
     settings: Arc<encoder::EncSettings>,
+    /// Chooses the quantiser when none was asked for.
+    rate: Option<rate::RateControl>,
+    /// The settings for every quantiser the rate control has chosen so far.
+    by_q: Vec<Option<encoder::EncSettings>>,
     time_base: Rational,
     par: Par,
     frame_threads: bool,
@@ -277,13 +284,24 @@ fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         matrix: if fmt == PixelFormat::Gray8 { params.color.matrix } else { ColorMatrix::Bt601 },
         ..params.color
     };
+    let rate = if EncodeOptions::is_fixed(&cfg.options) {
+        None
+    } else {
+        let bit_rate = match cfg.params.bit_rate {
+            0 => cfg.options.get_parsed::<f64>("b")?.unwrap_or(0.0).max(0.0) as u64,
+            b => b,
+        };
+        Some(rate::RateControl::new(bit_rate, params.frame_rate, &cfg.options)?)
+    };
     let par = Par::new(cfg.threads);
-    let frame_threads = parse_thread_type(&cfg.options, true)? && par.can_queue();
-    let depth = par.threads().max(1);
+    let frame_threads = parse_thread_type(&cfg.options, true)? && par.can_queue() && rate.is_none();
+    let depth = if rate.is_some() { 1 } else { par.threads().max(1) };
     let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 { cfg.time_base } else { Rational::new(1, 25) };
     Ok(Box::new(MjpegEncoder {
         params,
         settings: Arc::new(encoder::EncSettings::new(options)),
+        rate,
+        by_q: Vec::new(),
         time_base,
         par,
         frame_threads,
@@ -351,8 +369,23 @@ impl Encoder for MjpegEncoder {
             self.queue.push_back((Job::Waiting(rx), stamp));
         } else {
             let prepared = encoder::prepare_frame(vf)?;
-            let settings = &self.settings;
+            let mut settings: &encoder::EncSettings = &self.settings;
+            let mut chosen = 0;
+            if let Some(rate) = &mut self.rate {
+                chosen = rate.quantiser(rate::luma_variance(&prepared));
+                let slot = usize::from(chosen);
+                if self.by_q.len() <= slot {
+                    self.by_q.resize_with(slot + 1, || None);
+                }
+                settings = self.by_q[slot].get_or_insert_with(|| {
+                    let quantizer = Quantizer::Qscale(f32::from(chosen));
+                    encoder::EncSettings::new(EncodeOptions { quantizer, ..self.settings.opts.clone() })
+                });
+            }
             let data = self.par.run(|parallel| encoder::encode_frame(&prepared, settings, parallel))?;
+            if let Some(rate) = &mut self.rate {
+                rate.coded(chosen, data.len());
+            }
             self.queue.push_back((Job::Ready(Ok(data)), stamp));
         }
         Ok(())
