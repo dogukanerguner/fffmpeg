@@ -422,7 +422,7 @@ impl Chooser<'_> {
         let v = [v[0] / (1 << sx), v[1] / (1 << sy)];
         let (px, py) = ((x as i32 * 32) >> sx, (self.row as i32 * 32) >> sy);
         if let Some(r) = self.job.refs[s] {
-            crate::mc::chroma(r, (px + v[0], py + v[1]), 16 >> sy, &mut patch);
+            crate::mc::chroma_lines(r, (px + v[0], py + v[1]), 8 >> sy, &mut patch);
         }
         patch
     }
@@ -440,7 +440,8 @@ impl Chooser<'_> {
     #[inline(always)]
     fn chroma(&self, x: usize, patch: &Block16) -> u32 {
         let (u, v, pitch, h) = self.chroma_source(x);
-        crate::simd::sad_beside(u, v, pitch, patch, h)
+        // (every other line will do)
+        crate::simd::sad_beside(u, v, pitch * 2, patch, h / 2) * 2
     }
 
     /// As [`flatness`], for chroma.
