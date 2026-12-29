@@ -287,7 +287,7 @@ where
     let put = |r: &mut [u8], x: usize, v: i32| r[2 * x..2 * x + 2].copy_from_slice(&(v as u16).to_le_bytes());
     let mut none: Vec<u8> = Vec::new();
     let (alpha, astride, has) = match ap.first_mut() {
-        Some(a) => (&mut a.data, a.stride, true),
+        Some(a) => (a.data.to_mut(), a.stride, true),
         None => {
             none.resize(h, 0);
             (&mut none, 1, false)

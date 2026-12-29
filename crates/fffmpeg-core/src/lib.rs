@@ -27,6 +27,7 @@ pub mod rational;
 pub mod redact;
 pub mod registry;
 pub mod sample;
+pub mod samples;
 pub mod sws;
 pub mod timefmt;
 pub mod traits;
@@ -42,6 +43,7 @@ pub use pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelDesc, PixelFormat, Pix
 pub use rational::{rescale, Rational};
 pub use registry::{CodecDesc, FilterDesc, FormatDesc, ProbeData, Registry, PROBE_EXTENSION, PROBE_MAX};
 pub use sample::{AudioData, SampleFormat};
+pub use samples::Samples;
 pub use traits::{
     AudioFormatPref, Chapter, Decoder, Demuxer, Encoder, EncoderConfig, Filter, FilterOutput, LinkInfo, Muxer,
 };

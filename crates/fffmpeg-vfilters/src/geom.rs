@@ -1317,7 +1317,7 @@ mod tests {
         assert_eq!(out[0].planes[0].data, vec![4, 5, 6, 1, 2, 3]);
         assert_eq!(out[0].pts, Some(3));
         let mut rgb = VideoFrame::new(PixelFormat::Rgb24, 3, 1);
-        rgb.planes[0].data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+        rgb.planes[0].data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9].into();
         rgb.pts = Some(0);
         let (_, out) = run1("hflip", "", &[rgb]);
         assert_eq!(out[0].planes[0].data, vec![7, 8, 9, 4, 5, 6, 1, 2, 3]);

@@ -851,7 +851,7 @@ impl<'a> Dec<'a> {
                 .map(|(i, mut data)| {
                     let stride = f.comps[i].bw * 8;
                     data.truncate(stride * format.plane_height(i, h));
-                    Plane { data, stride }
+                    Plane { data: data.into(), stride }
                 })
                 .collect(),
             _ => {
@@ -860,7 +860,7 @@ impl<'a> Dec<'a> {
                     .zip(f.comps.iter())
                     .map(|(p, c)| upsample_full(p, c.bw * 8, c.h, c.v, f.hmax, f.vmax, w, h))
                     .collect();
-                let mk = |data: Vec<u8>| Plane { data, stride: w };
+                let mk = |data: Vec<u8>| Plane { data: data.into(), stride: w };
                 match layout {
                     Layout::Upsample444 => full.into_iter().map(mk).collect(),
                     Layout::Rgb => {

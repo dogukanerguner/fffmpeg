@@ -344,7 +344,7 @@ fn input_variants() {
             for y in 0..rows {
                 data[y * stride..y * stride + rb].copy_from_slice(&p.data[y * rb..(y + 1) * rb]);
             }
-            *p = Plane { data, stride };
+            *p = Plane { data: data.into(), stride };
         }
         f.time_base = Rational::new(1, 1000);
         f.pts = Some(i as i64 * 40);

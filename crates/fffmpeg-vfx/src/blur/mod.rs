@@ -78,10 +78,10 @@ where
             continue;
         }
         let stride = fmt.plane_row_bytes(p, frame.width);
-        let mut dst = Plane { data: pool.take(stride * h), stride };
+        let mut dst = Plane { data: pool.take(stride * h).into(), stride };
         f(p, w, h, &frame.planes[p], &mut dst);
         let old = std::mem::replace(&mut frame.planes[p], dst);
-        pool.give(old.data);
+        pool.give(old.data.reclaim().unwrap_or_default());
     }
 }
 
@@ -226,7 +226,7 @@ mod tests {
                         for y in 0..h {
                             data[y * stride..y * stride + w].copy_from_slice(&f.planes[p].data[y * w..y * w + w]);
                         }
-                        *pl = Plane { data, stride };
+                        *pl = Plane { data: data.into(), stride };
                     }
                     g
                 })
