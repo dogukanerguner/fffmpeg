@@ -119,6 +119,10 @@ fn dct<const N: usize, const L: usize>(c: &mut [i16], tmp: &mut [i16], reach: us
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if N >= 8 {
+        return crate::arm::transform::both::<N>(c, tmp, reach, 20 - shift);
+    }
     pass::<N, L>(c, reach, reach, 7, tmp);
     pass::<N, L>(tmp, N, reach, shift, c);
 }
@@ -133,7 +137,11 @@ fn four(src: &[i16; 16], m: &[[i16; 4]; 4], shift: u32) -> [i16; 16] {
     {
         crate::x86::four(src, m, shift)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm::transform::four(src, m, shift)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut out = [0i16; 16];
         for n in 0..4 {
@@ -154,6 +162,9 @@ fn four(src: &[i16; 16], m: &[[i16; 4]; 4], shift: u32) -> [i16; 16] {
 /// Add rows of `n` residual samples to the prediction.
 #[inline(always)]
 fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usize, max: i16) {
+    #[cfg(target_arch = "aarch64")]
+    crate::arm::transform::add(dst, stride, r, n, max);
+    #[cfg(not(target_arch = "aarch64"))]
     for y in 0..n {
         let (d, r) = (&mut dst[y * stride..][..n], &r[y * n..][..n]);
         for (d, r) in d.chunks_exact_mut(L).zip(r.chunks_exact(L)) {
@@ -164,11 +175,10 @@ fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usi
     }
 }
 
-/// Transform the coefficients of a block (rows of `1 << log2`) and add them.
+/// Transform the coefficients of a block (rows of `1 << log2`) to residual samples.
 #[inline(always)]
-pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32) {
+fn transform(c: &mut Coeffs, r: Residual, bit_depth: u32) {
     let n = 1usize << r.log2;
-    let max = ((1 << bit_depth) - 1) as i16;
     let shift = 20 - bit_depth;
     let (c, tmp) = c.split_at_mut(1024);
     match r.kind {
@@ -193,11 +203,60 @@ pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: R
             _ => dct::<32, 8>(c, tmp, r.reach, shift),
         },
     }
+}
+
+#[inline(always)]
+fn add_any<P: Pixel>(dst: &mut [P], stride: usize, r: &[i16], n: usize, bit_depth: u32) {
+    let max = ((1 << bit_depth) - 1) as i16;
     if n == 4 {
-        add::<P, 4>(dst, stride, c, n, max)
+        add::<P, 4>(dst, stride, r, n, max)
     } else {
-        add::<P, 8>(dst, stride, c, n, max)
+        add::<P, 8>(dst, stride, r, n, max)
     }
+}
+
+/// Transform the coefficients of a block and add them. They are residual samples then.
+#[inline(always)]
+pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32) {
+    transform(c, r, bit_depth);
+    add_any(dst, stride, c, 1 << r.log2, bit_depth);
+}
+
+/// What the range extensions do to residual samples.
+#[derive(Clone, Copy, Default)]
+pub struct Changes<'a> {
+    /// Turned by half a turn (4x4 without a transform).
+    pub rotate: bool,
+    /// Every sample is the difference to the one before it, across or (`true`) down.
+    pub differences: Option<bool>,
+    /// A part of the residual of luma is added: its samples, eighths, and its bit depth.
+    pub luma: Option<(&'a [i16], i32, u32)>,
+}
+
+/// [`add_residual`] with the tools of the range extensions.
+pub fn add_changed<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32, by: Changes) {
+    let n = 1usize << r.log2;
+    if by.rotate {
+        c[..n * n].reverse();
+    }
+    transform(c, r, bit_depth);
+    let c = &mut c[..n * n];
+    if let Some(down) = by.differences {
+        let (from, back) = if down { (0, n) } else { (1, 1) };
+        for y in down as usize..n {
+            for x in from..n {
+                let at = y * n + x;
+                c[at] = c[at].saturating_add(c[at - back]);
+            }
+        }
+    }
+    if let Some((luma, scale, depth)) = by.luma {
+        for (c, l) in c.iter_mut().zip(luma) {
+            let v = *c as i32 + ((scale * (((*l as i32) << bit_depth) >> depth)) >> 3);
+            *c = v.clamp(-32768, 32767) as i16;
+        }
+    }
+    add_any(dst, stride, c, n, bit_depth);
 }
 
 #[cfg(test)]
@@ -252,11 +311,18 @@ mod tests {
                     c[y * n + x] = (random() as i16) >> if big { 0 } else { 6 };
                 }
             }
-            let want: Vec<i32> = plain(&c, n, 10).iter().map(|r| (512 + r).clamp(0, 1023)).collect();
-            let mut d = vec![512u16; n * n];
-            let r = Residual { log2, kind: Transform::Dct, reach };
-            <u16 as crate::simd::Kernels>::add_residual(&mut d, n, &mut c, r, 10);
-            assert_eq!(d.iter().map(|v| *v as i32).collect::<Vec<_>>(), want, "{n}x{n}, reach {reach}");
+            fn check<P: Pixel>(c: &[i16; 2048], n: usize, reach: usize, depth: u32) {
+                let half = 1 << (depth - 1);
+                let want: Vec<i32> = plain(c, n, depth).iter().map(|r| (half + r).clamp(0, (1 << depth) - 1)).collect();
+                let mut d = vec![P::new(half); n * n];
+                let r = Residual { log2: n.ilog2(), kind: Transform::Dct, reach };
+                P::add_residual(&mut d, n, &mut c.clone(), r, depth);
+                let got: Vec<i32> = d.iter().map(|v| v.get()).collect();
+                assert_eq!(got, want, "{n}x{n}, reach {reach}, {depth} bits");
+            }
+            check::<u8>(&c, n, reach, 8);
+            check::<u16>(&c, n, reach, 10);
+            check::<u16>(&c, n, reach, 12);
         }
     }
 }

@@ -305,6 +305,8 @@ pub struct InputFile {
     pub format: &'static FormatDesc,
     pub demuxer: Box<dyn Demuxer>,
     pub streams: Vec<Stream>,
+    /// Pictures whose tiles are streams (HEIC, AVIF).
+    grids: Vec<fffmpeg_core::TileGrid>,
     pub opts: FileOpts,
     /// Added to every timestamp (microseconds).
     ts_offset_us: i64,
@@ -624,6 +626,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         index,
         url: fo.url.clone(),
         format,
+        grids: demuxer.tile_grids().to_vec(),
         demuxer,
         streams,
         opts: fo.clone(),
@@ -705,6 +708,8 @@ struct GraphPlan {
     graph: Graph,
     /// From `-filter_complex` (as opposed to the chain of one output stream).
     complex: bool,
+    /// Puts the tiles of a picture together: filters may follow, as behind one stream.
+    tiles: bool,
     desc: String,
     /// Input stream feeding each graph input.
     inputs: Vec<(usize, usize)>,
@@ -1023,11 +1028,18 @@ fn build_plan(
         }
         let nout = graph.outputs.len();
         for (i, &(f, s)) in ins.iter().enumerate() {
-            if let Some(turn) = autorotate_filters(&inputs[f], s) {
+            if let Some(turn) = shown_filters(&inputs[f], s) {
                 graph.extend_input(i, &turn, reg)?;
             }
         }
-        graphs.push(GraphPlan { graph, complex: true, desc: desc.to_string(), inputs: ins, outputs: vec![None; nout] });
+        graphs.push(GraphPlan {
+            graph,
+            complex: true,
+            tiles: false,
+            desc: desc.to_string(),
+            inputs: ins,
+            outputs: vec![None; nout],
+        });
     }
 
     // ---- outputs ----
@@ -1233,12 +1245,25 @@ fn build_plan(
                     continue;
                 }
                 let mut best: Option<((usize, usize), u64)> = None;
+                // a picture in tiles counts as a whole, its tiles not at all
+                let mut grid: Option<((usize, usize), u64)> = None;
                 for (f, inp) in inputs.iter().enumerate() {
+                    let grids =
+                        if media == MediaType::Video && !covers && !inp.ignores(media) { &inp.grids[..] } else { &[] };
+                    for (g, picture) in grids.iter().enumerate() {
+                        let sc = (picture.width * picture.height) as u64 + if picture.default { 1 << 40 } else { 0 };
+                        if grid.map_or(true, |(_, b)| sc > b) {
+                            grid = Some(((f, g), sc));
+                        }
+                    }
                     for (s, st) in inp.streams.iter().enumerate() {
                         if st.media_type() != media || inp.ignores(media) {
                             continue;
                         }
                         if covers && !st.disposition.attached_pic {
+                            continue;
+                        }
+                        if inp.grids.iter().any(|g| g.tiles.iter().any(|t| t.0 == s)) {
                             continue;
                         }
                         let sc = stream_score(st);
@@ -1247,7 +1272,12 @@ fn build_plan(
                         }
                     }
                 }
-                if let Some(((f, s), _)) = best {
+                if let Some(((f, g), _)) = grid.filter(|g| best.map_or(true, |b| g.1 > b.1)) {
+                    if !disabled(media) {
+                        graphs.push(tile_graph(reg, &inputs[f], g)?);
+                        picks.push((Source::Graph { graph: graphs.len() - 1, pad: 0 }, media, false));
+                    }
+                } else if let Some(((f, s), _)) = best {
                     picks.push((Source::Stream { file: f, stream: s }, media, false));
                 }
             }
@@ -1539,7 +1569,8 @@ fn build_plan(
             if let Source::Graph { graph, pad } = st.source {
                 // Options that filter apply behind a `-filter_complex` as well.
                 note.borrow_mut().out = Some(out.index);
-                if let Some(f) = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty()) {
+                let own = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty() && !graphs[graph].tiles);
+                if let Some(f) = own {
                     return Err(Error::arg(format!(
                         "{} Filtergraph '{f}' was specified for a stream fed from a complex filtergraph. Simple and \
                          complex filtering cannot be used together for the same stream.",
@@ -1565,7 +1596,7 @@ fn build_plan(
             let mut desc = simple_filter_desc(reg, &out.fo, st.ident, None)?;
             // ffmpeg turns pictures upright before anything else when the stream carries a
             // rotation (phones), unless `-noautorotate` is given for the input.
-            if let Some(turn) = autorotate_filters(&inputs[file], stream) {
+            if let Some(turn) = shown_filters(&inputs[file], stream) {
                 desc = if desc == "null" { turn } else { format!("{turn},{desc}") };
             }
             let graph = Graph::parse(&desc, reg)?;
@@ -1591,6 +1622,7 @@ fn build_plan(
             graphs.push(GraphPlan {
                 graph,
                 complex: false,
+                tiles: false,
                 desc,
                 inputs: vec![(file, stream)],
                 outputs: vec![Some((out.index, si))],
@@ -1753,16 +1785,67 @@ fn big_endian(name: &str) -> &str {
     }
 }
 
+/// The filters that show a stream's pictures the way it says: cropped, then upright.
+fn shown_filters(inp: &InputFile, stream: usize) -> Option<String> {
+    let st = &inp.streams[stream];
+    if st.media_type() != MediaType::Video {
+        return None;
+    }
+    let turn = Orientation::of(&st.metadata);
+    picture_filters(inp, st.crop, (st.params.width, st.params.height), &turn)
+}
+
+fn picture_filters(inp: &InputFile, crop: [usize; 4], size: (usize, usize), turn: &Orientation) -> Option<String> {
+    let [top, bottom, left, right] = crop;
+    let crop = (crop != [0; 4] && size.0 > left + right && size.1 > top + bottom)
+        .then(|| format!("crop={}:{}:{left}:{top}", size.0 - left - right, size.1 - top - bottom));
+    let turn = if inp.opts.get("autorotate") == Some("0") { None } else { autorotate_filters(turn) };
+    match (crop, turn) {
+        (Some(c), Some(t)) => Some(format!("{c},{t}")),
+        (c, t) => c.or(t),
+    }
+}
+
+/// The graph that makes one picture of its tiles.
+fn tile_graph(reg: &Registry, inp: &InputFile, grid: usize) -> Result<GraphPlan> {
+    let g = &inp.grids[grid];
+    let mut desc = match &g.tiles[..] {
+        [_] => String::new(),
+        tiles => {
+            let layout: Vec<String> = tiles.iter().map(|(_, x, y)| format!("{x}_{y}")).collect();
+            format!("xstack=inputs={}:layout={}:fill=black", tiles.len(), layout.join("|"))
+        }
+    };
+    let mut then = |f: String| {
+        if !desc.is_empty() {
+            desc.push(',');
+        }
+        desc.push_str(&f);
+    };
+    if (g.width, g.height) != (g.coded_width, g.coded_height) {
+        then(format!("crop={}:{}:0:0", g.width, g.height));
+    }
+    if let Some(f) = picture_filters(inp, g.crop, (g.width, g.height), &g.orientation) {
+        then(f);
+    }
+    if desc.is_empty() {
+        desc.push_str("null");
+    }
+    Ok(GraphPlan {
+        graph: Graph::parse(&desc, reg)?,
+        complex: true,
+        tiles: true,
+        desc,
+        inputs: g.tiles.iter().map(|t| (inp.index, t.0)).collect(),
+        outputs: vec![None],
+    })
+}
+
 /// The filters that show a stream's pictures the way it says, when automatic rotation
 /// applies to it. As in ffmpeg, angles count in whole degrees, and of a picture that is
 /// both mirrored and turned by anything but quarter turns only the angle of its first
 /// matrix row is looked at.
-fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<String> {
-    let st = &inp.streams[stream];
-    if st.media_type() != MediaType::Video || inp.opts.get("autorotate") == Some("0") {
-        return None;
-    }
-    let o = Orientation::of(&st.metadata);
+fn autorotate_filters(o: &Orientation) -> Option<String> {
     let degrees = crate::probe::display_rotation(&o.matrix()).round() as i64;
     let f = match (o.degrees.round() as i64, o.mirrored) {
         (0 | 360, false) => return None,
@@ -5803,7 +5886,7 @@ fn run_plan(
     // remember which input stream is the (single) source of each graph for metadata
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
     for gp in graphs {
-        let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs } = gp;
+        let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs, .. } = gp;
         // pixel format constraints of the consumers
         for (pad, target) in g_outputs.iter().enumerate() {
             let Some((oi, si)) = *target else { continue };
@@ -6236,7 +6319,11 @@ fn run_plan(
             }
             // `-threads N` before `-i` applies to this input's decoders.
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
+            let few_frames = few_frames || stream.nb_frames == Some(1);
+            // (the tiles of a picture are decoded next to each other)
+            let tile = inp.grids.iter().any(|g| g.tiles.len() > 1 && g.tiles.iter().any(|t| t.0 == s));
             let dec_threads = match dec_threads {
+                _ if tile => 1,
                 0 if half_threads[f][s] => {
                     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
                     if cores > 2 {

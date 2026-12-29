@@ -228,7 +228,7 @@ pub const DONE: usize = usize::MAX;
 ///
 /// It is shared by the thread that decodes it and those that predict from it. There is one
 /// writer, the job of the picture. It publishes how many rows of luma samples are final
-/// (chroma: half of it); others touch only rows below that count, and the motion of coding
+/// (of chroma as many or half of it, as it has rows); others touch only rows below that count, and the motion of coding
 /// tree block rows that are decoded (`motion_rows`). Published rows are not written again,
 /// and the writer in turn takes no mutable slice that has a published row in it. After
 /// `DONE` there is no writer until the decoder reuses the picture as its only owner.
@@ -257,8 +257,7 @@ pub const PENDING: usize = 4;
 
 impl Picture {
     pub fn new(s: &Sps) -> Picture {
-        let chroma = (s.width / 2, s.height / 2);
-        let size = [(s.width, s.height), chroma, chroma];
+        let size = Picture::sizes(s);
         let motion_w = s.width / 4;
         let units = motion_w * (s.height / 4);
         let ctbs = s.ctb_w * s.ctb_h;
@@ -287,10 +286,22 @@ impl Picture {
         }
     }
 
+    /// Width and height of the planes; those of chroma are empty if there is none.
+    fn sizes(s: &Sps) -> [(usize, usize); 3] {
+        [0, 1, 2].map(|c| {
+            let (across, down) = s.sub(c);
+            if c < s.planes() {
+                (s.width >> across, s.height >> down)
+            } else {
+                (0, 0)
+            }
+        })
+    }
+
     /// Can pictures of this sequence be decoded into it, and refer to it?
     pub fn fits(&self, s: &Sps) -> bool {
         let high = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8;
-        self.size[0] == (s.width, s.height)
+        self.size == Picture::sizes(s)
             && self.log2_ctb == s.log2_ctb
             && matches!(self.samples, Samples::High(_)) == high
     }
@@ -362,7 +373,7 @@ impl Picture {
     /// The hash of a "decoded picture hash" SEI message (D.3.19) of the picture.
     pub fn hash(&self, method: u8, s: &Sps, md5: fn(&[u8]) -> [u8; 16]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        for c in 0..3 {
+        for c in 0..s.planes() {
             let wide = if c == 0 { s.bit_depth_luma } else { s.bit_depth_chroma } > 8;
             self.wait(DONE);
             // SAFETY: the picture is finished.

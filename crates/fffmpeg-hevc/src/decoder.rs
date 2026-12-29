@@ -218,13 +218,8 @@ impl HevcDecoder {
             0..=9 | 16..=21 => self.slice(kind, temporal_id, &unescape_rbsp(&nal[2..])),
             33 => {
                 let s = Sps::parse(&unescape_rbsp(&nal[2..]))?;
-                if s.chroma_format_idc != 1 {
-                    let name = ["4:0:0", "", "4:2:2", "4:4:4"][s.chroma_format_idc as usize & 3];
-                    return Err(Error::Unsupported(format!("H.265 with {name} chroma is not implemented")));
-                }
-                if s.bit_depth_luma > 10 || s.bit_depth_chroma > 10 {
-                    let depth = s.bit_depth_luma.max(s.bit_depth_chroma);
-                    return Err(Error::Unsupported(format!("H.265 with {depth} bits is not implemented")));
+                if let Some(what) = s.unsupported() {
+                    return Err(Error::Unsupported(format!("H.265 with {what} is not implemented")));
                 }
                 let id = s.id as usize;
                 self.sps[id] = Some(Arc::new(s));
@@ -408,9 +403,8 @@ impl HevcDecoder {
     }
 
     fn frame(&self, s: &Sps, key: bool) -> VideoFrame {
-        let high = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8;
         VideoFrame {
-            format: if high { PixelFormat::Yuv420p10le } else { PixelFormat::Yuv420p },
+            format: format_of(s),
             width: s.width - s.crop[0] - s.crop[1],
             height: s.height - s.crop[2] - s.crop[3],
             planes: Vec::new(),
@@ -420,7 +414,7 @@ impl HevcDecoder {
             key,
             pict_type: PictureType::Unknown,
             color: self.color,
-            chroma_loc: s.chroma_loc.map_or(1, |c| c + 1),
+            chroma_loc: s.chroma_loc.map_or((s.chroma_format_idc == 1) as u8, |c| c + 1),
             field: 0,
             hold_us: 0,
             sar: self.sar,
@@ -467,6 +461,7 @@ impl HevcDecoder {
             let fits = |p: &Stored| {
                 p.sps.width == sps.width
                     && p.sps.height == sps.height
+                    && p.sps.chroma_format_idc == sps.chroma_format_idc
                     && (p.sps.bit_depth_luma, p.sps.bit_depth_chroma) == (sps.bit_depth_luma, sps.bit_depth_chroma)
                     && p.sps.log2_ctb == sps.log2_ctb
             };
@@ -603,6 +598,29 @@ impl HevcDecoder {
     }
 }
 
+/// Bits a sample has in frames.
+fn frame_depth(s: &Sps) -> u8 {
+    match s.bit_depth_luma.max(if s.planes() > 1 { s.bit_depth_chroma } else { 0 }) {
+        8 => 8,
+        9 | 10 => 10,
+        _ => 12,
+    }
+}
+
+fn format_of(s: &Sps) -> PixelFormat {
+    use PixelFormat::*;
+    let rgb = s.colour.is_some_and(|c| c.2 == 0);
+    let by_depth = match s.chroma_format_idc {
+        0 => [Gray8, Gray10le, Gray12le],
+        1 => [Yuv420p, Yuv420p10le, Yuv420p12le],
+        2 => [Yuv422p, Yuv422p10le, Yuv422p12le],
+        // (the planes are G, B, R in the stream as well)
+        _ if rgb => [Gbrp, Gbrp10le, Gbrp12le],
+        _ => [Yuv444p, Yuv444p10le, Yuv444p12le],
+    };
+    by_depth[(frame_depth(s) as usize - 8) / 2]
+}
+
 fn matrix_of(code: u8) -> ColorMatrix {
     match code {
         1 => ColorMatrix::Bt709,
@@ -617,11 +635,11 @@ fn matrix_of(code: u8) -> ColorMatrix {
 fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
     p.wait(DONE);
     let depths = [s.bit_depth_luma, s.bit_depth_chroma, s.bit_depth_chroma];
-    (0..3)
+    (0..s.planes())
         .map(|c| {
-            let sub = (c > 0) as u32;
-            let (x, y) = (s.crop[0] >> sub, s.crop[2] >> sub);
-            let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> sub, (s.height - s.crop[2] - s.crop[3]) >> sub);
+            let (across, down) = s.sub(c);
+            let (x, y) = (s.crop[0] >> across, s.crop[2] >> down);
+            let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> across, (s.height - s.crop[2] - s.crop[3]) >> down);
             let (stride, len) = (p.size[c].0, p.size[c].0 * p.size[c].1);
             let rows = (y..y + h).map(|r| r * stride + x..r * stride + x + w);
             match &p.samples {
@@ -635,7 +653,7 @@ fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
                 Samples::High(d) => {
                     let d = unsafe { d[c].get(0..len) };
                     // planes of fewer bits than the format are brought up to it
-                    let up = 10 - depths[c] as u32;
+                    let up = (frame_depth(s) - depths[c]) as u32;
                     let mut data = planepool::take(w * h * 2);
                     for r in rows {
                         let row = &d[r];
