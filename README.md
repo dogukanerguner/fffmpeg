@@ -338,7 +338,7 @@ without gaps, and sound and picture as far apart as there.
   two of ours.
 * H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
   a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
-  time (a delay of two or three pictures). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
+  time (a delay of a few pictures); after MediaMTX the sound is then within one picture of its place (before: 0.13 s late). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
   with any sender that sends pictures when they are decoded; `-bf 0` avoids it.
 * Not checked against another implementation: redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
   SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
