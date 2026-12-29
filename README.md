@@ -220,7 +220,7 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
   came back five times of five, sound and picture were never more than 33 ms apart, and the memory hardly grew after the
   first half hour: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB), at most 0.6 MB more in an hour (SRT); the encoded
-  stream by WHIP took 1.4 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  stream by WHIP took 1.4 and 2.0 MB more in an hour (two runs). In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
