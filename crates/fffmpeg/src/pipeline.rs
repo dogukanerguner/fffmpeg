@@ -1730,7 +1730,11 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
 
 /// An output whose viewers can ask for key pictures.
 fn takes_requests(o: &OutputPlan) -> bool {
-    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
+    let serves = || {
+        let flags = o.fo.get("rtsp_flags").is_some_and(|f| f.contains("listen"));
+        o.format.name == "rtsp" && (flags || o.fo.get("listen_timeout").is_some())
+    };
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip") || serves()
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -2093,8 +2097,59 @@ const AUDIO_BLOCK: usize = 16384;
 /// What such a queue may grow to in a live stream.
 const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
-struct CopyRoute {
+/// Copied packets on their way from one input to one muxer. A muxer that is woken for every
+/// single one takes longer for that than for writing it, so they go in groups, as long as
+/// reading on is a matter of moments.
+struct Outbox {
     tx: Sender<Batch<MuxMsg>>,
+    held: Vec<MuxMsg>,
+    bytes: usize,
+    /// The time of the first packet held (microseconds).
+    since: i64,
+    /// Packets go one by one: the next one may take a while.
+    single: bool,
+}
+
+/// What a group may hold: packets, bytes, and time, so that no stream gets far ahead of others.
+const GROUP: (usize, usize, i64) = (64, 512 << 10, 200_000);
+
+impl Outbox {
+    fn new(tx: Sender<Batch<MuxMsg>>, single: bool) -> Outbox {
+        Outbox { tx, held: Vec::new(), bytes: 0, since: 0, single }
+    }
+
+    /// Returns false when the muxer is gone.
+    fn packet(&mut self, p: Packet, at: i64) -> bool {
+        if self.single {
+            return self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok();
+        }
+        if self.held.is_empty() {
+            self.since = at;
+        }
+        self.bytes += p.size();
+        self.held.push(MuxMsg::Packet(p));
+        let full = self.held.len() >= GROUP.0 || self.bytes >= GROUP.1 || (at - self.since).abs() >= GROUP.2;
+        !full || self.flush()
+    }
+
+    fn flush(&mut self) -> bool {
+        self.bytes = 0;
+        match self.held.len() {
+            0 => true,
+            1 => self.tx.send(Batch::One(self.held.pop().unwrap())).is_ok(),
+            _ => self.tx.send(Batch::Many(std::mem::replace(&mut self.held, Vec::with_capacity(GROUP.0)))).is_ok(),
+        }
+    }
+}
+
+type SharedOutbox = Arc<Mutex<Outbox>>;
+
+fn outbox(o: &SharedOutbox) -> std::sync::MutexGuard<'_, Outbox> {
+    o.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CopyRoute {
+    tx: SharedOutbox,
     out_index: usize,
     ss_us: i64,
     end_us: Option<i64>,
@@ -2220,7 +2275,7 @@ impl CopyRoute {
         }
         p.stream_index = self.out_index;
         self.count += 1;
-        Ok(self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok())
+        Ok(outbox(&self.tx).packet(p, ts))
     }
 }
 
@@ -2230,9 +2285,11 @@ impl Drop for CopyRoute {
     fn drop(&mut self) {
         if let Some(mut cue) = self.held.take() {
             cue.stream_index = self.out_index;
-            let _ = self.tx.send(Batch::One(MuxMsg::Packet(cue)));
+            outbox(&self.tx).held.push(MuxMsg::Packet(cue));
         }
-        let _ = self.tx.send(Batch::One(MuxMsg::End(self.out_index, None)));
+        let mut tx = outbox(&self.tx);
+        tx.held.push(MuxMsg::End(self.out_index, None));
+        tx.flush();
     }
 }
 
@@ -2271,7 +2328,23 @@ fn run_demuxer(
     let mut replay: VecDeque<Packet> = VecDeque::new();
     let mut first_ts: Option<i64> = None;
     let mut spare = 0;
+    // (one per output that takes copies)
+    let mut boxes: Vec<SharedOutbox> = Vec::new();
+    for r in routes.iter().flatten() {
+        let Route::Copy(c) = r else { continue };
+        if !boxes.iter().any(|b| Arc::ptr_eq(b, &c.tx)) && !outbox(&c.tx).single {
+            boxes.push(c.tx.clone());
+        }
+    }
+    let mut turns = 0usize;
     loop {
+        // Nothing is kept while this waits, or while other streams are being read.
+        turns += 1;
+        if !boxes.is_empty() && (balance.must_wait(inp.index) || turns.is_multiple_of(GROUP.0)) {
+            for b in &boxes {
+                outbox(b).flush();
+            }
+        }
         balance.wait(inp.index, &mut spare);
         if shared.stop.load(Ordering::Relaxed) || done.iter().all(|d| *d) {
             break;
@@ -4891,7 +4964,11 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
     // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
     // last packets in decoding order are not the last pictures
     let mut stream_end: Vec<Option<i64>> = vec![None; n];
-    while let Ok(msg) = rx.recv() {
+    loop {
+        if rx.is_empty() {
+            m.job.muxer.idle().map_err(|e| annotate(&m.job.url, e))?;
+        }
+        let Ok(msg) = rx.recv() else { break };
         match msg {
             MuxMsg::Ready(i, mut s) => {
                 if !m.header_written {
@@ -5378,9 +5455,13 @@ fn run_plan(
         // the output takes nothing past this time (`-shortest`, `-fs`); i64::MAX = no limit
         let out_stop = Arc::new(AtomicI64::new(i64::MAX));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
+        let prompt = mopts.get("fflags").is_some_and(|f| fffmpeg_core::options::flag_enabled(f, "flush_packets"));
         if take_fflags(&mut mopts, false) || o.fo.flag("bitexact") {
             // the muxers know the flag under its own name
             mopts.set("bitexact", "1");
+        }
+        if prompt && !mopts.contains("flush_packets") {
+            mopts.set("flush_packets", "1");
         }
         if let (Some(us), false) =
             (mopts.get("max_delay").and_then(|v| v.parse::<f64>().ok()), mopts.contains("muxdelay"))
@@ -5433,7 +5514,7 @@ fn run_plan(
             let mut output =
                 if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
             let meter = output.meter();
-            ((o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
+            (crate::segmux::create_on(o.format, output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
         };
         // metadata
         let mut metadata = Metadata::new();
@@ -5847,6 +5928,7 @@ fn run_plan(
     // `(input file, stream)` of the decoders whose pictures nobody reads.
     let mut drop_pictures: Vec<(usize, usize)> = Vec::new();
     let mut primary_video_assigned = false;
+    let mut outboxes: Vec<Vec<Option<SharedOutbox>>> = inputs.iter().map(|_| vec![None; outputs.len()]).collect();
     for o in &outputs {
         for (si, st) in o.streams.iter().enumerate() {
             let tx = mux_tx[o.index].clone();
@@ -5890,6 +5972,13 @@ fn run_plan(
                     out_st.duration = src.duration;
                     out_st.nb_frames = src.nb_frames;
                     let _ = tx.send(Batch::One(MuxMsg::Ready(si, Box::new(out_st))));
+                    let tx = outboxes[file][o.index]
+                        .get_or_insert_with(|| {
+                            let quick = source_kind(&inputs[file]) == crate::balance::Kind::File
+                                && !fffmpeg_core::io::is_network_url(&inputs[file].url);
+                            Arc::new(Mutex::new(Outbox::new(tx, !quick)))
+                        })
+                        .clone();
                     routes[file][stream].push(Route::Copy(Box::new(CopyRoute {
                         tx,
                         out_index: si,
@@ -6082,6 +6171,7 @@ fn run_plan(
         }
     }
     drop(mux_tx);
+    drop(outboxes);
 
     setup.set(usize::MAX);
     if let Some(o) = outputs.first() {

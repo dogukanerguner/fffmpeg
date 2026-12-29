@@ -10,6 +10,20 @@
 - `ffprobe` shows profile, level, sample aspect ratio, field order and buffer size of MPEG-1 and MPEG-2 video.
 - MPEG-TS files that begin in the last minute before the time stamps start over have negative times at first, as in ffmpeg.
 - `yadif` and `bwdif` with `parity=auto` follow the field order of the picture.
+- **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
+  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
+  flushes files, too.
+- **RTSP output can serve players itself**: `-rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live`. Several at once, over
+  UDP and TCP, with or without a password.
+- RTSP: a listening input asks for the user and password of its URL. AAC as MP4A-LATM is received, and sent with `-rtpflags latm`.
+- `udp://`, `srt://`, `icecast://` and `-f rtp_mpegts` outputs send every packet at once, as ffmpeg does, instead of waiting for a full
+  datagram: slow streams arrive 20 to 50 ms earlier.
+- RTSP publishing: with B pictures the sound was late at servers that go by the arrival of packets (MediaMTX); pictures now leave with
+  the sound of their time.
+- WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
+- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
+- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
+  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 - **H.265 software decoding is faster than ffmpeg's on every measured job.** Motion compensation by hand for SSE4.1,
   AVX2, AVX-512 and NEON; residual parsing, motion vector prediction and deblocking rewritten. Two camera clips in
   1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on x86-64 (EPYC 7763 and 9V74) 1.04–1.10

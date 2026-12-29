@@ -1712,7 +1712,7 @@ impl Graph {
                         });
                         converters[i].1.convert(&v, exp.pix_fmt)?
                     } else {
-                        pixconv::convert(&v, exp.pix_fmt)?
+                        pixconv::convert_owned(v, exp.pix_fmt)?
                     }
                 } else {
                     v

@@ -72,6 +72,10 @@ pub trait Muxer: Send {
     fn write_packet(&mut self, packet: &Packet) -> Result<()>;
     /// Finish the file (indexes, sizes, ...). Called exactly once, last.
     fn write_trailer(&mut self) -> Result<()>;
+    /// No packet is there for now: readers at the other end should get what is buffered.
+    fn idle(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Optional chapters, set before `write_header`.
     fn set_chapters(&mut self, _chapters: &[Chapter]) {}
     /// For muxers that place the start of the file themselves (the caller does not shift

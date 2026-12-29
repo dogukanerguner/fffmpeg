@@ -19,6 +19,9 @@ const KEY_PAUSE: Duration = Duration::from_secs(1);
 /// Neither is a packet sent again, however many reports miss it.
 const REPEAT_PAUSE: Duration = Duration::from_millis(15);
 
+/// Copies of it are this far apart, because losses come in groups.
+const COPY_PAUSE: Duration = Duration::from_millis(5);
+
 /// Both ends of a connection, as the descriptions say.
 pub struct Ends {
     pub own: Login,
@@ -43,7 +46,45 @@ struct Track {
     history: VecDeque<Sent>,
 }
 
+/// What goes out and what of it is lost, second by second.
+struct Traffic {
+    since: Instant,
+    sent: u32,
+    lost: u32,
+    /// Packets in a second.
+    rate: f64,
+    /// The part that is lost; falls slowly when it gets better.
+    share: f64,
+}
+
+impl Traffic {
+    fn poll(&mut self, now: Instant) {
+        let time = now.saturating_duration_since(self.since).as_secs_f64();
+        if time < 1.0 {
+            return;
+        }
+        let share = (self.lost as f64 / self.sent.max(1) as f64).min(1.0);
+        self.share = if share < self.share { (self.share * 0.8).max(share) } else { share };
+        self.rate = self.sent as f64 / time;
+        (self.since, self.sent, self.lost) = (now, 0, 0);
+    }
+
+    /// Whether it is worth while to do something about it.
+    fn is_lossy(&self) -> bool {
+        self.share >= 0.005
+    }
+
+    /// How often a lost packet is sent again at once: what repeats it may get lost, too, and
+    /// some servers do not wait for a second try.
+    fn copies(&self) -> u32 {
+        1 + self.is_lossy() as u32 + (self.share >= 0.03) as u32
+    }
+}
+
 pub struct Session {
+    traffic: Traffic,
+    /// Copies of lost packets that go out in a moment.
+    later: VecDeque<(Instant, SocketAddr, Vec<u8>)>,
     ice: Ice,
     dtls: Dtls,
     client: bool,
@@ -106,6 +147,8 @@ impl Session {
         let mut dtls = Dtls::new_12(Arc::new(config), certificate, now);
         dtls.set_active(ends.client);
         Ok(Session {
+            traffic: Traffic { since: now, sent: 0, lost: 0, rate: 0.0, share: 0.0 },
+            later: VecDeque::new(),
             ice: Ice::new(ends.own, ends.peer, &ends.candidates, now),
             dtls,
             client: ends.client,
@@ -195,6 +238,10 @@ impl Session {
             return;
         }
         self.ice.poll(now, out);
+        self.traffic.poll(now);
+        while self.later.front().is_some_and(|(due, ..)| *due <= now) {
+            out.extend(self.later.pop_front().map(|(_, to, data)| (to, data)));
+        }
         if self.asked && self.last_key.is_none_or(|k| now.saturating_duration_since(k) >= KEY_PAUSE) {
             self.asked = false;
             if !self.wanted.swap(true, Ordering::Relaxed) {
@@ -278,6 +325,15 @@ impl Session {
         }
         t.history.push_back(Sent { seq: u16::from_be_bytes([packet[2], packet[3]]), data: data.clone(), again: None });
         out.push((to, data));
+        self.traffic.sent += 1;
+    }
+
+    /// When packets get lost: the pause between two of them. A server that waits for a missing one
+    /// until so many others have come (MediaMTX: 64) must not get those in one burst. (A quarter
+    /// faster than the average: with half as much again fewer pictures came through.)
+    pub fn pause(&self) -> Option<Duration> {
+        let t = &self.traffic;
+        (t.is_lossy() && t.rate > 1.0).then(|| Duration::from_secs_f64((1.0 / (t.rate * 1.25)).min(0.003)))
     }
 
     /// A key picture goes out: whoever asked for one gets it.
@@ -319,9 +375,13 @@ impl Session {
         let Some(first) = t.history.front() else { return };
         let Some(p) = t.history.get_mut(seq.wrapping_sub(first.seq) as usize) else { return };
         if p.again.is_none_or(|a| now.saturating_duration_since(a) >= REPEAT_PAUSE) {
+            self.traffic.lost += p.again.is_none() as u32;
             p.again = Some(now);
             self.resent += 1;
             out.push((to, p.data.clone()));
+            for i in 1..self.traffic.copies() {
+                self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));
+            }
         }
     }
 
@@ -491,8 +551,16 @@ mod tests {
         now += KEY_PAUSE;
         a.s.poll(now, &mut Out::new());
         assert!(a.s.wanted.swap(false, Ordering::Relaxed), "but it is not forgotten");
+        // two of a hundred were lost: now they come twice, and the others with pauses
+        assert!(a.s.pause().is_some_and(|p| p <= Duration::from_millis(3)));
         assert_eq!(ask(&mut b, &mut a, now).len(), 2);
+        let mut copies = Out::new();
+        a.s.poll(now + COPY_PAUSE, &mut copies);
+        assert_eq!(copies.iter().filter(|(_, d)| d[0] == 0x80).collect::<Vec<_>>(), [&sent[35], &sent[38]]);
         assert!(a.s.wanted.load(Ordering::Relaxed));
+        // it gets better
+        (2..40).for_each(|i| a.s.traffic.poll(now + Duration::from_secs(i)));
+        assert!(a.s.pause().is_none() && a.s.traffic.copies() == 1);
         // the end
         let mut out = Out::new();
         b.s.close(&mut out);

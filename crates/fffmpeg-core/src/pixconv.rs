@@ -101,6 +101,44 @@ fn check_planes(src: &VideoFrame) -> Result<()> {
     Ok(())
 }
 
+/// Whether the formats differ only in that one of them has an alpha plane.
+fn only_alpha(src: PixelFormat, dst: PixelFormat) -> bool {
+    let (s, d) = (src.desc(), dst.desc());
+    s.kind == d.kind
+        && matches!(s.kind, PixelKind::PlanarYuv | PixelKind::PlanarRgb)
+        && (s.log2_cw, s.log2_ch, s.depth) == (d.log2_cw, d.log2_ch, d.depth)
+        && s.alpha != d.alpha
+}
+
+/// Give a picture whose format differs [`only_alpha`] the other one: an opaque alpha plane
+/// more, or one less.
+fn change_alpha(mut v: VideoFrame, dst_fmt: PixelFormat, color: ColorInfo) -> VideoFrame {
+    v.planes.truncate(3);
+    let d = dst_fmt.desc();
+    if d.alpha {
+        let stride = dst_fmt.plane_row_bytes(3, v.width);
+        let n = stride * dst_fmt.plane_height(3, v.height);
+        let data =
+            if d.depth == 8 { vec![255; n] } else { (((1u32 << d.depth) - 1) as u16).to_le_bytes().repeat(n / 2) };
+        v.planes.push(Plane { data, stride });
+    }
+    v.format = dst_fmt;
+    v.color = color;
+    v
+}
+
+/// [`convert`] for a picture that is not needed any more: its planes are used again where
+/// that is possible.
+pub fn convert_owned(src: VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
+    if src.width > 0 && src.height > 0 && only_alpha(src.format, dst_fmt) {
+        check_planes(&src)?;
+        // (the colorimetry stays what it is)
+        let color = resolve_dst_color(&src, dst_fmt, ColorInfo::UNSPECIFIED);
+        return Ok(change_alpha(src, dst_fmt, color));
+    }
+    convert(&src, dst_fmt)
+}
+
 /// Whether swscale has a conversion to RGB for this 8-bit YUV picture that does not
 /// interpolate the chroma.
 fn copies_chroma(src: &VideoFrame) -> bool {
@@ -274,6 +312,9 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return Ok(out);
     }
     check_planes(src)?;
+    if same_color && only_alpha(src.format, dst_fmt) {
+        return Ok(change_alpha(src.clone(), dst_fmt, color));
+    }
     if bgr24_is_direct(src, dst_fmt, &color) {
         let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
         dst.copy_props(src);
@@ -1426,6 +1467,39 @@ mod tests {
     use super::*;
 
     /// Errors of the last row go on in the next picture, and equal pictures therefore differ.
+    #[test]
+    fn an_alpha_plane_more_or_less() {
+        let all = PixelFormat::ALL;
+        let mut pairs = 0;
+        for (&a, &b) in all.iter().flat_map(|a| all.iter().map(move |b| (a, b))) {
+            if !only_alpha(a, b) {
+                continue;
+            }
+            pairs += 1;
+            let mut src = VideoFrame::new(a, 7, 5);
+            let max = (1u32 << a.desc().depth) - 1;
+            for (p, plane) in src.planes.iter_mut().enumerate() {
+                let wide = a.desc().depth > 8;
+                let mut x = 77 + p as u32;
+                for c in plane.data.chunks_mut(if wide { 2 } else { 1 }) {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    c.copy_from_slice(&((x >> 8) & max).to_le_bytes()[..c.len()]);
+                }
+            }
+            // the long way round
+            let mut want = VideoFrame::new(b, 7, 5);
+            pack(unpack(&src).unwrap(), &mut want).unwrap();
+            for got in [convert(&src, b).unwrap(), convert_owned(src.clone(), b).unwrap()] {
+                assert_eq!(got.format, b);
+                assert_eq!(got.planes.len(), want.planes.len());
+                for (g, w) in got.planes.iter().zip(&want.planes) {
+                    assert!(g.stride == w.stride && g.data == w.data, "{a} to {b}");
+                }
+            }
+        }
+        assert!(pairs >= 16, "{pairs}");
+    }
+
     #[test]
     fn small_rgb_diffuses_from_picture_to_picture() {
         let mut gray = VideoFrame::new(PixelFormat::Rgb24, 64, 9);
