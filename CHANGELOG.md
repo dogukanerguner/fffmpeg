@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **H.265 decoding on x86-64 is faster.** Two camera clips in 1080p against ffmpeg 8.0.1 on GitHub's runners with four CPUs: with one
+  thread and 8 bits 1.17–1.22 times as fast on an EPYC 7763, 1.21–1.24 on an EPYC 9V45, 1.20–1.22 on a Xeon 6975P-C and 1.10–1.11
+  on a Xeon 8573C, with 10 bits 1.18–1.27, 1.18–1.32, 1.19–1.21 and 1.06–1.13 times. On all cores with 8 bits: 1.13–1.21 times on the
+  EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
+- macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
+  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator,
+  `FFFMPEG_BLOCKS=check` looks for memory errors.
+- `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
+  one for every tile), and ICC profile, EXIF metadata, cropping and light level are listed as side data, as in ffprobe.
+- `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.
+- `fffprobe`: `r_frame_rate` of raw H.264, H.265 and MPEG video is the rate that the stream names, whatever `-framerate` says; IVF files
+  have a duration and a number of frames; `chroma_location` of H.264 without usability information is unspecified.
+
+## 0.7.0 — 2026-12-29
+
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
   **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times
@@ -15,10 +30,9 @@
 - MP4, MOV and Matroska say in which order the fields of interlaced pictures come, and `ffprobe` shows it.
 - **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
-  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
-  8.0.1, with one thread and 8 bits 1.17–1.22 times on an EPYC 7763, 1.21–1.24 on an EPYC 9V45, 1.20–1.22 on a Xeon 6975P-C and
-  1.10–1.11 on a Xeon 8573C, with 10 bits 1.18–1.27, 1.18–1.32, 1.19–1.21 and 1.06–1.13 times. On all cores with 8 bits: 1.13–1.21
-  times on the EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
+  with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. The decoder alone on an Intel Xeon 6973P-C: 1.03–1.11 times
+  with one thread, 1.09–1.13 times on all cores, for the same CPU time as ffmpeg.
 - **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. 35 of
   the 49 streams of the range extension conformance suite are bit-exact; the others (14 and 16 bits, extended precision) are
   refused with a message that says so, as is screen content.
@@ -31,13 +45,8 @@
   and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
-- macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
-  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator.
-- `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
-  one for every tile), and ICC profile, EXIF metadata, cropping and light level are listed as side data, as in ffprobe.
-- `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.
-- `fffprobe`: `r_frame_rate` of raw H.264, H.265 and MPEG video is the rate that the stream names, whatever `-framerate` says; IVF files
-  have a duration and a number of frames; `chroma_location` of H.264 without usability information is unspecified.
+  Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
+  Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
 - FFV1 encoding with the range coder takes 2 to 4 % less time on a Neoverse-N2: 1.21 times as fast as ffmpeg 8.0.1 (1.17 before).
 - `equalizer`, `highpass` and the other biquad filters work on both channels of a stereo stream at once: a chain of two of them
   and a compressor needs 7 to 14 % less CPU time.
