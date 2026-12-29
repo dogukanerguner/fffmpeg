@@ -389,6 +389,8 @@ struct MxfMuxer {
     umid: [u8; 32],
     /// Pictures waiting for their sound.
     waiting: VecDeque<(Vec<u8>, bool, i64)>,
+    /// How many pictures the first one is decoded before it is shown.
+    ahead: Option<usize>,
     units: Vec<Unit>,
     last_key: usize,
     /// The key picture before that one, and the time of the last.
@@ -484,6 +486,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         created: [0; 8],
         umid: [0; 32],
         waiting: VecDeque::new(),
+        ahead: None,
         units: Vec::new(),
         last_key: 0,
         key_before: 0,
@@ -940,6 +943,7 @@ impl MxfMuxer {
 
     /// Write the edit units that are complete; `all`: with silence for what is missing.
     fn flush_units(&mut self, all: bool) -> Result<()> {
+        let mut padded = false;
         while !self.waiting.is_empty() {
             let n = self.units.len();
             let sizes: Vec<usize> = self.tracks.iter().map(|t| self.sound_size(n, t)).collect();
@@ -949,6 +953,16 @@ impl MxfMuxer {
             });
             if !ready && !all {
                 break;
+            }
+            // `-t` with a copy cuts by decoding time: as many pictures too many as the first is
+            // early. They end with the sound, as in ffmpeg.
+            let silent = |(t, size): (&OutTrack, &usize)| matches!(&t.essence, Essence::Audio(q, _) if q.is_empty() && *size > 0);
+            if all && !padded && self.tracks.iter().zip(&sizes).any(silent) {
+                if self.waiting.len() <= self.ahead.unwrap_or(0) {
+                    self.waiting.clear();
+                    break;
+                }
+                padded = true;
             }
             let Some((data, key, pts)) = self.waiting.pop_front() else { break };
             self.write_unit(&data, key, pts, &sizes)?;
@@ -1169,6 +1183,11 @@ impl Muxer for MxfMuxer {
                     rescale(p, packet.time_base, Rational::MICROS)
                 });
                 self.waiting.push_back((data, packet.key, pts));
+                let rate = self.rate;
+                self.ahead.get_or_insert_with(|| match (packet.pts, packet.dts) {
+                    (Some(p), Some(d)) => rescale(p - d, packet.time_base, rate.inv()).clamp(0, 16) as usize,
+                    _ => 0,
+                });
             }
             Essence::Audio(q, _) => q.extend(&packet.data),
         }
@@ -2130,6 +2149,41 @@ mod tests {
         let first = |n: usize| p.iter().find(|p| p.stream_index == n).unwrap();
         assert_eq!((&first(0).data, first(0).key), (&picture(7, 5), true));
         assert_eq!(first(1).pts, Some(8008));
+    }
+
+    #[test]
+    fn pictures_of_a_cut_end_with_the_sound() {
+        let rate = Rational::new(25, 1);
+        // 12 pictures, decoded two before they are shown
+        let count = |sound: usize| {
+            let out = SharedBuf::default();
+            let mut m = create(out.output(), &Options::new()).unwrap();
+            let mut v = CodecParameters::video(CodecId::H264, 320, 240, PixelFormat::Yuv420p);
+            v.frame_rate = rate;
+            let mut a = CodecParameters::new(CodecId::PcmS16le);
+            (a.sample_rate, a.channels) = (48000, 1);
+            let hz = Rational::new(1, 48000);
+            m.write_header(&[Stream::new(0, v, rate.inv()), Stream::new(1, a, hz)], &Metadata::new()).unwrap();
+            for n in 0..12 {
+                m.write_packet(&Packet {
+                    data: picture(if n == 0 { 7 } else { 1 }, n as u8),
+                    pts: Some(n),
+                    dts: Some(n - 2),
+                    key: n == 0,
+                    time_base: rate.inv(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let data = vec![1; sound * 1920 * 2];
+            m.write_packet(&Packet { stream_index: 1, data, pts: Some(0), time_base: hz, ..Default::default() })
+                .unwrap();
+            m.write_trailer().unwrap();
+            let mut d = open(Input::from_memory(out.take(), "a.mxf"), &Options::new()).unwrap();
+            packets(&mut *d).iter().filter(|p| p.stream_index == 0).count()
+        };
+        // two too many go; where the sound is really shorter every picture stays
+        assert_eq!([count(12), count(11), count(10), count(9)], [12, 11, 10, 12]);
     }
 
     #[test]

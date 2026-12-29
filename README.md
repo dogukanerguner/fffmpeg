@@ -1042,7 +1042,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   third decimal can differ.
 * **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
   order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
-  than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+  than its sound is kept whole, with silence, (ffmpeg ends it early; so do we when only the one or two pictures are too many that a
+  copy with `-t` takes for B pictures), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
   With MPEG-2 the longest group of pictures in the descriptor is the real one (ffmpeg writes one more with `-g 1`). No `mxf_d10`.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.

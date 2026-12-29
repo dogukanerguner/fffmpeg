@@ -116,3 +116,6 @@ ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -vf setfield=tff -c:v
 
 @r10-scene-cuts [mpeg2] stdout
 ffmpeg -y -v error -filter_complex "testsrc2=s=352x288:r=25:d=1[a];smptebars=s=352x288:r=25:d=1[b];[a][b]concat=n=2" -c:v mpeg2video -q:v 4 -bf 2 -g 100 o.mkv && ffprobe -v error -show_entries packet=pts,dts,flags -of csv o.mkv
+
+@r10-mxf-copy-cut [mxf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -c:v copy -c:a pcm_s16le -ar 48000 o.mxf && ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets -of csv o.mxf
