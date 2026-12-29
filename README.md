@@ -601,7 +601,10 @@ Two encoders are left out of the prebuilt binaries on every platform:
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
   lists the name as "accepted name, served by …". On macOS the hardware encoder
   (`-c:v h264_videotoolbox`) needs far less CPU time; releases up to 0.4.0 used it there when no encoder was named.
-  `-c:v libx265` is served by the hardware HEVC encoder on macOS.
+* **HEVC encoding is Apple's hardware encoder, or nothing.** On macOS `-c:v libx265` and `-c:v hevc` run
+  `hevc_videotoolbox` with constant quality (`libx265` with a warning): 1.28 and 1.77 times the size of x265's default on
+  two test clips, at 0.5 dB less and 2.6 dB more. On Linux and Windows both names are an error (`Unknown encoder`): there is no HEVC
+  encoder in this project.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
@@ -948,6 +951,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
+  On macOS the memory of a finished SVT-AV1 encoder is given back when the process ends, not before (0.6 GB for 1080p; this
+  matters to programs that use the library for many files): SVT-AV1 can end the process when it is freed, and does so in ffmpeg.
 * **MP3 timestamps** start at 0, where ffmpeg reports a start time of 0.025 s (the decoder delay), so `-ss` on MP3
   input lands 1105 samples away from ffmpeg's cut.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,

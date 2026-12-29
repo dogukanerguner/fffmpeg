@@ -73,6 +73,11 @@ impl EncodeOptions {
         }
     }
 
+    /// Whether the options name a quantiser; without one the rate control chooses it.
+    pub fn is_fixed(opts: &Options) -> bool {
+        ["quality", "q", "qscale", "global_quality"].iter().any(|n| opts.contains(n))
+    }
+
     /// Parse the codec options `q` / `qscale`, `quality`, `huffman` and `restart_rows`.
     pub fn from_options(opts: &Options) -> Result<EncodeOptions> {
         let mut o = if let Some(quality) = opts.get_parsed::<f32>("quality")? {
