@@ -383,6 +383,8 @@ def build_inputs(d):
        "anoisesrc=d=300:c=pink:a=0.25:seed=7", "-filter_complex",
        "[0][2]amix=inputs=2:normalize=0[l];[1][2]amix=inputs=2:normalize=0[r];[l][r]amerge,volume=0.6", "-c:a", "pcm_s16le",
        p("music.wav"))
+    # (48 kHz, the rate of the noise; up to 0.7.0 the resampling job read it too and so measured a copy)
+    mk("-i", p("music.wav"), "-ar", "44100", "-c:a", "pcm_s16le", p("music44.wav"))
     # 1080p, 10 s, mixed synthetic content
     mk("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=10", "-pix_fmt", "yuv420p", p("v1080.y4m"))
     # H.264 + AAC, 60 s 1080p (hardware encode keeps generation fast; falls back to libx264)
@@ -437,7 +439,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
     J.append(Job("WAV → AC-3 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "ac3", "-b:a", "192k"], "o_ac3.ac3", "duration", group=a))
     J.append(Job("WAV → MP2 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "mp2", "-b:a", "192k"], "o_mp2.mp2", "duration", group=a))
     J.append(Job("FLAC → WAV decode", ["-i", p("music.flac")], "o.wav", "lossless-audio", p("music.wav"), group=a))
-    J.append(Job("WAV 44.1k → 48k resample", ["-i", p("music.wav"), "-ar", "48000"], "o48.wav", "duration", group=a))
+    J.append(Job("WAV 44.1k → 48k resample", ["-i", p("music44.wav"), "-ar", "48000"], "o48.wav", "duration", group=a))
     J.append(Job("MP3 → WAV decode", ["-i", p("music.mp3")], "omp3.wav", "duration", group=a))
     J.append(Job("WAV → AAC (m4a, 128k)", ["-i", p("music.wav"), "-b:a", "128k"], "o.m4a", "duration", group=a,
                  fff_args=["-c:a", "aac"], ff_args=["-c:a", "aac"]))

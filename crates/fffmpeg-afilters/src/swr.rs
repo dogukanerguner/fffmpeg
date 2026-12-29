@@ -354,6 +354,19 @@ impl<C> std::ops::Deref for Bank<C> {
     }
 }
 
+/// Outputs that are still to be computed: how many, from where, blended or not.
+#[derive(Clone, Copy)]
+struct Run {
+    count: usize,
+    pos: Pos,
+    blend: bool,
+}
+
+/// Channels that one task computes when several share the work, and the multiply-adds that
+/// a task is worth waking a thread for (some 0.1 ms).
+const SHARE: usize = 2;
+const WORTH: usize = 1 << 20;
+
 /// A filter bank and the constants of the position arithmetic.
 struct Kernel<C> {
     /// `(phases + 1) * alloc` coefficients; row `phases` is row 0 moved one tap later
@@ -400,6 +413,20 @@ pub struct Pos {
 }
 
 impl<C> Kernel<C> {
+    /// The position any number of output samples after `p`.
+    fn after(&self, p: Pos, n: usize) -> Pos {
+        let step = Step::of(n as i64, self.dst_incr, self.src_incr, self.phases);
+        let frac = p.frac + step.frac;
+        let carry = (frac >= self.src_incr) as i64;
+        let index = p.index + step.index + carry;
+        let wrap = (index >= self.phases) as i64;
+        Pos {
+            sample: p.sample + step.samples + wrap as usize,
+            index: index - wrap * self.phases,
+            frac: frac - carry * self.src_incr,
+        }
+    }
+
     /// To the next output sample. `p.index` is below `phases` before and after.
     #[inline(always)]
     fn advance(&self, p: &mut Pos) {
@@ -512,6 +539,73 @@ fn run_portable<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], mu
     pos
 }
 
+/// All channels of a stream of 16-bit samples without blending, `count >= 4` outputs
+/// appended to each: four channels at a time, then two, then one, so that they share the
+/// positions and the loads of the coefficients. `group` computes four outputs of the
+/// channels at its first pointers, whose windows begin at the offsets that follow; then
+/// come the rows of the four, the number of taps and where the outputs go.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! all_i16 {
+    ($k:expr, $src:expr, $out:expr, $count:expr, $pos:expr, $group:ident) => {{
+        let (k, src, out, count): (&Kernel<i16>, &[Vec<i16>], &mut [Vec<i16>], usize) = ($k, $src, $out, $count);
+        let (taps, alloc, pos): (usize, usize, Pos) = (k.taps, k.alloc, $pos);
+        assert!(src.len() == out.len() && count >= 4);
+        assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+        assert!(k.bank.len() >= k.phases as usize * alloc);
+        assert!(src.iter().all(|s| s.len() >= taps));
+        let last = src.iter().map(|s| s.len()).min().unwrap_or(0) - taps;
+        out.iter_mut().for_each(|o| o.reserve(count));
+        // The outputs after the last whole group are the end of one more group, which
+        // repeats some of the outputs before.
+        let (groups, left) = (count / 4, count % 4);
+        let (mut p, mut start) = (pos, pos);
+        for g in 0..groups + (left != 0) as usize {
+            let (p0, o) = if g < groups { (p, g * 4) } else { (k.ahead(start, left), count - 4) };
+            if g < groups {
+                start = p;
+                p = k.ahead(p, 4);
+            }
+            let of = [p0, k.ahead(p0, 1), k.ahead(p0, 2), k.ahead(p0, 3)];
+            // the windows start in order: the last one bounds them all
+            assert!(of[3].sample <= last);
+            let at = of.map(|p| p.sample);
+            // SAFETY: a phase below `phases` has its row inside the bank.
+            let f = of.map(|p| unsafe { k.bank.as_ptr().add(p.index as usize * alloc) });
+            let mut c = 0;
+            while c < src.len() {
+                // SAFETY: every window has `taps` samples and every row `taps`
+                // coefficients (see the assertions); the outputs `o..o + 4` are among the
+                // `count` that were reserved. The features are those of the caller.
+                unsafe {
+                    let x = |i: usize| src[c + i].as_ptr();
+                    let mut y = |i: usize| {
+                        let v = &mut out[c + i];
+                        v.as_mut_ptr().add(v.len() + o)
+                    };
+                    match src.len() - c {
+                        1 => $group::<1>([x(0)], at, f, taps, [y(0)]),
+                        2 | 3 => $group::<2>([x(0), x(1)], at, f, taps, [y(0), y(1)]),
+                        _ => $group::<4>([x(0), x(1), x(2), x(3)], at, f, taps, [y(0), y(1), y(2), y(3)]),
+                    }
+                }
+                c += match src.len() - c {
+                    1 => 1,
+                    2 | 3 => 2,
+                    _ => 4,
+                };
+            }
+        }
+        for o in out.iter_mut() {
+            // SAFETY: all of them were written.
+            unsafe { o.set_len(o.len() + count) };
+        }
+        if left != 0 {
+            p = k.ahead(p, left);
+        }
+        p
+    }};
+}
+
 /// swresample's x86 kernels with the instructions they use. The portable definition
 /// of the x86 orders ([`SwrSample::dot`]) is lane arithmetic the compiler leaves scalar
 /// (one multiply-add per tap); here a vector of taps is one operation, as in ffmpeg.
@@ -601,6 +695,84 @@ mod x86 {
     pub(super) unsafe fn i16_avx2(k: &Kernel<i16>, src: &[i16], out: &mut [i16], pos: Pos, blend: bool) -> Pos {
         // SAFETY: the caller's.
         super::run_i16(k, src, out, pos, blend, |x, f| unsafe { sum_i16_avx2(x, f) })
+    }
+
+    /// Four outputs of `C` channels (see `all_i16`).
+    ///
+    /// # Safety
+    /// The CPU must have AVX2; `taps` samples at `x[c] + at[j]` and coefficients at `f[j]`,
+    /// room for four samples at `y[c]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn i16_group<const C: usize>(
+        x: [*const i16; C],
+        at: [usize; 4],
+        f: [*const i16; 4],
+        taps: usize,
+        y: [*mut i16; C],
+    ) {
+        // SAFETY: every load ends at or before `taps`.
+        unsafe {
+            let mut a = [[_mm256_setzero_si256(); 4]; C];
+            let mut i = 0;
+            while i + 16 <= taps {
+                for j in 0..4 {
+                    let cf = _mm256_loadu_si256(f[j].add(i) as *const __m256i);
+                    for c in 0..C {
+                        let s = _mm256_loadu_si256(x[c].add(at[j] + i) as *const __m256i);
+                        a[c][j] = _mm256_add_epi32(a[c][j], _mm256_madd_epi16(s, cf));
+                    }
+                }
+                i += 16;
+            }
+            // eight and four more: with zeros above them
+            if i + 8 <= taps {
+                for j in 0..4 {
+                    let cf = _mm_loadu_si128(f[j].add(i) as *const __m128i);
+                    for c in 0..C {
+                        let s = _mm_loadu_si128(x[c].add(at[j] + i) as *const __m128i);
+                        a[c][j] = _mm256_add_epi32(a[c][j], _mm256_zextsi128_si256(_mm_madd_epi16(s, cf)));
+                    }
+                }
+                i += 8;
+            }
+            if i + 4 <= taps {
+                for j in 0..4 {
+                    let cf = _mm_loadl_epi64(f[j].add(i) as *const __m128i);
+                    for c in 0..C {
+                        let s = _mm_loadl_epi64(x[c].add(at[j] + i) as *const __m128i);
+                        a[c][j] = _mm256_add_epi32(a[c][j], _mm256_zextsi128_si256(_mm_madd_epi16(s, cf)));
+                    }
+                }
+                i += 4;
+            }
+            for c in 0..C {
+                let [a0, a1, a2, a3] = a[c];
+                let t = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+                let mut v = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+                if i < taps {
+                    let e = super::rest_i16(x[c], at, f, taps);
+                    v = _mm_add_epi32(v, _mm_loadu_si128(e.as_ptr() as *const __m128i));
+                }
+                let v = _mm_srai_epi32::<15>(_mm_add_epi32(v, _mm_set1_epi32(1 << 14)));
+                _mm_storel_epi64(y[c] as *mut __m128i, _mm_packs_epi32(v, v));
+            }
+        }
+    }
+
+    /// All channels of a stream of 16-bit samples without blending.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn i16_avx2_all(
+        k: &Kernel<i16>,
+        src: &[Vec<i16>],
+        out: &mut [Vec<i16>],
+        count: usize,
+        pos: Pos,
+    ) -> Pos {
+        all_i16!(k, src, out, count, pos, i16_group)
     }
 
     /// Outputs computed side by side. One output is a chain of dependent additions
@@ -1212,6 +1384,26 @@ impl SwrSample for i16 {
             run_i16(k.0, src, out, pos, blend, x86::sum_i16_sse2)
         }
     }
+    #[inline]
+    fn run_many(
+        k: &KernelRef<'_, i16>,
+        src: &[Vec<i16>],
+        out: &mut [Vec<i16>],
+        count: usize,
+        pos: Pos,
+        blend: bool,
+    ) -> Pos {
+        if !blend && count >= 4 && src.len() == out.len() {
+            #[cfg(target_arch = "aarch64")]
+            return neon::i16_all(k.0, src, out, count, pos);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the feature was just detected.
+                return unsafe { x86::i16_avx2_all(k.0, src, out, count, pos) };
+            }
+        }
+        run_each(k, src, out, count, pos, blend)
+    }
 }
 
 /// The loop of [`run_portable`] for 16 bits with `sum` for the sum of products
@@ -1239,6 +1431,19 @@ fn run_i16(
         k.advance(&mut pos);
     }
     pos
+}
+
+/// The products of the last `taps % 4` coefficients, for four outputs of one channel.
+///
+/// # Safety
+/// `taps` samples at `x + at[j]` and as many coefficients at `f[j]`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn rest_i16(x: *const i16, at: [usize; 4], f: [*const i16; 4], taps: usize) -> [i32; 4] {
+    core::array::from_fn(|j| {
+        // SAFETY: the caller's.
+        (taps & !3..taps).fold(0i32, |v, i| unsafe { v.wrapping_add(*x.add(at[j] + i) as i32 * *f[j].add(i) as i32) })
+    })
 }
 
 /// The lane arithmetic shared by `f32` and `f64`; `$w4` is the lane count of the
@@ -1566,6 +1771,58 @@ mod neon {
         unsafe { vpadds_f32(vget_low_f32(vpaddq_f32(a, a))) }
     }
 
+    /// Four outputs of `C` channels of 16 bits (see `all_i16`).
+    ///
+    /// # Safety
+    /// `taps` samples at `x[c] + at[j]` and coefficients at `f[j]`, room for four samples
+    /// at `y[c]`.
+    #[inline(always)]
+    unsafe fn i16_group<const C: usize>(
+        x: [*const i16; C],
+        at: [usize; 4],
+        f: [*const i16; 4],
+        taps: usize,
+        y: [*mut i16; C],
+    ) {
+        // SAFETY: NEON is part of the AArch64 baseline; every load ends at or before `taps`.
+        unsafe {
+            let mut a = [[vdupq_n_s32(0); 4]; C];
+            let mut i = 0;
+            while i + 8 <= taps {
+                for j in 0..4 {
+                    let cf = vld1q_s16(f[j].add(i));
+                    for c in 0..C {
+                        let s = vld1q_s16(x[c].add(at[j] + i));
+                        a[c][j] = vmlal_high_s16(vmlal_s16(a[c][j], vget_low_s16(s), vget_low_s16(cf)), s, cf);
+                    }
+                }
+                i += 8;
+            }
+            if i + 4 <= taps {
+                for j in 0..4 {
+                    let cf = vld1_s16(f[j].add(i));
+                    for c in 0..C {
+                        a[c][j] = vmlal_s16(a[c][j], vld1_s16(x[c].add(at[j] + i)), cf);
+                    }
+                }
+                i += 4;
+            }
+            for c in 0..C {
+                let [a0, a1, a2, a3] = a[c];
+                let mut v = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                if i < taps {
+                    v = vaddq_s32(v, vld1q_s32(super::rest_i16(x[c], at, f, taps).as_ptr()));
+                }
+                vst1_s16(y[c], vqshrn_n_s32::<15>(vaddq_s32(v, vdupq_n_s32(1 << 14))));
+            }
+        }
+    }
+
+    /// All channels of a stream of 16-bit samples without blending.
+    pub(super) fn i16_all(k: &Kernel<i16>, src: &[Vec<i16>], out: &mut [Vec<i16>], count: usize, pos: Pos) -> Pos {
+        all_i16!(k, src, out, count, pos, i16_group)
+    }
+
     /// `FUSED` says how the C code after the kernel adds the taps the kernel leaves.
     pub(super) fn run_f32<const FUSED: bool>(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
         let (taps, alloc) = (k.taps, k.alloc);
@@ -1723,17 +1980,55 @@ mod neon {
         // SAFETY: NEON is part of the AArch64 baseline.
         unsafe { vfmaq_f32(a, s, f) }
     }
+    /// The sums of four outputs of one channel from their accumulators, with the taps from
+    /// `vec` on: the operations of [`run_f32`], the four outputs in the lanes of a vector.
+    ///
     /// # Safety
-    /// `taps` values at `x` and at `f`.
+    /// `taps` values at `x + at[j]` and at `f[j]`.
     #[inline(always)]
-    unsafe fn end_f32<const FUSED: bool>(a: float32x4_t, x: *const f32, f: *const f32, vec: usize, taps: usize) -> f32 {
-        let mut v = reduce(a);
-        for i in vec..taps {
-            // SAFETY: the caller's.
-            let (s, c) = unsafe { (*x.add(i), *f.add(i)) };
-            v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+    unsafe fn end_f32<const FUSED: bool>(
+        a: [float32x4_t; 4],
+        x: *const f32,
+        at: [usize; 4],
+        f: [*const f32; 4],
+        vec: usize,
+        taps: usize,
+    ) -> [f32; 4] {
+        // SAFETY: NEON is part of the AArch64 baseline; the caller's for the pointers.
+        unsafe {
+            let mut v = vpaddq_f32(vpaddq_f32(a[0], a[1]), vpaddq_f32(a[2], a[3]));
+            let add = |v, s, c| if FUSED { vfmaq_f32(v, s, c) } else { vaddq_f32(v, vmulq_f32(s, c)) };
+            let mut i = vec;
+            if i + 4 <= taps {
+                let s = turn([0, 1, 2, 3].map(|j| vld1q_f32(x.add(at[j] + i))));
+                let c = turn([0, 1, 2, 3].map(|j| vld1q_f32(f[j].add(i))));
+                for l in 0..4 {
+                    v = add(v, s[l], c[l]);
+                }
+                i += 4;
+            }
+            while i < taps {
+                let s: [f32; 4] = core::array::from_fn(|j| *x.add(at[j] + i));
+                let c: [f32; 4] = core::array::from_fn(|j| *f[j].add(i));
+                v = add(v, vld1q_f32(s.as_ptr()), vld1q_f32(c.as_ptr()));
+                i += 1;
+            }
+            let mut r = [0.0; 4];
+            vst1q_f32(r.as_mut_ptr(), v);
+            r
         }
-        v
+    }
+
+    /// Rows to columns.
+    #[inline(always)]
+    fn turn(a: [float32x4_t; 4]) -> [float32x4_t; 4] {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe {
+            let (p, q) = (vtrnq_f32(a[0], a[1]), vtrnq_f32(a[2], a[3]));
+            let lo = |a, b| vcombine_f32(vget_low_f32(a), vget_low_f32(b));
+            let hi = |a, b| vcombine_f32(vget_high_f32(a), vget_high_f32(b));
+            [lo(p.0, q.0), lo(p.1, q.1), hi(p.0, q.0), hi(p.1, q.1)]
+        }
     }
 
     /// The taps [`run_f64`] sums in vectors.
@@ -1752,19 +2047,30 @@ mod neon {
             }
         }
     }
+    /// [`end_f32`] for `f64`.
+    ///
     /// # Safety
-    /// `taps` values at `x` and at `f`.
+    /// `taps` values at `x + at[j]` and at `f[j]`.
     #[inline(always)]
-    unsafe fn end_f64<const FUSED: bool>(a: float64x2_t, x: *const f64, f: *const f64, vec: usize, taps: usize) -> f64 {
-        // SAFETY: NEON is part of the AArch64 baseline; the caller's for the pointers.
-        unsafe {
-            let (mut v, v2) = (vgetq_lane_f64::<0>(a), vgetq_lane_f64::<1>(a));
-            if vec < taps {
-                let (s, c) = (*x.add(vec), *f.add(vec));
-                v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+    unsafe fn end_f64<const FUSED: bool>(
+        a: [float64x2_t; 4],
+        x: *const f64,
+        at: [usize; 4],
+        f: [*const f64; 4],
+        vec: usize,
+        taps: usize,
+    ) -> [f64; 4] {
+        core::array::from_fn(|j| {
+            // SAFETY: NEON is part of the AArch64 baseline; the caller's for the pointers.
+            unsafe {
+                let (mut v, v2) = (vgetq_lane_f64::<0>(a[j]), vgetq_lane_f64::<1>(a[j]));
+                if vec < taps {
+                    let (s, c) = (*x.add(at[j] + vec), *f[j].add(vec));
+                    v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+                }
+                v + v2
             }
-            v + v2
-        }
+        })
     }
 
     /// Channels together: they share the positions and the rows of coefficients, so a
@@ -1772,21 +2078,22 @@ mod neon {
     /// channel. Each output of each channel is the sum [`run_f32`] / [`run_f64`] forms.
     macro_rules! many {
         ($many:ident, $all:ident, $t:ty, $w:literal, $vec:ident, $zero:ident, $load:ident, $step:ident, $end:ident) => {
-            /// `count` outputs of `C` channels, `P` outputs at a time.
+            /// `count` outputs of `C` channels, four outputs at a time.
             ///
             /// # Safety
             /// Every pointer of `y` must be valid for writing `count` values (which
-            /// need not be initialised: all of them are written). `count >= P`.
-            unsafe fn $many<const FUSED: bool, const C: usize, const P: usize>(
+            /// need not be initialised: all of them are written). `count >= 4`.
+            unsafe fn $many<const FUSED: bool, const C: usize>(
                 k: &Kernel<$t>,
                 src: [&[$t]; C],
                 y: [*mut $t; C],
                 count: usize,
                 pos: Pos,
             ) -> Pos {
+                const P: usize = 4;
                 let (taps, alloc) = (k.taps, k.alloc);
                 let vec = $vec(taps);
-                assert!(C >= 1 && (1..=4).contains(&P) && count >= P);
+                assert!(C >= 1 && count >= P);
                 assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
                 assert!(k.bank.len() >= k.phases as usize * alloc);
                 assert!(src.iter().all(|s| s.len() >= taps));
@@ -1830,9 +2137,8 @@ mod neon {
                             i += $w;
                         }
                         for c in 0..C {
-                            for j in 0..P {
-                                *y[c].add(o + j) = $end::<FUSED>(a[c][j], x[c].add(at[j]), f[j], vec, taps);
-                            }
+                            let r = $end::<FUSED>(a[c], x[c], at, f, vec, taps);
+                            core::ptr::copy_nonoverlapping(r.as_ptr(), y[c].add(o), P);
                         }
                     }
                 }
@@ -1871,15 +2177,11 @@ mod neon {
                     // above.
                     end = unsafe {
                         match n {
-                            1 => $many::<FUSED, 1, 4>(k, [&s[0]], [y(0)], count, pos),
-                            2 => $many::<FUSED, 2, 4>(k, [&s[0], &s[1]], [y(0), y(1)], count, pos),
-                            _ => $many::<FUSED, 4, 4>(
-                                k,
-                                [&s[0], &s[1], &s[2], &s[3]],
-                                [y(0), y(1), y(2), y(3)],
-                                count,
-                                pos,
-                            ),
+                            1 => $many::<FUSED, 1>(k, [&s[0]], [y(0)], count, pos),
+                            2 => $many::<FUSED, 2>(k, [&s[0], &s[1]], [y(0), y(1)], count, pos),
+                            _ => {
+                                $many::<FUSED, 4>(k, [&s[0], &s[1], &s[2], &s[3]], [y(0), y(1), y(2), y(3)], count, pos)
+                            }
                         }
                     };
                     at += n;
@@ -2120,6 +2422,14 @@ impl<T: SwrSample> SwrResampler<T> {
         // room for all of it at once (a few more than the ratio gives)
         let room = (n as u128 * self.out_rate as u128 / self.in_rate.max(1) as u128) as usize + blocks.len() + 8;
         out.iter_mut().for_each(|o| o.reserve(room));
+        // With much to do the blocks are only divided into runs here, and then the channels
+        // among the threads, each for all runs. (While compensating the step changes on
+        // the way.)
+        let share = ch > SHARE
+            && self.comp.is_none()
+            && room * self.k.taps * SHARE >= WORTH
+            && rayon::current_num_threads() > 1;
+        let mut runs = Vec::new();
         let mut base = 0;
         for len in blocks {
             have += *len as usize;
@@ -2131,10 +2441,28 @@ impl<T: SwrSample> SwrResampler<T> {
                 self.start();
                 have += self.buf[0].len() - before;
             }
-            let count = self.generate_part(have, &mut base, &mut out);
+            let count = if share {
+                let run = self.next_run(have, base, usize::MAX);
+                if run.count != 0 {
+                    self.move_to(run.count, self.k.after(run.pos, run.count), &mut base);
+                    runs.push(run);
+                }
+                run.count
+            } else {
+                self.generate_part(have, &mut base, &mut out)
+            };
             if count != 0 {
                 lens.push(count as u32);
             }
+        }
+        if !runs.is_empty() {
+            let k = KernelRef::<T>(&self.k);
+            out.par_chunks_mut(SHARE).zip(self.buf.par_chunks(SHARE)).for_each(|(out, buf)| {
+                for run in &runs {
+                    let end = T::run_many(&k, buf, out, run.count, run.pos, run.blend);
+                    debug_assert_eq!(end, self.k.after(run.pos, run.count));
+                }
+            });
         }
         for b in self.buf.iter_mut() {
             b.drain(..base.min(b.len()));
@@ -2212,42 +2540,47 @@ impl<T: SwrSample> SwrResampler<T> {
         total + self.generate_run(have, base, out, usize::MAX)
     }
 
-    /// [`Self::generate_part`] for at most `most` outputs, all with the same step.
-    fn generate_run(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>], most: usize) -> usize {
+    /// The outputs whose window lies inside the first `have` samples, `most` at most, all
+    /// with the same step.
+    fn next_run(&self, have: usize, base: usize, most: usize) -> Run {
         let k = &self.k;
-        let ch = self.buf.len();
-        let end_index = (1 + have as i64 - *base as i64 - k.taps as i64) * k.phases;
+        let end_index = (1 + have as i64 - base as i64 - k.taps as i64) * k.phases;
         let delta = (end_index - self.index) as i128 * k.src_incr as i128 - self.frac as i128;
         let count = ((delta + k.dst_incr as i128 - 1) / k.dst_incr as i128).max(0) as usize;
-        let count = count.min(most);
-        if count == 0 {
-            return 0;
-        }
-        let blend = self.blend_allowed && (self.frac != 0 || k.dst_incr_mod != 0);
-        let mut pos = Pos { sample: *base, index: self.index, frac: self.frac };
+        let mut pos = Pos { sample: base, index: self.index, frac: self.frac };
         while pos.index >= k.phases {
             pos.sample += 1;
             pos.index -= k.phases;
         }
-        let kr = KernelRef::<T>(k);
-        let end = if ch > 1 && count * k.taps >= 1 << 20 {
-            let ends: Vec<Pos> = out
-                .par_iter_mut()
-                .zip(self.buf.par_iter())
-                .map(|(o, b)| {
-                    let at = o.len();
-                    o.resize(at + count, T::default());
-                    T::run(&kr, b, &mut o[at..], pos, blend)
-                })
-                .collect();
-            ends[0]
-        } else {
-            T::run_many(&kr, &self.buf, out, count, pos, blend)
-        };
+        Run { count: count.min(most), pos, blend: self.blend_allowed && (self.frac != 0 || k.dst_incr_mod != 0) }
+    }
+
+    /// `count` outputs are done, the next one is at `end`.
+    fn move_to(&mut self, count: usize, end: Pos, base: &mut usize) {
         self.index = end.index;
         self.frac = end.frac;
         self.n_out += count as i64;
         *base = end.sample;
+    }
+
+    /// [`Self::generate_part`] for at most `most` outputs, all with the same step.
+    fn generate_run(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>], most: usize) -> usize {
+        let Run { count, pos, blend } = self.next_run(have, *base, most);
+        if count == 0 {
+            return 0;
+        }
+        let k = &self.k;
+        let kr = KernelRef::<T>(k);
+        let end = if self.buf.len() > 1 && count * k.taps >= 1 << 20 {
+            out.par_iter_mut().zip(self.buf.par_iter()).for_each(|(o, b)| {
+                let (o, b) = (std::slice::from_mut(o), std::slice::from_ref(b));
+                T::run_many(&kr, b, o, count, pos, blend);
+            });
+            k.after(pos, count)
+        } else {
+            T::run_many(&kr, &self.buf, out, count, pos, blend)
+        };
+        self.move_to(count, end, base);
         count
     }
 }
@@ -2567,7 +2900,9 @@ mod tests {
     #[test]
     fn blocks_in_one_call_are_the_calls_one_by_one() {
         fn check<T: SwrSample + std::fmt::Debug>(x: &[Vec<T>], a: u32, b: u32, c: &SwrConfig) {
-            let splits: [&[u32]; 5] = [
+            let splits: [&[u32]; 6] = [
+                // enough for the channels to be shared among threads
+                &[1536, 1536, 4096, 100, 9000, 1500],
                 &[4096, 4096, 4096, 1000],
                 &[1, 2, 3, 500, 0, 7, 4096],
                 &[10, 10, 10],
@@ -2602,7 +2937,7 @@ mod tests {
                 assert!(got == want, "{a}->{b} {split:?}: samples differ");
             }
         }
-        let f: Vec<Vec<f32>> = (0..3).map(|c| noise(77 + c, 30000, 0.8)).collect();
+        let f: Vec<Vec<f32>> = (0..5).map(|c| noise(77 + c, 40000, 0.8)).collect();
         let d: Vec<Vec<f64>> = f.iter().map(|c| c.iter().map(|v| *v as f64 * 0.999).collect()).collect();
         let i: Vec<Vec<i16>> = f.iter().map(|c| to_i16(c)).collect();
         for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (48000, 96000), (44100, 44099)] {
