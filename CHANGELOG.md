@@ -1,7 +1,6 @@
 # Changelog
 
 ## Unreleased
-
 - **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
   reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
   flushes files, too.
@@ -35,12 +34,6 @@
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
-- **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
-  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
-  flushes files, too.
-- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
-- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
-  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 
 ## 0.6.1 — 2026-12-29
 
