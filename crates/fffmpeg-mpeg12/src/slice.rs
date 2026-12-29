@@ -164,7 +164,7 @@ impl Job<'_> {
         let bad = Stop::Damaged;
         let mut at = row * self.across + st.tables.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
         loop {
-            let place = self.within(band, at)?;
+            let place = self.within(band, row, at)?;
             self.macroblock::<WIDE>(b, &mut st, band, place, &mut block)?;
             if b.overrun() {
                 return Err(Stop::Damaged);
@@ -184,7 +184,7 @@ impl Job<'_> {
                     st.dirs = FORWARD;
                 }
                 for skipped in at + 1..at + n {
-                    let place = self.within(band, skipped)?;
+                    let place = self.within(band, row, skipped)?;
                     self.skipped::<WIDE>(&st, band, place)?;
                     band.done[skipped - band.first * self.across] = true;
                 }
@@ -195,14 +195,15 @@ impl Job<'_> {
 
     /// The column and the row of macroblock `at`, if it is in the band.
     #[inline(always)]
-    fn within(&self, band: &Band, at: usize) -> Halt<(usize, usize)> {
+    fn within(&self, band: &Band, first: usize, at: usize) -> Halt<(usize, usize)> {
         // (in 32 bits, which some processors divide much faster)
         let (at, across) = (at as u32, self.across as u32);
         let row = (at / across) as usize;
-        if row >= self.down || row < band.first {
+        // (a slice of MPEG-2 does not leave its row, 6.1.2)
+        if row >= self.down || row < band.first || self.seq.mpeg2 && row != first {
             Err(Stop::Damaged)
         } else if row >= band.first + band.rows {
-            Err(if self.seq.mpeg2 { Stop::Damaged } else { Stop::Outside })
+            Err(Stop::Outside)
         } else {
             Ok(((at % across) as usize, row))
         }

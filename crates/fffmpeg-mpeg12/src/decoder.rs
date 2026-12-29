@@ -1,7 +1,7 @@
 //! Packets in, pictures out in the order they are shown.
 use crate::bits::Bits;
 use crate::header::{Matrices, Picture, Scan, Sequence, BOTTOM, FRAME};
-use crate::slice::{bands, shifts, Job, Planes, Stop};
+use crate::slice::{bands, shifts, Band, Job, Planes, Stop};
 use fffmpeg_core::{
     CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, Plane, Rational, Result, Samples, VideoFrame,
 };
@@ -15,6 +15,9 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
 
 /// Pictures kept to be used again.
 const USED: usize = 8;
+
+/// B pictures that wait at most to be decoded together.
+const TOGETHER: usize = 3;
 
 /// What a frame takes along to the output.
 #[derive(Clone, Default)]
@@ -38,6 +41,20 @@ struct Current {
     done: Vec<bool>,
 }
 
+/// A frame picture that is still to be decoded.
+struct Task {
+    seq: Sequence,
+    pic: Picture,
+    scan: Scan,
+    refs: [Option<Arc<Planes>>; 2],
+    /// (nobody else has it)
+    planes: Arc<Planes>,
+    stamp: Stamp,
+    data: Vec<u8>,
+    /// The row and the place in `data` of every slice.
+    slices: Vec<(usize, std::ops::Range<usize>)>,
+}
+
 pub struct Mpeg12Decoder {
     params: CodecParameters,
     seq: Option<Sequence>,
@@ -47,6 +64,11 @@ pub struct Mpeg12Decoder {
     /// Pictures that were given out, to use again when they are free.
     used: Vec<Arc<Planes>>,
     current: Option<Current>,
+    /// Pictures that do not need each other, to be decoded side by side: B pictures. (The next
+    /// picture that is a reference comes along as the last one.)
+    tasks: Vec<Task>,
+    /// Whether to wait for such pictures at all.
+    together: bool,
     /// Pictures shown before the first I picture of this group do without the one before it.
     closed: bool,
     /// The later reference, which waits for the pictures shown before it.
@@ -89,6 +111,8 @@ impl Mpeg12Decoder {
             refs: [None, None],
             used: Vec::new(),
             current: None,
+            tasks: Vec::new(),
+            together: workers > 1 && !opts.get("flags").is_some_and(|f| f.contains("low_delay")),
             closed: false,
             held: None,
             out: VecDeque::new(),
@@ -102,7 +126,8 @@ impl Mpeg12Decoder {
         Ok(d)
     }
 
-    fn sequence(&mut self, seq: Sequence) {
+    fn sequence(&mut self, seq: Sequence) -> Result<()> {
+        let done = if self.seq == Some(seq) { Ok(()) } else { self.finish_tasks() };
         let size = |s: &Sequence| (s.blocks(), s.chroma, s.width, s.height);
         if self.seq.as_ref().is_some_and(|old| size(old) != size(&seq)) {
             self.end_frame();
@@ -110,6 +135,7 @@ impl Mpeg12Decoder {
             self.refs = [None, None];
         }
         self.seq = Some(seq);
+        done
     }
 
     fn packet(&mut self, packet: &Packet) -> Result<()> {
@@ -125,7 +151,7 @@ impl Mpeg12Decoder {
             // the extensions of a header lie behind it, so it counts from the next one on
             if code != 0xb5 && code != 0xb2 {
                 if let Some(s) = seq.take() {
-                    self.sequence(s);
+                    trouble = trouble.and(self.sequence(s));
                 }
             }
             match code {
@@ -179,7 +205,7 @@ impl Mpeg12Decoder {
             }
         }
         if let Some(s) = seq.take() {
-            self.sequence(s);
+            trouble = trouble.and(self.sequence(s));
         }
         trouble
     }
@@ -192,6 +218,7 @@ impl Mpeg12Decoder {
         let second = self.current.as_ref().is_some_and(|c| {
             pic.structure != FRAME && c.fields & pic.structure == 0 && (c.kind == 3) == (pic.kind == 3)
         });
+        let mut trouble = Ok(());
         if !second {
             self.end_frame();
             if pic.kind > 1 && self.refs[1].is_none()
@@ -206,9 +233,14 @@ impl Mpeg12Decoder {
                 (_, FRAME, true) | (_, crate::header::TOP, _) => 1,
                 _ => 2,
             };
+            let stamp = std::mem::take(stamp);
+            if self.together && pic.structure == FRAME && across * down >= 400 {
+                return self.task(&seq, pic, slices, stamp);
+            }
+            trouble = self.finish_tasks();
             self.current = Some(Current {
                 planes: self.planes(across, down, seq.chroma),
-                stamp: std::mem::take(stamp),
+                stamp,
                 fields: 0,
                 kind: pic.kind,
                 done: Vec::new(),
@@ -229,19 +261,73 @@ impl Mpeg12Decoder {
         let job = Job { seq: &seq, pic, scan: &scan, refs, partner: partner.as_ref(), across, down };
         let Some(planes) = Arc::get_mut(&mut cur.planes) else { return Ok(()) };
         let parallel = self.parallel && across * down >= 400;
-        let whole = run(&job, planes, &mut cur.done, slices, parallel, self.pool.as_ref());
-        if !whole {
-            conceal(&job, planes, &cur.done);
-        }
+        let whole = run(vec![(&job, planes, &mut cur.done, slices)], parallel, self.pool.as_ref());
         let complete = cur.fields == FRAME;
         self.current = Some(cur);
         if complete {
             self.end_frame();
         }
+        trouble.and(if whole { Ok(()) } else { Err(damaged()) })
+    }
+
+    /// Put off the decoding of a frame picture until there is something to do beside it.
+    fn task(&mut self, seq: &Sequence, pic: &Picture, slices: &[(usize, &[u8])], stamp: Stamp) -> Result<()> {
+        let (across, down) = seq.blocks();
+        let refs = match pic.kind {
+            3 => self.refs.clone(),
+            _ => [self.refs[1].clone(), None],
+        };
+        let mut data = Vec::with_capacity(slices.iter().map(|s| s.1.len()).sum());
+        let slices = slices.iter().map(|&(row, s)| {
+            let from = data.len();
+            data.extend_from_slice(s);
+            (row, from..data.len())
+        });
+        let slices = slices.collect();
+        let planes = self.planes(across, down, seq.chroma);
+        let scan = Scan::new(pic.alternate, &self.matrices);
+        self.tasks.push(Task { seq: *seq, pic: *pic, scan, refs, planes, stamp, data, slices });
+        // the next one needs a picture that is not a B picture
+        if pic.kind != 3 || self.tasks.len() == TOGETHER {
+            return self.finish_tasks();
+        }
+        Ok(())
+    }
+
+    /// Decode what was put off.
+    fn finish_tasks(&mut self) -> Result<()> {
+        if self.tasks.is_empty() {
+            return Ok(());
+        }
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let mut planes: Vec<Arc<Planes>> = tasks.iter_mut().map(|t| std::mem::take(&mut t.planes)).collect();
+        let jobs: Vec<Job> = tasks
+            .iter()
+            .map(|t| {
+                let (across, down) = t.seq.blocks();
+                let refs = [t.refs[0].as_deref(), t.refs[1].as_deref()];
+                Job { seq: &t.seq, pic: &t.pic, scan: &t.scan, refs, partner: None, across, down }
+            })
+            .collect();
+        let mut done: Vec<Vec<bool>> = jobs.iter().map(|j| vec![false; j.across * j.down]).collect();
+        let slices: Vec<Vec<(usize, &[u8])>> =
+            tasks.iter().map(|t| t.slices.iter().map(|(row, at)| (*row, &t.data[at.clone()])).collect()).collect();
+        let mut work = Vec::new();
+        for (((job, planes), done), slices) in jobs.iter().zip(&mut planes).zip(&mut done).zip(&slices) {
+            if let Some(planes) = Arc::get_mut(planes) {
+                work.push((job, planes, &mut done[..], &slices[..]));
+            }
+        }
+        let whole = run(work, true, self.pool.as_ref());
+        drop(jobs);
+        for (t, planes) in tasks.into_iter().zip(planes) {
+            self.current = Some(Current { planes, stamp: t.stamp, fields: FRAME, kind: t.pic.kind, done: Vec::new() });
+            self.end_frame();
+        }
         if whole {
             Ok(())
         } else {
-            Err(Error::invalid("mpegvideo: damaged picture"))
+            Err(damaged())
         }
     }
 
@@ -312,48 +398,60 @@ impl Mpeg12Decoder {
     }
 }
 
-/// Decode the slices; false if something is missing.
-fn run(
-    job: &Job,
-    planes: &mut Planes,
-    done: &mut [bool],
-    slices: &[(usize, &[u8])],
-    parallel: bool,
-    pool: Option<&rayon::ThreadPool>,
-) -> bool {
-    if parallel && slices.windows(2).all(|w| w[0].0 <= w[1].0) {
-        let outside = {
-            let work: Vec<_> = bands(planes, done, job.across, 1, job.seq.chroma, job.pic.structure)
-                .into_iter()
-                .map(|band| {
-                    let from = slices.partition_point(|s| s.0 < band.first);
-                    let to = slices.partition_point(|s| s.0 <= band.first);
-                    (band, &slices[from..to])
-                })
-                .collect();
-            let go = || {
-                work.into_par_iter()
-                    .map(|(mut band, slices)| {
-                        slices.iter().any(|&(row, data)| matches!(job.slice(&mut band, row, data), Err(Stop::Outside)))
-                    })
-                    .reduce(|| false, |a, b| a || b)
-            };
-            match pool {
-                Some(p) => p.install(go),
-                None => go(),
+fn damaged() -> Error {
+    Error::invalid("mpegvideo: damaged picture")
+}
+
+/// A picture to decode: into which planes, which macroblocks are done, and the slices with
+/// their rows.
+type Work<'a> = (&'a Job<'a>, &'a mut Planes, &'a mut [bool], &'a [(usize, &'a [u8])]);
+
+/// Decode pictures that do not need each other; false if something is missing (and concealed).
+fn run(mut work: Vec<Work>, parallel: bool, pool: Option<&rayon::ThreadPool>) -> bool {
+    // (slices out of order are taken one after the other)
+    let ordered = |slices: &[(usize, &[u8])]| slices.windows(2).all(|w| w[0].0 <= w[1].0);
+    let mut again = vec![true; work.len()];
+    if parallel {
+        let mut rows = Vec::new();
+        for (n, (job, planes, done, slices)) in work.iter_mut().enumerate().filter(|(_, w)| ordered(w.3)) {
+            again[n] = false;
+            for band in bands(planes, done, job.across, 1, job.seq.chroma, job.pic.structure) {
+                let from = slices.partition_point(|s| s.0 < band.first);
+                let to = slices.partition_point(|s| s.0 <= band.first);
+                rows.push((n, *job, band, &slices[from..to]));
             }
+        }
+        let go = || -> Vec<usize> {
+            let outside = |(n, job, mut band, slices): (usize, &Job, Band, &[(usize, &[u8])])| {
+                let mut slices = slices.iter();
+                slices.any(|&(row, data)| matches!(job.slice(&mut band, row, data), Err(Stop::Outside))).then_some(n)
+            };
+            rows.into_par_iter().filter_map(outside).collect()
         };
-        if !outside {
-            return done.iter().all(|d| *d);
-        }
-        done.fill(false);
-    }
-    for mut band in bands(planes, done, job.across, job.down, job.seq.chroma, job.pic.structure) {
-        for &(row, data) in slices {
-            let _ = job.slice(&mut band, row, data);
+        let outside = match pool {
+            Some(p) => p.install(go),
+            None => go(),
+        };
+        for n in outside {
+            again[n] = true;
         }
     }
-    done.iter().all(|d| *d)
+    let mut whole = true;
+    for ((job, planes, done, slices), again) in work.into_iter().zip(again) {
+        if again {
+            done.fill(false);
+            for mut band in bands(planes, done, job.across, job.down, job.seq.chroma, job.pic.structure) {
+                for &(row, data) in slices {
+                    let _ = job.slice(&mut band, row, data);
+                }
+            }
+        }
+        if !done.iter().all(|d| *d) {
+            conceal(job, planes, done);
+            whole = false;
+        }
+    }
+    whole
 }
 
 /// Macroblocks that are missing are taken from the reference, or are grey.
@@ -395,8 +493,11 @@ impl Decoder for Mpeg12Decoder {
 
     fn flush(&mut self) -> Result<()> {
         if !self.flushed {
+            let done = self.finish_tasks();
             self.end_frame();
             self.out.extend(self.held.take().map(Ok));
+            // (behind the pictures: some stop reading at an error)
+            self.out.extend(done.err().map(Err));
             self.flushed = true;
         }
         Ok(())
@@ -405,6 +506,7 @@ impl Decoder for Mpeg12Decoder {
     fn reset(&mut self) {
         self.refs = [None, None];
         self.current = None;
+        self.tasks.clear();
         self.held = None;
         self.out.clear();
         self.flushed = false;
