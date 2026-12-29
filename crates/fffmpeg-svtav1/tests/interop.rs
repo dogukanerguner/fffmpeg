@@ -55,6 +55,23 @@ fn ffmpeg_has_svtav1() -> bool {
     ok
 }
 
+/// Whether ffmpeg runs the SVT-AV1 version this crate is linked with: versions differ in what
+/// they make of the same settings.
+fn same_library_version() -> bool {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-f", "lavfi", "-i", "color=s=64x64", "-frames:v", "1"])
+        .args(["-c:v", "libsvtav1", "-f", "null", "-"])
+        .output();
+    let log = out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
+    let theirs = log.split("Encoder Lib v").nth(1).and_then(|t| t.split_whitespace().next()).unwrap_or("unknown");
+    let ours = fffmpeg_svtav1::library_version().unwrap_or_default();
+    let same = ours.trim_start_matches('v').split('-').next() == theirs.split('-').next();
+    if !same {
+        eprintln!("ffmpeg has SVT-AV1 {theirs}, this build {ours}: skipping the comparison");
+    }
+    same
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -365,7 +382,7 @@ fn compare_with_ffmpeg(tag: &str, fmt: PixelFormat, size: (usize, usize), frames
         assert!(w[1].1 > w[0].1, "dts must be strictly increasing in the file");
     }
 
-    if !ffmpeg_has_svtav1() {
+    if !ffmpeg_has_svtav1() || !same_library_version() {
         assert!(ours > 30.0, "{tag}: PSNR {ours:.2} dB is implausibly low");
         return;
     }
@@ -588,6 +605,61 @@ fn options() {
     let mut cfg = config(PixelFormat::Yuv444p, size, &[]);
     cfg.params.pix_fmt = Some(PixelFormat::Yuv444p);
     assert!(open(&cfg).is_err(), "yuv444p is not supported by the library");
+}
+
+/// Short encodes that end in every way an application can end them, several at a time. The
+/// failure this looks for is a crash or a hang. `FFFMPEG_SVTAV1_STRESS` sets their number.
+#[test]
+fn encoders_end_safely_at_any_point() {
+    if !have_bridge() {
+        return;
+    }
+    let total: usize = std::env::var("FFFMPEG_SVTAV1_STRESS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= total {
+                    break;
+                }
+                let fmt = PixelFormat::Yuv420p;
+                let size = (128, 96);
+                let mut enc = open(&config(fmt, size, &[("preset", "12")])).unwrap();
+                let frames = [0usize, 1, 2, 3, 7, 20][n / 5 % 6];
+                for i in 0..frames {
+                    let mut f = VideoFrame::black(fmt, size.0, size.1);
+                    f.pts = Some(i as i64);
+                    f.time_base = TB;
+                    enc.send_frame(&Frame::Video(f)).unwrap();
+                }
+                match n % 5 {
+                    // To the end, as an application should.
+                    0 | 1 => {
+                        enc.flush().unwrap();
+                        let mut packets = 0;
+                        loop {
+                            match enc.receive_packet() {
+                                Ok(_) => packets += 1,
+                                Err(Error::Eof) => break,
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                        assert_eq!(packets, frames);
+                    }
+                    // Dropped in the middle of the stream.
+                    2 => {}
+                    // Dropped with everything still to fetch.
+                    3 => enc.flush().unwrap(),
+                    // Dropped after the first packet.
+                    _ => {
+                        enc.flush().unwrap();
+                        assert_eq!(enc.receive_packet().is_ok(), frames > 0);
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[test]

@@ -151,7 +151,8 @@ impl Settings {
         let mut reorder = match (o.get("bf"), o.get("allow_b_frames")) {
             (_, Some(_)) => o.get_bool("allow_b_frames", true),
             (Some(_), None) => o.get_or::<i32>("bf", 1) > 0,
-            (None, None) => true,
+            // like ffmpeg
+            (None, None) => false,
         };
         let mut codec = match kind {
             EncKind::H264 => kCMVideoCodecType_H264,
@@ -243,9 +244,7 @@ impl Settings {
                 quality = Some(crf_to_quality(crf));
             }
         }
-        if kind != EncKind::ProRes && quality.is_none() && bit_rate == 0 {
-            quality = Some(crf_to_quality(23.0));
-        }
+        // With neither a quality nor a bit rate VideoToolbox chooses the rate, as in ffmpeg.
         if kind == EncKind::ProRes {
             // ProRes is a fixed-quality codec: the flavour decides the data rate.
             bit_rate = 0;
@@ -255,7 +254,7 @@ impl Settings {
         let fps = if p.frame_rate.num > 0 && p.frame_rate.den > 0 { p.frame_rate } else { Rational::ZERO };
         let gop = match o.get_parsed::<i32>("g")? {
             Some(g) => g.max(1),
-            None => 250,
+            None => 12,
         };
         let hardware = if o.get_bool("require_sw", false) {
             Hardware::Software
@@ -524,7 +523,10 @@ impl Session {
                     set_prop(se, kVTCompressionPropertyKey_H264EntropyMode, v);
                 }
             }
-            if s.frame_rate.num > 0 {
+            // Where VideoToolbox chooses the rate it takes the frame rate into account, 30 if none
+            // is given. ffmpeg gives none.
+            let own_rate = s.kind != EncKind::ProRes && s.bit_rate == 0 && s.quality.is_none();
+            if s.frame_rate.num > 0 && !own_rate {
                 set_prop(
                     se,
                     kVTCompressionPropertyKey_ExpectedFrameRate,
