@@ -5,10 +5,16 @@ Runs the same job with both tools (best wall-clock of N runs), then checks the
 result with ffmpeg as the referee (bit-exact match, or PSNR / size for lossy jobs).
 
     python3 scripts/bench.py [--runs 3] [--only substring] [--out docs/BENCHMARKS.md]
+    python3 scripts/bench.py --audit [--only substring]
     python3 scripts/bench.py --encoder [--runs 3] [--only ultrafast,medium]
 
 With --encoder it times the native H.264 encoder preset by preset instead, against
 libx264 (in ffmpeg) and OpenH264 (in fffmpeg), all through the command line.
+
+Every job says what it reads and what it has to write (codec, rate, size, frames, channels).
+Both are probed, and so is which decoder and encoder each tool picks: a job whose files or
+codecs are not what its label says is reported as WRONG JOB and gets no ratio. --audit runs
+every job once for these checks alone and exits with 1 when one of them fails.
 
 Inputs are synthesised with ffmpeg into a temp directory, so no media files are needed.
 The exception are the H.264 and H.265 decode jobs on camera pictures: they use the beginning
@@ -26,6 +32,7 @@ import argparse, hashlib, json, os, platform, re, resource, shutil, subprocess, 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FFF = os.environ.get("FFFMPEG", os.path.join(ROOT, "target", "release", "fffmpeg"))
 FF = os.environ.get("FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 
 def sh(cmd, check=True, quiet=True):
@@ -52,16 +59,166 @@ def timed(cmd, runs):
     return best, ""
 
 
-def md5_decoded(path, args=(), tool=None):
-    r = sh([tool or FF, "-v", "error", "-i", path, *args, "-f", "md5", "-"])
+def md5_decoded(path, args=(), tool=None, pre=()):
+    r = sh([tool or FF, "-v", "error", *(pre or ()), "-i", path, *args, "-f", "md5", "-"])
     return r.stdout.decode().strip()
 
 
-def psnr(a, b):
-    """Average PSNR of b against reference a (video)."""
-    r = sh([FF, "-hide_banner", "-i", b, "-i", a, "-lavfi", "[0:v][1:v]psnr", "-f", "null", "-"], check=False)
+def psnr(a, b, scale="", full_range=False):
+    """Average PSNR of b against reference a (video), which `scale` (W:H) brings to the size of b first.
+
+    Picture by picture: by their times (which Matroska rounds, and which a bare H.264 stream
+    does not have) one tool's pictures would be compared with their neighbours. `full_range`: b has
+    the full range of values and a the limited one, so b is brought back to it.
+    """
+    got = "scale=in_range=pc:out_range=tv,format=yuv420p," if full_range else ""
+    ref = "scale=%s:flags=bicubic,settb=1/25,setpts=N" % scale if scale else "settb=1/25,setpts=N"
+    r = sh([FF, "-hide_banner", "-i", b, "-i", a, "-lavfi", "[0:v]%ssettb=1/25,setpts=N[x];[1:v]%s[y];[x][y]psnr" % (got, ref), "-f", "null", "-"],
+           check=False)
     m = re.search(r"average:([0-9.]+|inf)", r.stderr.decode(errors="replace"))
     return m.group(1) if m else "?"
+
+
+def audio_difference(a, b):
+    """The least signal-to-difference ratio over the channels of two audio files in dB, or None."""
+    r = sh([FF, "-hide_banner", "-i", a, "-i", b, "-lavfi", "[0:a]aformat=dblp[x];[1:a]aformat=dblp[y];[x][y]asdr", "-f", "null", "-"],
+           check=False)
+    db = re.findall(r"SDR ch\d+: (-?[0-9.]+|inf|-?nan)", r.stderr.decode(errors="replace"))
+    return min(float(x) for x in db) if db else None
+
+
+# ---- what a job reads and writes ----
+
+_PROBED = {}
+
+
+def streams_of(path):
+    """The streams of a file as a list of dicts, with the packets counted."""
+    r = sh([FFPROBE, "-v", "error", "-count_packets", "-of", "json", "-show_entries",
+            "stream=codec_type,codec_name,width,height,pix_fmt,color_range,sample_rate,channels,nb_read_packets,duration"
+            ":format=duration", path], check=False)
+    try:
+        info = json.loads(r.stdout or b"{}")
+    except ValueError:
+        return []
+    have = []
+    for s in info.get("streams", []):
+        x = {"codec": s.get("codec_name", "?")}
+        if s.get("codec_type") == "video":
+            # (yuvj420p is yuv420p with the full range, which color_range says too)
+            x.update(size="%sx%s" % (s.get("width"), s.get("height")), pix=s.get("pix_fmt", "?").replace("yuvj", "yuv"),
+                     frames=int(s.get("nb_read_packets", 0)), range=s.get("color_range"))
+        elif s.get("codec_type") == "audio":
+            x.update(rate=int(s.get("sample_rate", 0)), channels=int(s.get("channels", 0)),
+                     seconds=float(s.get("duration") or info.get("format", {}).get("duration") or 0))
+        have.append(x)
+    return have
+
+
+def input_streams(path):
+    if path not in _PROBED:
+        _PROBED[path] = streams_of(path)
+    return _PROBED[path]
+
+
+def shown(streams):
+    """Streams in the notation of `Job.takes` and `Job.gives`."""
+    def one(x):
+        if "size" in x:
+            return "%s %s %s %df" % (x["codec"], x["size"], x["pix"], x["frames"])
+        return "%s %dHz %dch %.4gs" % (x["codec"], x["rate"], x["channels"], x["seconds"]) if "rate" in x else x["codec"]
+    return " + ".join(one(x) for x in streams) or "nothing"
+
+
+def close(a, b):
+    """Are these the same number of seconds? (Codecs pad the end, and some files only have an estimate.)"""
+    return abs(a - b) <= 0.15 + 0.003 * max(a, b)
+
+
+def differs_from(streams, spec):
+    """What of `spec` ("h264 1920x1080 yuv420p 300f + aac 48000Hz 2ch 10s") does not hold for the streams, or None."""
+    want = spec.split(" + ")
+    ok = len(want) == len(streams)
+    for w, x in zip(want, streams):
+        w = w.split()
+        if "size" in x:
+            ok = ok and w == [x["codec"], x["size"], x["pix"], "%df" % x["frames"]]
+        elif "rate" in x:
+            ok = ok and w[:3] == [x["codec"], "%dHz" % x["rate"], "%dch" % x["channels"]]
+            ok = ok and close(float(w[3].rstrip("s")), x["seconds"])
+        else:
+            ok = False
+    return None if ok else "%s instead of %s" % (shown(streams), spec)
+
+
+def value_of(args, option):
+    """The value of an option in an argument list, or None."""
+    return next((args[i + 1] for i in range(len(args) - 1) if args[i] == option), None)
+
+
+def wrong_inputs(job):
+    """Whether the job reads what it says, and whether what it asks for is work at all."""
+    paths = [job.args[i + 1] for i in range(len(job.args) - 1) if job.args[i] == "-i"]
+    if len(paths) != len(job.takes):
+        return ["%d inputs, %d described" % (len(paths), len(job.takes))]
+    wrong = ["reads " + w for w in (differs_from(input_streams(p), t) for p, t in zip(paths, job.takes)) if w]
+    first = input_streams(paths[0])
+    for x in first:
+        if "rate" in x and value_of(job.args, "-ar") == str(x["rate"]):
+            wrong.append("-ar %d, which the input already has" % x["rate"])
+        if "rate" in x and value_of(job.args, "-ac") == str(x["channels"]):
+            wrong.append("-ac %d, which the input already has" % x["channels"])
+        m = re.match(r"scale=(\d+):(\d+)", value_of(job.args, "-vf") or "")
+        if "size" in x and m and x["size"] == "%sx%s" % m.groups():
+            wrong.append("scales to %s, which the input already has" % x["size"])
+    if job.gives and not job.copies and not any(o in job.args for o in ("-vf", "-af", "-filter_complex")):
+        # (without frame counts and lengths: only the format)
+        kind = lambda text: [w.split()[:3] for w in text.split(" + ")]
+        if kind(job.takes[0]) == kind(job.gives):
+            wrong.append("writes the format that it reads")
+    return wrong
+
+
+def wrong_codecs(job, tool, cmd):
+    """Whether the tool copies or uses the system's codecs where the job does not say so (it prints that itself)."""
+    # (the same command on the first moment of the input)
+    r = sh([cmd[0], "-hide_banner", "-nostats", "-y", *cmd[1:-1], "-t", "0.1", cmd[-1]], check=False)
+    if r.returncode != 0:
+        return []  # reported by the measurement
+    log = r.stderr.decode(errors="replace").replace("\r", "\n")
+    lines = re.findall(r"^  (?:Stream #\S+|\S+) .*-> .*$", log.split("Stream mapping:")[-1], re.M)
+    if not lines:
+        return ["%s does not say what it does" % tool]
+    wrong = []
+    for l in (x.strip() for x in lines):
+        if ("(copy)" in l) != job.copies:
+            wrong.append("%s: %s" % (tool, l))
+        if not job.system and re.search(r"videotoolbox|_at\)", l):
+            wrong.append("%s uses a codec of the system: %s" % (tool, l))
+    return wrong
+
+
+def wrong_outputs(job, outs, sizes):
+    """Whether both tools wrote what the job says, and the same."""
+    if job.out == "-":
+        return []
+    got = {t: streams_of(outs[t]) for t in outs}
+    wrong = ["%s wrote %s" % (t, w) for t, w in ((t, differs_from(x, job.gives)) for t, x in got.items()) if w]
+    a, b = got["ffmpeg"], got["fffmpeg"]
+    ranges = [[x.get("range") for x in s if x.get("range") not in (None, "unknown")] for s in (a, b)]
+    if ranges[0] and ranges[1] and ranges[0] != ranges[1]:
+        wrong.append("range %s in ffmpeg's output, %s in fffmpeg's" % (ranges[0][0], ranges[1][0]))
+    # At a given bit rate both have to spend it.
+    if any(re.match(r"-b(:|$)", o) for o in job.args) and abs(sizes["fffmpeg"] / max(sizes["ffmpeg"], 1) - 1) > 0.05:
+        wrong.append("a bit rate is set, but fffmpeg wrote %d bytes and ffmpeg %d" % (sizes["fffmpeg"], sizes["ffmpeg"]))
+    return wrong
+
+
+def more_threads(name, tool, wall, cpu):
+    """A job on "one thread" that keeps more than one core busy."""
+    if "one thread" in name and wall > 0.3 and cpu > 1.5 * wall:
+        return ["%s uses %.1f cores with one thread" % (tool, cpu / wall)]
+    return []
 
 
 def size(path):
@@ -163,10 +320,14 @@ def cpu_simd():
 
 class Job:
     def __init__(self, name, args, out, verify="none", ref=None, note="", fff_args=None, ff_args=None, group="", fff_pre=None,
-                 ff_pre=None):
+                 ff_pre=None, takes=(), gives="", system=False):
         self.name, self.args, self.out, self.verify, self.ref, self.note = name, args, out, verify, ref, note
         self.fff_args, self.ff_args, self.group = fff_args, ff_args, group
         self.fff_pre, self.ff_pre = fff_pre, ff_pre  # options placed before -i (input options)
+        # What each input is and what both tools have to write, see `differs_from`; `system`: the
+        # job is about the codecs of the operating system, otherwise neither tool may use them.
+        self.takes, self.gives, self.system = [takes] if isinstance(takes, str) else list(takes), gives, system
+        self.copies = value_of(args, "-c") == "copy"
 
 
 # Camera clips: name, label, file at CLIPS_URL, width, height, frames to use, times they are repeated.
@@ -326,6 +487,7 @@ def encoder_table(a, d):
                 rate = ["-preset", p, "-crf", ENC_CRF, *topt]
                 cmds["x264", p] = base(FF, clip) + ["-c:v", "libx264", *rate]
                 cmds["fffh264", p] = base(FFF, clip) + ["-c:v", "libfffh264", *rate]
+            pictures = input_streams(clip)
             best = {}
             # Run by run through all of them, so that background load hits all alike.
             for _ in range(a.runs):
@@ -336,10 +498,18 @@ def encoder_table(a, d):
                         print("%s %s fails on %s: %s" % (*key, label, err.strip().splitlines()[-1:]), file=sys.stderr)
                     elif key not in best or b[0] < best[key]["wall"]:
                         best[key] = {"wall": b[0], "cpu": b[1], "size": size(out)}
-            for key, r in best.items():
+            for key, r in list(best.items()):
+                out = os.path.join(d, "%s-%s.h264" % key)
+                wrong = differs_from(streams_of(out), shown(pictures).replace("rawvideo", "h264"))
+                wrong = ([wrong] if wrong else []) + more_threads(threads, key[0], r["wall"], r["cpu"])
+                if wrong:
+                    # (no figure rather than a wrong one)
+                    print("WRONG JOB: %s %s on %s, %s: %s" % (*key, label, threads, "; ".join(wrong)), file=sys.stderr)
+                    del best[key]
+                    continue
                 r.update(encoder=key[0], preset=key[1], clip=label, threads=threads)
                 if threads == "all threads":
-                    q = psnr(clip, os.path.join(d, "%s-%s.h264" % key))
+                    q = psnr(clip, out)
                     r["psnr"] = float(q) if q != "?" else None
                 results.append(r)
             print("%s, %s: %s" % (label, threads, "  ".join("%s %s %.2fs" % (*k, r["wall"]) for k, r in best.items())), file=sys.stderr)
@@ -395,6 +565,8 @@ def build_inputs(d):
         mk("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=60", "-f", "lavfi", "-i", "sine=f=440:d=60", "-c:v",
            "h264_videotoolbox", "-b:v", "8M", "-c:a", "aac", p("h264.mp4"))
     mk("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=3", "-pix_fmt", "yuv420p", p("v720.y4m"))
+    # (another picture for the filters with two inputs: a cross-fade of a clip with itself shows nothing)
+    mk("-f", "lavfi", "-i", "testsrc=s=1280x720:r=30:d=3", "-pix_fmt", "yuv420p", p("v720b.y4m"))
     mk("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=8", "-pix_fmt", "yuv420p", p("v720long.y4m"))
     mk("-i", p("music.wav"), "-c:a", "aac", "-b:a", "128k", p("music.m4a"))
     mk("-i", p("h264.mp4"), "-c", "copy", p("h264.mkv"))
@@ -430,118 +602,189 @@ def build_inputs(d):
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
 
 
+def clip_takes(codec, label):
+    """What a camera clip with this label is, from the table it is made by (for `Job.takes`)."""
+    _, name, _, w, h, frames, times = next(c for c in CLIPS if label.startswith(c[1] + ","))
+    return "%s %dx%d %s %df" % (codec, w, h, "yuv420p10le" if "10-bit" in label else "yuv420p", frames * times)
+
+
 def jobs(d, clips=(), hevc=(), mpeg2=()):
     p = lambda f: os.path.join(d, f)
     J = []
+    # What the files are, in the notation of `differs_from`
+    pcm, pcm51 = "pcm_s16le 48000Hz 2ch 300s", "pcm_s16le 48000Hz 6ch 300s"
+    yuv = lambda size, frames, pix="yuv420p": "rawvideo %s %s %df" % (size, pix, frames)
+    hd, hd720 = "1920x1080", "1280x720"
+    dither = "the noise that AC-3 asks for is random"
+    mp4 = "h264 1920x1080 yuv420p 1800f + aac 44100Hz 1ch 60s"
     a = "Audio"
-    J.append(Job("WAV → FLAC (5 min stereo)", ["-i", p("music.wav")], "o.flac", "lossless-audio", p("music.wav"), group=a))
-    J.append(Job("WAV → ALAC (5 min stereo)", ["-i", p("music.wav"), "-c:a", "alac"], "o_alac.m4a", "lossless-audio", p("music.wav"), group=a))
-    J.append(Job("WAV → AC-3 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "ac3", "-b:a", "192k"], "o_ac3.ac3", "duration", group=a))
-    J.append(Job("WAV → MP2 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "mp2", "-b:a", "192k"], "o_mp2.mp2", "duration", group=a))
-    J.append(Job("FLAC → WAV decode", ["-i", p("music.flac")], "o.wav", "lossless-audio", p("music.wav"), group=a))
-    J.append(Job("WAV 44.1k → 48k resample", ["-i", p("music44.wav"), "-ar", "48000"], "o48.wav", "duration", group=a))
-    J.append(Job("MP3 → WAV decode", ["-i", p("music.mp3")], "omp3.wav", "duration", group=a))
+    J.append(Job("WAV → FLAC (5 min stereo)", ["-i", p("music.wav")], "o.flac", "lossless-audio", p("music.wav"), group=a,
+                 takes=pcm, gives="flac 48000Hz 2ch 300s"))
+    J.append(Job("WAV → ALAC (5 min stereo)", ["-i", p("music.wav"), "-c:a", "alac"], "o_alac.m4a", "lossless-audio", p("music.wav"), group=a,
+                 takes=pcm, gives="alac 48000Hz 2ch 300s"))
+    J.append(Job("WAV → AC-3 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "ac3", "-b:a", "192k"], "o_ac3.ac3", "duration", group=a,
+                 takes=pcm, gives="ac3 48000Hz 2ch 300s"))
+    J.append(Job("WAV → MP2 192k (5 min stereo)", ["-i", p("music.wav"), "-c:a", "mp2", "-b:a", "192k"], "o_mp2.mp2", "duration", group=a,
+                 takes=pcm, gives="mp2 48000Hz 2ch 300s"))
+    J.append(Job("FLAC → WAV decode", ["-i", p("music.flac")], "o.wav", "lossless-audio", p("music.wav"), group=a,
+                 takes="flac 48000Hz 2ch 300s", gives=pcm))
+    J.append(Job("WAV 44.1k → 48k resample", ["-i", p("music44.wav"), "-ar", "48000"], "o48.wav", "audio-cross", group=a,
+                 takes="pcm_s16le 44100Hz 2ch 300s", gives=pcm))
+    J.append(Job("MP3 → WAV decode", ["-i", p("music.mp3")], "omp3.wav", "audio-cross", group=a,
+                 takes="mp3 48000Hz 2ch 300s", gives=pcm))
     J.append(Job("WAV → AAC (m4a, 128k)", ["-i", p("music.wav"), "-b:a", "128k"], "o.m4a", "duration", group=a,
-                 fff_args=["-c:a", "aac"], ff_args=["-c:a", "aac"]))
+                 fff_args=["-c:a", "aac"], ff_args=["-c:a", "aac"],
+                 takes=pcm, gives="aac 48000Hz 2ch 300s"))
     J.append(Job("WAV → AAC, Apple AudioToolbox both sides", ["-i", p("music.wav"), "-b:a", "128k"], "oat.m4a", "duration", group=a,
-                 fff_args=["-c:a", "aac_at"], ff_args=["-c:a", "aac_at"]))
-    J.append(Job("WAV → MP3 128k (rusty_mp3 vs libmp3lame)", ["-i", p("music.wav"), "-b:a", "128k"], "o.mp3", "duration", group=a))
+                 fff_args=["-c:a", "aac_at"], ff_args=["-c:a", "aac_at"],
+                 takes=pcm, gives="aac 48000Hz 2ch 300s", system=True))
+    J.append(Job("WAV → MP3 128k (rusty_mp3 vs libmp3lame)", ["-i", p("music.wav"), "-b:a", "128k"], "o.mp3", "duration", group=a,
+                 takes=pcm, gives="mp3 48000Hz 2ch 300s"))
     J.append(Job("WAV → Opus 96k (opus-pure vs libopus)", ["-i", p("music.wav"), "-b:a", "96k"], "o.opus", "duration", group=a,
-                 fff_args=["-c:a", "libopus"], ff_args=["-c:a", "libopus"]))
-    J.append(Job("AAC (m4a) → WAV decode", ["-i", p("music.m4a")], "oaac.wav", "duration", group=a))
-    J.append(Job("atempo=1.25", ["-i", p("music.wav"), "-af", "atempo=1.25"], "otempo.wav", "duration", group=a))
-    J.append(Job("loudnorm (EBU R128), 44.1 kHz out", ["-i", p("music.wav"), "-af", "loudnorm", "-ar", "44100"], "oln.wav", "duration", group=a))
+                 fff_args=["-c:a", "libopus"], ff_args=["-c:a", "libopus"],
+                 takes=pcm, gives="opus 48000Hz 2ch 300s"))
+    J.append(Job("AAC (m4a) → WAV decode", ["-i", p("music.m4a")], "oaac.wav", "audio-cross", group=a,
+                 takes="aac 48000Hz 2ch 300s", gives=pcm))
+    J.append(Job("atempo=1.25", ["-i", p("music.wav"), "-af", "atempo=1.25"], "otempo.wav", "audio-cross", group=a,
+                 note="another algorithm than ffmpeg's", takes=pcm, gives="pcm_s16le 48000Hz 2ch 240s"))
+    J.append(Job("loudnorm (EBU R128), 44.1 kHz out", ["-i", p("music.wav"), "-af", "loudnorm", "-ar", "44100"], "oln.wav", "audio-cross", group=a,
+                 takes=pcm, gives="pcm_s16le 44100Hz 2ch 300s"))
     J.append(Job("EQ + compressor chain", ["-i", p("music.wav"), "-af", "highpass=f=80,equalizer=f=1000:t=q:w=1:g=3,acompressor"],
-                 "oeq.wav", "duration", group=a))
-    J.append(Job("AC-3 5.1 → WAV decode", ["-i", p("music51.ac3")], "oac3.wav", "duration", group=a))
-    J.append(Job("E-AC-3 5.1 → WAV decode", ["-i", p("music51.eac3")], "oeac3.wav", "duration", group=a))
+                 "oeq.wav", "audio-cross", group=a,
+                 takes=pcm, gives=pcm))
+    J.append(Job("AC-3 5.1 → WAV decode", ["-i", p("music51.ac3")], "oac3.wav", "audio-cross", group=a,
+                 note=dither, takes="ac3 48000Hz 6ch 300s", gives=pcm51))
+    J.append(Job("E-AC-3 5.1 → WAV decode", ["-i", p("music51.eac3")], "oeac3.wav", "audio-cross", group=a,
+                 note=dither, takes="eac3 48000Hz 6ch 300s", gives=pcm51))
     J.append(Job("AC-3 5.1 → stereo 16 kHz WAV (speech-to-text style)", ["-i", p("music51.ac3"), "-ac", "2", "-ar", "16000"],
-                 "oac3_16k.wav", "duration", group=a))
+                 "oac3_16k.wav", "audio-cross", group=a,
+                 note=dither, takes="ac3 48000Hz 6ch 300s", gives="pcm_s16le 16000Hz 2ch 300s"))
     for name, f in (("HE-AAC v1", "music_he.m4a"), ("HE-AAC v2", "music_hev2.m4a")):
         if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
-            J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "duration", group=a, ff_pre=["-c:a", "aac"]))
+            J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a, ff_pre=["-c:a", "aac"],
+                         takes="aac 48000Hz 2ch 300s", gives=pcm))
     for name, f in (("Opus", "music.opus"), ("Opus 5.1", "music51.opus"), ("Vorbis", "music.ogg"), ("Vorbis 5.1", "music51.ogg")):
         if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
-            J.append(Job("%s → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "duration", group=a))
+            J.append(Job("%s → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a,
+                         takes="%s 48000Hz %dch 300s" % (name.split()[0].lower(), 6 if "5.1" in name else 2), gives=pcm51 if "5.1" in name else pcm))
     c = "Container"
-    J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c))
-    J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c))
+    J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c,
+                 takes=mp4, gives=mp4))
+    J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c,
+                 takes=mp4, gives=mp4))
     J.append(Job("two inputs → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-i", p("h264.mkv"), "-map", "0:v", "-map", "1:a", "-c", "copy"],
-                 "o2.mkv", "copy", p("h264.mp4"), group=c))
-    J.append(Job("MP4 → MPEG-TS remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.ts", "copy", p("h264.mp4"), group=c))
+                 "o2.mkv", "copy", p("h264.mp4"), group=c,
+                 takes=[mp4, mp4], gives=mp4))
+    J.append(Job("MP4 → MPEG-TS remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.ts", "copy", p("h264.mp4"), group=c,
+                 takes=mp4, gives=mp4))
     v = "Video"
     J.append(Job("H.264 decode → null, synthetic static pattern 1080p (all cores)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
-                 fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"]))
-    J.append(Job("1080p → 720p bicubic scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720"], "o720.y4m", "psnr-cross", group=v))
+                 fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"],
+                 takes=mp4))
+    J.append(Job("1080p → 720p bicubic scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720"], "o720.y4m", "psnr-cross", group=v,
+                 takes=yuv(hd, 300), gives=yuv(hd720, 300)))
     J.append(Job("1080p → 720p lanczos scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720:flags=lanczos"], "o720l.y4m",
-                 "psnr-cross", group=v))
+                 "psnr-cross", group=v,
+                 takes=yuv(hd, 300), gives=yuv(hd720, 300)))
     J.append(Job("1080p → MJPEG (q=3)", ["-i", p("v1080.y4m"), "-c:v", "mjpeg", "-q:v", "3"], "o.mkv", "psnr", p("v1080.y4m"), group=v,
-                 ff_args=["-pix_fmt", "yuvj420p"]))
-    J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v))
+                 ff_args=["-pix_fmt", "yuvj420p"],
+                 takes=yuv(hd, 300), gives="mjpeg 1920x1080 yuv420p 300f"))
+    J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v,
+                 takes=yuv(hd, 300), gives="ffv1 1920x1080 yuv420p 300f"))
     J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "lossless-video",
-                 p("v1080.y4m"), group=v))
+                 p("v1080.y4m"), group=v,
+                 takes=yuv(hd, 300), gives="ffv1 1920x1080 yuv420p 300f"))
     # (the software decoder on both sides, also where the default would be the hardware)
     for name, bits in (("hevc8.mp4", 8), ("hevc10.mp4", 10)):
         if os.path.exists(p(name)) and os.path.getsize(p(name)):
             J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v,
-                         fff_pre=["-c:v", "hevc"], ff_pre=["-c:v", "hevc"]))
+                         fff_pre=["-c:v", "hevc"], ff_pre=["-c:v", "hevc"],
+                         takes="hevc 1920x1080 %s 300f" % ("yuv420p" if bits == 8 else "yuv420p10le")))
     if os.path.exists(p("av1.mp4")) and os.path.getsize(p("av1.mp4")):
-        J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v))
-    J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v))
+        # (without the option fffmpeg takes the hardware decoder of a Mac that has one)
+        J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
+                     fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"],
+                     takes="av1 1920x1080 yuv420p 300f"))
+    J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v,
+                 takes="ffv1 1920x1080 yuv420p 300f"))
     J.append(Job("FFV1 1080p decode → null, range coder", ["-i", p("ffv1r.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"),
-                 group=v))
-    J.append(Job("MJPEG 1080p decode → raw", ["-i", p("mjpeg.avi"), "-pix_fmt", "yuv420p"], "omj.y4m", "psnr-cross", group=v))
+                 group=v,
+                 takes="ffv1 1920x1080 yuv420p 300f"))
+    J.append(Job("MJPEG 1080p decode → raw", ["-i", p("mjpeg.avi"), "-pix_fmt", "yuv420p"], "omj.y4m", "psnr-cross", group=v,
+                 takes="mjpeg 1920x1080 yuv420p 60f", gives=yuv(hd, 60)))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
-                 group=v))
-    J.append(Job("PNG sequence decode → raw", ["-i", p("png_in/f_%03d.png"), "-pix_fmt", "yuv420p"], "opng.y4m", "psnr-cross", group=v))
+                 group=v,
+                 takes=yuv(hd, 300), gives="png 1920x1080 rgb24 30f"))
+    J.append(Job("PNG sequence decode → raw", ["-i", p("png_in/f_%03d.png"), "-pix_fmt", "yuv420p"], "opng.y4m", "psnr-cross", group=v,
+                 takes="png 1920x1080 rgb24 30f", gives=yuv(hd, 30)))
     J.append(Job("eq + hue + unsharp filters (1080p)", ["-i", p("v1080.y4m"), "-vf", "eq=contrast=1.1:brightness=0.02,hue=s=1.2,unsharp"],
-                 "ofx.y4m", "psnr-cross", group=v))
-    J.append(Job("gblur sigma=3 (1080p)", ["-i", p("v1080.y4m"), "-vf", "gblur=sigma=3"], "oblur.y4m", "psnr-cross", group=v))
+                 "ofx.y4m", "psnr-cross", group=v,
+                 takes=yuv(hd, 300), gives=yuv(hd, 300)))
+    J.append(Job("gblur sigma=3 (1080p)", ["-i", p("v1080.y4m"), "-vf", "gblur=sigma=3"], "oblur.y4m", "psnr-cross", group=v,
+                 takes=yuv(hd, 300), gives=yuv(hd, 300)))
     J.append(Job("H.264 → H.264 720p + AAC (hardware)", ["-i", p("h264.mp4"), "-vf", "scale=1280:720", "-b:v", "4M", "-c:a", "aac", "-b:a", "128k"],
-                 "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"]))
+                 "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"],
+                 takes=mp4, gives="h264 1280x720 yuv420p 1800f + aac 44100Hz 1ch 60s", system=True))
     J.append(Job("H.264 → HEVC 1080p (hardware)", ["-i", p("h264.mp4"), "-b:v", "5M", "-an"], "ohevc.mp4", "psnr", p("h264.mp4"), group=v,
-                 fff_args=["-c:v", "hevc_videotoolbox"], ff_args=["-c:v", "hevc_videotoolbox"]))
+                 fff_args=["-c:v", "hevc_videotoolbox"], ff_args=["-c:v", "hevc_videotoolbox"],
+                 takes=mp4, gives="hevc 1920x1080 yuv420p 1800f", system=True))
     J.append(Job("H.264 decode → null, synthetic static pattern 1080p (one thread)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
-                 fff_pre=["-hwaccel", "none", "-threads", "1"], ff_pre=["-hwaccel", "none", "-threads", "1"]))
+                 fff_pre=["-hwaccel", "none", "-threads", "1"], ff_pre=["-hwaccel", "none", "-threads", "1"],
+                 takes=mp4))
     for label, path in clips:
         for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
             pre = ["-hwaccel", "none", *opts]
             J.append(Job("H.264 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
-                         group=v, fff_pre=pre, ff_pre=pre))
+                         group=v, fff_pre=pre, ff_pre=pre,
+                         takes=clip_takes("h264", label)))
     for label, path in hevc:
         for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
             pre = ["-c:v", "hevc", *opts]
             J.append(Job("H.265 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
-                         group=v, fff_pre=pre, ff_pre=pre))
-    J.append(Job("MPEG-2 1080p decode → null", ["-i", p("mpeg2.ts"), "-an", "-f", "null"], "-", "same-frames", group=v))
+                         group=v, fff_pre=pre, ff_pre=pre,
+                         takes=clip_takes("hevc", label)))
+    J.append(Job("MPEG-2 1080p decode → null", ["-i", p("mpeg2.ts"), "-an", "-f", "null"], "-", "same-frames", group=v,
+                 takes="mpeg2video 1920x1080 yuv420p 300f"))
     J.append(Job("1080p → MPEG-2 (8 Mbit/s, 2 B pictures)", ["-i", p("v1080.y4m"), "-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2"], "om2.ts",
-                 "psnr", p("v1080.y4m"), group=v))
+                 "psnr", p("v1080.y4m"), group=v,
+                 takes=yuv(hd, 300), gives="mpeg2video 1920x1080 yuv420p 300f"))
     for label, raw, coded in mpeg2:
         for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
             J.append(Job("MPEG-2 decode → null, camera: %s (%s)" % (label, threads), ["-i", coded, "-an", "-f", "null"], "-", "same-frames",
-                         group=v, fff_pre=opts, ff_pre=opts))
+                         group=v, fff_pre=opts, ff_pre=opts,
+                         takes="mpeg2video 1920x1080 yuv420p 600f"))
             J.append(Job("→ MPEG-2 q=4, camera: %s (%s)" % (label, threads),
-                         ["-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", *opts], "om2c.ts", "psnr", raw, group=v))
+                         ["-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", *opts], "om2c.ts", "psnr", raw, group=v,
+                         takes=yuv(hd, 120), gives="mpeg2video 1920x1080 yuv420p 120f"))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
-                 p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
+                 p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"],
+                 takes=yuv(hd, 300), gives="h264 1920x1080 yuv420p 300f"))
     for preset in ("veryfast", "medium"):
         J.append(Job("1080p → H.264, native encoder vs libx264 (%s, CRF 23)" % preset,
                      ["-i", p("v1080.y4m"), "-preset", preset, "-crf", "23"], "onat_%s.mp4" % preset, "psnr", p("v1080.y4m"), group=v,
-                     fff_args=["-c:v", "libfffh264"], ff_args=["-c:v", "libx264"]))
+                     fff_args=["-c:v", "libfffh264"], ff_args=["-c:v", "libx264"],
+                     takes=yuv(hd, 300), gives="h264 1920x1080 yuv420p 300f"))
     J.append(Job("720p 8 s → AV1 (SVT-AV1 preset 10 on both sides)", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1.mkv", "psnr", p("v720long.y4m"),
-                 group=v, fff_args=["-c:v", "libsvtav1", "-preset", "10"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
+                 group=v, fff_args=["-c:v", "libsvtav1", "-preset", "10"], ff_args=["-c:v", "libsvtav1", "-preset", "10"],
+                 takes=yuv(hd720, 240), gives="av1 1280x720 yuv420p 240f"))
     J.append(Job("720p 8 s → AV1, fffmpeg with -chunks auto", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1c.mkv", "psnr", p("v720long.y4m"), group=v,
-                 fff_args=["-c:v", "libsvtav1", "-preset", "10", "-chunks", "auto"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
-    J.append(Job("720p → 1080p bicubic upscale (raw)", ["-i", p("v720.y4m"), "-vf", "scale=1920:1080"], "oup.y4m", "psnr-cross", group=v))
-    J.append(Job("720p → GIF (fps=10, 480 wide, 3 s)", ["-i", p("v720.y4m"), "-vf", "fps=10,scale=480:-2"], "o.gif", "none", group=v))
+                 fff_args=["-c:v", "libsvtav1", "-preset", "10", "-chunks", "auto"], ff_args=["-c:v", "libsvtav1", "-preset", "10"],
+                 takes=yuv(hd720, 240), gives="av1 1280x720 yuv420p 240f"))
+    J.append(Job("720p → 1080p bicubic upscale (raw)", ["-i", p("v720.y4m"), "-vf", "scale=1920:1080"], "oup.y4m", "psnr-cross", group=v,
+                 takes=yuv(hd720, 90), gives=yuv(hd, 90)))
+    J.append(Job("720p → GIF (fps=10, 480 wide, 3 s)", ["-i", p("v720.y4m"), "-vf", "fps=10,scale=480:-2"], "o.gif", "psnr-cross", group=v,
+                 takes=yuv(hd720, 90), gives="gif 480x270 bgra 30f"))
     J.append(Job("hstack + crop + hflip (complex graph, 720p)",
-                 ["-i", p("v720.y4m"), "-i", p("v720.y4m"), "-filter_complex", "[0:v][1:v]hstack[s];[s]crop=1280:720:640:0,hflip"], "ocx.y4m",
-                 "psnr-cross", group=v))
+                 ["-i", p("v720.y4m"), "-i", p("v720b.y4m"), "-filter_complex", "[0:v][1:v]hstack[s];[s]crop=1280:720:640:0,hflip"], "ocx.y4m",
+                 "psnr-cross", group=v,
+                 takes=[yuv(hd720, 90)] * 2, gives=yuv(hd720, 90)))
     for name, graph in [("overlay of two clips (720p)", "[0:v][1:v]overlay=16:16"), ("blend of two clips (720p)", "[0:v][1:v]blend=all_mode=screen"),
                         ("xfade of two clips (720p)", "[0:v][1:v]xfade=duration=2:offset=0")]:
-        J.append(Job(name, ["-i", p("v720.y4m"), "-i", p("v720.y4m"), "-filter_complex", graph], "otwo.y4m", "psnr-cross", group=v))
-    J.append(Job("thumbnail: seek 30 s → 1 JPEG", ["-ss", "30", "-i", p("h264.mp4"), "-frames:v", "1"], "thumb.jpg", "none", group=v,
-                 ff_args=["-update", "1"]))
+        J.append(Job(name, ["-i", p("v720.y4m"), "-i", p("v720b.y4m"), "-filter_complex", graph], "otwo.y4m", "psnr-cross", group=v,
+                     takes=[yuv(hd720, 90)] * 2, gives=yuv(hd720, 90, "yuv444p" if "xfade" in name else "yuv420p")))
+    J.append(Job("thumbnail: seek 30 s → 1 JPEG", ["-ss", "30", "-i", p("h264.mp4"), "-frames:v", "1"], "thumb.jpg", "psnr-cross", group=v,
+                 ff_args=["-update", "1"],
+                 takes=mp4, gives="mjpeg 1920x1080 yuv420p 1f"))
     return J
 
 
@@ -560,6 +803,13 @@ def run_job(job, d, runs):
             os.makedirs(os.path.dirname(out), exist_ok=True)
         cmds[tool] = [exe, "-hide_banner", "-v", "error", "-nostats", "-y", *(pre or []), *job.args, *(extra or []), out]
         outs[tool] = out
+    # Before any time is taken: is this the job that the label names?
+    wrong = wrong_inputs(job)
+    for tool in cmds:
+        wrong += wrong_codecs(job, tool, [cmds[tool][0], *cmds[tool][6:]])
+    if wrong:
+        res.update({"ffmpeg": None, "fffmpeg": None, "wrong": wrong, "check": "WRONG JOB ✗: " + "; ".join(wrong)})
+        return res
     best = {"ffmpeg": None, "fffmpeg": None}
     errs = {}
     # Alternate the two tools run by run, so background load hits both alike.
@@ -586,6 +836,13 @@ def run_job(job, d, runs):
         else:
             res[tool] = {"wall": best[tool][0], "cpu": best[tool][1],
                          "size": 0 if out == "-" else size(os.path.dirname(out) if "%" in out else out)}
+    if res["ffmpeg"] and res["fffmpeg"]:
+        wrong = wrong_outputs(job, outs, {t: res[t]["size"] for t in outs})
+        for tool in outs:
+            wrong += more_threads(job.name, tool, res[tool]["wall"], res[tool]["cpu"])
+        if wrong:
+            res.update({"ffmpeg": None, "fffmpeg": None, "wrong": wrong, "check": "WRONG JOB ✗: " + "; ".join(wrong)})
+            return res
     # ---- verification ----
     check = ""
     try:
@@ -597,11 +854,12 @@ def run_job(job, d, runs):
             check = "bit-exact ✓" if md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"]) else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "lossless-input":
             # fffmpeg decodes the input to the frames of the original
-            same = md5_decoded(job.args[1], ["-map", "0:v"], FFF) == md5_decoded(job.ref, ["-map", "0:v"])
+            same = md5_decoded(job.args[1], ["-map", "0:v"], FFF, job.fff_pre) == md5_decoded(job.ref, ["-map", "0:v"])
             check = "bit-exact ✓" if same else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "same-frames":
             args = ["-map", "0:v", "-fps_mode", "passthrough"]
-            ref, got = md5_decoded(job.args[1], args), md5_decoded(job.args[1], args, FFF)
+            # (with the decoders and threads that were timed)
+            ref, got = md5_decoded(job.args[1], args, FF, job.ff_pre), md5_decoded(job.args[1], args, FFF, job.fff_pre)
             check = "frames identical ✓" if ref == got else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "copy":
             same = md5_decoded(b, ["-map", "0", "-c", "copy"]) == md5_decoded(a, ["-map", "0", "-c", "copy"]) if res.get("ffmpeg") else False
@@ -610,25 +868,39 @@ def run_job(job, d, runs):
             if same:
                 check = "packets identical ✓"
         elif res.get("fffmpeg") and job.verify == "psnr":
-            pa = psnr(job.ref, a) if res.get("ffmpeg") else "?"
-            check = "PSNR %s dB (ffmpeg %s dB)" % (psnr(job.ref, b), pa)
+            full = lambda f: streams_of(f)[0].get("range") == "pc" and input_streams(job.ref)[0].get("range") != "pc"
+            pa = psnr(job.ref, a, full_range=full(a)) if res.get("ffmpeg") else "?"
+            check = "PSNR %s dB (ffmpeg %s dB)" % (psnr(job.ref, b, full_range=full(b)), pa)
         elif res.get("fffmpeg") and res.get("ffmpeg") and job.verify == "psnr-cross":
-            check = "PSNR vs ffmpeg output: %s dB" % psnr(a, b)
+            db = psnr(a, b)
+            check = "pictures identical to ffmpeg's ✓" if db == "inf" else "PSNR vs ffmpeg output: %s dB" % db
+        elif res.get("fffmpeg") and res.get("ffmpeg") and job.verify == "audio-cross":
+            db = audio_difference(a, b)
+            if db is None:
+                check = "not compared (ffmpeg without asdr)"
+            elif db == float("inf"):
+                check = "samples identical to ffmpeg's ✓"
+            else:
+                check = "%.0f dB signal to difference from ffmpeg's output" % db
+        elif res.get("fffmpeg") and job.verify == "psnr-scaled":
+            to = streams_of(b)[0]["size"].replace("x", ":")
+            check = "PSNR %s dB (ffmpeg %s dB) against the scaled input" % (
+                psnr(job.ref, b, to), psnr(job.ref, a, to) if res.get("ffmpeg") else "?")
         elif res.get("fffmpeg") and job.verify == "png":
             ok = md5_decoded(b, ["-pix_fmt", "rgb24"]) == md5_decoded(job.ref, ["-frames:v", "30", "-pix_fmt", "rgb24"])
             check = "pixel-exact ✓" if ok else "differs from ffmpeg's RGB conversion"
-        elif res.get("fffmpeg") and job.verify in ("duration", "psnr-scaled"):
+        elif res.get("fffmpeg") and job.verify == "duration":
             def dur(f):
-                r = sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], check=False)
+                r = sh([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], check=False)
                 return r.stdout.decode().strip()
             clean = sh([FF, "-v", "error", "-i", b, "-f", "null", "-"], check=False)
             okc = clean.returncode == 0 and not clean.stderr.strip()
-            check = "valid ✓ (%.2f s%s)" % (float(dur(b) or 0), "" if not res.get("ffmpeg") else ", ffmpeg %.2f s" % float(dur(a) or 0))
+            check = "valid ✓, quality not compared (%.2f s%s)" % (float(dur(b) or 0), "" if not res.get("ffmpeg") else ", ffmpeg %.2f s" % float(dur(a) or 0))
             if not okc:
                 check = "ffmpeg reports errors ✗"
     except Exception as e:  # verification is best effort
         check = "verify failed: %s" % str(e).splitlines()[0][:80]
-    res["check"] = check
+    res["check"] = check + (" (%s)" % job.note if job.note and check else "")
     return res
 
 
@@ -644,7 +916,11 @@ def main():
     ap.add_argument("--note", default="", help="extra line for the report header (e.g. machine conditions)")
     ap.add_argument("--encoder", action="store_true",
                     help="time the presets of the native H.264 encoder instead; --only then takes preset names")
+    ap.add_argument("--audit", action="store_true",
+                    help="run every job once, only to see that it does what its label says; exit code 1 if one does not")
     a = ap.parse_args()
+    if a.audit:
+        a.runs = 1
     if not os.path.exists(FFF):
         sys.exit("fffmpeg binary not found at %s (cargo build --release)" % FFF)
     d = tempfile.mkdtemp(prefix="fffbench-")
@@ -672,6 +948,9 @@ def main():
             r = run_job(job, d, a.runs)
             results.append(r)
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
+            if r.get("wrong"):
+                print("%-40s %s" % (r["name"], r["check"]), file=sys.stderr)
+                continue
             if r.get("skipped"):
                 print("%-40s %s (%s)" % (r["name"], SKIPPED, r["skipped"]), file=sys.stderr)
                 continue
@@ -694,7 +973,8 @@ def main():
         # ---- summary ----
         import math
         skipped = [r for r in results if r.get("skipped")]
-        ran = [r for r in results if not r.get("skipped")]
+        wrong = [r for r in results if r.get("wrong")]
+        ran = [r for r in results if not r.get("skipped") and not r.get("wrong")]
         both = [r for r in results if r.get("ffmpeg") and r.get("fffmpeg")]
         ratios = [(r, r["ffmpeg"]["wall"] / r["fffmpeg"]["wall"]) for r in both]
         geo = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else float("nan")
@@ -707,6 +987,9 @@ def main():
                "* fffmpeg was at least 10 %% faster in **%d**, within ±10 %% in **%d**, and at least 10 %% slower in **%d**." % (
                    len(faster), len(even), len(slower)),
                "* Geometric mean of the speed-up over all jobs: **%.2f×**." % geo([x[1] for x in ratios])]
+        if wrong:
+            md.append("* **%d jobs do not do what their label says** and are left out of all figures: %s." % (
+                len(wrong), "; ".join(r["name"] for r in wrong)))
         if skipped:
             md.append("* %d jobs were skipped because a codec they name is not available on this platform: %s." % (
                 len(skipped), "; ".join("%s (%s)" % (r["name"], r["skipped"]) for r in skipped)))
@@ -727,8 +1010,8 @@ def main():
                 md += ["", "## %s" % group, "", "| Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |",
                        "|---|---:|---:|---:|---:|---:|---|"]
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
-            if r.get("skipped"):
-                md.append("| %s | – | – | – | – | – | %s |" % (r["name"], SKIPPED))
+            if r.get("skipped") or r.get("wrong"):
+                md.append("| %s | – | – | – | – | – | %s |" % (r["name"], r["check"].replace("|", "/")))
                 continue
             cell = lambda x: "%.3f s" % x["wall"] if x else "failed"
             sp = "**%.2f×**" % (f["wall"] / g["wall"]) if f and g else "–"
@@ -743,6 +1026,8 @@ def main():
             with open(a.json, "w") as fh:
                 json.dump(results, fh, indent=1)
         print(text)
+        if a.audit and any(r.get("wrong") or not r.get("skipped") and not (r.get("ffmpeg") and r.get("fffmpeg")) for r in results):
+            sys.exit(1)
     finally:
         if not a.keep:
             shutil.rmtree(d, ignore_errors=True)

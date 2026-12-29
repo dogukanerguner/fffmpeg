@@ -156,6 +156,8 @@ fn aac_encode_rates_channels_and_modes() {
     println!("aac_at cbr: 64k -> {low:.0} kb/s, 256k -> {high:.0} kb/s");
     assert_eq!(reported, 256_000);
     assert!((55.0..75.0).contains(&low) && (230.0..280.0).contains(&high));
+    // without a mode a bit rate is constant, as with ffmpeg
+    assert_eq!(size(&[], 128_000), size(&[("aac_at_mode", "cbr")], 128_000));
     let (abr, _) = size(&[("aac_at_mode", "abr")], 96_000);
     assert!((75.0..120.0).contains(&abr), "abr {abr}");
     let (q_best, _) = size(&[("q", "0")], 0);

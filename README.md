@@ -801,16 +801,16 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
-| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.59× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.90× |
+| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
+| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.58× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.88× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
 **The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
 two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
 SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
-1.98× and 2.26×.
+1.97× and 2.24×.
 Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
 a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
 
@@ -863,8 +863,12 @@ and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](
 are in place and those jobs win. There is no hardware codec path on Linux (no VAAPI /
 NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
-**39 jobs: fffmpeg at least 10 % faster in 34, within ±10 % in 5, at least 10 % slower in none.**
-Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1.87×.
+**37 jobs on the M5: fffmpeg at least 10 % faster in 32, within ±10 % in 5, at least 10 % slower in none.**
+Geometric mean speed-up: audio 2.48×, container 1.49×, video 1.58×, overall 1.89×. (Measured with fffmpeg 0.1.0. Two
+rows of that table are left out here because the two tools did not do the job on the label: a "resampling" of 48 kHz to
+48 kHz, and an AudioToolbox encode at a constant bit rate on one side and a variable one on the other. `scripts/bench.py`
+now probes what every job reads and writes and which codecs both tools use, and refuses to print a ratio when it is not
+what the label says; `--audit` runs only these checks.)
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---|---|---|
@@ -890,7 +894,7 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | FLAC decode, EQ + compressor chain | | | 1.4× |
 | 1080p → H.264 software (OpenH264 vs libx264 veryfast) ², PNG encode | | | 1.25× |
 | **H.264 decode of a static test pattern, all cores** (bit-exact output) | 0.90 s | 0.74 s | 1.22× |
-| AudioToolbox AAC encode, upscale, `hstack` graph | | | 1.12–1.16× |
+| Upscale, `hstack` graph | | | 1.12–1.16× |
 
 | A tie | |
 |---|---|
@@ -900,7 +904,6 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | H.264 encoding with libx264 (not in the table) | a tie — the same library, byte-identical output |
 
 ¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Output is bit-identical to ffmpeg's in this job (ffmpeg 8.1.2, macOS arm64).
-The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
 the OpenH264 encode is 1.3 dB below x264 at the same size).
@@ -926,7 +929,8 @@ This list is long on purpose.
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC (unless `-c:v hevc` is given before `-i`) and ProRes use VideoToolbox. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
+  ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control for encoders other than
   libx264.
