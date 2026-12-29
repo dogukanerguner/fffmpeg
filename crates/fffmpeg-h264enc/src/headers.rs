@@ -1,6 +1,6 @@
 //! Parameter sets and slice headers (ITU-T H.264 clauses 7.3.2 and 7.3.3).
 use crate::bits::BitWriter;
-use crate::config::{Params, Profile};
+use crate::config::{Hrd, Params, Profile};
 use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 
 /// Sample aspect ratios with a predefined `aspect_ratio_idc` (Table E-1).
@@ -131,8 +131,23 @@ pub fn sps(p: &Params) -> Vec<u8> {
     w.put(32, num as u32);
     w.put(32, den as u32);
     w.put(1, 0); // fixed_frame_rate_flag: the timestamps are the caller's
-    w.put(1, 0); // nal_hrd_parameters_present_flag
+    w.put(1, (p.hrd != Hrd::None) as u32); // nal_hrd_parameters_present_flag
+    if p.hrd != Hrd::None {
+        w.ue(0); // cpb_cnt_minus1
+        w.put(4, 0); // bit_rate_scale: units of 64 bit/s
+        w.put(4, 0); // cpb_size_scale: units of 16 bits
+        w.ue((p.vbv_maxrate / 64 - 1) as u32);
+        w.ue((p.vbv_bufsize / 16 - 1) as u32);
+        w.put(1, (p.hrd == Hrd::Cbr) as u32);
+        w.put(5, 31); // initial_cpb_removal_delay_length_minus1
+        w.put(5, 31); // cpb_removal_delay_length_minus1
+        w.put(5, DPB_DELAY_BITS - 1); // dpb_output_delay_length_minus1
+        w.put(5, 0); // time_offset_length
+    }
     w.put(1, 0); // vcl_hrd_parameters_present_flag
+    if p.hrd != Hrd::None {
+        w.put(1, 0); // low_delay_hrd_flag
+    }
     w.put(1, 0); // pic_struct_present_flag
     w.put(1, 1); // bitstream_restriction_flag
     w.put(1, 1); // motion_vectors_over_pic_boundaries_flag
@@ -171,6 +186,58 @@ pub fn pps(p: &Params) -> Vec<u8> {
     }
     w.trailing();
     w.into_bytes()
+}
+
+const DPB_DELAY_BITS: u32 = 8;
+
+/// What the supplemental enhancement information of a picture says.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sei {
+    /// A buffering period starts: `initial_cpb_removal_delay` and its offset (90 kHz).
+    pub buffering: Option<[u32; 2]>,
+    /// Decoding may start here; pictures are right after this many more.
+    pub recovery: Option<u32>,
+    /// `cpb_removal_delay` and `dpb_output_delay` in clock ticks.
+    pub timing: Option<[u32; 2]>,
+}
+
+/// Supplemental enhancement information RBSP (Annex D); `None` if there is nothing to say.
+pub fn sei(s: &Sei) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut message = |kind: u8, mut w: BitWriter| {
+        if !w.is_aligned() {
+            w.trailing();
+        }
+        let b = w.into_bytes();
+        out.extend_from_slice(&[kind, b.len() as u8]);
+        out.extend(b);
+    };
+    if let Some([delay, offset]) = s.buffering {
+        let mut w = BitWriter::new();
+        w.ue(0); // seq_parameter_set_id
+        w.put(32, delay);
+        w.put(32, offset);
+        message(0, w);
+    }
+    if let Some([removal, output]) = s.timing {
+        let mut w = BitWriter::new();
+        w.put(32, removal);
+        w.put(DPB_DELAY_BITS, output);
+        message(1, w);
+    }
+    if let Some(n) = s.recovery {
+        let mut w = BitWriter::new();
+        w.ue(n); // recovery_frame_cnt
+        w.put(1, 1); // exact_match_flag
+        w.put(1, 0); // broken_link_flag
+        w.put(2, 0); // changing_slice_group_idc
+        message(6, w);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push(0x80);
+    Some(out)
 }
 
 /// The fields of a slice header that vary from picture to picture.

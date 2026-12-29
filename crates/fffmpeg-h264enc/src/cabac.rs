@@ -46,7 +46,7 @@ static TRANS2: [u8; 256] = build_trans2();
 
 /// By `state * 2 + bin`: the state after coding the bin in the low 8 bits, and above
 /// them the cost of coding it in 1/256 bit.
-fn cost_table() -> &'static [u32; 256] {
+pub(crate) fn cost_table() -> &'static [u32; 256] {
     static T: OnceLock<[u32; 256]> = OnceLock::new();
     T.get_or_init(|| {
         let alpha = crate::fmath::pow(0.01875 / 0.5, 1.0 / 63.0);
@@ -302,6 +302,49 @@ impl CabacCost {
     pub fn new(states: &States) -> CabacCost {
         CabacCost { states: *states, bits: 0, table: cost_table() }
     }
+}
+
+/// The context states as they develop, and what the bins cost in them.
+#[derive(Clone)]
+pub struct Live {
+    pub states: States,
+    pub costs: BinCosts,
+}
+
+impl Live {
+    pub fn new(states: &States) -> Live {
+        Live { states: *states, costs: bin_costs(states) }
+    }
+}
+
+impl BinSink for Live {
+    #[inline(always)]
+    fn bin(&mut self, ctx: usize, bin: u32) {
+        let (ctx, t) = (ctx % NUM_CTX, cost_table());
+        let s = t[(self.states[ctx] as usize * 2 + bin as usize) & 255] as u8;
+        self.states[ctx] = s;
+        self.costs[ctx] = [0, 1].map(|bin| t[(s as usize * 2 + bin) & 255] >> 8);
+    }
+    fn bypass(&mut self, _bin: u32) {}
+    fn terminate(&mut self, _bin: u32) {}
+}
+
+/// Adds up what the bins cost in states that stay as they are.
+pub struct StaticCost<'a> {
+    pub costs: &'a BinCosts,
+    pub bits: u32,
+}
+
+impl BinSink for StaticCost<'_> {
+    #[inline(always)]
+    fn bin(&mut self, ctx: usize, bin: u32) {
+        self.bits += self.costs[ctx % NUM_CTX][bin as usize & 1];
+    }
+    #[inline(always)]
+    fn bypass(&mut self, _bin: u32) {
+        self.bits += 256;
+    }
+    fn terminate(&mut self, _bin: u32) {}
 }
 
 impl BinSink for CabacCost {

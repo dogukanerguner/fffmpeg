@@ -33,9 +33,8 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
+# No `concurrency`: with it only one run waits, the next one cancels that, and a cancelled run sends
+# a mail. Runs side by side do not disturb each other, every job has a machine of its own.
 
 env:
   CARGO_TERM_COLOR: always
