@@ -511,9 +511,10 @@ impl Session {
         self.resent += 1;
         // Some servers (pion) do not notice what comes in the other stream when they make their lists.
         // They ask again, and then get it in the first one, by which it is off the list.
-        let copies = if p.plain.is_some() && p.times > 1 { 1 } else { self.traffic.copies() };
+        let copies = if p.plain.is_some() && p.times > 1 || self.rate.is_tight() { 1 } else { self.traffic.copies() };
         let again = t.extras.again.filter(|_| p.times == 1);
         let (Some((payload, ssrc)), Some(plain)) = (again, &p.plain) else {
+            self.rate.sent_again(p.data.len() * copies as usize);
             out.push((to, p.data.clone()));
             for i in 1..copies {
                 self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));

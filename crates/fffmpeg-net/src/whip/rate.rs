@@ -93,6 +93,8 @@ struct Window {
     arrived: u32,
     lost: u32,
     bits: f64,
+    /// Sent without a number of its own, so that nobody says whether it has arrived.
+    unnumbered: f64,
     /// The first and the last arrival, and the shortest time that a packet took.
     times: Option<(f64, f64, f64)>,
 }
@@ -158,6 +160,16 @@ impl Rate {
         self.limit = None;
     }
 
+    /// A packet goes out again just as it was.
+    pub fn sent_again(&mut self, size: usize) {
+        self.window.unnumbered += size as f64 * 8.0;
+    }
+
+    /// Packets get lost because there are too many of them.
+    pub fn is_tight(&self) -> bool {
+        self.limit.is_some() && self.random.is_none()
+    }
+
     /// A packet goes out: its number.
     pub fn sent(&mut self, size: usize, now: Instant) -> u16 {
         if self.way.len() >= 1 << 14 {
@@ -216,17 +228,23 @@ impl Rate {
         }
         self.shortest[0] = self.shortest[0].min(least);
         let queue = least - self.shortest[0].min(self.shortest[1]);
-        let through = w.bits / (last - first).max(WINDOW.as_secs_f64() * 0.8);
+        let share = w.arrived as f64 / (w.arrived + w.lost) as f64;
+        let through = (w.bits + w.unnumbered * share) / (last - first).max(WINDOW.as_secs_f64() * 0.8);
         let settled = self.changed.is_none_or(|c| now.saturating_duration_since(c) >= SETTLE);
         if queue > QUEUE {
             if settled {
                 self.trial = None;
+                let before = std::mem::replace(&mut self.queue, queue);
+                if queue < before * 0.8 && before < f64::MAX {
+                    // It gets shorter: that takes its time.
+                    self.changed = Some(now);
+                    return;
+                }
                 // (the longer it is, the more room it needs to get empty)
                 let mut to = through * (0.9 - queue / 3.0).clamp(0.5, 0.85);
-                if queue > self.queue * 0.9 {
+                if before < f64::MAX {
                     to = to.min(self.limit.unwrap_or(to) * 0.85);
                 }
-                self.queue = queue;
                 self.cut(to, through, now);
             }
             return;
@@ -275,7 +293,7 @@ impl Rate {
 
     fn cut(&mut self, to: f64, knee: f64, now: Instant) {
         self.limit = Some(self.limit.map_or(to, |l| l.min(to)).max(LEAST));
-        (self.knee, self.changed) = (knee, Some(now));
+        (self.knee, self.changed, self.random) = (knee, Some(now), None);
     }
 
     /// The server has an opinion. It knows only what it gets, so that a number above that is no limit.
