@@ -119,8 +119,8 @@ fn sse_plane(a: &Plane, b: &Plane, w: usize, h: usize) -> u64 {
         }
         total
     };
-    if w * h >= crate::common::PAR_THRESHOLD {
-        (0..h).into_par_iter().map(one).sum()
+    if w * h >= 4 * SMALL {
+        (0..h).into_par_iter().with_min_len(32).map(one).sum()
     } else {
         (0..h).map(one).sum()
     }
@@ -180,47 +180,77 @@ fn ssim_plane(a: &Plane, b: &Plane, w: usize, h: usize) -> Option<f64> {
     if zw < 2 || zh < 2 {
         return None;
     }
-    // Integer sums of every 4x4 block: [Σa, Σb, Σ(a²+b²), Σab].
-    let mut sums = vec![[0i32; 4]; zw * zh];
-    let block_row = |by: usize, out: &mut [[i32; 4]]| {
-        for dy in 0..4 {
-            let ra = row(a, by * 4 + dy, zw * 4);
-            let rb = row(b, by * 4 + dy, zw * 4);
-            for ((s, ca), cb) in out.iter_mut().zip(ra.chunks_exact(4)).zip(rb.chunks_exact(4)) {
-                let (mut s1, mut s2, mut ss, mut s12) = (0i32, 0i32, 0i32, 0i32);
-                for k in 0..4 {
-                    let (x, y) = (ca[k] as i32, cb[k] as i32);
-                    s1 += x;
-                    s2 += y;
-                    ss += x * x + y * y;
-                    s12 += x * y;
-                }
-                s[0] += s1;
-                s[1] += s2;
-                s[2] += ss;
-                s[3] += s12;
+    let n = 4 * zw;
+    // Bands of windows, each with the blocks it needs. (Plain loops over whole rows, one
+    // quantity at a time, compile to vector instructions.)
+    let band = |first: usize| -> f64 {
+        let (mut above, mut below) = (BlockSums::new(zw), BlockSums::new(zw));
+        let mut columns = BlockSums::new(n);
+        let mut values = vec![0f32; zw - 1];
+        above.of_row(a, b, first - 1, &mut columns);
+        let mut sum = 0.0;
+        for y in first..(first + SSIM_BAND).min(zh) {
+            below.of_row(a, b, y, &mut columns);
+            let window = |k: usize| {
+                let (p, q) = (&above.0[k][..zw], &below.0[k][..zw]);
+                p.iter().zip(&p[1..]).zip(q.iter().zip(&q[1..])).map(|((a, b), (c, d))| a + b + c + d)
+            };
+            let all = window(0).zip(window(1)).zip(window(2).zip(window(3)));
+            for (v, ((s1, s2), (ss, s12))) in values.iter_mut().zip(all) {
+                *v = ssim_end1(s1, s2, ss, s12);
+            }
+            sum += values.iter().map(|&v| v as f64).sum::<f64>();
+            std::mem::swap(&mut above, &mut below);
+        }
+        sum
+    };
+    let starts = (1..zh).step_by(SSIM_BAND);
+    let sums: Vec<f64> = if w * h >= SMALL {
+        starts.collect::<Vec<_>>().into_par_iter().map(band).collect()
+    } else {
+        starts.map(band).collect()
+    };
+    Some(sums.iter().sum::<f64>() / ((zh - 1) * (zw - 1)) as f64)
+}
+
+/// Σa, Σb, Σ(a²+b²) and Σab of a row of 4x4 blocks (or, on the way there, of columns of four).
+struct BlockSums([Vec<i32>; 4]);
+
+impl BlockSums {
+    fn new(n: usize) -> BlockSums {
+        BlockSums(std::array::from_fn(|_| vec![0; n]))
+    }
+
+    fn of_row(&mut self, a: &Plane, b: &Plane, by: usize, columns: &mut BlockSums) {
+        let n = columns.0[0].len();
+        let ra: [&[u8]; 4] = std::array::from_fn(|dy| row(a, by * 4 + dy, n));
+        let rb: [&[u8]; 4] = std::array::from_fn(|dy| row(b, by * 4 + dy, n));
+        let [c1, c2, css, c12] = &mut columns.0;
+        let (c1, c2, css, c12) = (&mut c1[..n], &mut c2[..n], &mut css[..n], &mut c12[..n]);
+        for x in 0..n {
+            let (mut s1, mut s2, mut ss, mut s12) = (0, 0, 0, 0);
+            for dy in 0..4 {
+                let (p, q) = (ra[dy][x] as i32, rb[dy][x] as i32);
+                s1 += p;
+                s2 += q;
+                ss += p * p + q * q;
+                s12 += p * q;
+            }
+            (c1[x], c2[x], css[x], c12[x]) = (s1, s2, ss, s12);
+        }
+        for (out, c) in self.0.iter_mut().zip(&columns.0) {
+            for (o, c) in out.iter_mut().zip(c.as_chunks::<4>().0) {
+                *o = c[0] + c[1] + c[2] + c[3];
             }
         }
-    };
-    let par = w * h >= crate::common::PAR_THRESHOLD;
-    if par {
-        sums.par_chunks_mut(zw).enumerate().for_each(|(by, out)| block_row(by, out));
-    } else {
-        sums.chunks_mut(zw).enumerate().for_each(|(by, out)| block_row(by, out));
     }
-    let window_row = |y: usize| -> f64 {
-        let r0 = &sums[(y - 1) * zw..y * zw];
-        let r1 = &sums[y * zw..(y + 1) * zw];
-        let mut acc = 0.0f64;
-        for x in 0..zw - 1 {
-            let s = |k: usize| r0[x][k] + r0[x + 1][k] + r1[x][k] + r1[x + 1][k];
-            acc += ssim_end1(s(0), s(1), s(2), s(3)) as f64;
-        }
-        acc
-    };
-    let total: f64 = if par { (1..zh).into_par_iter().map(window_row).sum() } else { (1..zh).map(window_row).sum() };
-    Some(total / ((zh - 1) * (zw - 1)) as f64)
 }
+
+/// Rows of windows that one task compares.
+const SSIM_BAND: usize = 16;
+
+/// Pictures below this many samples are compared faster than other threads wake up.
+const SMALL: usize = 512 * 512;
 
 /// SSIM of one plane whose samples have more than eight bits and go up to `peak`.
 fn ssim_deep(a: &Plane, b: &Plane, w: usize, h: usize, peak: i32) -> Option<f64> {

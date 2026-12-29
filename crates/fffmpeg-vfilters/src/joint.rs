@@ -6,6 +6,7 @@ use fffmpeg_core::{
     pixconv, rational::rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat,
     Rational, Result, VideoFrame,
 };
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
@@ -458,26 +459,36 @@ impl Joint for Lut2 {
     }
     fn join(&mut self, set: &[&VideoFrame], out: &mut Vec<(usize, VideoFrame)>) -> Result<()> {
         let mut o = set[0].clone();
-        for p in 0..o.format.desc().planes as usize {
-            if o.format.desc().depth > 8 {
+        if o.format.desc().depth > 8 {
+            for p in 0..o.format.desc().planes as usize {
                 self.words(p, &mut o, set[1]);
-                continue;
             }
-            // (by plane: `c0` is green)
-            let t = &self.tables[p];
-            let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));
-            let stride = o.planes[p].stride;
-            for y in 0..h {
-                let b = set[1].planes[p].row(y);
-                for (d, b) in o.planes[p].data[y * stride..y * stride + w].iter_mut().zip(b) {
+            out.push((0, o));
+            return Ok(());
+        }
+        // (by plane: `c0` is green)
+        let (format, width, height) = (o.format, o.width, o.height);
+        let mut bands = Vec::new();
+        for (p, plane) in o.planes.iter_mut().enumerate().take(format.desc().planes as usize) {
+            let (w, h) = (format.plane_width(p, width), format.plane_height(p, height));
+            let parts = plane.data.chunks_mut(plane.stride * LUT2_ROWS).take(h.div_ceil(LUT2_ROWS)).enumerate();
+            bands.extend(parts.map(|(i, part)| (p, i * LUT2_ROWS..h, w, plane.stride, part)));
+        }
+        bands.into_par_iter().for_each(|(p, rows, w, stride, part)| {
+            let Some(t) = self.tables[p].first_chunk::<{ 1 << 16 }>() else { return };
+            for (y, row) in rows.zip(part.chunks_mut(stride)) {
+                for (d, b) in row[..w].iter_mut().zip(set[1].planes[p].row(y)) {
                     *d = t[*d as usize | (*b as usize) << 8];
                 }
             }
-        }
+        });
         out.push((0, o));
         Ok(())
     }
 }
+
+/// Rows of a plane that one task of `lut2` looks up.
+const LUT2_ROWS: usize = 32;
 
 // ------------------------------------------------------------------ streamselect
 
