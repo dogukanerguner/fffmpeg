@@ -1,7 +1,4 @@
 //! Explicit weighted prediction in P pictures: the weights a fade or a flash calls for.
-use crate::frame::Plane;
-use crate::par::{self, Pool};
-use fffmpeg_h264dsp::Dsp;
 
 /// Mean and variance of the luma and chroma samples of a source picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -12,12 +9,14 @@ pub struct Stats {
 
 impl Stats {
     /// From the sum and the sum of squares of `n` luma and `n / 4` samples of each chroma plane.
-    pub fn new(sums: [[u64; 2]; 3], n: usize) -> Stats {
+    /// These have `more` bits beyond 8; the result is that of 8-bit samples.
+    pub fn new(sums: [[u64; 2]; 3], n: usize, more: u32) -> Stats {
+        let scale = (1 << more) as f64;
         let mut s = Stats::default();
         for (pl, [sum, sq]) in sums.into_iter().enumerate() {
             let n = (if pl == 0 { n } else { n / 4 }).max(1) as f64;
-            s.mean[pl] = sum as f64 / n;
-            s.var[pl] = (sq as f64 / n - s.mean[pl] * s.mean[pl]).max(0.0);
+            s.mean[pl] = sum as f64 / scale / n;
+            s.var[pl] = (sq as f64 / (scale * scale) / n - s.mean[pl] * s.mean[pl]).max(0.0);
         }
         s
     }
@@ -80,29 +79,6 @@ pub fn table(cur: &Stats, refs: &[Stats]) -> (Vec<Planes>, [u8; 2]) {
     (refs.iter().map(|r| [0, 1, 2].map(|pl| weight(cur, r, pl, d[(pl > 0) as usize]))).collect(), d)
 }
 
-/// `to` becomes the weighted copy of `from`, a plane of the same size, with its padding.
-pub fn copy_plane(pool: Option<&Pool>, dsp: &Dsp, from: &Plane, to: &Plane, w: Weight) {
-    let (stride, pad) = (from.stride, from.pad);
-    debug_assert!(stride == to.stride && pad == to.pad && from.h == to.h);
-    let rows = from.h + 2 * pad;
-    par::for_each(pool, rows.div_ceil(16), |c| {
-        let y0 = c * 16;
-        let h = 16.min(rows - y0);
-        // SAFETY: rows `y0..y0 + h` of the padded planes are `stride` samples apart and start
-        // `pad` samples left of the picture; the buffers extend to 64 samples after the last
-        // row, and `stride` is a multiple of 16, so whole rows are inside. Each row of `to`
-        // is written by one thread, and `from` is a finished picture.
-        unsafe {
-            let y = y0 as isize - pad as isize;
-            let (s, d) = (from.at(-(pad as isize), y), to.at(-(pad as isize), y));
-            std::ptr::copy_nonoverlapping(s, d, stride * h);
-            for x in (0..stride).step_by(16) {
-                (dsp.weight[0])(d.add(x), stride as isize, h as i32, w.denom as i32, w.w as i32, w.o as i32);
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,7 +92,7 @@ mod tests {
             sums[0][1] += v * v;
             n += 1;
         }
-        Stats::new(sums, n)
+        Stats::new(sums, n, 0)
     }
 
     #[test]

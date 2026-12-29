@@ -1,7 +1,7 @@
 //! Look-ahead on half-resolution pictures: intra and inter cost estimates that drive
 //! scene cut detection, B picture placement, rate control and the macroblock tree,
 //! plus the variance map of adaptive quantisation.
-use crate::frame::{Picture, Plane};
+use crate::frame::Plane;
 use crate::par;
 use crate::par::Pool;
 use crate::pixel::{self, Base, Edge, Kernels};
@@ -10,6 +10,16 @@ use crate::weight::{self, Stats};
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
 const LMARGIN: i32 = 24;
+
+/// What the look-ahead takes from a source picture, whatever its samples are.
+pub trait Source: Sync {
+    /// Bits of a sample beyond 8.
+    const MORE: u32;
+    /// Rows `2 * y` and `2 * y + 1` of luma at half the resolution, in 8 bits.
+    fn halve(&self, y: usize, to: &mut [u8]);
+    /// Sum and sum of squares of the samples of a macroblock in one of the planes.
+    fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32);
+}
 
 /// Half-resolution version of a source picture.
 pub struct LowRes {
@@ -63,9 +73,9 @@ fn mv_bits(d: i32) -> u32 {
 
 impl LowRes {
     /// `plane`: the plane of a picture that is no longer needed, to use again.
-    pub fn new(
+    pub fn new<S: Source>(
         pool: Option<&Pool>,
-        pic: &Picture,
+        pic: &S,
         mb_w: usize,
         mb_h: usize,
         display: i64,
@@ -76,18 +86,10 @@ impl LowRes {
     ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
         let plane = plane.unwrap_or_else(|| Plane::new(w, h, LPAD));
-        let ss = pic.y.stride;
         par::for_each(pool, mb_h, |my| {
             for y in my * 8..my * 8 + 8 {
-                // SAFETY: rows `2y`, `2y + 1` of the source and row `y` of the low
-                // resolution plane exist; rows are written by one thread each.
-                unsafe {
-                    let s = pic.y.at(0, 2 * y as isize) as *const u8;
-                    let a = std::slice::from_raw_parts(s, 2 * w);
-                    let b = std::slice::from_raw_parts(s.add(ss), 2 * w);
-                    let d = std::slice::from_raw_parts_mut(plane.at(0, y as isize), w);
-                    pixel::halve_rows(d, a, b);
-                }
+                // SAFETY: row `y` of the plane exists; rows are written by one thread each.
+                pic.halve(y, unsafe { std::slice::from_raw_parts_mut(plane.at(0, y as isize), w) });
             }
         });
         plane.extend_rows(0, h);
@@ -114,16 +116,13 @@ impl LowRes {
                             intra_s.set(i, intra_cost(p, stride, mx > 0, my > 0));
                         }
                         if aq || want_stats {
-                            let (x, y) = (mx as isize * 16, my as isize * 16);
-                            let mut var = |k: usize, pl: &Plane, x: isize, y: isize, n: usize| {
-                                let (s, ss) = pixel::var_sums(pl.at(x, y), pl.stride, n, n);
+                            let mut var = |k: usize, n: usize| {
+                                let (s, ss) = pic.sums(k, mx, my);
                                 sums[k][0] += s as u64;
                                 sums[k][1] += ss as u64;
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
-                            let v = var(0, &pic.y, x, y, 16)
-                                + var(1, &pic.u, x / 2, y / 2, 8)
-                                + var(2, &pic.v, x / 2, y / 2, 8);
+                            let v = (var(0, 16) + var(1, 8) + var(2, 8)) / (1 << (2 * S::MORE)) as f32;
                             if aq {
                                 energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
                             }
@@ -141,7 +140,7 @@ impl LowRes {
                         *t += s;
                     }
                 }
-                Stats::new(sums, mb_w * mb_h * 256)
+                Stats::new(sums, mb_w * mb_h * 256, S::MORE)
             });
             for (i, v) in intra.iter_mut().enumerate() {
                 *v = intra_s.get(i);
@@ -413,14 +412,14 @@ fn estimate_weighted(
         return (est, None);
     }
     let Some(w) = weight::luma(cs, rs) else { return (est, None) };
-    let dsp = fffmpeg_h264dsp::Dsp::best();
+    let dsp = crate::px::Dsp::best();
     // The vectors of `est` have adapted to the wrong brightness, so they only tell for small
     // changes; where the change is plain, the search decides.
     if !cs.differs_much(rs) && !weight_helps(cur, &r.plane, &est, w, &dsp) {
         return (est, None);
     }
     let plane = Plane::new(r.plane.w, r.plane.h, r.plane.pad);
-    weight::copy_plane(pool, &dsp, &r.plane, &plane, w);
+    crate::frame::copy_plane(pool, &dsp, &r.plane, &plane, w);
     let again = estimate(pool, cur, &plane, None, hint);
     if again.cost * 100 < est.cost * 98 {
         (Est { weight: Some(w), ..again }, Some(plane))
@@ -430,7 +429,7 @@ fn estimate_weighted(
 }
 
 /// Does the weight make the prediction clearly better, with the motion of `est`?
-fn weight_helps(cur: &LowRes, r: &Plane, est: &Est, w: weight::Weight, dsp: &fffmpeg_h264dsp::Dsp) -> bool {
+fn weight_helps(cur: &LowRes, r: &Plane, est: &Est, w: weight::Weight, dsp: &crate::px::Dsp) -> bool {
     let (mut plain, mut weighted) = (0u64, 0u64);
     let stride = cur.plane.stride;
     for (i, mv) in est.mv[0].iter().enumerate() {
@@ -450,7 +449,7 @@ fn weight_helps(cur: &LowRes, r: &Plane, est: &Est, w: weight::Weight, dsp: &fff
                 (p, Some(q)) => pixel::avg2(t.as_mut_ptr(), 8, p, stride, q, stride, 8, 8),
             }
             let a = pixel::satd(cp, stride, t.as_ptr(), 8, 8, 8);
-            (dsp.weight[1])(t.as_mut_ptr(), 8, 8, w.denom as i32, w.w as i32, w.o as i32);
+            dsp.weight(1, t.as_mut_ptr(), 8, 8, w);
             (a, pixel::satd(cp, stride, t.as_ptr(), 8, 8, 8))
         };
         let ic = cur.intra[i] as u32;

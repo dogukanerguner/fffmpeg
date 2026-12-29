@@ -50,15 +50,15 @@ pub fn sps(p: &Params) -> Vec<u8> {
     let (set0, set1) = match p.profile {
         Profile::Baseline => (1, 1),
         Profile::Main => (0, 1),
-        Profile::High => (0, 0),
+        Profile::High | Profile::High10 => (0, 0),
     };
     w.put(8, (set0 << 7) | (set1 << 6));
     w.put(8, p.level_idc as u32);
     w.ue(0);
-    if p.profile == Profile::High {
+    if p.profile.idc() >= 100 {
         w.ue(1); // chroma_format_idc
-        w.ue(0); // bit_depth_luma_minus8
-        w.ue(0); // bit_depth_chroma_minus8
+        w.ue(p.depth - 8); // bit_depth_luma_minus8
+        w.ue(p.depth - 8); // bit_depth_chroma_minus8
         w.put(1, 0); // qpprime_y_zero_transform_bypass_flag
         w.put(1, 0); // seq_scaling_matrix_present_flag
     }

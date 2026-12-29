@@ -1,8 +1,8 @@
 //! In-loop deblocking filter (ITU-T H.264 clause 8.7) for frame macroblocks.
-use crate::frame::Recon;
+use super::frame::Recon;
+use super::px::*;
 use crate::state::*;
-use fffmpeg_h264::tables::{ALPHA, BETA, CHROMA_QP, TC0};
-use fffmpeg_h264dsp::Dsp;
+use fffmpeg_h264::tables::{ALPHA, BETA, TC0};
 
 pub struct Deblock<'a> {
     pub st: &'a MbState,
@@ -72,7 +72,7 @@ impl Deblock<'_> {
         let ys = self.rec.luma[0].stride as isize;
         let c = [self.rec.u.at(px / 2, py / 2), self.rec.v.at(px / 2, py / 2)];
         let cs = self.rec.u.stride as isize;
-        let cqp = |q: i32| CHROMA_QP[(q + self.chroma_qp_offset).clamp(0, 51) as usize] as i32;
+        let cqp = |q: i32| chroma_qp(q, self.chroma_qp_offset) - QP_BD;
         // Inter macroblocks without coefficients and with one motion vector have no
         // internal edges to filter.
         let uni = st.uni.get(mbi) != 0;
@@ -143,7 +143,7 @@ impl Deblock<'_> {
                     }
                 }
                 // ---- luma
-                let qpav = (qp_p + qp + 1) >> 1;
+                let qpav = ((qp_p + qp + 1) >> 1) - QP_BD;
                 let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
                 let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
                 let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
@@ -154,9 +154,9 @@ impl Deblock<'_> {
                         let pix = if dir == 0 { y.add(4 * edge) } else { y.offset(4 * edge as isize * ys) };
                         if bs[0] == 4 {
                             if dir == 0 {
-                                (self.dsp.loop_luma_intra_h)(pix, ys, alpha, beta);
+                                (self.dsp.all.loop_luma_intra_h)(pix as *mut u8, bytes(ys), alpha, beta);
                             } else {
-                                (self.dsp.loop_luma_intra_v)(pix, ys, alpha, beta);
+                                (self.dsp.all.loop_luma_intra_v)(pix as *mut u8, bytes(ys), alpha, beta);
                             }
                         } else {
                             let tc = [
@@ -166,9 +166,9 @@ impl Deblock<'_> {
                                 TC0[ia][bs[3] as usize],
                             ];
                             if dir == 0 {
-                                (self.dsp.loop_luma_h)(pix, ys, alpha, beta, tc.as_ptr());
+                                (self.dsp.all.loop_luma_h)(pix as *mut u8, bytes(ys), alpha, beta, tc.as_ptr());
                             } else {
-                                (self.dsp.loop_luma_v)(pix, ys, alpha, beta, tc.as_ptr());
+                                (self.dsp.all.loop_luma_v)(pix as *mut u8, bytes(ys), alpha, beta, tc.as_ptr());
                             }
                         }
                     }
@@ -187,9 +187,9 @@ impl Deblock<'_> {
                                     if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
                                 if bs[0] == 4 {
                                     if dir == 0 {
-                                        (self.dsp.loop_chroma_intra_h)(pix, cs, alpha, beta);
+                                        (self.dsp.all.loop_chroma_intra_h)(pix as *mut u8, bytes(cs), alpha, beta);
                                     } else {
-                                        (self.dsp.loop_chroma_intra_v)(pix, cs, alpha, beta);
+                                        (self.dsp.all.loop_chroma_intra_v)(pix as *mut u8, bytes(cs), alpha, beta);
                                     }
                                 } else {
                                     let tc = [
@@ -199,9 +199,9 @@ impl Deblock<'_> {
                                         TC0[ia][bs[3] as usize],
                                     ];
                                     if dir == 0 {
-                                        (self.dsp.loop_chroma_h)(pix, cs, alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_h)(pix as *mut u8, bytes(cs), alpha, beta, tc.as_ptr());
                                     } else {
-                                        (self.dsp.loop_chroma_v)(pix, cs, alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_v)(pix as *mut u8, bytes(cs), alpha, beta, tc.as_ptr());
                                     }
                                 }
                             }

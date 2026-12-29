@@ -1,6 +1,7 @@
 //! Picture buffers: padded planes, source pictures and reconstructed reference pictures
 //! with their half-sample planes.
-use crate::pixel;
+use super::pixel;
+use super::px::*;
 use std::cell::UnsafeCell;
 
 /// Luma padding around every plane, in samples.
@@ -74,7 +75,7 @@ impl<T: Copy> Shared<T> {
     }
 }
 
-/// One plane of 8-bit samples with `pad` samples of border on every side.
+/// One plane of samples with `pad` samples of border on every side.
 ///
 /// # Invariant
 /// Samples are accessed through raw pointers derived from [`Plane::ptr`]. Writers
@@ -82,7 +83,7 @@ impl<T: Copy> Shared<T> {
 /// other thread reads at that time (wavefront schedule), and a plane is immutable
 /// once its picture is used as a reference.
 pub struct Plane {
-    buf: Box<[UnsafeCell<u8>]>,
+    buf: Box<[UnsafeCell<Px>]>,
     pub stride: usize,
     pub w: usize,
     pub h: usize,
@@ -98,36 +99,39 @@ impl Plane {
     pub fn new(w: usize, h: usize, pad: usize) -> Plane {
         let stride = (w + 2 * pad + 31) & !31;
         let n = stride * (h + 2 * pad) + 64;
-        Plane { buf: (0..n).map(|_| UnsafeCell::new(0u8)).collect(), stride, w, h, pad }
+        Plane { buf: (0..n).map(|_| UnsafeCell::new(0 as Px)).collect(), stride, w, h, pad }
     }
 
     /// Pointer to sample (0, 0).
     #[inline(always)]
-    pub fn ptr(&self) -> *mut u8 {
+    pub fn ptr(&self) -> *mut Px {
         // SAFETY: the offset is inside the buffer by construction.
-        unsafe { (self.buf.as_ptr() as *mut u8).add(self.pad * self.stride + self.pad) }
+        unsafe { (self.buf.as_ptr() as *mut Px).add(self.pad * self.stride + self.pad) }
     }
 
     /// Pointer to sample (x, y); coordinates may be negative, within the padding.
     #[inline(always)]
-    pub fn at(&self, x: isize, y: isize) -> *mut u8 {
+    pub fn at(&self, x: isize, y: isize) -> *mut Px {
         debug_assert!(x >= -(self.pad as isize) && x <= (self.w + self.pad) as isize);
         debug_assert!(y >= -(self.pad as isize) && y <= (self.h + self.pad) as isize);
         // SAFETY: inside the buffer as asserted (callers stay within the padding).
         unsafe { self.ptr().offset(y * self.stride as isize + x) }
     }
 
-    /// Copy `w`x`h` samples from a strided source and replicate the last column / row
-    /// up to the plane size.
+    /// Copy `w`x`h` samples (little endian, rows `src_stride` bytes apart) and replicate the
+    /// last column / row up to the plane size.
     pub fn load(&mut self, src: &[u8], src_stride: usize, w: usize, h: usize) {
         let (pw, ph, stride) = (self.w, self.h, self.stride);
         for y in 0..ph {
             let sy = y.min(h - 1);
-            let row = &src[sy * src_stride..sy * src_stride + w];
+            let row = &src[sy * src_stride..sy * src_stride + w * BYTES];
             // SAFETY: row `y` of the plane holds `pw` samples; `&mut self` gives exclusivity.
             let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr().add(y * stride), pw) };
-            dst[..w].copy_from_slice(row);
-            let last = row[w - 1];
+            for (d, s) in dst[..w].iter_mut().zip(row.as_chunks::<BYTES>().0) {
+                // (what is out of range would be so in the tables, too)
+                *d = Px::from_le_bytes(*s).min(MAX as Px);
+            }
+            let last = dst[w - 1];
             dst[w..].fill(last);
         }
     }
@@ -142,8 +146,8 @@ impl Plane {
         unsafe {
             for y in y0..y1 {
                 let row = self.ptr().offset(y as isize * stride);
-                std::ptr::write_bytes(row.sub(pad), *row, pad);
-                std::ptr::write_bytes(row.add(w), *row.add(w - 1), pad);
+                std::slice::from_raw_parts_mut(row.sub(pad), pad).fill(*row);
+                std::slice::from_raw_parts_mut(row.add(w), pad).fill(*row.add(w - 1));
             }
             let full = w + 2 * pad;
             if y0 == 0 {
@@ -161,11 +165,12 @@ impl Plane {
         }
     }
 
-    /// Copy the visible `w`x`h` samples out, tightly packed.
+    /// Copy the visible `w`x`h` samples out, tightly packed, little endian.
     pub fn store(&self, out: &mut Vec<u8>, w: usize, h: usize) {
         for y in 0..h {
             // SAFETY: row `y` holds at least `w` samples; nobody writes a finished picture.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.ptr().add(y * self.stride), w) });
+            let row = unsafe { std::slice::from_raw_parts(self.ptr().add(y * self.stride), w) };
+            out.extend(row.iter().flat_map(|v| v.to_le_bytes()));
         }
     }
 }
@@ -185,6 +190,49 @@ impl Picture {
             v: Plane::new(mb_w * 8, mb_h * 8, pad / 2),
         }
     }
+}
+
+impl crate::lookahead::Source for Picture {
+    const MORE: u32 = MORE;
+
+    fn halve(&self, y: usize, to: &mut [u8]) {
+        assert!(2 * to.len() <= self.y.w && 2 * y + 1 < self.y.h);
+        // SAFETY: the two rows are inside the plane, and nobody writes a finished picture.
+        let row = |y: usize| unsafe { std::slice::from_raw_parts(self.y.at(0, y as isize), 2 * to.len()) };
+        let (a, b) = (row(2 * y), row(2 * y + 1));
+        pixel::halve_rows(to, a, b);
+    }
+
+    #[inline]
+    fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32) {
+        let (p, n) = [(&self.y, 16), (&self.u, 8), (&self.v, 8)][plane];
+        assert!((mbx + 1) * n <= p.w && (mby + 1) * n <= p.h);
+        // SAFETY: the block is inside the plane.
+        unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * n) as isize), p.stride, n, n) }
+    }
+}
+
+/// `to` becomes the weighted copy of `from`, a plane of the same size, with its padding.
+pub fn copy_plane(pool: Option<&crate::par::Pool>, dsp: &Dsp, from: &Plane, to: &Plane, w: crate::weight::Weight) {
+    let (stride, pad) = (from.stride, from.pad);
+    debug_assert!(stride == to.stride && pad == to.pad && from.h == to.h);
+    let rows = from.h + 2 * pad;
+    crate::par::for_each(pool, rows.div_ceil(16), |c| {
+        let y0 = c * 16;
+        let h = 16.min(rows - y0);
+        // SAFETY: rows `y0..y0 + h` of the padded planes are `stride` samples apart and start
+        // `pad` samples left of the picture; the buffers extend to 64 samples after the last
+        // row, and `stride` is a multiple of 16, so whole rows are inside. Each row of `to`
+        // is written by one thread, and `from` is a finished picture.
+        unsafe {
+            let y = y0 as isize - pad as isize;
+            let (s, d) = (from.at(-(pad as isize), y), to.at(-(pad as isize), y));
+            std::ptr::copy_nonoverlapping(s, d, stride * h);
+            for x in (0..stride).step_by(16) {
+                dsp.weight(0, d.add(x), stride, h, w);
+            }
+        }
+    });
 }
 
 /// Motion data a reference picture keeps for the direct prediction of B pictures.
@@ -295,7 +343,7 @@ impl Recon {
 /// `dst` must be valid for `h` rows of `w` samples with `dst_stride`; the position must
 /// respect [`MV_MARGIN`].
 #[inline]
-pub unsafe fn mc_luma(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, dst: *mut u8, dst_stride: usize) {
+pub unsafe fn mc_luma(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, dst: *mut Px, dst_stride: usize) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let idx = ((qy & 3) * 4 + (qx & 3)) as usize;
     let stride = r.luma[0].stride;
@@ -318,7 +366,7 @@ pub unsafe fn mc_luma(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, dst: *mut
 /// # Safety
 /// As [`mc_luma`]; `tmp` must hold `h` rows of 16 samples (stride 16).
 #[inline(always)]
-pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut u8) -> (*const u8, usize) {
+pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut Px) -> (*const Px, usize) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let idx = ((qy & 3) * 4 + (qx & 3)) as usize;
     let stride = r.luma[0].stride;
@@ -337,11 +385,11 @@ pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut
 /// The blocks whose rounded average is the prediction at a quarter-sample position; only
 /// one where the position is a full or half sample one.
 #[inline(always)]
-pub fn ref_planes(luma: &[Plane; 4], qx: i32, qy: i32) -> (*const u8, Option<*const u8>) {
+pub fn ref_planes(luma: &[Plane; 4], qx: i32, qy: i32) -> (*const Px, Option<*const Px>) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let s = HPEL_SEL[((qy & 3) * 4 + (qx & 3)) as usize];
-    let a = luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize) as *const u8;
-    let b = (s.3 != 0xff).then(|| luma[s.3 as usize & 3].at(ix + s.4 as isize, iy + s.5 as isize) as *const u8);
+    let a = luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize) as *const Px;
+    let b = (s.3 != 0xff).then(|| luma[s.3 as usize & 3].at(ix + s.4 as isize, iy + s.5 as isize) as *const Px);
     (a, b)
 }
 

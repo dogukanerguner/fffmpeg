@@ -2,13 +2,14 @@
 //! for P and B pictures, and residual coding with coefficient decimation.
 use crate::bits::ue_len;
 use crate::cabac::CabacCost;
-use crate::frame::{mc_luma, ref_ptr, Recon};
-use crate::mbenc::*;
-use crate::me::{mv_limits, MeBlock};
-use crate::pixel;
+use super::frame::{mc_luma, ref_ptr, Recon};
+use super::mbenc::*;
+use super::me::{mv_limits, MeBlock};
+use super::pixel;
+use super::px::*;
 use crate::state::*;
 use crate::syntax::{part_geom, write_mb_cabac, CabacMbState};
-use crate::transform::*;
+use super::transform::*;
 
 type Mv = [i16; 2];
 
@@ -229,28 +230,28 @@ impl<'a> MbEnc<'a> {
             4 => 1,
             _ => 2,
         };
-        let cs = self.rsc as isize;
+        let cs = self.rsc;
         for pl in 0..2 {
             // SAFETY: as in `mc_luma_block`.
             unsafe {
                 let dst = self.rec[1 + pl].add(y / 2 * self.rsc + x / 2);
                 let src =
                     (if pl == 0 { &r.u } else { &r.v }).at(cx + (mv[0] >> 3) as isize, cy + (mv[1] >> 3) as isize);
-                (f.dsp.put_chroma[wi])(dst, src, cs, ch as i32, (mv[0] & 7) as i32, (mv[1] & 7) as i32);
+                f.dsp.put_chroma(wi, dst, src, cs, ch as i32, (mv[0] & 7) as i32, (mv[1] & 7) as i32);
                 if let Some((rb, mvb, wt)) = r1 {
                     let src = (if pl == 0 { &rb.u } else { &rb.v })
                         .at(cx + (mvb[0] >> 3) as isize, cy + (mvb[1] >> 3) as isize);
                     let (mx, my) = ((mvb[0] & 7) as i32, (mvb[1] & 7) as i32);
                     if wt == 32 {
-                        (f.dsp.avg_chroma[wi])(dst, src, cs, ch as i32, mx, my);
+                        f.dsp.avg_chroma(wi, dst, src, cs, ch as i32, mx, my);
                     } else {
                         // The second prediction is made in place of the first.
-                        let (mut first, mut second) = (Al([0u8; 64]), Al([0u8; 64]));
+                        let (mut first, mut second) = (Al([0 as Px; 64]), Al([0 as Px; 64]));
                         let (u, t) = (first.0.as_mut_ptr(), second.0.as_mut_ptr());
                         pixel::copy(u, 8, dst, self.rsc, cw, ch);
-                        (f.dsp.put_chroma[wi])(dst, src, cs, ch as i32, mx, my);
+                        f.dsp.put_chroma(wi, dst, src, cs, ch as i32, mx, my);
                         pixel::copy(t, 8, dst, self.rsc, cw, ch);
-                        (f.dsp.biweight[wi + 1])(u, t, 8, ch as i32, 5, 64 - wt, wt, 0);
+                        f.dsp.biweight(wi + 1, u, t, 8, ch as i32, 64 - wt, wt);
                         pixel::copy(dst, self.rsc, u, 8, cw, ch);
                     }
                 }
@@ -267,11 +268,11 @@ impl<'a> MbEnc<'a> {
                 continue;
             }
             let (c, stride) = if pl == 0 { (1, self.rs) } else { (2, self.rsc) };
-            let f = self.f.dsp.weight[(w / c == 8) as usize + 2 * (w / c == 4) as usize];
+            let wi = (w / c == 8) as usize + 2 * (w / c == 4) as usize;
             // SAFETY: the block, 16, 8 or 4 samples wide, is inside the macroblock.
             unsafe {
                 let p = self.rec[pl].add(y / c * stride + x / c);
-                f(p, stride as isize, (h / c) as i32, wt.denom as i32, wt.w as i32, wt.o as i32);
+                self.f.dsp.weight(wi, p, stride, h / c, *wt);
             }
         }
     }
@@ -284,11 +285,11 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     unsafe fn bipred(
         &self,
-        dst: *mut u8,
+        dst: *mut Px,
         ds: usize,
-        a: *const u8,
+        a: *const Px,
         sa: usize,
-        b: *const u8,
+        b: *const Px,
         sb: usize,
         w: usize,
         h: usize,
@@ -300,10 +301,10 @@ impl<'a> MbEnc<'a> {
                 pixel::avg2(dst, ds, a, sa, b, sb, w, h);
                 return;
             }
-            let (mut p, mut q) = (Al([0u8; 256]), Al([0u8; 256]));
+            let (mut p, mut q) = (Al([0 as Px; 256]), Al([0 as Px; 256]));
             pixel::copy(p.0.as_mut_ptr(), 16, a, sa, w, h);
             pixel::copy(q.0.as_mut_ptr(), 16, b, sb, w, h);
-            (self.f.dsp.biweight[(w == 8) as usize])(p.0.as_mut_ptr(), q.0.as_ptr(), 16, h as i32, 5, 64 - wt, wt, 0);
+            self.f.dsp.biweight((w == 8) as usize, p.0.as_mut_ptr(), q.0.as_ptr(), 16, h as i32, 64 - wt, wt);
             pixel::copy(dst, ds, p.0.as_ptr(), 16, w, h);
         }
     }
@@ -372,7 +373,7 @@ impl<'a> MbEnc<'a> {
         if dry && f.p.skip_bias != 16 {
             // As if a little less rounded to nothing than the plain quantiser drops.
             q.bias = (1u32 << q.shift) / 64 * f.p.skip_bias;
-            dead = dead.map(|v| (v as i32 * (64 - f.p.skip_bias as i32) / 48) as i16);
+            dead = dead.map(|v| (v as i32 * (64 - f.p.skip_bias as i32) / 48) as Coef);
         }
         let mut cbp = 0u8;
         let mut nzmask = 0u16;
@@ -405,7 +406,7 @@ impl<'a> MbEnc<'a> {
             }
         }
         // The quantised blocks in raster order, for the reconstruction.
-        let mut levels = Al([[0i16; 64]; 4]);
+        let mut levels = Al([[0 as Coef; 64]; 4]);
         let mut count = [0u8; 16];
         if t8 {
             for b in 0..4 {
@@ -427,7 +428,7 @@ impl<'a> MbEnc<'a> {
                 }
                 let scan = scan8(c, mask, (&mut *lv).try_into().unwrap());
                 count[4 * b] = mask.count_ones() as u8;
-                score8[b] = decimate_score(c, scan, &DECIMATE8);
+                score8[b] = decimate_score(lv, scan, &DECIMATE8);
                 if score8[b] < dec8 {
                     lv.fill(0);
                     score8[b] = 0;
@@ -464,7 +465,7 @@ impl<'a> MbEnc<'a> {
                     if nz != 0 {
                         lv = zigzag4(c);
                         count[4 * b + k] = nz.count_ones() as u8;
-                        score += decimate_score(&lv, pixel::nonzero16(&lv) as u64, &DECIMATE4);
+                        score += decimate_score(&lv, crate::pixel::nonzero16(&lv) as u64, &DECIMATE4);
                     }
                     if !dry {
                         md.luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
@@ -505,7 +506,7 @@ impl<'a> MbEnc<'a> {
                     dequant8(c, &f.qt.v8[q.m], q.div6);
                     // SAFETY: the 8x8 block is inside the plane.
                     unsafe {
-                        (f.dsp.idct8_add)(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs as isize, c.as_mut_ptr())
+                        f.dsp.idct8_add(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr())
                     };
                 }
             } else {
@@ -520,9 +521,9 @@ impl<'a> MbEnc<'a> {
                         dequant4(c, &f.qt.v4[q.m], q.div6, false);
                         // SAFETY: the 4x4 block is inside the plane.
                         unsafe {
-                            (f.dsp.idct4_add)(
+                            f.dsp.idct4_add(
                                 self.rec[0].add(y * 4 * self.rs + x * 4),
-                                self.rs as isize,
+                                self.rs,
                                 c.as_mut_ptr(),
                             )
                         };
@@ -708,7 +709,7 @@ impl<'a> MbEnc<'a> {
         let (lo, hi) = self.limits(x, y, w4 * 4, h4 * 4, if list == 0 { r } else { usize::MAX });
         // Where the blocks around had nothing of a wide search it is not worth it, but now and then.
         let mbi = f.st.g.mb(self.mbx, self.mby);
-        let mut wide = p.me_wide;
+        let mut wide = p.me_wide << MORE;
         if (self.mbx + self.mby) % p.me_wide_every != 0 {
             let w = |i: usize| f.st.wide.get(i);
             if w(mbi - 1) == 1 && w(mbi - f.st.g.smb) == 1 && w(mbi - f.st.g.smb + 1) != 2 {
@@ -959,7 +960,7 @@ impl<'a> MbEnc<'a> {
             let intra = far(self);
             self.mc_planes::<LUMA>(m);
             let allowed = [8, 8, 10, 12, 16, 20, 28, 40][self.f.bare as usize % 8];
-            if self.f.bare >= crate::encoder::MOST_BARE || far(self) * 8 <= intra * allowed {
+            if self.f.bare >= super::encoder::MOST_BARE || far(self) * 8 <= intra * allowed {
                 self.enc_skip(md, m);
                 self.n_skip += 1;
                 return;
@@ -1166,7 +1167,7 @@ impl<'a> MbEnc<'a> {
         self.set_motion_all(m);
         self.mc_motion(m);
         // The luma prediction, for a second attempt.
-        let mut pred = Al([0u8; 256]);
+        let mut pred = Al([0 as Px; 256]);
         if self.f.p.t8x8 {
             // SAFETY: the macroblock is inside the plane; `pred` holds 16 rows of 16.
             unsafe { pixel::copy(pred.0.as_mut_ptr(), 16, self.rec[0], self.rs, 16, 16) };
@@ -1301,8 +1302,8 @@ impl<'a> MbEnc<'a> {
                 continue;
             }
             let mut score = 0;
-            let mut c4 = Al([0i16; 64]);
-            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const u8, self.rsc));
+            let mut c4 = Al([0 as Coef; 64]);
+            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const Px, self.rsc));
             // SAFETY: the 8x8 chroma block is inside both planes.
             let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut c4.0, &q, false, 4) };
             for (b, c) in c4.0.as_chunks::<16>().0.iter().enumerate() {

@@ -60,18 +60,22 @@ unsafe fn row_mut<'a, P: Px>(p: *mut u8, stride: isize, y: isize, n: usize) -> &
 }
 
 // ---------------------------------------------------------------------------------
-// Inverse transforms (clauses 8.5.12.2 and 8.5.13.2); blocks are stored transposed
+// Inverse transforms (clauses 8.5.12.2 and 8.5.13.2); with `TR` blocks are stored transposed
 // ---------------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn k_idct4<P: Px, const BITS: u32>(dst: *mut u8, stride: isize, block: *mut i16) {
+unsafe fn k_idct4<P: Px, const TR: bool, const BITS: u32>(dst: *mut u8, stride: isize, block: *mut i16) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let b = &mut *(block as *mut [i32; 16]);
         let mut t = [0i32; 16];
         // Rows of the block are the columns of the stored array.
         for i in 0..4 {
-            let (d0, d1, d2, d3) = (b[i], b[4 + i], b[8 + i], b[12 + i]);
+            let (d0, d1, d2, d3) = if TR {
+                (b[i], b[4 + i], b[8 + i], b[12 + i])
+            } else {
+                (b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3])
+            };
             let e0 = d0.wrapping_add(d2);
             let e1 = d0.wrapping_sub(d2);
             let e2 = (d1 >> 1).wrapping_sub(d3);
@@ -153,11 +157,14 @@ fn idct8_pass(d: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
 }
 
 #[inline(always)]
-unsafe fn k_idct8<P: Px, const BITS: u32>(dst: *mut u8, stride: isize, block: *mut i16) {
+unsafe fn k_idct8<P: Px, const TR: bool, const BITS: u32>(dst: *mut u8, stride: isize, block: *mut i16) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let b = &mut *(block as *mut [[i32; 8]; 8]);
-        // Stored transposed: the first index is the column.
+        // The first index must be the column.
+        if !TR {
+            *b = std::array::from_fn(|x| std::array::from_fn(|y| b[y][x]));
+        }
         let t = idct8_pass(b);
         *b = [[0; 8]; 8];
         let mut u = [[0i32; 8]; 8];
@@ -563,14 +570,14 @@ macro_rules! kernels {
             use super::*;
 
             $(#[$attr])*
-            unsafe fn idct4<P: Px, const B: u32>(d: *mut u8, st: isize, b: *mut i16) {
+            unsafe fn idct4<P: Px, const TR: bool, const B: u32>(d: *mut u8, st: isize, b: *mut i16) {
                 // SAFETY: forwarded contract, as in all functions of this module.
-                unsafe { k_idct4::<P, B>(d, st, b) }
+                unsafe { k_idct4::<P, TR, B>(d, st, b) }
             }
             $(#[$attr])*
-            unsafe fn idct8<P: Px, const B: u32>(d: *mut u8, st: isize, b: *mut i16) {
+            unsafe fn idct8<P: Px, const TR: bool, const B: u32>(d: *mut u8, st: isize, b: *mut i16) {
                 // SAFETY: forwarded.
-                unsafe { k_idct8::<P, B>(d, st, b) }
+                unsafe { k_idct8::<P, TR, B>(d, st, b) }
             }
             $(#[$attr])*
             unsafe fn idct_dc<P: Px, const N: usize, const B: u32>(d: *mut u8, st: isize, b: *mut i16) {
@@ -673,8 +680,10 @@ macro_rules! kernels {
 
             /// The transforms with 32-bit coefficients and the chroma edges of the format.
             pub fn common<P: Px, const B: u32>(d: &mut Dsp, tall: bool) {
-                d.idct4_add_tr = idct4::<P, B>;
-                d.idct8_add_tr = idct8::<P, B>;
+                d.idct4_add = idct4::<P, false, B>;
+                d.idct8_add = idct8::<P, false, B>;
+                d.idct4_add_tr = idct4::<P, true, B>;
+                d.idct8_add_tr = idct8::<P, true, B>;
                 d.idct4_dc_add = idct_dc::<P, 4, B>;
                 d.idct8_dc_add = idct_dc::<P, 8, B>;
                 if tall {
@@ -865,6 +874,8 @@ mod tests {
                 for (n, len, x, y) in [
                     ("idct4", 16, r.idct4_add_tr, d.idct4_add_tr),
                     ("idct8", 64, r.idct8_add_tr, d.idct8_add_tr),
+                    ("raster idct4", 16, r.idct4_add, d.idct4_add),
+                    ("raster idct8", 64, r.idct8_add, d.idct8_add),
                     ("dc4", 1, r.idct4_dc_add, d.idct4_dc_add),
                     ("dc8", 1, r.idct8_dc_add, d.idct8_dc_add),
                 ] {

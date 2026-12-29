@@ -9,7 +9,7 @@ use crate::syntax::{write_mb_cabac, write_mb_cavlc, CabacMbState, SliceEnv};
 
 /// Resolve the QP the decoder associates with every macroblock: a macroblock without
 /// `mb_qp_delta` inherits the QP of the one before it. Returns the sum of the
-/// effective QPs.
+/// effective QPs. All of them count from 0, `slice_qp` too.
 pub fn resolve_qp(st: &MbState, slice_qp: i32) -> u64 {
     let g = st.g;
     let mut prev = slice_qp as u8;
@@ -28,8 +28,8 @@ pub fn resolve_qp(st: &MbState, slice_qp: i32) -> u64 {
 }
 
 #[inline(always)]
-fn wrap_dqp(d: i32) -> i32 {
-    (d + 26 + 52).rem_euclid(52) - 26
+fn wrap_dqp(d: i32, qps: i32) -> i32 {
+    (d + qps / 2).rem_euclid(qps) - qps / 2
 }
 
 /// Write the slice (header and data) as an RBSP. [`resolve_qp`] must have run.
@@ -38,7 +38,8 @@ pub fn write_slice(p: &Params, st: &MbState, h: &SliceHeader, cabac: &mut CabacE
     let env = SliceEnv { slice_type: h.slice_type, num_ref: h.num_ref, t8x8: p.t8x8 };
     let mut w = BitWriter::with_capacity(g.mb_w * g.mb_h * 16 + 64);
     slice_header(&mut w, p, h);
-    let mut prev_qp = h.qp;
+    let qps = 52 + p.qp_bd();
+    let mut prev_qp = h.qp + p.qp_bd();
     if p.cabac {
         w.flush();
         let variant = if h.slice_type == SLICE_I { 0 } else { 1 + h.cabac_init_idc as usize };
@@ -50,7 +51,7 @@ pub fn write_slice(p: &Params, st: &MbState, h: &SliceHeader, cabac: &mut CabacE
                 let i = mby * g.mb_w + mbx;
                 let md = st.mb.at(i);
                 let eff = st.qp.get(g.mb(mbx, mby)) as i32;
-                write_mb_cabac(cabac, st, md, mbx, mby, &env, wrap_dqp(eff - prev_qp), &mut cs);
+                write_mb_cabac(cabac, st, md, mbx, mby, &env, wrap_dqp(eff - prev_qp, qps), &mut cs);
                 prev_qp = eff;
                 cabac.terminate((i == last) as u32);
             }
@@ -70,7 +71,7 @@ pub fn write_slice(p: &Params, st: &MbState, h: &SliceHeader, cabac: &mut CabacE
                     skip_run = 0;
                 }
                 let eff = st.qp.get(g.mb(mbx, mby)) as i32;
-                write_mb_cavlc(&mut w, st, md, mbx, mby, &env, wrap_dqp(eff - prev_qp));
+                write_mb_cavlc(&mut w, st, md, mbx, mby, &env, wrap_dqp(eff - prev_qp, qps));
                 prev_qp = eff;
             }
         }

@@ -52,6 +52,7 @@ pub mod cabac;
 pub mod config;
 pub mod deblock;
 mod decide;
+pub mod deep;
 pub mod encoder;
 pub mod fmath;
 pub mod frame;
@@ -68,6 +69,7 @@ pub mod pixel_avx2;
 pub mod pixel_neon;
 #[cfg(target_arch = "x86_64")]
 pub mod pixel_sse2;
+pub mod px;
 pub mod ratecontrol;
 pub mod rdoq;
 #[cfg(target_arch = "x86_64")]
@@ -78,8 +80,31 @@ pub mod syntax;
 pub mod transform;
 mod weight;
 
-pub use encoder::{make_encoder, H264Encoder};
-use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
+/// The sample format of the modules here, see [`px`].
+pub mod depth {
+    /// A sample.
+    pub type Px = u8;
+    /// A transform coefficient.
+    pub type Coef = i16;
+    pub const DEPTH: u32 = 8;
+}
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+use pixel::scalar as simd;
+#[cfg(target_arch = "aarch64")]
+use pixel_neon as simd;
+#[cfg(target_arch = "x86_64")]
+use pixel_sse2 as simd;
+
+pub use encoder::H264Encoder;
+use fffmpeg_core::{CodecDesc, CodecId, Encoder, EncoderConfig, PixelFormat, Registry, Result};
+
+/// An encoder for the sample format of the input.
+pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
+    Ok(match config::depth(cfg.params.pix_fmt) {
+        10 => Box::new(deep::H264Encoder::new(cfg)?),
+        _ => Box::new(H264Encoder::new(cfg)?),
+    })
+}
 
 /// Priority among the H.264 encoders: below `libx264` (20), above the hardware encoders (10)
 /// and `libopenh264` (0). An output without `-c:v` gets what it gets from ffmpeg, a software
@@ -89,7 +114,7 @@ pub const PRIORITY: i32 = 15;
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         encoder: Some(make_encoder),
-        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Gray8],
+        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Yuv420p10le, PixelFormat::Gray8, PixelFormat::Gray10le],
         priority: PRIORITY,
         ..CodecDesc::new(
             CodecId::H264,

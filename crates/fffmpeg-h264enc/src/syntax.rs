@@ -89,6 +89,22 @@ fn nc_of(a: u8, b: u8) -> i32 {
     }
 }
 
+/// `level_prefix` 15 and more: what is left of a level code after the shorter ones.
+#[inline(always)]
+fn escape(w: &mut BitWriter, rest: u32) {
+    if rest < 1 << 12 {
+        return w.put(28, 1 << 12 | rest);
+    }
+    // Every more bit of the prefix is one more of the suffix (High 10 and above only).
+    let (mut len, mut from) = (13, 1 << 12);
+    while rest - from >= 1 << len {
+        from += 1 << len;
+        len += 1;
+    }
+    w.put(len, 0);
+    w.put(4 + len, 1 << len | (rest - from));
+}
+
 /// Write one residual block: the levels from `first` on, of `max`, in scan order (those
 /// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC.
 pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
@@ -141,13 +157,13 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
             } else if code < 30 {
                 w.put(19, 1 << 4 | (code - 14));
             } else {
-                w.put(28, 1 << 12 | (code - 30));
+                escape(w, code - 30);
             }
             suffix_len = 1;
         } else if (code >> suffix_len) < 15 {
             w.put((code >> suffix_len) + 1 + suffix_len, 1 << suffix_len | (code & ((1 << suffix_len) - 1)));
         } else {
-            w.put(28, 1 << 12 | (code - (15 << suffix_len)));
+            escape(w, code - (15 << suffix_len));
         }
         if l.unsigned_abs() > (3 << (suffix_len - 1)) && suffix_len < 6 {
             suffix_len += 1;

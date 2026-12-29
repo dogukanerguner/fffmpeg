@@ -1,18 +1,19 @@
-//! [`crate::rdoq`] with AVX2: all coding states at once.
+//! [`super::rdoq`] with AVX2: all coding states at once.
 use crate::cabac::{BinCosts, NUM_CTX};
-use crate::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
+use super::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
 use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
-use crate::transform::MAX_LEVEL;
+use super::px::*;
+use super::transform::MAX_LEVEL;
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 use std::arch::x86_64::*;
 
-/// `crate::rdoq::quant_rdo`.
+/// `super::rdoq::quant_rdo`.
 ///
 /// # Safety
-/// [`crate::pixel_avx2::available`] must hold.
+/// [`super::pixel_avx2::available`] must hold.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub unsafe fn quant_rdo<const N: usize>(
-    coef: &mut [i16; N],
+    coef: &mut [Coef; N],
     mf: &[u16; N],
     shift: u32,
     scan: &[u8; N],
@@ -26,10 +27,10 @@ pub unsafe fn quant_rdo<const N: usize>(
     })
 }
 
-/// `crate::rdoq::trellis`: the same levels, also where several choices cost the same.
+/// `super::rdoq::trellis`: the same levels, also where several choices cost the same.
 ///
 /// # Safety
-/// [`crate::pixel_avx2::available`] must hold.
+/// [`super::pixel_avx2::available`] must hold.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub unsafe fn trellis<const N: usize>(

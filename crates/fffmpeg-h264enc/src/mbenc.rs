@@ -3,14 +3,14 @@
 //! record, its reconstructed samples and its entries in the neighbour arrays.
 use crate::cabac::{Live, States};
 use crate::config::Params;
-use crate::frame::{Picture, Recon};
-use crate::pixel::{self, Edge};
+use super::frame::{Picture, Recon};
+use super::pixel::{self, Edge};
+use super::px::*;
 use crate::state::*;
 use crate::syntax::{write_mb_cabac, CabacMbState};
-use crate::transform::*;
-use fffmpeg_h264::intra::{edge4, edge8, pred16, pred_chroma, pred_nxn};
-use fffmpeg_h264::tables::{BLK_XY, CHROMA_QP, ZIGZAG4, ZIGZAG8};
-use fffmpeg_h264dsp::Dsp;
+use super::transform::*;
+use fffmpeg_h264::intra::{edge4, edge8};
+use fffmpeg_h264::tables::{BLK_XY, ZIGZAG4, ZIGZAG8};
 use std::sync::Mutex;
 
 pub const SLICE_P: u8 = 0;
@@ -23,10 +23,10 @@ pub const SLICE_I: u8 = 2;
 pub struct Al<T>(pub T);
 
 /// Lagrange multiplier for SATD / SAD costs by QP.
-pub fn lambda_tab() -> &'static [u32; 52] {
-    static T: std::sync::OnceLock<[u32; 52]> = std::sync::OnceLock::new();
+pub fn lambda_tab() -> &'static [u32; QPS] {
+    static T: std::sync::OnceLock<[u32; QPS]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [0u32; 52];
+        let mut t = [0u32; QPS];
         for (qp, v) in t.iter_mut().enumerate() {
             *v = (0.92 * crate::fmath::exp2((qp as f64 - 12.0) / 6.0)).round().max(1.0) as u32;
         }
@@ -76,7 +76,7 @@ pub struct FrameEnc<'a> {
     /// luma planes to search in. Between two of their samples these are off by a rounding, so
     /// the prediction itself is weighted after interpolation.
     pub wp: Vec<crate::weight::Planes>,
-    pub weighted: Vec<Option<&'a [crate::frame::Plane; 4]>>,
+    pub weighted: Vec<Option<&'a [super::frame::Plane; 4]>>,
     pub refresh: Option<Refresh>,
     /// The quantiser follows the size of the picture while it is coded.
     pub rows: Option<&'a crate::ratecontrol::Rows>,
@@ -139,10 +139,10 @@ fn rough_size(md: &MbData) -> u32 {
 }
 
 /// Lagrange multiplier for squared error against bits, times 16, by QP.
-pub fn lambda2_tab() -> &'static [u32; 52] {
-    static T: std::sync::OnceLock<[u32; 52]> = std::sync::OnceLock::new();
+pub fn lambda2_tab() -> &'static [u32; QPS] {
+    static T: std::sync::OnceLock<[u32; QPS]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [0u32; 52];
+        let mut t = [0u32; QPS];
         for (qp, v) in t.iter_mut().enumerate() {
             *v = (16.0 * 0.68 * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
         }
@@ -168,7 +168,7 @@ pub fn qparams(qp: u8, intra: bool) -> Qp {
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
-    px: [u8; 256],
+    px: [Px; 256],
     luma: [i16; 256],
     imode: [i8; 16],
     nnz: [u8; 16],
@@ -195,9 +195,9 @@ pub(crate) fn decimate_score(levels: &[i16], nonzero: u64, tab: &[u8]) -> u32 {
 
 /// [`decimate_score`] of a chroma 4x4 block without its DC level.
 #[inline]
-pub(crate) fn decimate_ac(c: &[i16; 16]) -> u32 {
+pub(crate) fn decimate_ac(c: &[Coef; 16]) -> u32 {
     let lv = zigzag4(c);
-    decimate_score(&lv[1..], pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
+    decimate_score(&lv[1..], crate::pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
 }
 
 /// Position in the zigzag scan of every coefficient of an 8x8 block in raster order.
@@ -214,13 +214,13 @@ static SCAN8: [u8; 64] = {
 /// Write the levels of an 8x8 block (raster order, `nonzero` is their mask) to `lv` in scan order. Returns the mask
 /// of the non-zero ones in scan order.
 #[inline]
-pub(crate) fn scan8(c: &[i16; 64], nonzero: u64, lv: &mut [i16; 64]) -> u64 {
+pub(crate) fn scan8(c: &[Coef; 64], nonzero: u64, lv: &mut [i16; 64]) -> u64 {
     *lv = [0; 64];
     let (mut scan, mut left) = (0, nonzero);
     while left != 0 {
         let i = left.trailing_zeros() as usize;
         let k = SCAN8[i] as usize & 63;
-        lv[k] = c[i];
+        lv[k] = c[i] as i16;
         scan |= 1 << k;
         left &= left - 1;
     }
@@ -237,20 +237,20 @@ pub(crate) static DECIMATE8: [u8; 33] =
 /// # Safety
 /// `src` must be valid for `N` rows of `N` samples.
 #[inline(always)]
-unsafe fn first_modes<const N: usize>(src: *const u8, ss: usize, e: &[u8; 32], top: bool, left: bool) -> [u32; 3] {
-    let mut edge = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
+unsafe fn first_modes<const N: usize>(src: *const Px, ss: usize, e: &[Px; 32], top: bool, left: bool) -> [u32; 3] {
+    let mut edge = Edge { top: [MID; 16], left: [MID; 16], corner: MID, dc: MID };
     edge.top[..N].copy_from_slice(&e[N + 1..2 * N + 1]);
     for (d, s) in edge.left[..N].iter_mut().zip(e[..N].iter().rev()) {
         *d = *s;
     }
-    let sum = |v: &[u8; 16]| v[..N].iter().map(|&v| v as u32).sum::<u32>();
+    let sum = |v: &[Px; 16]| v[..N].iter().map(|&v| v as u32).sum::<u32>();
     let n = N as u32;
     edge.dc = match (top, left) {
         (true, true) => (sum(&edge.top) + sum(&edge.left) + n) / (2 * n),
         (true, false) => (sum(&edge.top) + n / 2) / n,
         (false, true) => (sum(&edge.left) + n / 2) / n,
-        _ => 128,
-    } as u8;
+        _ => MID as u32,
+    } as Px;
     // SAFETY: guaranteed by the caller.
     let [dc, v, h, _] = unsafe { pixel::satd_intra::<N>(src, ss, &edge) };
     [v, h, dc]
@@ -281,8 +281,8 @@ pub struct MbEnc<'a> {
     pub f: &'a FrameEnc<'a>,
     pub mbx: usize,
     pub mby: usize,
-    pub(crate) src: [*const u8; 3],
-    pub(crate) rec: [*mut u8; 3],
+    pub(crate) src: [*const Px; 3],
+    pub(crate) rec: [*mut Px; 3],
     pub(crate) ss: usize,
     pub(crate) ssc: usize,
     pub(crate) rs: usize,
@@ -294,7 +294,7 @@ pub struct MbEnc<'a> {
     pub(crate) rd: bool,
     /// Rate-distortion optimised quantisation.
     pub(crate) rdoq: bool,
-    pub(crate) tmp: Al<[u8; 1024]>,
+    pub(crate) tmp: Al<[Px; 1024]>,
     /// The last column of a refresh: nothing may depend on the one to the right of it.
     last_fresh: bool,
     /// Contexts as they are before the macroblock `at` (column, row), for rate estimates.
@@ -361,10 +361,10 @@ impl<'a> MbEnc<'a> {
     /// Quantise the coefficients from scan position `first` on of a 4x4 block (raster
     /// order) of residual category `cat`. Returns the number of non-zero levels.
     #[inline(always)]
-    pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
+    pub(crate) fn quant4(&self, c: &mut [Coef; 16], q: &Qp, first: usize, cat: usize) -> u32 {
         let mf = &self.f.qt.mf4[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, &self.live.costs)
+            super::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, &self.live.costs)
         } else {
             if first == 0 {
                 pixel::quant16(c, mf, q.bias, q.shift)
@@ -384,7 +384,7 @@ impl<'a> MbEnc<'a> {
     /// # Safety
     /// `src` must be 8x8 samples of the source plane, `pred` of the reconstruction plane.
     #[inline(always)]
-    pub(crate) unsafe fn tq8(&self, src: *const u8, pred: *const u8, c: &mut [i16; 64], q: &Qp, rdo: bool) -> u64 {
+    pub(crate) unsafe fn tq8(&self, src: *const Px, pred: *const Px, c: &mut [Coef; 64], q: &Qp, rdo: bool) -> u64 {
         let (mf, shift) = (&self.f.qt.mf8[q.m], q.shift + 1);
         if !rdo {
             // SAFETY: same contract.
@@ -395,7 +395,7 @@ impl<'a> MbEnc<'a> {
         // SAFETY: same contract; `c` holds 64 values.
         unsafe { pixel::diff::<8>(src, self.ss, pred, self.rs, c.as_mut_ptr()) };
         fdct8(c);
-        if crate::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, &self.live.costs) == 0 {
+        if super::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, &self.live.costs) == 0 {
             return 0;
         }
         pixel::nonzero64(c)
@@ -411,13 +411,13 @@ impl<'a> MbEnc<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn tq4<const DC: bool>(
         &self,
-        (src, ss): (*const u8, usize),
-        (pred, ps): (*const u8, usize),
-        c: &mut [i16; 64],
+        (src, ss): (*const Px, usize),
+        (pred, ps): (*const Px, usize),
+        c: &mut [Coef; 64],
         q: &Qp,
         rdo: bool,
         cat: usize,
-    ) -> ([i16; 4], u64) {
+    ) -> ([Coef; 4], u64) {
         let mf = &self.f.qt.mf4[q.m];
         if !rdo {
             // SAFETY: same contract.
@@ -432,7 +432,7 @@ impl<'a> MbEnc<'a> {
             if DC {
                 dc[b] = std::mem::take(&mut c[0]);
             }
-            if crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, DC as usize, cat, &self.live.costs) != 0 {
+            if super::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, DC as usize, cat, &self.live.costs) != 0 {
                 mask |= (pixel::nonzero16(c) as u64) << (16 * b);
             }
         }
@@ -441,7 +441,7 @@ impl<'a> MbEnc<'a> {
 
     #[inline(always)]
     pub(crate) fn qpc(&self) -> u8 {
-        CHROMA_QP[(self.qp as i32 + self.f.p.chroma_qp_offset).clamp(0, 51) as usize]
+        chroma_qp(self.qp as i32, self.f.p.chroma_qp_offset) as u8
     }
 
     /// Encode the macroblock at (`mbx`, `mby`). All macroblocks to the left and in the
@@ -484,7 +484,7 @@ impl<'a> MbEnc<'a> {
             if mbx == 0 {
                 rows.start(mby);
             }
-            self.qp = (self.qp as i32 + rows.step(mby)).clamp(f.p.qmin, f.p.qmax) as u8;
+            self.qp = (self.qp as i32 + rows.step(mby)).clamp(f.p.qmin + QP_BD, f.p.qmax + QP_BD) as u8;
         }
         self.lambda = lambda_tab()[self.qp as usize];
         self.lambda2 = lambda2_tab()[self.qp as usize];
@@ -691,7 +691,7 @@ impl<'a> MbEnc<'a> {
     ///
     /// # Safety
     /// The block at `x`, `y` (in units of `N` samples) must be inside the macroblock.
-    unsafe fn best_mode<const N: usize, P: Fn(*mut u8, i8)>(
+    unsafe fn best_mode<const N: usize, P: Fn(*mut Px, i8)>(
         &self,
         (x, y): (usize, usize),
         mut costs: [u32; 9],
@@ -767,24 +767,24 @@ impl<'a> MbEnc<'a> {
     /// Best Intra16x16 mode by SATD.
     pub(crate) fn i16_decide(&mut self) -> (u8, u32) {
         let (top, left) = (self.mby > 0, self.mbx > 0);
-        let mut e = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
+        let mut e = Edge { top: [MID; 16], left: [MID; 16], corner: MID, dc: MID };
         // SAFETY: the macroblock and its available neighbours are inside the planes.
         let [dc, v, h, _] = unsafe {
             if top {
-                e.top = *(self.rec[0].sub(self.rs) as *const [u8; 16]);
+                e.top = *(self.rec[0].sub(self.rs) as *const [Px; 16]);
             }
             if left {
                 for (y, v) in e.left.iter_mut().enumerate() {
                     *v = *self.rec[0].add(y * self.rs).sub(1);
                 }
             }
-            let sum = |v: &[u8; 16]| v.iter().map(|&v| v as u32).sum::<u32>();
+            let sum = |v: &[Px; 16]| v.iter().map(|&v| v as u32).sum::<u32>();
             e.dc = match (top, left) {
                 (true, true) => (sum(&e.top) + sum(&e.left) + 16) >> 5,
                 (true, false) => (sum(&e.top) + 8) >> 4,
                 (false, true) => (sum(&e.left) + 8) >> 4,
-                _ => 128,
-            } as u8;
+                _ => MID as u32,
+            } as Px;
             pixel::satd_intra::<16>(self.src[0], self.ss, &e)
         };
         let mut best = (2u8, dc + self.lambda * 5);
@@ -841,7 +841,7 @@ impl<'a> MbEnc<'a> {
         let q = qparams(self.qp, true);
         let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
         let (top, left) = (self.mby > 0, self.mbx > 0);
-        let mut coef = [Al([0i16; 16]); 16];
+        let mut coef = [Al([0 as Coef; 16]); 16];
         let mut dc = [0i32; 16];
         let mut nz = [0u8; 16];
         let mut any_ac = false;
@@ -888,7 +888,7 @@ impl<'a> MbEnc<'a> {
             let c = &mut coef[i].0;
             let lv = &mut md.luma[16 * z..16 * z + 16];
             for k in 1..16 {
-                lv[k] = c[ZIGZAG4[k] as usize];
+                lv[k] = c[ZIGZAG4[k] as usize] as i16;
             }
             lv[0] = 0;
             st.nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz[i]);
@@ -898,10 +898,10 @@ impl<'a> MbEnc<'a> {
                 if nz[i] != 0 {
                     dequant4(c, v, q.div6, true);
                     c[0] = dcq[i];
-                    (f.dsp.idct4_add)(dst, self.rs as isize, c.as_mut_ptr());
+                    f.dsp.idct4_add(dst, self.rs, c.as_mut_ptr());
                 } else if dcq[i] != 0 {
                     c[0] = dcq[i];
-                    (f.dsp.idct4_dc_add)(dst, self.rs as isize, c.as_mut_ptr());
+                    f.dsp.idct4_dc_add(dst, self.rs, c.as_mut_ptr());
                 }
             }
         }
@@ -915,7 +915,7 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     fn tq_rec4(&self, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
         let f = self.f;
-        let mut c = Al([0i16; 16]);
+        let mut c = Al([0 as Coef; 16]);
         // SAFETY: the 4x4 block is inside both planes; `c` holds 16 coefficients.
         unsafe {
             let dst = self.rec[0].add(y * 4 * self.rs + x * 4);
@@ -927,7 +927,7 @@ impl<'a> MbEnc<'a> {
             }
             lv[..16].copy_from_slice(&zigzag4(&c.0));
             dequant4(&mut c.0, &f.qt.v4[q.m], q.div6, false);
-            (f.dsp.idct4_add)(dst, self.rs as isize, c.0.as_mut_ptr());
+            f.dsp.idct4_add(dst, self.rs, c.0.as_mut_ptr());
             nz
         }
     }
@@ -936,7 +936,7 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     fn tq_rec8(&self, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
         let f = self.f;
-        let mut c = Al([0i16; 64]);
+        let mut c = Al([0 as Coef; 64]);
         // SAFETY: the 8x8 block is inside both planes; `c` holds 64 coefficients.
         unsafe {
             let dst = self.rec[0].add(y * 8 * self.rs + x * 8);
@@ -947,7 +947,7 @@ impl<'a> MbEnc<'a> {
             }
             scan8(&c.0, mask, (&mut lv[..64]).try_into().unwrap());
             dequant8(&mut c.0, &f.qt.v8[q.m], q.div6);
-            (f.dsp.idct8_add)(dst, self.rs as isize, c.0.as_mut_ptr());
+            f.dsp.idct8_add(dst, self.rs, c.0.as_mut_ptr());
             mask.count_ones()
         }
     }
@@ -998,7 +998,7 @@ impl<'a> MbEnc<'a> {
             let (ma, mb) = (st.i4mode.get(idx - 1), st.i4mode.get(idx - g.s4));
             let pm = if ma < 0 || mb < 0 { 2 } else { ma.min(mb) };
             let mut best = (2i8, u32::MAX);
-            let mut best_px = [0u8; 16];
+            let mut best_px = [0 as Px; 16];
             let mut all = [u32::MAX; 9];
             // SAFETY: the block and its available neighbours are inside the planes; the
             // scratch buffer holds a 4x4 block.
@@ -1100,7 +1100,7 @@ impl<'a> MbEnc<'a> {
             let (ma, mb) = (st.i4mode.get(idx - 1), st.i4mode.get(idx - g.s4));
             let pm = if ma < 0 || mb < 0 { 2 } else { ma.min(mb) };
             let mut best = (2i8, u32::MAX);
-            let mut best_px = [0u8; 64];
+            let mut best_px = [0 as Px; 64];
             let mut all = [u32::MAX; 9];
             // SAFETY: the block and its available neighbours are inside the planes; the
             // scratch buffer holds an 8x8 block.
@@ -1183,7 +1183,7 @@ impl<'a> MbEnc<'a> {
         let st = f.st;
         let q = qparams(self.qpc(), intra);
         let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
-        let mut coef = Al([[0i16; 64]; 2]);
+        let mut coef = Al([[0 as Coef; 64]; 2]);
         let mut dcl = [[0i16; 4]; 2];
         let mut nz = [[0u8; 4]; 2];
         let mut any_ac = false;
@@ -1199,7 +1199,7 @@ impl<'a> MbEnc<'a> {
                     continue;
                 }
             }
-            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const u8, self.rsc));
+            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const Px, self.rsc));
             // SAFETY: the 8x8 chroma block is inside both planes.
             let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut coef.0[pl], &q, self.rdoq, 4) };
             if f.bare > 0 {
@@ -1251,10 +1251,10 @@ impl<'a> MbEnc<'a> {
                     if nz[pl][b] != 0 {
                         dequant4(c, v, q.div6, true);
                         c[0] = dcq[b];
-                        (f.dsp.idct4_add)(dst, self.rsc as isize, c.as_mut_ptr());
+                        f.dsp.idct4_add(dst, self.rsc, c.as_mut_ptr());
                     } else if dcq[b] != 0 {
                         c[0] = dcq[b];
-                        (f.dsp.idct4_dc_add)(dst, self.rsc as isize, c.as_mut_ptr());
+                        f.dsp.idct4_dc_add(dst, self.rsc, c.as_mut_ptr());
                     }
                 }
             }

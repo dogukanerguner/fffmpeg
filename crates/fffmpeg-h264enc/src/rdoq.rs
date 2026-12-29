@@ -3,7 +3,8 @@
 //! by squared error plus the estimated CABAC bits.
 use crate::cabac::{BinCosts, NUM_CTX};
 use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
-use crate::transform::MAX_LEVEL;
+use super::px::*;
+use super::transform::MAX_LEVEL;
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit):
@@ -136,7 +137,7 @@ pub fn trellis<const N: usize>(
 /// `shift` as for plain quantisation, `cat` the residual block category of the entropy coder.
 /// Returns the number of non-zero levels.
 pub fn quant_rdo<const N: usize>(
-    coef: &mut [i16; N],
+    coef: &mut [Coef; N],
     mf: &[u16; N],
     shift: u32,
     scan: &[u8; N],
@@ -145,9 +146,9 @@ pub fn quant_rdo<const N: usize>(
     costs: &BinCosts,
 ) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    if crate::pixel_avx2::available() {
+    if super::pixel_avx2::available() {
         // SAFETY: the processor has the features.
-        return unsafe { crate::rdoq_avx2::quant_rdo(coef, mf, shift, scan, first, cat, costs) };
+        return unsafe { super::rdoq_avx2::quant_rdo(coef, mf, shift, scan, first, cat, costs) };
     }
     quant_with(coef, mf, shift, scan, first, cat, |mag, coded, lev| {
         trellis(N - first, |p| mag[scan[first + p] as usize % N], shift, cat, costs, coded, lev)
@@ -158,7 +159,7 @@ pub fn quant_rdo<const N: usize>(
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn quant_with<const N: usize>(
-    coef: &mut [i16; N],
+    coef: &mut [Coef; N],
     mf: &[u16; N],
     shift: u32,
     scan: &[u8; N],
@@ -186,12 +187,12 @@ pub(crate) fn quant_with<const N: usize>(
     }
     let mut lev = [0u16; N];
     let coded = if cat == 5 { 0 } else { CODED };
-    let mut out = [0i16; N];
+    let mut out = [0 as Coef; N];
     let mut nz = 0;
     if choose(&mag, coded, &mut lev) {
         for p in 0..N - first {
             let idx = scan[first + p] as usize % N;
-            let l = lev[p] as i16;
+            let l = lev[p] as Coef;
             nz += (l != 0) as u32;
             out[idx] = if coef[idx] < 0 { -l } else { l };
         }
@@ -206,7 +207,7 @@ pub(crate) fn quant_with<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transform::{quant, quant_tables};
+    use super::super::transform::{quant, quant_tables};
     use fffmpeg_h264::tables::{ZIGZAG4, ZIGZAG8};
 
     /// The optimised levels never exceed rounding to nearest and never flip a sign.
@@ -225,10 +226,10 @@ mod tests {
             let (m, shift) = (qp % 6, 15 + qp as u32 / 6);
             for round in 0..300 {
                 let amp = 1 + (round % 9) * 40;
-                let mut c4 = [0i16; 16];
-                let mut c8 = [0i16; 64];
-                c4.iter_mut().for_each(|v| *v = (rnd() % (2 * amp + 1) - amp) as i16);
-                c8.iter_mut().for_each(|v| *v = (rnd() % (2 * amp + 1) - amp) as i16);
+                let mut c4 = [0 as Coef; 16];
+                let mut c8 = [0 as Coef; 64];
+                c4.iter_mut().for_each(|v| *v = (rnd() % (2 * amp + 1) - amp) as Coef);
+                c8.iter_mut().for_each(|v| *v = (rnd() % (2 * amp + 1) - amp) as Coef);
                 let (mut a, mut b) = (c4, c4);
                 quant(&mut a, &t.mf4[m], 1 << (shift - 1), shift);
                 quant_rdo(&mut b, &t.mf4[m], shift, &ZIGZAG4, 0, 2, &ctx);
@@ -287,10 +288,10 @@ mod tests {
             let mut lev = [0u16; 64];
             trellis(n, |p| mag[p], SHIFT, cat, &costs, coded, &mut lev);
             #[cfg(target_arch = "x86_64")]
-            if crate::pixel_avx2::available() {
+            if super::super::pixel_avx2::available() {
                 let mut same = [0u16; 64];
                 // SAFETY: the processor has the features.
-                unsafe { crate::rdoq_avx2::trellis(n, |p| mag[p], SHIFT, cat, &costs, coded, &mut same) };
+                unsafe { super::super::rdoq_avx2::trellis(n, |p| mag[p], SHIFT, cat, &costs, coded, &mut same) };
                 assert_eq!(lev, same, "round {round}");
             }
             let got = cost(&lev.map(|l| l as i16)[..n]);
