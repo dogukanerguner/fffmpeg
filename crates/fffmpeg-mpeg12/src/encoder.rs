@@ -80,6 +80,8 @@ pub struct Mpeg12Encoder {
     before: [Found; 2],
     /// The numbers of the pictures in `refs`.
     numbers: [i64; 2],
+    /// Whether the last one of `refs` is a P picture.
+    moved: bool,
     /// Pictures that came in, and where the last key picture was.
     count: u64,
     key: Option<u64>,
@@ -334,6 +336,7 @@ impl Mpeg12Encoder {
             refs: [None, None],
             before: Default::default(),
             numbers: [0; 2],
+            moved: false,
             count: 0,
             key: None,
             group: 0,
@@ -525,7 +528,9 @@ impl Mpeg12Encoder {
         let before = match kind {
             1 => [&none; 2],
             2 => [&self.before[0], &none],
-            _ => [&self.before[1], &self.before[0]],
+            // (the next picture, if it is not a key picture)
+            _ if self.moved => [&self.before[1], &self.before[0]],
+            _ => [&self.before[1], &none],
         };
         let number = new.number as i64;
         let apart = [if kind == 3 { 0 } else { 1 }, 1].map(|i| number - self.numbers[i]);
@@ -534,7 +539,7 @@ impl Mpeg12Encoder {
         let run = || {
             let refs = [refs[0].as_deref(), refs[1].as_deref()];
             let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, apart, &set);
-            if kind == 2 && choices.iter().filter(|c| c.intra).count() as f64 > limit {
+            if kind == 2 && choices.iter().filter(|c| c.strange).count() as f64 > limit {
                 return None;
             }
             let mut q = self.rate.quantiser(kind, variance);
@@ -588,6 +593,7 @@ impl Mpeg12Encoder {
             self.before[usize::from(kind) - 2] = Found { choices: coded.choices, apart };
         }
         if kind < 3 {
+            self.moved = kind == 2;
             self.numbers = [self.numbers[1], number];
             drop(refs);
             let before = std::mem::replace(&mut self.refs[1], Some(Arc::new(coded.recon)));

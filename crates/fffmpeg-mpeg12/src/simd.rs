@@ -178,6 +178,19 @@ pub(crate) fn sad_beside(u: &[u8], v: &[u8], pitch: usize, patch: &[u8; 256], h:
     total_of(t)
 }
 
+/// The sums of the first eight rows of these blocks.
+#[inline(always)]
+pub(crate) fn sums_beside(u: &[u8], v: &[u8], pitch: usize) -> (u32, u32) {
+    assert!(pitch < 1 << 24 && u.len().min(v.len()) >= 7 * pitch + 8);
+    let (mut t, zero) = (nothing(), pair(0, 0));
+    for y in 0..8 {
+        // SAFETY: `y` is below 8; the lengths are checked above.
+        let own = unsafe { beside(load::<8>(u.as_ptr().add(y * pitch)), load::<8>(v.as_ptr().add(y * pitch))) };
+        t = differences(t, own, zero);
+    }
+    halves(t)
+}
+
 /// Every sample of `a` the mean of itself and that of `b`.
 #[inline(always)]
 pub(crate) fn average(a: &mut [u8; 256], b: &[u8; 256]) {

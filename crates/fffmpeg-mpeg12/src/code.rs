@@ -26,6 +26,8 @@ static CODES: LazyLock<[Codes; 2]> = LazyLock::new(|| {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Choice {
     pub intra: bool,
+    /// Luma alone has nothing to do with the reference.
+    pub strange: bool,
     pub mode: Mode,
     /// [`FORWARD`], [`BACKWARD`] or both.
     pub dirs: u8,
@@ -52,7 +54,7 @@ fn stretch(now: i64, then: i64) -> i32 {
 }
 
 const INTRA_CHOICE: Choice =
-    Choice { intra: true, mode: Mode::Whole, dirs: 0, mv: [[[0; 2]; 2]; 2], select: [[0; 2]; 2] };
+    Choice { intra: true, strange: true, mode: Mode::Whole, dirs: 0, mv: [[[0; 2]; 2]; 2], select: [[0; 2]; 2] };
 
 /// What the coding of a frame needs besides [`Job`].
 #[derive(Clone, Copy)]
@@ -330,6 +332,29 @@ impl Chooser<'_> {
         // the vectors come from luma alone, but the choice is between all samples
         let mut colour = 0;
         if let [Some((f, cf, rf)), Some((b, cb, rb))] = found {
+            let v = [f, b];
+            let (cf, cb) = (cf + extra(FORWARD), cb + extra(BACKWARD));
+            let one = |s: usize| {
+                let mut mv = [[[0; 2]; 2]; 2];
+                mv[0][s] = v[s];
+                Choice { intra: false, dirs: [FORWARD, BACKWARD][s], mv, ..Default::default() }
+            };
+            // the likelier one first: chroma is looked at only where it can make a difference
+            let first = usize::from(cb < cf);
+            let mut patches = [[0; 256]; 2];
+            patches[first] = self.chroma_patch(x, first, v[first]);
+            (best, cost, colour) = (one(first), cf.min(cb), self.chroma(x, &patches[first]));
+            let second = 1 - first;
+            let mut known = false;
+            let c = cf.max(cb);
+            if c < cost + colour {
+                patches[second] = self.chroma_patch(x, second, v[second]);
+                known = true;
+                let k = self.chroma(x, &patches[second]);
+                if c + k < cost + colour {
+                    (best, cost, colour) = (one(second), c, k);
+                }
+            }
             let mut patch: Block16 = [0; 256];
             let (px, py) = (x as i32 * 32, self.row as i32 * 32);
             for (s, v, average) in [(0, f, false), (1, b, true)] {
@@ -337,24 +362,20 @@ impl Chooser<'_> {
                     crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, average);
                 }
             }
-            let (mut p, q) = (self.chroma_patch(x, 0, f), self.chroma_patch(x, 1, b));
-            let (kf, kb) = (self.chroma(x, &p), self.chroma(x, &q));
-            crate::simd::average(&mut p, &q);
-            let both = FORWARD | BACKWARD;
             // the vectors cost what they cost alone
-            let c = rf + rb + sad::<false, false>(block, pitch, &patch, 16, 16, u32::MAX);
-            let none = [0; 2];
-            let ways = [
-                (FORWARD, [[f, none], [none; 2]], cf, kf),
-                (BACKWARD, [[none, b], [none; 2]], cb, kb),
-                (both, [[f, b]; 2], c, self.chroma(x, &p)),
-            ];
-            let mut least = u32::MAX;
-            for (dirs, mv, c, k) in ways {
-                let c = c + extra(dirs);
-                if c + k < least {
-                    (best, cost, colour) = (Choice { intra: false, dirs, mv, ..Default::default() }, c, k);
-                    least = c + k;
+            let dirs = FORWARD | BACKWARD;
+            let rates = rf + rb + extra(dirs);
+            let most = (cost + colour).saturating_sub(rates);
+            let c = rates + sad::<false, false>(block, pitch, &patch, 16, 16, most);
+            if c < cost + colour {
+                if !known {
+                    patches[second] = self.chroma_patch(x, second, v[second]);
+                }
+                let [mut p, q] = patches;
+                crate::simd::average(&mut p, &q);
+                let k = self.chroma(x, &p);
+                if c + k < cost + colour {
+                    (best, cost, colour) = (Choice { intra: false, dirs, mv: [v; 2], ..Default::default() }, c, k);
                 }
             }
         } else if !best.intra {
@@ -382,11 +403,12 @@ impl Chooser<'_> {
             }
         }
         let own = (40 * price) >> 4;
-        let cost = cost.saturating_add(colour);
+        let (luma, cost) = (cost, cost.saturating_add(colour));
         if cost >= own {
             let flat = flatness(block, pitch) + own;
+            best.strange = flat <= luma;
             if flat <= cost && flat + self.chroma_flatness(x) <= cost {
-                best = Choice { intra: true, ..Default::default() };
+                best = Choice { intra: true, strange: best.strange, ..Default::default() };
             }
         }
         best
@@ -400,10 +422,7 @@ impl Chooser<'_> {
         let v = [v[0] / (1 << sx), v[1] / (1 << sy)];
         let (px, py) = ((x as i32 * 32) >> sx, (self.row as i32 * 32) >> sy);
         if let Some(r) = self.job.refs[s] {
-            for p in 1..3 {
-                let out = &mut patch[(p - 1) * 8..];
-                crate::mc::predict(r.source(p), px + v[0], py + v[1], 8, 16 >> sy, out, 16, false);
-            }
+            crate::mc::chroma(r, (px + v[0], py + v[1]), 16 >> sy, &mut patch);
         }
         patch
     }
@@ -431,13 +450,10 @@ impl Chooser<'_> {
         let mut total = 0;
         for y in (0..h).step_by(8) {
             let [u, v] = [&u[y * pitch..], &v[y * pitch..]];
-            let mean = |p: &[u8]| {
-                let sum = p.chunks(pitch).take(8).flat_map(|l| &l[..8]).map(|&s| u32::from(s)).sum::<u32>();
-                ((sum + 32) >> 6) as u8
-            };
-            let mut patch: Block16 = [mean(v); 256];
-            let mean = mean(u);
-            patch.chunks_exact_mut(16).for_each(|l| l[..8].fill(mean));
+            let (a, b) = crate::simd::sums_beside(u, v, pitch);
+            let mean = |sum: u32| ((sum + 32) >> 6) as u8;
+            let mut patch: Block16 = [mean(b); 256];
+            patch.chunks_exact_mut(16).for_each(|l| l[..8].fill(mean(a)));
             total += crate::simd::sad_beside(u, v, pitch, &patch, 8);
         }
         total
@@ -918,4 +934,42 @@ impl<'a> Coder<'a> {
 #[inline(always)]
 fn put(w: &mut Writer, code: (u16, u8)) {
     w.put(u32::from(code.0), u32::from(code.1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vectors_go_with_the_distance() {
+        // the second of two B pictures, from the first one and from the picture shown next
+        assert_eq!((stretch(2, 1), stretch(-1, 3), stretch(5, 0)), (512, -85, 0));
+        let to = |v: i32, by: i32| (v * by + 128) >> 8;
+        assert_eq!((to(-34, stretch(2, 1)), to(-102, stretch(-1, 3))), (-68, 34));
+    }
+
+    #[test]
+    fn chroma_is_seen() {
+        let mut s = 1u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 24) as u8
+        };
+        let (u, v): (Vec<u8>, Vec<u8>) = (0..19 * 16).map(|_| (next(), next())).unzip();
+        let mut patch = [0u8; 256];
+        patch.iter_mut().for_each(|p| *p = next());
+        for h in [8, 16] {
+            let right = (0..h).flat_map(|y| (0..8).map(move |x| (y, x))).map(|(y, x)| {
+                let at = |a: &[u8], i: usize| u32::from(a[y * 19 + x].abs_diff(patch[y * 16 + i]));
+                at(&u, x) + at(&v, x + 8)
+            });
+            assert_eq!(crate::simd::sad_beside(&u, &v, 19, &patch, h), right.sum::<u32>());
+        }
+        let sum = |a: &[u8]| (0..64).map(|i| u32::from(a[i / 8 * 19 + i % 8])).sum::<u32>();
+        assert_eq!(crate::simd::sums_beside(&u, &v, 19), (sum(&u), sum(&v)));
+        let (mut mean, old) = (patch, patch);
+        let other = std::array::from_fn(|i| old[255 - i]);
+        crate::simd::average(&mut mean, &other);
+        assert!((0..256).all(|i| mean[i] == ((u32::from(old[i]) + u32::from(other[i]) + 1) / 2) as u8));
+    }
 }

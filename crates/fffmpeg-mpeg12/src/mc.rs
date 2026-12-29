@@ -41,6 +41,29 @@ pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [
     outside(s, (x, y), (hx, hy), (w, h), out, stride, average);
 }
 
+/// The blocks of `h` (up to 16) rows of both chroma planes at `(x, y)`, side by side in `out`.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) fn chroma(from: &Planes, (x, y): (i32, i32), h: usize, out: &mut [u8; 256]) {
+    let (u, v) = (from.source(1), from.source(2));
+    let (hx, hy, px, py) = ((x & 1) as usize, (y & 1) as usize, (x >> 1) as usize, (y >> 1) as usize);
+    // (a negative place is a very large one)
+    let inside = (1..=16).contains(&h) && px | py | u.stride < 1 << 24 && u.stride == v.stride;
+    if inside && px + 8 + hx <= u.width && py + h + hy <= u.height {
+        let at = py * u.stride + px;
+        if u.data.len().min(v.data.len()) >= at + (h - 1 + hy) * u.stride + 8 + hx {
+            let to = out.as_mut_ptr();
+            // SAFETY: the last sample that is read is in both planes; `out` has 16 rows of 16.
+            unsafe {
+                let from = [u.data.as_ptr().add(at), v.data.as_ptr().add(at)];
+                return blend_at::<8, false, 2>(from, u.stride, (hx, hy), h, [to, to.add(8)], 16);
+            }
+        }
+    }
+    predict(u, x, y, 8, h, out, 16, false);
+    predict(v, x, y, 8, h, &mut out[8..], 16, false);
+}
+
 /// Outside the picture (streams should not): its edge goes on.
 #[cold]
 fn outside(
