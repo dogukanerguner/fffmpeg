@@ -534,6 +534,10 @@ pub fn edge_offset<P: Pixel>(d: &mut [P], v: &[P], a: &[P], b: &[P], offset: &[i
     if crate::arm::sao::edge(d, v, a, b, offset, bit_depth) {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::x86::sao::edge(d, v, a, b, offset, bit_depth) {
+        return;
+    }
     for i in 0..n {
         let (x, a, b) = (v[i].wide(), a[i].wide(), b[i].wide());
         let k = (x > a) as i16 - (x < a) as i16 + (x > b) as i16 - (x < b) as i16;

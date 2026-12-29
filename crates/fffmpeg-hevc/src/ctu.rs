@@ -1360,6 +1360,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         // (small ones without a call)
         match log2 {
             2 => coeffs[..16].fill(0),
+            // (nothing else is looked at then)
+            _ if !EXTENDED && !skip && !cu.lossless && last == [0, 0] => coeffs[..16].fill(0),
             3 => coeffs[..64].fill(0),
             _ => coeffs.fill(0),
         }

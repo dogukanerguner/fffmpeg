@@ -549,7 +549,7 @@ unsafe fn by_two<T: Halves>(s: &impl Strip, x: usize, n: usize) {
 
 /// What the processor has.
 const SSE41: u8 = 1;
-const AVX2: u8 = 2;
+pub const AVX2: u8 = 2;
 /// AVX-512 F, BW, VL and VNNI.
 const AVX512: u8 = 3;
 
@@ -870,17 +870,33 @@ pub fn predict<'a, P: Px, const N: usize>(
 pub static AT_MOST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AVX512);
 
 #[inline(always)]
-fn tier() -> u8 {
+pub fn tier() -> u8 {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // (one look instead of five: this is asked for every block)
+    static TIER: AtomicU8 = AtomicU8::new(UNKNOWN);
+    const UNKNOWN: u8 = 255;
+    let tier = match TIER.load(Relaxed) {
+        UNKNOWN => {
+            let t = look();
+            TIER.store(t, Relaxed);
+            t
+        }
+        t => t,
+    };
+    #[cfg(test)]
+    return tier.min(AT_MOST.load(Relaxed));
+    #[cfg(not(test))]
+    tier
+}
+
+#[cold]
+fn look() -> u8 {
     use std::arch::is_x86_feature_detected as has;
-    let tier = if has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2") {
+    if has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2") {
         AVX512
     } else if has!("avx2") {
         AVX2
     } else {
         has!("sse4.1") as u8 * SSE41
-    };
-    #[cfg(test)]
-    return tier.min(AT_MOST.load(std::sync::atomic::Ordering::Relaxed));
-    #[cfg(not(test))]
-    tier
+    }
 }

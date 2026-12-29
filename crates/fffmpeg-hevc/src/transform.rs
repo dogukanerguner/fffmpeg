@@ -164,6 +164,10 @@ fn four(src: &[i16; 16], m: &[[i16; 4]; 4], shift: u32) -> [i16; 16] {
 fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usize, max: i16) {
     #[cfg(target_arch = "aarch64")]
     crate::arm::transform::add(dst, stride, r, n, max);
+    #[cfg(target_arch = "x86_64")]
+    if crate::x86::add(dst, stride, r, n, None) {
+        return;
+    }
     #[cfg(not(target_arch = "aarch64"))]
     for y in 0..n {
         let (d, r) = (&mut dst[y * stride..][..n], &r[y * n..][..n]);
@@ -173,6 +177,13 @@ fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usi
             }
         }
     }
+}
+
+/// All residual samples of a block without another coefficient than the first.
+#[inline(always)]
+fn only_dc(c: i16, bit_depth: u32) -> i16 {
+    let (v, shift) = ((c as i32 * 64 + 64) >> 7, 20 - bit_depth);
+    ((v * 64 + (1 << (shift - 1))) >> shift) as i16
 }
 
 /// Transform the coefficients of a block (rows of `1 << log2`) to residual samples.
@@ -189,8 +200,8 @@ fn transform(c: &mut Coeffs, r: Residual, bit_depth: u32) {
             }
         }
         Transform::Dct if r.reach == 1 => {
-            let v = (c[0] as i32 * 64 + 64) >> 7;
-            c[..n * n].fill(((v * 64 + (1 << (shift - 1))) >> shift) as i16);
+            let v = only_dc(c[0], bit_depth);
+            c[..n * n].fill(v);
         }
         _ if n == 4 => {
             let m = if r.kind == Transform::Dst { &DST } else { &DCT_4 };
@@ -218,6 +229,13 @@ fn add_any<P: Pixel>(dst: &mut [P], stride: usize, r: &[i16], n: usize, bit_dept
 /// Transform the coefficients of a block and add them. They are residual samples then.
 #[inline(always)]
 pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if r.kind == Transform::Dct && r.reach == 1 {
+        let v = only_dc(c[0], bit_depth);
+        if crate::x86::add(dst, stride, &[], 1 << r.log2, Some(v)) {
+            return;
+        }
+    }
     transform(c, r, bit_depth);
     add_any(dst, stride, c, 1 << r.log2, bit_depth);
 }
