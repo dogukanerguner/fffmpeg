@@ -4,7 +4,10 @@
 Publishes for hours: rtmp, srt, rtsp or whip to MediaMTX in docker, or hls into a directory.
 Four programs do it at the same time, fffmpeg and ffmpeg, each once with -c copy and once with
 libx264 at 4 Mbit/s, all from one source that has a white flash and a beep every four seconds.
-The server is killed and started again every SERVER_RESTART_MINUTES (20), and in the encoded
+The server is killed and started again every SERVER_RESTART_MINUTES (20); in runs of an hour or more
+the first ten times come after two minutes each: until then the heap still finds its size (what is
+freed when a session ends lies elsewhere than what the next one needs), and that is not taken for
+memory that grows with time. And in the encoded
 streams the time stamps run over their 33 or 32 bits when 5/12 of the time are over.
 
 Every half minute the memory and processor time of the programs are read, and now and then each
@@ -20,6 +23,9 @@ os.chdir(WORK)
 TICK = os.sysconf("SC_CLK_TCK")
 NAME = "soak-mediamtx"
 START = time.monotonic()
+# Restarts at the beginning, and the minutes between them.
+QUICK = (10, 2) if MINUTES >= 60 and PROTOCOL != "hls" else (0, 0)
+WARM = QUICK[0] * QUICK[1] + 5 if QUICK[0] else MINUTES / 4
 
 
 def minutes():
@@ -169,7 +175,7 @@ def report(programs, whole, restarts):
     say(f"\n== {PROTOCOL}: {minutes():.0f} minutes, {restarts} restarts of the server, distance of beep and flash in the source {whole} ms")
     for p in programs:
         m = [k for _, k in p.memory]
-        late = [(t, k) for t, k in p.memory if t > minutes() / 4]
+        late = [(t, k) for t, k in p.memory if t > WARM]
         bad = []
         say(f"-- {p.name}: started {p.starts} times, {p.threads} threads, {p.files} open files")
         if m:
@@ -178,7 +184,15 @@ def report(programs, whole, restarts):
         if len(late) > 5 and p.starts == 1:
             x, y = sum(t for t, _ in late) / len(late), sum(k for _, k in late) / len(late)
             slope = sum((t - x) * (k - y) for t, k in late) / sum((t - x) ** 2 for t, _ in late) * 60
-            say(f"   memory after the first quarter: {slope:+.0f} KB in an hour")
+            say(f"   memory after {WARM:.0f} minutes: {slope:+.0f} KB in an hour")
+            m0, m1 = p.memory[0][1] / 1024, late[0][1] / 1024
+            top, steps = late[0][1], []
+            for t, m in late:
+                if m > top + 200:
+                    steps.append(f"{t:.1f}':+{m - top}")
+                top = max(top, m)
+            say(f"   steps of more than 200 KB after that: {' '.join(steps) or 'none'}")
+            say(f"   from the start until then: {m0:.1f} to {m1:.1f} MB; at the end {late[-1][1] / 1024:.1f}")
             half = len(late) // 2
             grown = (sum(k for _, k in late[half:]) / (len(late) - half) - sum(k for _, k in late[:half]) / half) / 1024
             if grown > max(2, y / 1024 * 0.05):
@@ -222,14 +236,14 @@ def main():
     programs, restarts = [Program(t, e) for t in tools for e in (False, True)], 0
     # (between two restarts, the first time soon)
     every = min(10, MINUTES / 6, RESTART / 2)
-    next_pull, next_restart, next_say = every / 2, RESTART, 0
+    next_pull, next_restart, next_say = every / 2, QUICK[1] or RESTART, 0
     while minutes() < MINUTES:
         time.sleep(min(30, MINUTES * 60 / 40))
         for p in programs:
             p.look()
         now = minutes()
         if now >= next_restart and now < MINUTES - every / 2:
-            next_restart += RESTART
+            next_restart += QUICK[1] if restarts + 1 < QUICK[0] else RESTART
             if PROTOCOL != "hls":
                 restarts += 1
                 server(False)
