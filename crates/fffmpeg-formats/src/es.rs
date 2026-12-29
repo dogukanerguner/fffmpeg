@@ -1483,6 +1483,7 @@ fn open_es<P: EsParser + 'static>(
     d.ts = Timestamper::new(info.delay);
     let mut st = Stream::new(0, params, rate.inv());
     st.start_time = Some(0);
+    st.told_rate = info.frame_rate.filter(|r| r.num > 0 && r.den > 0);
     d.streams.push(st);
     Ok(Box::new(d))
 }

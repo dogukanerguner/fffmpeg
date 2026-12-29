@@ -768,6 +768,10 @@ impl Mp4Demuxer {
             st.disposition.default = item.primary;
             st.disposition.set("dependent", item.tile);
             item.orientation.store(&mut st.metadata);
+            if !item.name.is_empty() {
+                st.metadata.set("title", item.name);
+            }
+            st.attached = item.attached;
             self.streams.push(st);
             self.tracks.push(Track {
                 track_id: item.id,
@@ -792,6 +796,13 @@ impl Mp4Demuxer {
             });
         }
         self.grids = pictures.grids;
+        // (as ffmpeg has it: how bright the pictures are is said once, of the last stream)
+        let grids = self.grids.iter().map(|g| g.attached.light);
+        let light = self.streams.iter().map(|s| s.attached.light).chain(grids).flatten().next();
+        self.streams.iter_mut().for_each(|s| s.attached.light = None);
+        if let Some(s) = self.streams.last_mut() {
+            s.attached.light = light;
+        }
         Ok(())
     }
 

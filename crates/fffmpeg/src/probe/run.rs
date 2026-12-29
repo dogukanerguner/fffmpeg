@@ -607,6 +607,32 @@ fn show_side_data(w: &mut Writer, sec: Sec, sd: &SideData, frame: bool) {
             w.int("rotation", if r.is_nan() { 0 } else { r as i64 });
             w.footer();
         }
+        SideData::Icc(_) => {
+            w.header_typed(sec, "ICC Profile");
+            w.str("side_data_type", "ICC Profile");
+            w.footer();
+        }
+        SideData::Exif(n) => {
+            w.header_typed(sec, "EXIF metadata");
+            w.str("side_data_type", "EXIF metadata");
+            w.int("size", *n as i64);
+            w.footer();
+        }
+        SideData::Cropping(edges) => {
+            w.header_typed(sec, "Frame Cropping");
+            w.str("side_data_type", "Frame Cropping");
+            for (key, n) in ["crop_top", "crop_bottom", "crop_left", "crop_right"].iter().zip(edges) {
+                w.int(key, *n as i64);
+            }
+            w.footer();
+        }
+        SideData::Light(most, average) => {
+            w.header_typed(sec, "Content light level metadata");
+            w.str("side_data_type", "Content light level metadata");
+            w.int("max_content", *most as i64);
+            w.int("max_average", *average as i64);
+            w.footer();
+        }
         SideData::BitRates(most, buffer) => {
             w.header_typed(sec, "CPB properties");
             w.str("side_data_type", "CPB properties");
@@ -625,11 +651,79 @@ fn show_side_data(w: &mut Writer, sec: Sec, sd: &SideData, frame: bool) {
     }
 }
 
-fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, decoded: bool) {
-    let (sec, disp_sec, tags_sec) = if in_program {
-        (Sec::ProgramStream, Sec::ProgramStreamDisposition, Sec::ProgramStreamTags)
-    } else {
-        (Sec::Stream, Sec::StreamDisposition, Sec::StreamTags)
+fn show_group(
+    w: &mut Writer,
+    cli: &Cli,
+    i: usize,
+    g: &info::GroupInfo,
+    media: &Media,
+    decoded: &dyn Fn(usize) -> bool,
+) {
+    let (grid, streams) = (&g.grid, g.streams());
+    w.header(Sec::StreamGroup);
+    w.int("index", i as i64);
+    w.str("id", &format!("0x{:x}", grid.id));
+    w.int("nb_streams", streams.len() as i64);
+    w.str("type", "Tile Grid");
+    if w.wants(Sec::StreamGroupComponents) {
+        w.header(Sec::StreamGroupComponents);
+        w.header_typed(Sec::StreamGroupComponent, "Tile Grid");
+        w.int("nb_tiles", grid.tiles.len() as i64);
+        w.int("coded_width", grid.coded_width as i64);
+        w.int("coded_height", grid.coded_height as i64);
+        w.int("horizontal_offset", 0);
+        w.int("vertical_offset", 0);
+        w.int("width", grid.width as i64);
+        w.int("height", grid.height as i64);
+        w.header(Sec::StreamGroupSubcomponents);
+        for (s, x, y) in &grid.tiles {
+            w.header_typed(Sec::StreamGroupSubcomponent, "tile_offset");
+            // (its place in the group)
+            w.int("stream_index", streams.iter().position(|i| i == s).unwrap_or(0) as i64);
+            w.int("tile_horizontal_offset", *x as i64);
+            w.int("tile_vertical_offset", *y as i64);
+            w.footer();
+        }
+        w.footer();
+        w.footer();
+        w.footer();
+    }
+    if w.wants(Sec::StreamGroupDisposition) {
+        show_disposition(w, Sec::StreamGroupDisposition, grid.default as u32);
+    }
+    if w.wants(Sec::StreamGroupStreams) {
+        w.header(Sec::StreamGroupStreams);
+        for i in streams {
+            if let Some(s) = media.streams.get(i) {
+                show_stream(w, cli, s, Within::Group, decoded(i));
+            }
+        }
+        w.footer();
+    }
+    w.footer();
+}
+
+fn show_disposition(w: &mut Writer, sec: Sec, disposition: u32) {
+    w.header(sec);
+    for (bit, name) in DISPOSITIONS.iter().enumerate() {
+        w.int(name, (disposition >> bit & 1) as i64);
+    }
+    w.footer();
+}
+
+/// Where a stream is shown.
+#[derive(Clone, Copy)]
+enum Within {
+    File,
+    Program,
+    Group,
+}
+
+fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, within: Within, decoded: bool) {
+    let (sec, disp_sec, tags_sec) = match within {
+        Within::Program => (Sec::ProgramStream, Sec::ProgramStreamDisposition, Sec::ProgramStreamTags),
+        Within::File => (Sec::Stream, Sec::StreamDisposition, Sec::StreamTags),
+        Within::Group => (Sec::StreamGroupStream, Sec::StreamGroupStreamDisposition, Sec::StreamGroupStreamTags),
     };
     w.header(sec);
     w.int("index", s.index as i64);
@@ -764,11 +858,7 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
         }
     }
     if w.wants(disp_sec) {
-        w.header(disp_sec);
-        for (bit, name) in DISPOSITIONS.iter().enumerate() {
-            w.int(name, (s.disposition >> bit & 1) as i64);
-        }
-        w.footer();
+        show_disposition(w, disp_sec, s.disposition);
     }
     if w.wants(tags_sec) {
         show_tags(w, tags_sec, &s.tags);
@@ -789,7 +879,7 @@ fn show_format(w: &mut Writer, cli: &Cli, m: &Media) {
     w.str("filename", cli.print_filename.as_deref().unwrap_or(&fffmpeg_core::redact::redact(&f.filename)));
     w.int("nb_streams", f.nb_streams as i64);
     w.int("nb_programs", f.nb_programs as i64);
-    w.int("nb_stream_groups", 0);
+    w.int("nb_stream_groups", m.groups.len() as i64);
     w.str("format_name", &f.format_name);
     if !cli.bitexact {
         w.str("format_long_name", &f.format_long_name);
@@ -1692,7 +1782,7 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             w.header(Sec::ProgramStreams);
             for &i in &p.streams {
                 if selected.get(i) == Some(&true) {
-                    show_stream(w, cli, &media.streams[i], true, decoded(i));
+                    show_stream(w, cli, &media.streams[i], Within::Program, decoded(i));
                 }
             }
             w.footer();
@@ -1702,13 +1792,16 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     }
     if sel.wants(Sec::StreamGroups) {
         w.header(Sec::StreamGroups);
+        for (i, g) in media.groups.iter().enumerate() {
+            show_group(w, cli, i, g, &media, &decoded);
+        }
         w.footer();
     }
     if sel.wants(Sec::Streams) {
         w.header(Sec::Streams);
         for (i, s) in media.streams.iter().enumerate() {
             if selected[i] {
-                show_stream(w, cli, s, false, decoded(i));
+                show_stream(w, cli, s, Within::File, decoded(i));
             }
         }
         w.footer();

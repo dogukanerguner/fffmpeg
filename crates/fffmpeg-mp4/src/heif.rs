@@ -3,7 +3,7 @@
 //! As in ffmpeg, every coded picture of the file is a stream of one packet at one frame per
 //! second, and a picture cut into tiles is a group of such streams ([`TileGrid`]).
 use crate::boxes::{boxes, find, Rd};
-use fffmpeg_core::{Error, Orientation, Result, TileGrid};
+use fffmpeg_core::{Attached, Error, Orientation, Result, TileGrid};
 
 /// A picture of the file that is coded in one piece.
 pub(crate) struct Item {
@@ -25,6 +25,8 @@ pub(crate) struct Item {
     pub primary: bool,
     /// Part of a grid.
     pub tile: bool,
+    pub name: String,
+    pub attached: Attached,
 }
 
 pub(crate) struct Pictures {
@@ -78,8 +80,8 @@ fn locations(b: &[u8]) -> Result<Vec<(u32, Location)>> {
     Ok(all)
 }
 
-/// `iinf`: the items and their types.
-fn kinds(b: &[u8]) -> Result<Vec<(u32, [u8; 4])>> {
+/// `iinf`: the items, their types and names.
+fn kinds(b: &[u8]) -> Result<Vec<(u32, [u8; 4], String)>> {
     let mut r = Rd::new(b);
     let (version, _) = r.full()?;
     r.skip(if version == 0 { 2 } else { 4 })?;
@@ -90,19 +92,21 @@ fn kinds(b: &[u8]) -> Result<Vec<(u32, [u8; 4])>> {
         if &tag == b"infe" && version >= 2 {
             let id = if version == 2 { r.u16()? as u32 } else { r.u32()? };
             r.skip(2)?;
-            all.push((id, r.tag()?));
+            let kind = r.tag()?;
+            let name = r.rest().split(|c| *c == 0).next().unwrap_or(&[]);
+            all.push((id, kind, String::from_utf8_lossy(name).into_owned()));
         }
     }
     Ok(all)
 }
 
-/// `iref`: the tiles of every grid.
-fn tiles(b: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
+/// `iref`: references of one kind, such as the tiles of every grid (`dimg`).
+fn references(b: &[u8], kind: &[u8; 4]) -> Result<Vec<(u32, Vec<u32>)>> {
     let mut r = Rd::new(b);
     let (version, _) = r.full()?;
     let mut all = Vec::new();
     for (tag, b, _) in boxes(r.rest()).take(MAX_ITEMS) {
-        if &tag != b"dimg" {
+        if &tag != kind {
             continue;
         }
         let mut r = Rd::new(b);
@@ -191,7 +195,8 @@ pub(crate) fn parse(meta: &[u8], mut read: impl FnMut(&[(u64, Option<u64>)]) -> 
     };
     let kinds = kinds(need(b"iinf")?)?;
     let mut places = locations(need(b"iloc")?)?;
-    let tiles = find(meta, b"iref").map_or(Ok(Vec::new()), tiles)?;
+    let iref = |kind| find(meta, b"iref").map_or(Ok(Vec::new()), |b| references(b, kind));
+    let (tiles, about) = (iref(b"dimg")?, iref(b"cdsc")?);
     let idat = find(meta, b"idat").unwrap_or(&[]);
     let iprp = need(b"iprp")?;
     let props: Vec<([u8; 4], &[u8])> =
@@ -204,7 +209,19 @@ pub(crate) fn parse(meta: &[u8], mut read: impl FnMut(&[(u64, Option<u64>)]) -> 
     // (contents of a grid's item, to be read once all pictures are known)
     let mut plans: Vec<(Item, Vec<u32>)> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    for (id, kind) in kinds {
+    let exif: Vec<u32> = kinds.iter().filter(|k| &k.1 == b"Exif").map(|k| k.0).collect();
+    // (metadata that cannot be read is no reason to refuse the picture)
+    let exif: Vec<(u32, usize)> = exif
+        .into_iter()
+        .filter_map(|id| {
+            let place = &places.iter().find(|p| p.0 == id)?.1;
+            let b = if place.in_header { return None } else { read(&place.extents).ok()? };
+            // the place of the TIFF header, counted from behind this number
+            let skip = Rd::new(&b).u32().ok()? as usize;
+            Some((id, b.len().checked_sub(4)?.checked_sub(skip)?))
+        })
+        .collect();
+    for (id, kind, name) in kinds {
         let grid = &kind == b"grid";
         if !grid && !matches!(&kind, b"hvc1" | b"av01" | b"avc1" | b"jpeg") {
             continue;
@@ -225,7 +242,12 @@ pub(crate) fn parse(meta: &[u8], mut read: impl FnMut(&[(u64, Option<u64>)]) -> 
             inline: None,
             primary: primary == Some(id),
             tile: tiles.iter().any(|(_, t)| t.contains(&id)),
+            name,
+            attached: Attached::default(),
         };
+        if let Some(e) = exif.iter().find(|e| about.iter().any(|(from, to)| *from == e.0 && to.contains(&id))) {
+            item.attached.exif = e.1;
+        }
         let own = links.iter().filter(|l| l.0 == id).flat_map(|l| &l.1);
         for (tag, b) in own.filter_map(|&n| props.get(n.checked_sub(1)?)) {
             let mut r = Rd::new(b);
@@ -237,6 +259,8 @@ pub(crate) fn parse(meta: &[u8], mut read: impl FnMut(&[(u64, Option<u64>)]) -> 
                 b"hvcC" | b"av1C" | b"avcC" => item.config = Some((*tag, b.to_vec())),
                 // (an ICC profile may stand next to the numbers, which count)
                 b"colr" if b.starts_with(b"nclx") => item.colr = Some(b.to_vec()),
+                b"colr" if b.starts_with(b"prof") || b.starts_with(b"rICC") => item.attached.icc = b.len() - 4,
+                b"clli" => item.attached.light = Some((r.u16()?, r.u16()?)),
                 b"pasp" => item.sar = Some((r.u32()?, r.u32()?)),
                 b"clap" => {
                     if let Some(c) = clean_aperture(b, item.width, item.height) {
@@ -292,6 +316,7 @@ pub(crate) fn parse(meta: &[u8], mut read: impl FnMut(&[(u64, Option<u64>)]) -> 
             default: item.primary,
             orientation: item.orientation,
             crop: item.crop,
+            attached: item.attached,
         };
         let mut y = 0;
         for row in parts.chunks(columns) {

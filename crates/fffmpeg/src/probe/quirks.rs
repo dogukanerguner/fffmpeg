@@ -176,7 +176,7 @@ pub fn apply(
     scan: Option<&Scan>,
     options: &fffmpeg_core::Options,
 ) {
-    media.streams.iter_mut().for_each(display_matrix);
+    media.streams.iter_mut().zip(streams).for_each(display_matrix);
     let path = url.strip_prefix("file:").unwrap_or(url);
     match format.name {
         "mp3" => {
@@ -239,6 +239,7 @@ pub fn apply(
                 }
             }
         }
+        "ivf" => media.streams.iter_mut().for_each(|s| s.avg_frame_rate = Rational::new(0, 0)),
         "lavfi" => lavfi(media, url),
         "yuv4mpegpipe" => {
             for s in &mut media.streams {
@@ -250,19 +251,17 @@ pub fn apply(
             }
         }
         "h264" | "hevc" | "m4v" | "mpegvideo" => {
-            for s in &mut media.streams {
-                // ffmpeg's raw video demuxers count in 1/1200000 and assume 25 frames (50
-                // fields) per second until the stream says otherwise
-                let rate = if s.avg_frame_rate.is_valid() && s.avg_frame_rate.num > 0 {
-                    s.avg_frame_rate
-                } else {
-                    Rational::new(25, 1)
-                };
-                // (the average stays what was assumed, whatever the stream says)
+            for (s, stream) in media.streams.iter_mut().zip(streams) {
+                // ffmpeg's raw video demuxers count in 1/1200000 and assume 25 frames per second:
+                // the average stays that, the base rate is what the stream says (H.264 counts
+                // fields) or else the clock
+                let clock = Rational::new(1_200_000, 1);
                 s.avg_frame_rate = options.get("framerate").and_then(Rational::parse).unwrap_or(Rational::new(25, 1));
-                s.r_frame_rate = match s.codec_id {
-                    CodecId::H264 | CodecId::Mpeg1Video => Rational::new(rate.num * 2, rate.den).reduced(),
-                    _ => rate,
+                s.r_frame_rate = match (stream.told_rate, s.codec_id) {
+                    (Some(rate), CodecId::H264 | CodecId::Mpeg1Video) => {
+                        Rational::new(rate.num * 2, rate.den).reduced()
+                    }
+                    (rate, _) => rate.unwrap_or(clock),
                 };
                 s.time_base = Rational::new(1, 1_200_000);
                 s.start_pts = None;
@@ -605,12 +604,26 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
 // ---------------------------------------------------------------------------------------
 // MOV / MP4
 
-/// A stream's rotation (which demuxers report as a `rotate` entry) as a display matrix.
-fn display_matrix(s: &mut StreamInfo) {
+/// What belongs to the pictures of a stream, among it its rotation (which demuxers report as a
+/// `rotate` entry) as a display matrix.
+fn display_matrix((s, stream): (&mut StreamInfo, &Stream)) {
+    let more = &stream.attached;
+    if more.icc > 0 {
+        s.side_data.push(SideData::Icc(more.icc));
+    }
+    if stream.crop != [0; 4] {
+        s.side_data.push(SideData::Cropping(stream.crop));
+    }
+    if more.exif > 0 {
+        s.side_data.push(SideData::Exif(more.exif));
+    }
     if let Some(i) = s.tags.iter().position(|(k, _)| k == "rotate") {
         let mut md = Metadata::new();
         md.set("rotate", s.tags.remove(i).1);
         s.side_data.push(SideData::DisplayMatrix(Orientation::of(&md).matrix()));
+    }
+    if let Some((most, average)) = more.light {
+        s.side_data.push(SideData::Light(most, average));
     }
 }
 

@@ -85,6 +85,12 @@ impl Eq for Motion {}
 
 impl Motion {
     pub const NONE: Motion = Motion { mv: [Mv { x: 0, y: 0 }; 2], ref_idx: [-1; 2] };
+
+    /// Is there a reference?
+    #[inline(always)]
+    pub fn exists(&self) -> bool {
+        self.ref_idx != [-1; 2]
+    }
 }
 
 /// The reference pictures of a slice, as far as later pictures need them: POC, long-term.
