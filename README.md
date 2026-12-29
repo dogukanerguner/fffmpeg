@@ -1057,7 +1057,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
-  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
+  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
 * **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
   ffmpeg: on x86-64 (EPYC 9V45 and 7763, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.27–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
   decoding 0.39–0.87, encoding 0.35–0.71.
