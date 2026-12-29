@@ -240,7 +240,9 @@ impl Rate {
                     self.changed = Some(now);
                     return;
                 }
-                // (the longer it is, the more room it needs to get empty)
+                // What got through at any time since it began is what the way can take
+                // (the longer the queue is, the more room it needs to get empty).
+                let through = if before < f64::MAX { through.max(self.knee) } else { through };
                 let mut to = through * (0.9 - queue / 3.0).clamp(0.5, 0.85);
                 if before < f64::MAX {
                     to = to.min(self.limit.unwrap_or(to) * 0.85);
@@ -249,7 +251,12 @@ impl Rate {
             }
             return;
         }
-        self.queue = f64::MAX;
+        if std::mem::replace(&mut self.queue, f64::MAX) < f64::MAX {
+            // It is gone: no need to be that careful any more.
+            self.limit = self.limit.map(|l| l.max(self.knee * 0.8));
+            self.changed = Some(now);
+            return;
+        }
         if !settled {
             self.losses = (0, 0, 0);
             return;

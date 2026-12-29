@@ -72,6 +72,10 @@ struct Track {
     /// The number of the next packet of the stream of repetitions, and that one's counter.
     next: u16,
     again: Rollover,
+    /// Packets that went out in it, and those of them that were asked for once more.
+    by_other: (u32, u32),
+    /// The server asks for everything again that comes there.
+    is_deaf: bool,
 }
 
 /// What goes out and what of it is lost, second by second.
@@ -430,6 +434,8 @@ impl Session {
                 extras: self.extras.iter().find(|e| e.ssrc == ssrc).copied().unwrap_or_default(),
                 next: u16::from_be_bytes(super::ice::random()) >> 1,
                 again: Rollover::default(),
+                by_other: (0, 0),
+                is_deaf: false,
             });
             self.tracks.len() - 1
         });
@@ -510,9 +516,17 @@ impl Session {
         (p.again, p.times) = (Some(now), p.times + 1);
         self.resent += 1;
         // Some servers (pion) do not notice what comes in the other stream when they make their lists.
-        // They ask again, and then get it in the first one, by which it is off the list.
+        // They ask again, and then get it in the first one, by which it is off the list; after a few
+        // of these all goes there at once.
         let copies = if p.plain.is_some() && p.times > 1 || self.rate.is_tight() { 1 } else { self.traffic.copies() };
-        let again = t.extras.again.filter(|_| p.times == 1);
+        match p.times {
+            _ if t.is_deaf || p.plain.is_none() => {}
+            1 => t.by_other.0 += 1,
+            2 => t.by_other.1 += 1,
+            _ => {}
+        }
+        t.is_deaf |= t.by_other.1 >= 10 && t.by_other.1 * 2 > t.by_other.0;
+        let again = t.extras.again.filter(|_| p.times == 1 && !t.is_deaf);
         let (Some((payload, ssrc)), Some(plain)) = (again, &p.plain) else {
             self.rate.sent_again(p.data.len() * copies as usize);
             out.push((to, p.data.clone()));
