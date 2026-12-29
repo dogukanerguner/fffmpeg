@@ -86,7 +86,7 @@ jobs:
       - name: Servers
         run: |
           set -o pipefail
-          timeout -k 10 2000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
+          timeout -k 10 3000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

@@ -331,8 +331,11 @@ without gaps, and sound and picture as far apart as there.
 * Inputs (`scripts/rtsp-servers.sh`): MediaMTX, GStreamer's RTSP server, live555 and ffmpeg's packets.
 * `rtp://` with `.sdp` files (`scripts/rtp-servers.sh`), sending and receiving: ffmpeg and GStreamer. Publishing: to
   MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
-  Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
-  GStreamer's server and MediaMTX.
+  Listening: to ffmpeg (also with a password) and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555.
+  Multicast: GStreamer's server and MediaMTX.
+* Serving: ffmpeg, GStreamer and MediaMTX as players, over UDP and TCP, several at once and one after the other. MP4A-LATM
+  with ffmpeg (which needs `-copyinkf` to copy it), GStreamer and MediaMTX. IPv6: ffmpeg and MediaMTX, multicast only between
+  two of ours.
 * H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
   a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
   time (a delay of two or three pictures). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
@@ -377,8 +380,9 @@ relies on `ring` for its cryptography, as TLS does here: that crate has parts in
 Checked in CI on Linux (`scripts/whip-servers.sh`) against MediaMTX 1.23 (also with TLS, passwords, a restart of the server
 and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pictures and packets of sound that are compared
 arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
-stream and about nine of ten packets of sound; at 4 Mbit/s it often gives up on a missing packet before it can be sent again,
-and pictures can break at 2 % already. On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+stream and about nine of ten packets of sound. At 4 Mbit/s it often gives up on a missing packet before it can be sent again;
+once losses are reported, packets are therefore sent again two or three times and key pictures are spread out. Of the pictures
+of 5 s, 98 % were right with 2 % lost, 76 % with 5 % and 60 % with 10 % (five runs each, 38 to 100 % in single runs at 5 %). On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
 both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
 been tried.
 
@@ -390,7 +394,7 @@ RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
 `content_type` (default: by the ending of the mountpoint, or `audio/mpeg`), `ice_name`, `ice_description`, `ice_genre`,
 `ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. Checked in CI against Icecast 2 with MP3, Opus
-and AAC; `tls` is not.
+and AAC, also with `tls`.
 
 #### Sockets (`tcp://`, `unix:`)
 

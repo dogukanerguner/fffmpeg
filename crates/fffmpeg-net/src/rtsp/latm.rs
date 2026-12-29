@@ -70,11 +70,24 @@ fn bits(r: &mut BitReader, n: usize) -> Result<Vec<u8>> {
 }
 
 impl Config {
+    /// From a description. Some end behind the configuration of the decoder; what is not
+    /// there is taken for zero.
     pub fn parse(b: &[u8]) -> Result<Config> {
-        Config::read(&mut BitReader::new(b))
+        let r = &mut BitReader::new(b);
+        let (config, version) = Config::head(r)?;
+        match Config::rest(r, version) {
+            Err(e @ Error::Unsupported(_)) => Err(e),
+            _ => Ok(config),
+        }
     }
 
     fn read(r: &mut BitReader) -> Result<Config> {
+        let (config, version) = Config::head(r)?;
+        Config::rest(r, version)?;
+        Ok(config)
+    }
+
+    fn head(r: &mut BitReader) -> Result<(Config, u32)> {
         let version = r.read(1)?;
         if version == 1 {
             if r.read(1)? == 1 {
@@ -104,6 +117,10 @@ impl Config {
                 bits(r, n)?
             }
         };
+        Ok((Config { asc, frames }, version))
+    }
+
+    fn rest(r: &mut BitReader, version: u32) -> Result<()> {
         if r.read(3)? != 0 {
             return unsupported("frames of a fixed length");
         }
@@ -119,7 +136,7 @@ impl Config {
         if r.read(1)? == 1 {
             r.read(8)?;
         }
-        Ok(Config { asc, frames })
+        Ok(())
     }
 
     /// For one unit in every element. `asc` may be longer than what is used of it.
@@ -197,6 +214,9 @@ mod tests {
         // more than what is needed: left away
         let c = Config::parse(&Config::write(&[0x12, 0x10, 0x56, 0xe5, 0]).unwrap()).unwrap();
         assert_eq!(c.asc, [0x12, 0x10]);
+        // without its end
+        let c = Config::parse(&[0x40, 0, 0x23, 0x10]).unwrap();
+        assert_eq!(c, Config { asc: vec![0x11, 0x88], frames: 1 });
         // two streams, ALS, no channels
         for bad in [&[0x40, 0x10, 0x26, 0x10][..], &[0x40, 0, 0xf8, 0x90, 0, 0], &[0x40, 0, 0x26, 0, 0, 0], &[0x40]] {
             assert!(Config::parse(bad).is_err(), "{bad:?}");

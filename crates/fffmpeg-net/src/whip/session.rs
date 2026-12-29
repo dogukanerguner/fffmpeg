@@ -329,10 +329,11 @@ impl Session {
     }
 
     /// When packets get lost: the pause between two of them. A server that waits for a missing one
-    /// until so many others have come (MediaMTX: 64) must not get those in one burst.
+    /// until so many others have come (MediaMTX: 64) must not get those in one burst. (A quarter
+    /// faster than the average: with half as much again fewer pictures came through.)
     pub fn pause(&self) -> Option<Duration> {
         let t = &self.traffic;
-        (t.is_lossy() && t.rate > 1.0).then(|| Duration::from_secs_f64((1.0 / (t.rate * 1.5)).min(0.003)))
+        (t.is_lossy() && t.rate > 1.0).then(|| Duration::from_secs_f64((1.0 / (t.rate * 1.25)).min(0.003)))
     }
 
     /// A key picture goes out: whoever asked for one gets it.

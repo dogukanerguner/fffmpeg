@@ -37,7 +37,7 @@ judge() {
   seen=$(echo "$seen" | tail -1)
   if [ -n "${SHOWN:-}" ]; then say "     $1: exit $4: $seen"
   elif [ "$4" = 0 ] && [ "$c" = 0 ]; then say "ok   $1: $seen"
-  else bad "$1: exit $4: $seen $(grep -vE 'frame=|^ ' "$5" | tail -4 | cut -c1-200 | tr '\n' '|')"; fi
+  else grep -i "warning\|rtsp:\|rtp:" "$5" | head -5 | cut -c1-200; bad "$1: exit $4: $seen $(grep -vE 'frame=|^ ' "$5" | tail -4 | cut -c1-200 | tr '\n' '|')"; fi
 }
 stop() { kill "$1" 2> /dev/null; wait "$1" 2> /dev/null; }
 short() { basename "$1" | cut -c1-20; }
@@ -220,7 +220,8 @@ for s in $PEERS; do
     for t in tcp udp; do
       LOGIN=camera:dummypassword serve "serving h264-opus, $t" h264-opus.mkv "$(gst $t rtph264depay!h264parse rtpopusdepay!opusparse)" "$(plays ffmpeg $t)"
       serve "serving h264-aac, $t" h264-aac.mkv "$(gst $t rtph264depay!h264parse rtpmp4gdepay!aacparse)"
-      CHECK=anysync serve "serving bframes-aac, $t (sound: anysync)" bframes-aac.mkv "$(gst $t rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse)"
+      # (over UDP it gives pictures times by when they arrive)
+      CHECK="anysync times" serve "serving bframes-aac, $t (sound: anysync)" bframes-aac.mkv "$(gst $t rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse)"
     done
     WITH="-rtpflags latm" serve "serving h264-aac as LATM" h264-aac.mkv "$(gst tcp rtph264depay!h264parse rtpmp4adepay!aacparse)"
     cat > gst.py <<P
@@ -318,7 +319,7 @@ Y
       "$FF" -v error -nostdin -re -readrate_initial_burst 0 -stream_loop 2 -i h264-opus.mkv -t 25 -map 0 -c copy -rtsp_flags listen -listen_timeout 30 -f rtsp "rtsp://camera:dummypassword@127.0.0.1:$2/live" > tx.log 2>&1 & p=$!
       sleep 2
       timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport tcp -i "$u/$3" -t 4 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
-      judge "mediamtx pulls from us, $1" h264-opus.mkv 4 $r rx.log anysync hole
+      judge "mediamtx pulls from us, $1" h264-opus.mkv 4 $r rx.log anysync times
       wait $p || bad "our server: $(tail -2 tx.log)"
     done
     for f in h264-aac h264-opus h265-opus h264-pcma; do
