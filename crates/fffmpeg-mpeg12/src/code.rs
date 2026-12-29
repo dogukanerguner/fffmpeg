@@ -33,6 +33,9 @@ pub(crate) struct Choice {
     pub select: [[usize; 2]; 2],
 }
 
+const INTRA_CHOICE: Choice =
+    Choice { intra: true, mode: Mode::Whole, dirs: 0, mv: [[[0; 2]; 2]; 2], select: [[0; 2]; 2] };
+
 /// What the coding of a frame needs besides [`Job`].
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
@@ -55,9 +58,10 @@ pub(crate) struct Coded {
     pub recon: Planes,
 }
 
-/// Code `source` as the picture `pic` says; `before` are the choices of the last picture
-/// of its kind, which are a good place to begin the search.
-pub(crate) fn frame(
+/// The prediction of every macroblock of `source`, coded as `pic`, and what is left of the
+/// luma after it: the sum of the variances of the macroblocks. `before` are the choices of
+/// the last picture of its kind, which are a good place to begin the search.
+pub(crate) fn plan(
     seq: &Sequence,
     pic: &Picture,
     matrices: &Scan,
@@ -65,20 +69,36 @@ pub(crate) fn frame(
     refs: [Option<&Planes>; 2],
     before: &[Choice],
     set: &Settings,
+) -> (Vec<Choice>, f64) {
+    let (across, down) = seq.blocks();
+    let job = Job { seq, pic, scan: matrices, refs, partner: None, across, down };
+    let rows = |row| {
+        let c = Chooser { job: &job, source, before, set, row };
+        if pic.kind == 1 {
+            let left = (0..across).map(|x| c.left_over(x, &INTRA_CHOICE)).sum::<f64>();
+            (vec![INTRA_CHOICE; across], left)
+        } else {
+            c.run()
+        }
+    };
+    let rows: Vec<(Vec<Choice>, f64)> =
+        if set.parallel { (0..down).into_par_iter().map(rows).collect() } else { (0..down).map(rows).collect() };
+    let left = rows.iter().map(|r| r.1).sum();
+    (rows.into_iter().flat_map(|r| r.0).collect(), left)
+}
+
+/// Code `source` as the picture `pic` says, predicted as [`plan`] found.
+pub(crate) fn frame(
+    seq: &Sequence,
+    pic: &Picture,
+    matrices: &Scan,
+    source: &Planes,
+    refs: [Option<&Planes>; 2],
+    choices: Vec<Choice>,
+    set: &Settings,
 ) -> Coded {
     let (across, down) = seq.blocks();
     let mut pic = *pic;
-    let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
-    let choices: Vec<Choice> = if pic.kind == 1 {
-        vec![Choice { intra: true, ..Default::default() }; across * down]
-    } else {
-        let rows = |row| Chooser { job: &job, source, before, set, row }.run();
-        if set.parallel {
-            (0..down).into_par_iter().flat_map_iter(rows).collect()
-        } else {
-            (0..down).flat_map(rows).collect()
-        }
-    };
     let codes = f_codes(seq.mpeg2, pic.kind, &choices);
     pic.f_code = codes;
     let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
@@ -135,10 +155,11 @@ struct Chooser<'a> {
 }
 
 impl Chooser<'_> {
-    fn run(&self) -> Vec<Choice> {
+    fn run(&self) -> (Vec<Choice>, f64) {
         let across = self.job.across;
         let mut out: Vec<Choice> = Vec::with_capacity(across);
         let mut left = [[0; 2]; 2];
+        let mut variance = 0.0;
         for x in 0..across {
             let c = self.choose(x, left, out.last());
             for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
@@ -151,9 +172,46 @@ impl Chooser<'_> {
                     }
                 }
             }
+            variance += self.left_over(x, &c);
             out.push(c);
         }
-        out
+        (out, variance)
+    }
+
+    /// The variance of the macroblock, less its prediction.
+    fn left_over(&self, x: usize, c: &Choice) -> f64 {
+        let pitch = self.source.stride[0];
+        let block = &self.source.data[0][self.row * 16 * pitch + x * 16..];
+        let mut patch: Block16 = [0; 256];
+        if !c.intra {
+            let (px, py) = (x as i32 * 32, self.row as i32 * 32);
+            let mut second = false;
+            for s in (0..2).filter(|s| c.dirs & [FORWARD, BACKWARD][*s] != 0) {
+                let Some(r) = self.job.refs[s] else { continue };
+                if c.mode == Mode::Two {
+                    for f in 0..2 {
+                        let v = c.mv[f][s];
+                        let from = r.source(0).field(c.select[f][s]);
+                        crate::mc::predict(from, px + v[0], py / 2 + v[1], 16, 8, &mut patch[f * 16..], 32, second);
+                    }
+                } else {
+                    let v = c.mv[0][s];
+                    crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, second);
+                }
+                second = true;
+            }
+        }
+        let (mut sum, mut squares) = (0i32, 0i32);
+        for (a, b) in block.chunks(pitch).zip(patch.chunks_exact(16)) {
+            for (a, b) in a[..16].iter().zip(b) {
+                let d = i32::from(*a) - i32::from(*b);
+                sum += d;
+                squares += d * d;
+            }
+        }
+        let mean = f64::from(sum) / 256.0;
+        // (the mean of a prediction's error has to be coded as well)
+        f64::from(squares) / 256.0 - if c.intra { mean * mean } else { 0.0 }
     }
 
     fn choose(&self, x: usize, left: [[i32; 2]; 2], last: Option<&Choice>) -> Choice {

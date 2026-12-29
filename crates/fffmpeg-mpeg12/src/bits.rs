@@ -92,10 +92,6 @@ impl Writer {
         }
     }
 
-    pub fn bits(&self) -> usize {
-        self.out.len() * 8 + self.have as usize
-    }
-
     /// Fill the last byte with zeros.
     pub fn align(&mut self) {
         let fill = (8 - self.have % 8) % 8;

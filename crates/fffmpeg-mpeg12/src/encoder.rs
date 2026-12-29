@@ -1,6 +1,6 @@
 //! Pictures in, packets out: the types and the order of the pictures, and the headers.
 use crate::bits::Writer;
-use crate::code::{frame, Choice, Settings};
+use crate::code::{frame, plan, Choice, Settings};
 use crate::header::{Matrices, Picture, Scan, Sequence, FRAME};
 use crate::rate::{Rate, Wishes};
 use crate::slice::{shifts, Planes};
@@ -20,6 +20,9 @@ pub static FORMATS_1: &[PixelFormat] = &[PixelFormat::Yuv420p];
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(Mpeg12Encoder::new(cfg)?))
 }
+
+/// About the most that stands before the slices of a picture (bytes).
+const HEADERS: usize = 64;
 
 /// A picture that waits for its turn.
 struct Waiting {
@@ -205,6 +208,7 @@ impl Mpeg12Encoder {
             frame_rate: fps,
             qmin,
             qmax,
+            step: o.get_parsed::<f64>("qdiff")?.unwrap_or(3.0).max(0.0),
             buffer: max_rate.map(|m| (m, buffer * 16384.0)),
             constant,
         };
@@ -446,15 +450,25 @@ impl Mpeg12Encoder {
     fn code(&mut self, new: Waiting, kind: u8) {
         let mut pic = Picture { kind, ..self.pic };
         let refs = [self.refs[if kind == 3 { 0 } else { 1 }].clone(), self.refs[1].clone().filter(|_| kind == 3)];
-        let q = self.rate.quantiser(kind, 0.0);
         let mut set = self.settings;
-        set.quantiser = code_of(q, pic.coarse);
+        // the search weighs its vectors with the quantiser that is likely
+        set.quantiser = code_of(self.rate.likely(kind), pic.coarse);
         let before = if kind == 1 { &[][..] } else { &self.before[usize::from(kind) - 2] };
         let run = || {
             let refs = [refs[0].as_deref(), refs[1].as_deref()];
-            frame(&self.seq, &pic, &self.scan, &new.planes, refs, before, &set)
+            let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, &set);
+            let mut q = self.rate.quantiser(kind, variance);
+            loop {
+                let set = Settings { quantiser: code_of(q, pic.coarse), ..set };
+                let coded = frame(&self.seq, &pic, &self.scan, &new.planes, refs, choices.clone(), &set);
+                let Some(next) = self.rate.again(q, (coded.data.len() + HEADERS) as f64 * 8.0) else {
+                    return (coded, q, variance);
+                };
+                give(coded.recon);
+                q = next;
+            }
         };
-        let coded = match &self.pool {
+        let (coded, q, variance) = match &self.pool {
             Some(p) => p.install(run),
             None => run(),
         };
@@ -467,8 +481,10 @@ impl Mpeg12Encoder {
         }
         self.picture_header(&mut w, &pic, new.number - self.group);
         w.bytes(&coded.data);
-        let data = w.finish();
-        self.rate.coded(kind, q, data.len() as f64 * 8.0);
+        let mut data = w.finish();
+        let fill = self.rate.coded(kind, q, variance, data.len() as f64 * 8.0);
+        // (zeros may stand before any start code)
+        data.resize(data.len() + (fill / 8.0).ceil() as usize, 0);
         let dts = if self.between == 0 { new.pts } else { self.stamps.pop_front().unwrap_or(new.pts) };
         self.out.push_back(Packet {
             data,
