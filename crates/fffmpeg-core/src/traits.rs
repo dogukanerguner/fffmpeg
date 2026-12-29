@@ -46,6 +46,10 @@ pub trait Demuxer: Send {
     fn chapters(&self) -> &[Chapter] {
         &[]
     }
+    /// Pictures that are cut into tiles, each of them a stream.
+    fn tile_grids(&self) -> &[crate::TileGrid] {
+        &[]
+    }
     /// Tags of the programs of the container (MPEG-TS services: `service_name`,
     /// `service_provider`) as `(program number, tags)`. They are not container tags:
     /// like ffmpeg, a remux does not carry them into the output file's metadata.

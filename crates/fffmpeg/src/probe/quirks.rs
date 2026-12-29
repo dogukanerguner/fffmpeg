@@ -617,6 +617,10 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
                 }
             }
         }
+        if s.time_base.num == s.time_base.den && s.nb_frames == Some(1) {
+            // a still picture (HEIC)
+            s.field_order = None;
+        }
         let Some(t) = movie.as_ref().and_then(|m| m.tracks.iter().find(|t| Some(t.id as u64) == s.id)) else {
             continue;
         };

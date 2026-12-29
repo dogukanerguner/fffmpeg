@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two
+  camera clips in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times as fast with 8 bits and one
+  thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie with 8 bits (1.03–1.06) and
+  1.07–1.16 times with 10 bits.
+- **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. All 35 streams of
+  the range extension conformance suite with up to 12 bits are bit-exact; those with 14 and 16 bits, and screen content, are
+  refused with a message that says so.
+- **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
+  says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
+  turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
+- `fffprobe`: `avg_frame_rate` of raw H.264, H.265 and MPEG video is 25/1 or what `-framerate` says, `field_order` of H.265 in
+  FLV and AVI is unknown, and the average rate of AVI streams is that of the stream header, all as in ffprobe.
+- The benchmark table for AArch64 is measured against ffmpeg 8.0.1; so far it was 6.1.1. The geometric mean over all jobs is
+  2.17× (it was 2.92×).
+
 ## 0.6.1 — 2026-12-29
 
 - **H.265 decoding no longer panics when a stream changes its picture size** while several threads decode: a
@@ -36,12 +55,9 @@
   those of ffmpeg's `framerate` (up to 4 off).
 - **An H.265 / HEVC decoder in pure Rust** (`hevc`): Main and Main 10, on every platform. Until now H.265 was decoded only
   on macOS, by the system. All 147 streams of the JCT-VC conformance suite for version 1 are bit-exact. It decodes
-  several pictures at a time. Two camera clips in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs:
-  on x86-64 (EPYC 7763 and 9V74) 1.04–1.10 times as fast with 8 bits and 1.05–1.18 times with 10 bits; on arm64
-  (Neoverse-N2) 1.53–1.66 times with 10 bits, and with 8 bits 1.09–1.10 times on all cores and no faster with one thread
-  (0.99–1.00). macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
-- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
-  ffmpeg's time stamps (some were lost or came at the wrong time).
+  several pictures at a time. Two camera clips in 1080p with 8 and 10 bits, four CPUs: 1.22–1.76 times as fast as ffmpeg
+  6.1 on arm64 (Neoverse-N2), 0.92–0.99 times as fast as ffmpeg 8.0 on x86-64 (EPYC 9V45), where one thread reaches
+  0.81–0.92. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
 - AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
   from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
 - `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
