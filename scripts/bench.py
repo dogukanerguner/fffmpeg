@@ -11,8 +11,9 @@ With --encoder it times the native H.264 encoder preset by preset instead, again
 libx264 (in ffmpeg) and OpenH264 (in fffmpeg), all through the command line.
 
 Inputs are synthesised with ffmpeg into a temp directory, so no media files are needed.
-The exception are the H.264 decode jobs on camera pictures: they use the beginning of
-four public test clips (media.xiph.org), encoded with ffmpeg's libx264. The encoded files
+The exception are the H.264 and H.265 decode jobs on camera pictures: they use the beginning
+of four public test clips (media.xiph.org), encoded with ffmpeg's libx264; H.265 is made from
+two of these with libx265. The encoded files
 are kept in --clips DIR (default ~/.cache/fffmpeg-bench); without network access and
 without these files the jobs are left out.
 
@@ -190,6 +191,34 @@ def camera_labels():
     """The jobs' labels without the files, to see whether a selection includes them."""
     labels = {c[0]: c[1] for c in CLIPS}
     return [("%s, %s" % (labels[clip], enc), "") for clip, enc, _ in CLIP_ENCODES]
+
+
+# Those of them that are encoded again as H.265, with 8 and with 10 bits: clip, frames, times repeated.
+HEVC_CLIPS = [("crowd", 120, 5), ("rush", 120, 8)]
+
+
+def camera_hevc(cache, files=True):
+    """The camera clips as H.265: (label, path). Made from the H.264 ones of `camera_clips`."""
+    labels = {c[0]: c[1] for c in CLIPS}
+    have = []
+    for name, frames, times in HEVC_CLIPS:
+        for bits, fmt in ((8, "yuv420p"), (10, "yuv420p10le")):
+            out, src = (os.path.join(cache or "", f) for f in ("%s-hevc%d.mp4" % (name, bits), "%s-crf23.mp4" % name))
+            if files and not os.path.exists(out):
+                one, tmp = out + ".one.mp4", out + ".tmp.mp4"
+                try:
+                    sh([FF, "-v", "error", "-y", "-i", src, "-an", "-frames:v", str(frames), "-c:v", "libx265", "-preset", "medium",
+                        "-crf", "25", "-pix_fmt", fmt, "-x265-params", "log-level=error:open-gop=0", one])
+                    sh([FF, "-v", "error", "-y", "-stream_loop", str(times - 1), "-i", one, "-c", "copy", tmp])
+                    os.replace(tmp, out)
+                except (RuntimeError, OSError) as e:
+                    print("no H.265 camera clip %s: %s" % (name, str(e).splitlines()[-1]), file=sys.stderr)
+                    continue
+                finally:
+                    if os.path.exists(one):
+                        os.remove(one)
+            have.append(("%s, %d-bit CRF 25" % (labels[name], bits), out))
+    return have
 
 
 def camera_clips(cache):
@@ -383,7 +412,7 @@ def build_inputs(d):
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
 
 
-def jobs(d, clips=()):
+def jobs(d, clips=(), hevc=()):
     p = lambda f: os.path.join(d, f)
     J = []
     a = "Audio"
@@ -460,6 +489,11 @@ def jobs(d, clips=()):
         for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
             pre = ["-hwaccel", "none", *opts]
             J.append(Job("H.264 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
+                         group=v, fff_pre=pre, ff_pre=pre))
+    for label, path in hevc:
+        for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
+            pre = ["-c:v", "hevc", *opts]
+            J.append(Job("H.265 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
                          group=v, fff_pre=pre, ff_pre=pre))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
@@ -596,8 +630,11 @@ def main():
         build_inputs(d)
         results = []
         # (fetched only when a selected job uses them)
-        wanted = a.clips and (not a.only or any(a.only.lower() in j.name.lower() for j in jobs(d, camera_labels())))
-        for job in jobs(d, camera_clips(a.clips) if wanted else ()):
+        wanted = lambda *clips: a.clips and (not a.only or any(a.only.lower() in j.name.lower() and "camera" in j.name for j in jobs(d, *clips)))
+        labels = camera_hevc(None, files=False)
+        hevc = wanted((), labels)
+        clips = camera_clips(a.clips) if hevc or wanted(camera_labels()) else ()
+        for job in jobs(d, clips, camera_hevc(a.clips) if hevc else ()):
             if a.only and a.only.lower() not in job.name.lower():
                 continue
             r = run_job(job, d, a.runs)

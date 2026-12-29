@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Where the H.265 decoder spends its time on this machine (Linux), against ffmpeg.
 #
-#   scripts/hevc_probe.sh OUT_DIR [RUNS]
+#   [BASES="COMMIT..."] scripts/hevc_probe.sh OUT_DIR [RUNS]
 #
+# With BASES the decoders of those commits are timed beside the current one.
 # Writes OUT_DIR/report.md: CPU and wall time of camera clips with one and with all threads,
 # whether the frames are the same, and, when `perf` works, a profile. Never fails: what goes
 # wrong is in the report.
@@ -31,6 +32,17 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
 } >>"$rep"
 cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
 bench=target/release/examples/decode_bench
+# FULL=1: the command as well
+program=
+[ -n "${FULL:-}" ] && cargo build --release 2>&1 | tail -n 5 && [ -x target/release/fffmpeg ] && program=target/release/fffmpeg
+others=()
+for c in ${BASES:-}; do
+    if git worktree add -q --detach "$out/tree" "$c" &&
+        (cd "$out/tree" && CARGO_TARGET_DIR="$OLDPWD/target/base" cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 5); then
+        cp target/base/release/examples/decode_bench "$out/bench-$c" && others+=("$c")
+    fi
+    git worktree remove --force "$out/tree"
+done
 
 # Camera clips as raw H.265 (the H.264 versions are those of scripts/bench.py).
 python3 - "$out" <<'PY'
@@ -47,28 +59,42 @@ for i, (label, path) in enumerate(clips):
                         os.path.join(sys.argv[1], f"clip{i}-{bits}.hevc")], check=False)
 PY
 
-best_of() { # LABEL CMD...: best wall and CPU time of $runs runs
-    local label=$1
-    shift
-    python3 - "$runs" "$label" "$@" <<'PY' >>"$rep"
+compare() { # NAME (LABEL WORDS... ,)...: best wall and CPU time and memory of $runs rounds, in turns
+    python3 - "$runs" "$@" <<'PY' >>"$rep"
 import os, subprocess, sys, time
-runs, label, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-wall = cpu = 1e9
-for _ in range(runs):
-    t0, c0 = time.time(), os.times()
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    c1 = os.times()
-    wall = min(wall, time.time() - t0)
-    cpu = min(cpu, c1.children_user + c1.children_system - c0.children_user - c0.children_system)
-print(f"| {label} | {wall:.3f} | {cpu:.3f} |")
+runs, name, words = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+cmds = []
+while words:
+    end = words.index(",")
+    cmds.append((words[0], words[1:end]))
+    words = words[end + 1:]
+best = {label: [1e9] * 3 for label, _ in cmds}
+for i in range(runs):
+    # (every other round the other way about)
+    for label, cmd in cmds[::-1] if i % 2 else cmds:
+        t0 = time.time()
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _, status, used = os.wait4(p.pid, 0)
+        if status:
+            print(f"{name} {label}: exit status {status}")
+        now = [time.time() - t0, used.ru_utime + used.ru_stime, used.ru_maxrss / 1024]
+        best[label] = [min(a, b) for a, b in zip(best[label], now)]
+for label, (wall, cpu, memory) in best.items():
+    print(f"| {name} {label} | {wall:.3f} | {cpu:.3f} | {memory:.0f} |")
 PY
 }
-printf '\n| clip, threads | wall s | CPU s |\n|---|---:|---:|\n' >>"$rep"
+printf '\n| clip, threads | wall s | CPU s | MiB |\n|---|---:|---:|---:|\n' >>"$rep"
 for clip in "$out"/clip*.hevc; do
     name=$(basename "$clip" .hevc)
     for t in 1 0; do
-        best_of "$name t=$t ffmpeg" ffmpeg -nostdin -v error -threads $t -i "$clip" -f null -
-        best_of "$name t=$t fffmpeg" "$bench" "$clip" --threads $t
+        cmds=(ffmpeg ffmpeg -nostdin -v error -threads $t -i "$clip" -f null - ,
+            fffmpeg "$bench" "$clip" --threads $t ,)
+        [ -n "$program" ] &&
+            cmds+=(program "$program" -nostdin -v error -threads $t -c:v hevc -i "$clip" -f null - ,)
+        for c in ${others[@]+"${others[@]}"}; do
+            cmds+=("$c" "$out/bench-$c" "$clip" --threads $t ,)
+        done
+        compare "$name t=$t" "${cmds[@]}"
     done
     if perf record -o "$out/perf.data" "$bench" "$clip" --loops 3 >/dev/null 2>"$out/perf.err"; then
         {
@@ -81,9 +107,13 @@ for clip in "$out"/clip*.hevc; do
             sed 's/ *$//' | while read -r f; do
             echo "== $f"
             perf annotate -i "$out/perf.data" --stdio -l -s "$f" 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+ +[a-z_0-9]+\.rs:[0-9]+' | head -n 25
+            # and the instructions
+            perf annotate -i "$out/perf.data" --stdio --stdio-color never -s "$f" 2>/dev/null |
+                grep -E '^ +[0-9]+\.[0-9]+ ' >"$out/asm.tmp"
+            sort -rn "$out/asm.tmp" | head -n 45
         done >"$out/lines-$name.txt"
     fi
 done
 [ -f "$out/profile.md" ] && cat "$out/profile.md" >>"$rep"
-rm -f "$out"/*.hevc "$out/perf.data"
+rm -rf "$out"/*.hevc "$out"/perf.data* "$out"/bench-* "$out"/asm.tmp
 exit 0

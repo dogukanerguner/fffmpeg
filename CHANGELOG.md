@@ -10,9 +10,19 @@
 - RTSP: a listening input asks for the user and password of its URL. AAC as MP4A-LATM is received, and sent with `-rtpflags latm`.
 - `udp://`, `srt://`, `icecast://` and `-f rtp_mpegts` outputs send every packet at once, as ffmpeg does, instead of waiting for a full
   datagram: slow streams arrive 20 to 50 ms earlier.
+- RTSP publishing: with B pictures the sound was late at servers that go by the arrival of packets (MediaMTX); pictures now leave with
+  the sound of their time.
+- WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
+- **H.265 software decoding is faster than ffmpeg's on every measured job.** Motion compensation by hand for SSE4.1,
+  AVX2, AVX-512 and NEON; residual parsing, motion vector prediction and deblocking rewritten. Two camera clips in
+  1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on x86-64 (EPYC 7763 and 9V74) 1.04–1.10
+  times as fast with 8 bits and 1.05–1.18 times with 10 bits; on arm64 (Neoverse-N2) 1.53–1.66 times with 10 bits,
+  and with 8 bits 1.09–1.10 times on all cores and no faster with one thread (0.99–1.00). Not measured on Intel.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
 
 ## 0.6.1 — 2026-12-29
 
