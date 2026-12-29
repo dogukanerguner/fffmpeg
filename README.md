@@ -747,6 +747,7 @@ H.265, two clips of camera pictures encoded by libx265 `medium`, every frame ide
 
 | Machine | ffmpeg | 8 bits, one thread / all cores | 10 bits, one thread / all cores |
 |---|---|---|---|
+| Intel Xeon 6973P-C, 4 vCPU (the decoder alone) | 8.0.1 | 1.05–1.11× / 1.09–1.13× | 1.03–1.05× / 1.10–1.11× |
 | AMD EPYC 7763, 4 vCPU | 8.0.1 | 1.03–1.05× / 1.04–1.06× (a tie) | 1.07–1.09× / 1.09–1.16× |
 | Neoverse-V3, 4 vCPU | 8.0.1 | 1.22–1.32× / 1.41–1.46× | 1.77–1.93× / 1.82–1.96× |
 
