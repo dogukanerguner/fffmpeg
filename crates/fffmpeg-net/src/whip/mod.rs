@@ -7,7 +7,7 @@
 //! | `handshake_timeout` | milliseconds until the media must flow after the server's answer, default 10000 |
 //! | `pkt_size` | largest packet, default 1200 |
 //! | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
-//! | `whip_flags` | `dtls_active`: begin the handshake ourselves; otherwise the server chooses |
+//! | `whip_flags` | `dtls_active`: begin the handshake ourselves; otherwise the server chooses. `rtx`: send lost packets again in a stream of their own (RFC 4588) |
 //! | `cert_file`, `key_file` | the certificate for DTLS (PEM, P-256), default: a new one each time |
 //! | `ts_buffer_size` | of the socket, in bytes |
 //!
@@ -60,6 +60,9 @@ struct Settings {
     size: usize,
     history: usize,
     active: bool,
+    /// Offer a stream of its own for what is sent again. MediaMTX (pion) passes on fewer pictures
+    /// with it (10 % lost at 4 Mbit/s: 62 % of them, not 75), so that it has to be asked for.
+    rtx: bool,
     buffer: usize,
     certificate: Option<dimpl::DtlsCertificate>,
     /// RTP time of time 0.
@@ -73,10 +76,11 @@ impl Settings {
             let n = v.trim().parse().ok().filter(|n| (least..=most).contains(n));
             n.ok_or_else(|| Error::arg(format!("whip: invalid value '{v}' for option '{key}' ({least} to {most})")))
         };
-        let mut active = false;
+        let (mut active, mut rtx) = (false, false);
         for f in options.get("whip_flags").unwrap_or("").split(['+', '|']).filter(|f| !f.is_empty() && *f != "0") {
             match f {
                 "dtls_active" => active = true,
+                "rtx" => rtx = true,
                 other => return Err(Error::Unsupported(format!("whip: the flag '{other}' of -whip_flags"))),
             }
         }
@@ -97,6 +101,7 @@ impl Settings {
             size: number("pkt_size", 1200, 200, 65_000)?,
             history: number("rtp_history", 512, 64, 2048)?,
             active,
+            rtx,
             buffer: number("ts_buffer_size", 1 << 20, 0, 1 << 30)?.max(65_536),
             certificate,
             base: Flags::parse(options)?.base,
@@ -309,7 +314,7 @@ fn trouble(kind: io::ErrorKind, what: impl std::fmt::Display) -> Error {
     io::Error::new(kind, format!("whip: {what}")).into()
 }
 
-fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sending, offer::Track)> {
+fn track(s: &Stream, o: &Settings, cname: &str) -> Result<(Sending, offer::Track)> {
     let video = match s.params.codec_id {
         CodecId::H264 => true,
         CodecId::Opus => false,
@@ -321,7 +326,7 @@ fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sen
         }
     };
     let payload = if video { VIDEO } else { AUDIO };
-    let packer = Packer::new(&s.params, payload, true, size, Flags::default())?;
+    let packer = Packer::new(&s.params, payload, true, o.size - srtp::OVERHEAD - EXTRAS, Flags::default())?;
     let (map, format, feedback): (_, _, &[&str]) = if video {
         let [a, b, c] = packer.profile().unwrap_or([0x42, 0xe0, 0x1f]);
         let format = format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={a:02x}{b:02x}{c:02x}");
@@ -334,9 +339,10 @@ fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sen
             &["nack", "transport-cc"],
         )
     };
-    let sending = Sending::new(packer, Flags { base, ..Flags::default() }, cname);
+    let sending = Sending::new(packer, Flags { base: o.base, ..Flags::default() }, cname);
     let ssrc = Some((sending.ssrc, u32::from_be_bytes(ice::random())));
-    let formats = vec![offer::Format { payload, map: map.into(), parameters: format, again: video.then_some(AGAIN) }];
+    let formats =
+        vec![offer::Format { payload, map: map.into(), parameters: format, again: (video && o.rtx).then_some(AGAIN) }];
     Ok((sending, offer::Track { video, formats, feedback, ssrc }))
 }
 
@@ -496,7 +502,7 @@ impl Whip {
         let (tracks, offered): (Vec<_>, Vec<_>) = streams
             .iter()
             // (the tag of SRTP and the extensions are part of the packet)
-            .map(|s| track(s, o.size - srtp::OVERHEAD - EXTRAS, o.base, &cname))
+            .map(|s| track(s, o, &cname))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

@@ -94,6 +94,7 @@ Y
     u=http://127.0.0.1:8889
     for f in h264-opus baseline-opus; do to "" $f.mkv $u live/$f 8554; judge "mediamtx, $f" $f.mkv $? tx.log anysync hole; noted tx.log; done
     to "" h264-opus.mkv $u live/active 8554 -whip_flags dtls_active; judge "mediamtx, we begin the handshake" h264-opus.mkv $? tx.log anysync hole; noted tx.log
+    to "" h264-opus.mkv $u live/rtx 8554 -whip_flags rtx; judge "mediamtx, room for a stream of repetitions" h264-opus.mkv $? tx.log anysync hole; noted tx.log
     to "" h264-opus.mkv "http://camera:dummypassword@127.0.0.1:8889" closed 8554; judge "mediamtx, user and password" h264-opus.mkv $? tx.log anysync hole
     to "" h264-opus.mkv $u closed 8554 -authorization camera:dummypassword; judge "mediamtx, the same as a token" h264-opus.mkv $? tx.log anysync hole
     grep -q dummypassword tx.log && bad "the token is in the log"
@@ -157,14 +158,14 @@ Y
       noted tx.log; cat $s-$port.log >> $s.log
     done ;;
   aiortc)
-    for l in 0 5; do
-      port=$((18200 + l)); timeout -k 5 60 python3 "$HERE/whip-server.py" $port 50 $l > $s-$l.log 2>&1 & g=$!
+    for x in 0 5 "5 -whip_flags rtx"; do
+      l=${x%% *} more=${x#"${x%% *}"}; port=$((18200 + l + ${#more})); timeout -k 5 60 python3 "$HERE/whip-server.py" $port 50 $l > $s-$l.log 2>&1 & g=$!
       for _ in $(seq 100); do grep -q ready $s-$l.log && break; sleep 0.2; done
-      timeout -k 5 40 "$FF" -v verbose -nostdin -re -i baseline-opus.mkv -t 7 -map 0 -c copy -f whip http://127.0.0.1:$port/whip > tx.log 2>&1; r=$?
+      timeout -k 5 40 "$FF" -v verbose -nostdin -re -i baseline-opus.mkv -t 7 -map 0 -c copy $more -f whip http://127.0.0.1:$port/whip > tx.log 2>&1; r=$?
       wait $g; line=$(tail -1 $s-$l.log); cat $s-$l.log >> $s.log
       n=$(echo "$line" | python3 -c 'import json,sys; d=json.load(sys.stdin); v, a = d["video"], d["audio"]; print(v["frames"], a["frames"], v["back"] + a["back"], int(d["deleted"]), d["dropped"], d["nacks"])' 2>&1)
       set -- $n
-      [ $r = 0 ] && [ "${1:-0}" -ge $((l ? 150 : 205)) ] && [ "${2:-0}" -ge 260 ] && [ "${3:-9}" = 0 ] && [ "${4:-0}" = 1 ] && say "ok   aiortc, $l% lost: pictures, sounds, steps back, deleted, dropped, NACKs: $n" || bad "aiortc, $l% lost: exit $r: $line $(tail -3 tx.log)"
+      [ $r = 0 ] && [ "${1:-0}" -ge $((l ? 150 : 205)) ] && [ "${2:-0}" -ge 260 ] && [ "${3:-9}" = 0 ] && [ "${4:-0}" = 1 ] && say "ok   aiortc, $l% lost$more: pictures, sounds, steps back, deleted, dropped, NACKs: $n" || bad "aiortc, $l% lost$more: exit $r: $line $(tail -3 tx.log)"
       noted tx.log
     done ;;
   esac
