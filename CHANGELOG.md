@@ -6,9 +6,9 @@
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
   with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. Not measured on Intel.
-- **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. All 35 streams of
-  the range extension conformance suite with up to 12 bits are bit-exact; those with 14 and 16 bits, and screen content, are
-  refused with a message that says so.
+- **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. 35 of
+  the 49 streams of the range extension conformance suite are bit-exact; the others (14 and 16 bits, extended precision) are
+  refused with a message that says so, as is screen content.
 - **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
   says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
   turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
