@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **H.265 software decoding is faster than ffmpeg's on every measured job.** Motion compensation by hand for SSE4.1,
+  AVX2, AVX-512 and NEON; residual parsing, motion vector prediction and deblocking rewritten. Two camera clips in
+  1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on x86-64 (EPYC 7763 and 9V74) 1.04–1.10
+  times as fast with 8 bits and 1.05–1.18 times with 10 bits; on arm64 (Neoverse-N2) 1.53–1.66 times with 10 bits,
+  and with 8 bits 1.09–1.10 times on all cores and no faster with one thread (0.99–1.00). Not measured on Intel.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
 - **MXF** (`.mxf`, operational pattern 1a) is read and written: H.264 by stream copy with `pcm_s16le` or `pcm_s24le`, frame
   wrapped, with an index table, timecode and metadata as in ffmpeg's files.
 - GIF: `-global_palette 0` and `-gifimage 1`.

@@ -203,3 +203,30 @@ fn seeks_in_subtitles_raw_aac_and_y4m() {
         same(&d, &["a.srt", "a.aac", "a.y4m"], &[&options]);
     }
 }
+
+/// Pictures out of order that ffmpeg copied from MP4: AVI has no time stamps, and the stream is
+/// written with a clock finer than its pictures, empty chunks between them.
+#[test]
+fn avi_with_reordered_pictures_from_mp4() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let d = dir("avi-reordered");
+    for (encoder, decoder) in [("libx264", "h264"), ("libx265", "hevc")] {
+        let source = ["-f", "lavfi", "-i", "testsrc2=d=2:s=320x180:r=30", "-pix_fmt", "yuv420p", "-bf", "3"];
+        if !ffmpeg(&d, &[&source[..], &["-c:v", encoder, "a.mp4"]].concat()) {
+            eprintln!("no {encoder}: skipped");
+            continue;
+        }
+        assert!(ffmpeg(&d, &["-i", "a.mp4", "-c", "copy", "a.avi"]));
+        let frames = |tool: &str| {
+            let args = ["-v", "error", "-nostdin", "-c:v", decoder, "-i", "a.avi", "-f", "framemd5", "-"];
+            let o = Command::new(tool).args(args).current_dir(&d).output().expect("runs");
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect::<Vec<_>>()
+        };
+        let (ours, theirs) = (frames(env!("CARGO_BIN_EXE_fffmpeg")), frames("ffmpeg"));
+        assert_eq!(theirs.len(), 60, "{encoder}");
+        assert_eq!(ours, theirs, "{encoder}");
+    }
+}

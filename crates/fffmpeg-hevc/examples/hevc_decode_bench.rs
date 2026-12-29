@@ -1,7 +1,7 @@
 //! Time the decoding of a raw H.265 stream, without reading the file, hashing or writing.
 //!
 //! `cargo run --release -p fffmpeg-hevc --example hevc_decode_bench -- in.hevc [--loops N] [--threads N]`
-use fffmpeg_core::{CodecId, CodecParameters, Options, Packet, PixelFormat};
+use fffmpeg_core::{planepool, CodecId, CodecParameters, Options, Packet, PixelFormat};
 use std::time::Instant;
 
 fn main() {
@@ -34,12 +34,15 @@ fn main() {
         let start = Instant::now();
         for p in &packets {
             dec.send_packet(p).expect("decode");
-            while dec.receive_frame().is_ok() {
+            while let Ok(f) = dec.receive_frame() {
+                // (as the command does)
+                planepool::give(f);
                 frames += 1;
             }
         }
         dec.flush().expect("flush");
-        while dec.receive_frame().is_ok() {
+        while let Ok(f) = dec.receive_frame() {
+            planepool::give(f);
             frames += 1;
         }
         best = best.min(start.elapsed().as_secs_f64());

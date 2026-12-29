@@ -406,6 +406,8 @@ struct Track {
     reframe_ts: Option<i64>,
     sample_rate: u32,
     pts_gen: Option<PtsGenerator>,
+    /// Chunks from one picture to the next: more than one where empty ones fill the time.
+    period: i64,
     /// AAC with ADTS headers that are removed (decided on the first packet).
     adts: Option<bool>,
     frames_seen: u64,
@@ -588,6 +590,7 @@ fn parse_strl(list: &[u8], index: usize, main: &MainHeader) -> Option<(Track, St
         reframe_ts: None,
         sample_rate: 0,
         pts_gen: None,
+        period: 1,
         adts: None,
         frames_seen: 0,
         av1_reduced: false,
@@ -669,10 +672,12 @@ fn parse_strl(list: &[u8], index: usize, main: &MainHeader) -> Option<(Track, St
             track.width = params.width;
             track.height = params.height;
             let mp4_form = params.extradata.first() == Some(&1);
-            if !mp4_form {
-                track.pts_gen = PtsGenerator::new(params.codec_id);
-                track.probing = track.pts_gen.is_some();
-            }
+            track.pts_gen = if mp4_form && matches!(params.codec_id, CodecId::H264 | CodecId::Hevc) {
+                PtsGenerator::with_config(params.codec_id, &params.extradata)
+            } else {
+                PtsGenerator::new(params.codec_id)
+            };
+            track.probing = track.pts_gen.is_some();
         }
         MediaType::Audio => {
             let mut tag = le16(strf, 0);
@@ -942,7 +947,7 @@ impl AviDemuxer {
                     let mut p = Packet::new(i, data);
                     p.time_base = tb;
                     p.dts = Some(ts);
-                    p.duration = 1;
+                    p.duration = t.period;
                     p.key = key;
                     p.pos = Some(pos);
                     g.keep_key = key_hint.is_some();
@@ -1215,6 +1220,11 @@ impl AviDemuxer {
                 }
             }
             t.cursor = 0;
+            // (a stream may be written with a finer clock than its pictures have)
+            let steps = t.index.windows(2).take(300).map(|w| w[1].cum - w[0].cum);
+            if t.media == MediaType::Video {
+                t.period = steps.min().unwrap_or(1).max(1);
+            }
         }
         self.has_index = self.tracks.iter().any(|t| !t.index.is_empty());
     }
@@ -1401,6 +1411,10 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         duration = main.total_frames as i64 * main.us_per_frame as i64;
     }
     d.duration_us = (duration > 0).then_some(duration);
+    for (t, st) in d.tracks.iter().zip(d.streams.iter_mut()).filter(|(t, _)| t.period > 1) {
+        let r = st.params.frame_rate;
+        st.params.frame_rate = Rational::new(r.num, r.den * t.period).reduced();
+    }
     // Read ahead until the parameters hidden in the bitstreams are known.
     let mut chunks_read = 0usize;
     while d.tracks.iter().any(|t| t.probing) && chunks_read < 400 {

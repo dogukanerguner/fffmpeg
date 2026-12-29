@@ -285,7 +285,7 @@ fn list(cl: &CommandLine) -> Option<String> {
             let imps: Vec<&fffmpeg_core::registry::CodecDesc> = reg.codecs.iter().filter(|c| c.id == id).collect();
             let dec: Vec<&str> = imps.iter().filter(|c| c.decoder.is_some()).map(|c| c.name).collect();
             let enc: Vec<&str> = imps.iter().filter(|c| c.encoder.is_some()).map(|c| c.name).collect();
-            let mut long = imps.iter().max_by_key(|c| c.priority).map_or("", |c| c.long_name).to_string();
+            let mut long = id.long_name().to_string();
             if dec.iter().any(|n| *n != id.name()) {
                 let _ = write!(long, " (decoders: {})", dec.join(" "));
             }
