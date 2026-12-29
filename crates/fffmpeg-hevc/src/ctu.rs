@@ -28,15 +28,27 @@ pub struct Sao {
     pub offset: [i16; 4],
 }
 
+/// What is known about a coding block.
+// (a word: it is written at once)
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(4))]
+pub struct Coded {
+    pub mode: u8,
+    pub skipped: bool,
+    pub depth: u8,
+    pub qp: i8,
+}
+
+impl Coded {
+    const NONE: Coded = Coded { mode: MODE_NONE, skipped: false, depth: 0, qp: 0 };
+}
+
 /// What is known about the blocks of the picture being decoded.
 pub struct Info {
     pub cb_w: usize,
     pub unit_w: usize,
     /// By smallest coding block.
-    pub skipped: Vec<bool>,
-    pub mode: Vec<u8>,
-    pub depth: Vec<u8>,
-    pub qp: Vec<i8>,
+    pub cbs: Vec<Coded>,
     /// The loop filters leave the samples alone (lossless or PCM blocks).
     pub untouched: Vec<bool>,
     pub any_untouched: bool,
@@ -70,10 +82,7 @@ impl Info {
         Info {
             cb_w,
             unit_w,
-            skipped: vec![false; cbs],
-            mode: vec![MODE_NONE; cbs],
-            depth: vec![0; cbs],
-            qp: vec![0; cbs],
+            cbs: vec![Coded::NONE; cbs],
             untouched: vec![false; cbs],
             any_untouched: false,
             intra_mode: vec![1; units],
@@ -94,7 +103,7 @@ impl Info {
 
     pub fn fits(&self, s: &Sps) -> bool {
         self.cb_w == s.width >> s.log2_min_cb
-            && self.mode.len() == self.cb_w * (s.height >> s.log2_min_cb)
+            && self.cbs.len() == self.cb_w * (s.height >> s.log2_min_cb)
             && self.unit_w == s.width / 4
             && self.sao.len() == s.ctb_w * s.ctb_h
             && self.row_done.len() == s.ctb_h
@@ -108,8 +117,7 @@ impl Info {
             }
         }
         area(s.log2_ctb - s.log2_min_cb, (cx, cy), (self.cb_w, s.height >> s.log2_min_cb), |r| {
-            self.mode[r.clone()].fill(MODE_INTER);
-            self.qp[r.clone()].fill(0);
+            self.cbs[r.clone()].fill(Coded { mode: MODE_INTER, ..Coded::NONE });
             self.untouched[r].fill(false);
         });
         area(s.log2_ctb - 2, (cx, cy), (self.unit_w, s.height / 4), |r| {
@@ -123,7 +131,7 @@ impl Info {
     }
 
     pub fn reset(&mut self) {
-        self.mode.fill(MODE_NONE);
+        self.cbs.fill(Coded::NONE);
         self.untouched.fill(false);
         self.any_untouched = false;
         self.coded.fill(false);
@@ -244,6 +252,8 @@ pub struct SliceDecoder<'a, P: Pixel> {
     /// The next quantisation group is the first of a slice, a tile or a row with its own state.
     qp_fresh: bool,
     qp_c: [i32; 2],
+    /// What `qp_c` was computed from.
+    qp_c_from: Option<(i32, (i32, i32))>,
     /// Offset of the chroma quantisers a coding unit has chosen, and whether one of the
     /// current group has.
     chroma_offset: (i32, i32),
@@ -376,6 +386,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             qp_delta: 0,
             qp_fresh: true,
             qp_c: [0; 2],
+            qp_c_from: None,
             chroma_offset: (0, 0),
             chroma_offset_read: false,
             extended: input.sps.range != RangeTools::default()
@@ -532,6 +543,31 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         }
     }
 
+    /// Can the samples right to the left of (x, y) be used (`beside`), and those right above? The
+    /// corner of a block is enough: what lies along these edges in the same coding tree block
+    /// was decoded before.
+    #[inline(always)]
+    pub fn beside(&self, x: usize) -> bool {
+        x & ((1 << self.sps.log2_ctb) - 1) != 0 || self.around[0]
+    }
+
+    #[inline(always)]
+    pub fn above(&self, y: usize) -> bool {
+        y & ((1 << self.sps.log2_ctb) - 1) != 0 || self.around[1]
+    }
+
+    /// ... and the one to the upper left?
+    #[inline(always)]
+    pub fn corner(&self, x: usize, y: usize) -> bool {
+        let m = (1 << self.sps.log2_ctb) - 1;
+        match (x & m != 0, y & m != 0) {
+            (true, true) => true,
+            (false, true) => self.around[0],
+            (true, false) => self.around[1],
+            (false, false) => self.around[3],
+        }
+    }
+
     /// Find out which neighbours of the coding tree block can be used.
     fn look_around(&mut self, cx: isize, cy: isize) {
         let (w, tile) = (self.sps.ctb_w as isize, self.layout.tile_id[self.ctb]);
@@ -553,7 +589,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     }
 
     pub fn mode_at(&self, x: usize, y: usize) -> u8 {
-        self.info.mode[self.cb_at(x, y)]
+        self.info.cbs[self.cb_at(x, y)].mode
     }
 
     // ------------------------------------------------------------------ sample adaptive offset
@@ -617,11 +653,9 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let s = self.sps;
         let size = 1usize << log2;
         let split = if x + size <= s.width && y + size <= s.height && log2 > s.log2_min_cb {
-            let (xi, yi) = (x as i32, y as i32);
-            let deeper = |d: &Self, xn: i32, yn: i32| {
-                d.available(xi, yi, xn, yn) && d.info.depth[d.cb_at(xn as usize, yn as usize)] as u32 > depth
-            };
-            let ctx = deeper(self, xi - 1, yi) as usize + deeper(self, xi, yi - 1) as usize;
+            let deeper = |d: &Self, back: usize| d.info.cbs[d.cb_at(x, y) - back].depth as u32 > depth;
+            let ctx =
+                (self.beside(x) && deeper(self, 1)) as usize + (self.above(y) && deeper(self, self.info.cb_w)) as usize;
             self.cabac.bin(SPLIT_CU + ctx)
         } else {
             log2 > s.log2_min_cb
@@ -651,23 +685,29 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let before = if self.qp_fresh { self.h.qp } else { self.qp };
         // Groups nest: the outer one begins where its first inner one does, and `qp` is only
         // changed by coding units, so doing this twice is harmless.
-        let (xi, yi) = (x as i32, y as i32);
-        let l = self.sps.log2_ctb;
-        let near = |d: &Self, xn: i32, yn: i32| {
-            // in the same coding tree block, where all that came before is in the same slice
-            if xn < 0 || yn < 0 || xn >> l != xi >> l || yn >> l != yi >> l {
-                return before;
-            }
-            d.info.qp[d.cb_at(xn as usize, yn as usize)] as i32
-        };
-        self.qp_pred = (near(self, xi - 1, yi) + near(self, xi, yi - 1) + 1) >> 1;
+        let (at, m) = (self.cb_at(x, y), (1 << self.sps.log2_ctb) - 1);
+        // in the same coding tree block, where all that came before is in the same slice
+        let left = if x & m != 0 { self.info.cbs[at - 1].qp as i32 } else { before };
+        let up = if y & m != 0 { self.info.cbs[at - self.info.cb_w].qp as i32 } else { before };
+        self.qp_pred = (left + up + 1) >> 1;
         self.set_qp();
     }
 
     fn set_qp(&mut self) {
         let offset = 6 * (self.sps.bit_depth_luma as i32 - 8);
-        let qp = (self.qp_pred + self.qp_delta + 52 + 2 * offset).rem_euclid(52 + offset) - offset;
+        // (a remainder, but this is done often and divisions are slow)
+        let mut qp = self.qp_pred + self.qp_delta + 52 + 2 * offset;
+        while qp >= 52 + offset {
+            qp -= 52 + offset;
+        }
+        let qp = qp - offset;
         self.cu_qp = qp;
+        // (the quantisers of chroma follow from it)
+        let from = Some((qp, self.chroma_offset));
+        if self.qp_c_from == from {
+            return;
+        }
+        self.qp_c_from = from;
         let offset = 6 * (self.sps.bit_depth_chroma as i32 - 8);
         let of = |o: i32| {
             let i = (qp + o).clamp(-offset, 57);
@@ -683,7 +723,6 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     fn coding_unit(&mut self, x: usize, y: usize, log2: u32, depth: u32) -> Result<()> {
         let s = self.sps;
         let size = 1usize << log2;
-        let (xi, yi) = (x as i32, y as i32);
         let mut cu = Cu {
             x,
             y,
@@ -697,11 +736,10 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             max_depth: 0,
         };
         let mut skip = false;
+        let (at, cb_w) = (self.cb_at(x, y), self.info.cb_w);
         if !cu.intra {
-            let skipped = |d: &Self, xn: i32, yn: i32| {
-                d.available(xi, yi, xn, yn) && d.info.skipped[d.cb_at(xn as usize, yn as usize)]
-            };
-            let ctx = skipped(self, xi - 1, yi) as usize + skipped(self, xi, yi - 1) as usize;
+            let ctx = (self.beside(x) && self.info.cbs[at - 1].skipped) as usize
+                + (self.above(y) && self.info.cbs[at - cb_w].skipped) as usize;
             skip = self.cabac.bin(CU_SKIP + ctx);
             if !skip {
                 cu.intra = self.cabac.bin(PRED_MODE);
@@ -709,11 +747,10 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         }
         // (the modes of the parts of this unit look at each other as inside one unit)
         let min = s.log2_min_cb;
-        let (cbs, at) = (1usize << (log2 - min), self.cb_at(x, y));
-        let cb_w = self.info.cb_w;
-        paint(&mut self.info.skipped[at..], cb_w, (cbs, cbs), skip);
-        paint(&mut self.info.mode[at..], cb_w, (cbs, cbs), if cu.intra { MODE_INTRA } else { MODE_INTER });
-        paint(&mut self.info.depth[at..], cb_w, (cbs, cbs), depth as u8);
+        let cbs = 1usize << (log2 - min);
+        let mode = if cu.intra { MODE_INTRA } else { MODE_INTER };
+        let mut coded = Coded { mode, skipped: skip, depth: depth as u8, qp: self.cu_qp as i8 };
+        paint(&mut self.info.cbs[at..], cb_w, (cbs, cbs), coded);
         if cu.intra {
             let (units, w) = (size / 4, self.info.unit_w);
             let unit = y / 4 * w + x / 4;
@@ -757,7 +794,10 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             self.info.any_untouched = true;
             paint(&mut self.info.untouched[at..], cb_w, (cbs, cbs), true);
         }
-        paint(&mut self.info.qp[at..], cb_w, (cbs, cbs), self.cu_qp as i8);
+        if self.cu_qp as i8 != coded.qp {
+            coded.qp = self.cu_qp as i8;
+            paint(&mut self.info.cbs[at..], cb_w, (cbs, cbs), coded);
+        }
         self.qp = self.cu_qp;
         self.qp_fresh = false;
         Ok(())
@@ -783,10 +823,11 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             (d.h.loop_filter_across || d.info.slice_addr[n] == d.h.slice_addr as u32)
                 && (d.pps.loop_filter_across_tiles || d.layout.tile_id[n] == d.layout.tile_id[d.ctb])
         };
-        if x % 8 == 0 && (inside.0 || unit && crosses(self, x as i32 - 1, y as i32)) {
+        let m = (1usize << self.sps.log2_ctb) - 1;
+        if x % 8 == 0 && (inside.0 || unit && (x & m != 0 || crosses(self, x as i32 - 1, y as i32))) {
             paint(&mut self.info.edge_v[at..], w, (1, size / 4), kind);
         }
-        if y % 8 == 0 && (inside.1 || unit && crosses(self, x as i32, y as i32 - 1)) {
+        if y % 8 == 0 && (inside.1 || unit && (y & m != 0 || crosses(self, x as i32, y as i32 - 1))) {
             paint(&mut self.info.edge_h[at..], w, (size / 4, 1), kind);
         }
     }
@@ -862,17 +903,15 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             } else {
                 self.cabac.bypass_bits(5)
             };
-            let near = |d: &Self, xn: i32, yn: i32, above: bool| -> u8 {
-                if !d.available(x as i32, y as i32, xn, yn)
-                    || d.mode_at(xn as usize, yn as usize) != MODE_INTRA
-                    || above && (yn as usize) < y >> d.sps.log2_ctb << d.sps.log2_ctb
-                {
+            let near = |d: &Self, xn: usize, yn: usize| -> u8 {
+                if d.mode_at(xn, yn) != MODE_INTRA {
                     return 1;
                 }
-                d.info.intra_mode[yn as usize / 4 * d.info.unit_w + xn as usize / 4]
+                d.info.intra_mode[yn / 4 * d.info.unit_w + xn / 4]
             };
-            let a = near(self, x as i32 - 1, y as i32, false);
-            let b = near(self, x as i32, y as i32 - 1, true);
+            let a = if self.beside(x) { near(self, x - 1, y) } else { 1 };
+            // (the one above only counts inside the coding tree block)
+            let b = if y & ((1 << self.sps.log2_ctb) - 1) != 0 { near(self, x, y - 1) } else { 1 };
             let mut likely = if a == b {
                 if a < 2 {
                     [0, 1, 26]

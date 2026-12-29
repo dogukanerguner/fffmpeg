@@ -184,7 +184,8 @@ impl Filter<'_> {
                 let q = uy * w + ux;
                 let cq = to_cb(ux, uy);
                 let cp = if vertical { to_cb(ux - 1, uy) } else { to_cb(ux, uy - 1) };
-                let intra = info.mode[cp] == MODE_INTRA || info.mode[cq] == MODE_INTRA;
+                let (bp, bq) = (info.cbs[cp], info.cbs[cq]);
+                let intra = bp.mode == MODE_INTRA || bq.mode == MODE_INTRA;
                 let on = [0, 1].map(|i| {
                     let q = q + i * along;
                     let p = q - back;
@@ -195,7 +196,7 @@ impl Filter<'_> {
                 }
                 let (x, y) = (ux * 4, uy * 4);
                 let header = &info.headers[info.header[row * s.ctb_w + (x >> s.log2_ctb)] as usize];
-                let qp = (info.qp[cp] as i32 + info.qp[cq] as i32 + 1) >> 1;
+                let qp = (bp.qp as i32 + bq.qp as i32 + 1) >> 1;
                 let keep = (info.untouched[cp], info.untouched[cq]);
                 let tc = |qp: i32, depth: u8| {
                     let q = (qp + 2 * intra as i32 + header.tc_offset).clamp(0, 53);
