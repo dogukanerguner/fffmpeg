@@ -133,6 +133,10 @@ pub struct H264Encoder {
     /// B pictures that nothing refers to, ready for the analysis: it runs together with that
     /// of the next anchor, which does not need them either.
     held: Vec<Job>,
+    /// Whether pictures overlap in that way, and the in-loop filter with the analysis of its
+    /// picture. Where a macroblock takes next to no time (the fastest presets) handing them out
+    /// one by one costs more than the overlap gains.
+    overlap: bool,
     /// Position in coding order of the last two reference pictures.
     last_refs: [u64; 2],
     /// Context states of coded pictures (coding position, slice type) that are not
@@ -309,6 +313,7 @@ impl H264Encoder {
         };
         let wish = RateWish::new(&cfg.options, rc.full_rate());
         let use_est = p.scenecut > 0 || (p.b_adapt && p.bframes > 0) || !matches!(p.rc, RateControl::Cqp(_));
+        let overlap = nthreads >= 3 && !p.zerolatency && p.subme >= 4;
         let look_stage = if nthreads >= 3 && !p.zerolatency {
             Some(
                 par::Stage::new("fffh264-look", 1)
@@ -349,6 +354,7 @@ impl H264Encoder {
             decide_stage,
             deciding: 0,
             held: Vec::new(),
+            overlap,
             last_refs: [0; 2],
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
@@ -588,7 +594,7 @@ impl H264Encoder {
             self.set_qp(&mut job);
             let mut jobs = vec![job];
             jobs.append(&mut self.held);
-            return self.encode_together(jobs, is_ref);
+            return self.encode_together(jobs, is_ref && self.overlap);
         }
         let mut tries = 0;
         let slice = loop {
@@ -616,7 +622,7 @@ impl H264Encoder {
     /// Encode pictures that do not depend on each other (the B pictures between two
     /// anchors), all at once when rate control lets them.
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
-        let hold = self.look_stage.is_some();
+        let hold = self.overlap;
         if self.rc.needs_bits() || !hold && frames.len() < 2 {
             for (inp, cost) in frames {
                 self.encode(inp, SLICE_B, false, None, cost, false)?;
