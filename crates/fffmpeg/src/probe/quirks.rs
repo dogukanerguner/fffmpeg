@@ -261,15 +261,13 @@ pub fn apply(
                 // (the average stays what was assumed, whatever the stream says)
                 s.avg_frame_rate = options.get("framerate").and_then(Rational::parse).unwrap_or(Rational::new(25, 1));
                 s.r_frame_rate = match s.codec_id {
-                    CodecId::H264 => Rational::new(rate.num * 2, rate.den).reduced(),
+                    CodecId::H264 | CodecId::Mpeg1Video => Rational::new(rate.num * 2, rate.den).reduced(),
                     _ => rate,
                 };
                 s.time_base = Rational::new(1, 1_200_000);
                 s.start_pts = None;
                 s.duration_ts = None;
-                if s.codec_id == CodecId::Mpeg1Video {
-                    s.r_frame_rate = Rational::new(avg.num * 2, avg.den).reduced();
-                } else {
+                if s.codec_id != CodecId::Mpeg1Video {
                     s.bit_rate = None;
                 }
             }
