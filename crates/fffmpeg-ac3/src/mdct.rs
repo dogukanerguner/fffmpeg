@@ -54,8 +54,7 @@ impl Fft {
         // `q` combines the inputs `r, r + N/2, r + N/4, r + 3N/4` with `r = rev[q]`: do
         // four consecutive `r` at once and put each result where its `q` is.
         for r in (0..Q).step_by(4) {
-            let quad = |x: &[f32; N]| (V::at(x, r), V::at(x, r + 2 * Q), V::at(x, r + Q), V::at(x, r + 3 * Q));
-            let ((ar, br, cr, dr), (ai, bi, ci, di)) = (quad(in_re), quad(in_im));
+            let ((ar, br, cr, dr), (ai, bi, ci, di)) = (quarters::<V, N>(in_re, r), quarters::<V, N>(in_im, r));
             let (s0r, s0i, d0r, d0i) = (ar.add(br), ai.add(bi), ar.sub(br), ai.sub(bi));
             let (s1r, s1i, d1r, d1i) = (cr.add(dr), ci.add(di), cr.sub(dr), ci.sub(di));
             // the second butterfly multiplies d1 by -i
@@ -78,30 +77,33 @@ impl Fft {
         }
     }
 
+    /// The twiddle factors from `at` on, `half` of them.
+    #[inline(always)]
+    fn table(&self, at: usize, half: usize) -> (&[f32], &[f32]) {
+        (&self.tw_re[at..at + half], &self.tw_im[at..at + half])
+    }
+
     /// [`Fft::pass`] with `half` and then with `2 * half`: the same operations, without
     /// storing and loading what is between them.
     #[inline(always)]
     fn two_passes<W: Lanes>(&self, re: &mut [f32], im: &mut [f32], half: usize) {
-        let (at, at2) = (half - 4, 2 * half - 4);
-        let table = |at: usize| (&self.tw_re[at..at + half], &self.tw_im[at..at + half]);
-        let (first, second, third) = (table(at), table(at2), table(at2 + half));
-        // (l, h) becomes (l + h w, l - h w)
-        let turn = |(lr, li): (W, W), (hr, hi): (W, W), (wr, wi): (W, W)| {
-            let tr = hr.mul(wr).sub(hi.mul(wi));
-            let ti = hr.mul(wi).add(hi.mul(wr));
-            ((lr.add(tr), li.add(ti)), (lr.sub(tr), li.sub(ti)))
-        };
-        for (r, i) in re.chunks_exact_mut(4 * half).zip(im.chunks_exact_mut(4 * half)) {
-            let ((r0, r1), (i0, i1)) = (r.split_at_mut(2 * half), i.split_at_mut(2 * half));
+        let first = self.table(half - 4, half);
+        let second = self.table(2 * half - 4, half);
+        let third = self.table(3 * half - 4, half);
+        let mut at = 0;
+        while at < re.len() {
+            let (r, i) = (&mut re[at..at + 4 * half], &mut im[at..at + 4 * half]);
+            let (r0, r1) = r.split_at_mut(2 * half);
+            let (i0, i1) = i.split_at_mut(2 * half);
             let ((ar, br), (ai, bi)) = (r0.split_at_mut(half), i0.split_at_mut(half));
             let ((cr, dr), (ci, di)) = (r1.split_at_mut(half), i1.split_at_mut(half));
-            for k in (0..half).step_by(W::N) {
-                let w = |t: (&[f32], &[f32])| (W::at(t.0, k), W::at(t.1, k));
-                let w1 = w(first);
-                let (a, b) = turn((W::at(ar, k), W::at(ai, k)), (W::at(br, k), W::at(bi, k)), w1);
-                let (c, d) = turn((W::at(cr, k), W::at(ci, k)), (W::at(dr, k), W::at(di, k)), w1);
-                let (a, c) = turn(a, c, w(second));
-                let (b, d) = turn(b, d, w(third));
+            let mut k = 0;
+            while k < half {
+                let w = pair::<W>(first.0, first.1, k);
+                let (a, b) = turn(pair::<W>(ar, ai, k), pair(br, bi, k), w);
+                let (c, d) = turn(pair::<W>(cr, ci, k), pair(dr, di, k), w);
+                let (a, c) = turn(a, c, pair(second.0, second.1, k));
+                let (b, d) = turn(b, d, pair(third.0, third.1, k));
                 a.0.put(ar, k);
                 a.1.put(ai, k);
                 b.0.put(br, k);
@@ -110,31 +112,56 @@ impl Fft {
                 c.1.put(ci, k);
                 d.0.put(dr, k);
                 d.1.put(di, k);
+                k += W::N;
             }
+            at += 4 * half;
         }
     }
 
     /// One radix-2 pass over groups of `2 * half` values.
     #[inline(always)]
     fn pass<W: Lanes>(&self, re: &mut [f32], im: &mut [f32], half: usize) {
-        let at = half - 4; // the tables before it have 4 + 8 + ... values
-        let (wr, wi) = (&self.tw_re[at..at + half], &self.tw_im[at..at + half]);
-        for (r, i) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
-            let (rl, rh) = r.split_at_mut(half);
-            let (il, ih) = i.split_at_mut(half);
-            for k in (0..half).step_by(W::N) {
-                let (wr, wi) = (W::at(wr, k), W::at(wi, k));
-                let (xr, xi) = (W::at(rh, k), W::at(ih, k));
-                let tr = xr.mul(wr).sub(xi.mul(wi));
-                let ti = xr.mul(wi).add(xi.mul(wr));
-                let (lr, li) = (W::at(rl, k), W::at(il, k));
-                lr.sub(tr).put(rh, k);
-                li.sub(ti).put(ih, k);
-                lr.add(tr).put(rl, k);
-                li.add(ti).put(il, k);
+        let t = self.table(half - 4, half); // the tables before it have 4 + 8 + ... values
+        let mut at = 0;
+        while at < re.len() {
+            let (rl, rh) = re[at..at + 2 * half].split_at_mut(half);
+            let (il, ih) = im[at..at + 2 * half].split_at_mut(half);
+            let mut k = 0;
+            while k < half {
+                let (l, h) = turn(pair::<W>(rl, il, k), pair(rh, ih, k), pair(t.0, t.1, k));
+                l.0.put(rl, k);
+                l.1.put(il, k);
+                h.0.put(rh, k);
+                h.1.put(ih, k);
+                k += W::N;
             }
+            at += 2 * half;
         }
     }
+}
+
+// Functions and not closures: what works on vectors of eight must be part of the function
+// that is compiled for AVX, and only `inline(always)` makes sure of that. (As calls, passing
+// vectors through memory, they made a short block seven times slower.)
+
+/// Real and imaginary parts from `k` on.
+#[inline(always)]
+fn pair<W: Lanes>(re: &[f32], im: &[f32], k: usize) -> (W, W) {
+    (W::at(re, k), W::at(im, k))
+}
+
+/// The butterfly: `l + h w` and `l - h w`.
+#[inline(always)]
+fn turn<W: Lanes>(l: (W, W), h: (W, W), w: (W, W)) -> ((W, W), (W, W)) {
+    let tr = h.0.mul(w.0).sub(h.1.mul(w.1));
+    let ti = h.0.mul(w.1).add(h.1.mul(w.0));
+    ((l.0.add(tr), l.1.add(ti)), (l.0.sub(tr), l.1.sub(ti)))
+}
+
+/// Four vectors, a quarter of `N` apart, in the order of the first butterflies.
+#[inline(always)]
+fn quarters<V: Quad, const N: usize>(x: &[f32; N], r: usize) -> (V, V, V, V) {
+    (V::at(x, r), V::at(x, r + N / 2), V::at(x, r + N / 4), V::at(x, r + 3 * (N / 4)))
 }
 
 /// DCT-IV of `m` points: `u[n] = Σ x[k] cos(π/m (n + ½)(k + ½))`.
