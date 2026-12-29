@@ -105,6 +105,10 @@ pub struct CodecParameters {
     pub initial_padding: u32,
     /// How the source signalled `initial_padding` (and a shortened last packet).
     pub padding_source: PaddingSource,
+    /// Order of the fields as Matroska's `FieldOrder` and QuickTime's `fiel` number it: 1 top
+    /// field first, 6 bottom, 9 top stored and bottom shown first, 14 the reverse; 0 progressive
+    /// or not known.
+    pub field_order: u8,
 }
 
 /// Where the encoder delay of a stream is stored. Decoders do not care (they drop
@@ -149,6 +153,7 @@ impl CodecParameters {
             frame_size: 0,
             initial_padding: 0,
             padding_source: PaddingSource::Codec,
+            field_order: 0,
         }
     }
     pub fn video(codec_id: CodecId, width: usize, height: usize, pix_fmt: PixelFormat) -> CodecParameters {

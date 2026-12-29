@@ -1509,6 +1509,8 @@ struct MxfDemuxer {
     metadata: Metadata,
     tracks: Vec<InTrack>,
     ready: VecDeque<Packet>,
+    /// Packets in the order of the file; `None` is a picture whose time is not known yet.
+    waiting: VecDeque<Option<Packet>>,
     /// Finds the order of display where the index does not tell.
     order: Option<PtsGenerator>,
     /// Edit unit in the file → its place in the order of display.
@@ -1632,6 +1634,7 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         metadata: Metadata::new(),
         tracks: Vec::new(),
         ready: VecDeque::new(),
+        waiting: VecDeque::new(),
         order: None,
         shown: Vec::new(),
         delay: 0,
@@ -1857,7 +1860,20 @@ impl MxfDemuxer {
     fn next_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(p) = self.order.as_mut().and_then(PtsGenerator::pop) {
-                return Ok(self.place(p));
+                let p = self.place(p);
+                match self.waiting.iter_mut().find(|w| w.is_none()) {
+                    Some(w) => *w = Some(p),
+                    None => self.waiting.push_back(Some(p)),
+                }
+                continue;
+            }
+            // (at the end nothing more is known of a picture that is still missing)
+            while self.ended && matches!(self.waiting.front(), Some(None)) {
+                self.waiting.pop_front();
+            }
+            if let Some(p) = self.waiting.front_mut().and_then(Option::take) {
+                self.waiting.pop_front();
+                return Ok(p);
             }
             if self.ended {
                 return Err(Error::Eof);
@@ -1866,10 +1882,12 @@ impl MxfDemuxer {
                 Ok(Some(p)) if self.streams[p.stream_index].params.is_video() && self.order.is_some() => {
                     if let Some(o) = &mut self.order {
                         o.push(p);
+                        self.waiting.push_back(None);
                     }
                 }
                 Ok(Some(p)) if self.streams[p.stream_index].params.is_video() => return Ok(self.place(p)),
-                Ok(Some(p)) => return Ok(p),
+                Ok(Some(p)) if self.waiting.is_empty() => return Ok(p),
+                Ok(Some(p)) => self.waiting.push_back(Some(p)),
                 Ok(None) => {}
                 Err(Error::Eof) => {
                     self.ended = true;
@@ -1995,6 +2013,7 @@ impl Demuxer for MxfDemuxer {
         let at = self.position(unit).ok_or_else(|| Error::unsupported("mxf: no index to seek with"))?;
         self.input.seek(at)?;
         self.ready.clear();
+        self.waiting.clear();
         self.clip = None;
         self.ended = false;
         if let Some(o) = &mut self.order {

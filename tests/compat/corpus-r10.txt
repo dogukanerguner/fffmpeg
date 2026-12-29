@@ -101,3 +101,18 @@ ffmpeg -y -v error -i $IN/m2.vob -map 0:v -map 0:a -c:v libx264 -crf 20 -c:a aac
 
 @r10-ps-aac-refused [mpeg2] probe:o.mpg
 ffmpeg -y -v error -f lavfi -i sine=r=48000:d=2 -c:a aac o.mpg
+
+@r10-ps-seek-output [mpeg2] stdout
+ffmpeg -v error -i $IN/m2.mpg -ss 3 -an -f framemd5 - | grep -v '^#software'
+
+@r10-field-order-mov [mpeg2] probe:o.mov
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -vf setfield=bff -c:v mpeg2video -flags +ildct+ilme -q:v 4 o.mov
+
+@r10-field-order-copy [mpeg2] probe:o.mkv
+ffmpeg -y -v error -i $IN/m2i.ts -c copy o.mkv
+
+@r10-field-order-ffv1 [mpeg2] probe:o.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -vf setfield=tff -c:v ffv1 o.mkv
+
+@r10-scene-cuts [mpeg2] stdout
+ffmpeg -y -v error -filter_complex "testsrc2=s=352x288:r=25:d=1[a];smptebars=s=352x288:r=25:d=1[b];[a][b]concat=n=2" -c:v mpeg2video -q:v 4 -bf 2 -g 100 o.mkv && ffprobe -v error -show_entries packet=pts,dts,flags -of csv o.mkv

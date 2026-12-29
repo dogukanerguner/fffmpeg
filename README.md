@@ -1056,7 +1056,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
-  format are placeholders, as in ffmpeg. `-target dv` and `dv50` are refused.
+  format are placeholders, as in ffmpeg. A seek in a program stream starts at the picture asked for (ffmpeg started
+  9 pictures later on a test file), and the duration counts the last pictures (ffmpeg's is up to 0.12 s shorter). `-target dv` and `dv50` are refused.
 * **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
   read both alike.
 * **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg

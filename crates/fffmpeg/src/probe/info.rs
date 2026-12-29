@@ -1209,6 +1209,13 @@ pub fn analyze(url: &str, format: &FormatDesc, d: &dyn Demuxer, options: &fffmpe
         let reorder = scanned.as_ref().map_or(0, |sc| sc.reorder[i]);
         if s.params.media_type == MediaType::Video {
             video_details(&mut info, s, first, reorder);
+            info.field_order = match s.params.field_order {
+                1 => Some("tt"),
+                6 => Some("bb"),
+                9 => Some("tb"),
+                14 => Some("bt"),
+                _ => info.field_order,
+            };
             if info.codec_sar.is_none() && info.stream_sar.is_none() && matches!(format.name, "mp4" | "mov") {
                 // a `pasp` of 1:1
                 let _ = &info;

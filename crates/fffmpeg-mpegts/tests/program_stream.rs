@@ -98,7 +98,7 @@ fn what_is_written_is_read() {
         }
         d.seek(2_100_000).unwrap();
         let p = std::iter::from_fn(|| d.read_packet().ok()).find(|p| p.stream_index == v).unwrap();
-// (in the large sectors that key picture begins in a packet whose timestamps are another's)
+        // (in the large sectors that key picture begins in a packet whose timestamps are another's)
         let group = if name == "svcd" { 24 } else { 36 };
         assert!(p.key && p.pts == Some(group * 3600 + 45_000), "{name} {:?}", p.pts);
     }

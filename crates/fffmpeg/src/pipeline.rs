@@ -3724,6 +3724,16 @@ fn create_encoder(
             p.sar = v.sar;
             p.color = v.color;
             p.bit_rate = job.bit_rate;
+            // what a frame says of its fields, or an encoder that is told to code them
+            let flags = job.options.get("flags").unwrap_or_default();
+            let coded = p.codec_id == CodecId::Mpeg2Video && (flags.contains("+ildct") || flags.contains("+ilme"));
+            p.field_order = match (p.codec_id, v.field) {
+                (_, 0) if !coded => 0,
+                (CodecId::Mjpeg, 2) => 6,
+                (CodecId::Mjpeg, _) => 1,
+                (_, 2) => 14,
+                _ => 9,
+            };
             let tb = match (job.enc_tb, known) {
                 (Some(EncTimeBase::Is(tb)), _) => tb,
                 (Some(EncTimeBase::Filter), _) if v.time_base.is_valid() => v.time_base,

@@ -362,6 +362,8 @@ pub struct VideoInfo {
     /// 0/1 when unknown.
     pub frame_rate: Rational,
     pub sar: (u32, u32),
+    /// As [`fffmpeg_core::CodecParameters::field_order`].
+    pub field_order: u8,
     pub profile: Option<i32>,
     pub level: Option<i32>,
     pub chroma_format_idc: u32,
@@ -646,6 +648,26 @@ pub fn mpeg12_limits(data: &[u8]) -> Option<(f64, usize)> {
     known.then_some((f64::from(rate) * 400.0, size * 2048))
 }
 
+/// The order of the fields in the first picture of `data`, if it is an interlaced one:
+/// 1 top field first, 6 bottom field first, else 0.
+fn mpeg2_field_order(data: &[u8]) -> u8 {
+    let mut at = 0;
+    while let Some(i) = find_start_code(data, at) {
+        match data.get(i + 3..i + 9) {
+            Some([1..=0xaf, ..]) | None => break,
+            Some([0xb5, id, _, _, flags, more]) if id >> 4 == 8 => {
+                return match (more & 0x80 != 0, flags & 0x80 != 0) {
+                    (true, _) => 0,
+                    (_, true) => 1,
+                    _ => 6,
+                }
+            }
+            _ => at = i + 3,
+        }
+    }
+    0
+}
+
 /// Parse an MPEG-1/2 sequence header. `data` starts right after the `00 00 01 B3` start code
 /// and may extend into the following headers (to find the sequence extension).
 pub fn parse_mpeg12_sequence(data: &[u8]) -> Result<VideoInfo> {
@@ -674,7 +696,9 @@ pub fn parse_mpeg12_sequence(data: &[u8]) -> Result<VideoInfo> {
             let mut e = BitReader::new(&rest[i + 4..]);
             e.skip(4);
             let pl = e.read(8)?;
-            e.skip(1);
+            if e.read(1)? == 0 {
+                info.field_order = mpeg2_field_order(&rest[i + 4..]);
+            }
             info.chroma_format_idc = e.read(2)?;
             width |= (e.read(2)? as usize) << 12;
             height |= (e.read(2)? as usize) << 12;
@@ -833,6 +857,11 @@ mod tests {
         assert_eq!((i.width, i.height, i.mpeg2), (352, 288, true));
         assert_eq!(i.frame_rate, Rational::new(25, 1));
         assert_eq!(i.chroma_format_idc, 1);
+        // an interlaced picture, top field first, then bottom
+        for (flags, order) in [("80", 1), ("00", 6)] {
+            let s = format!("16012013ffffe018000001b51482000100000000010000080000000001b58ffff3{flags}000000000101");
+            assert_eq!(parse_mpeg12_sequence(&hex(&s)).unwrap().field_order, order);
+        }
         let i = parse_mpeg12_sequence(&hex("1400f013ffffe018000001b80008004000000100")).unwrap();
         assert_eq!((i.width, i.height, i.mpeg2), (320, 240, false));
         assert_eq!(i.frame_rate, Rational::new(25, 1));

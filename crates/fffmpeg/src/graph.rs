@@ -598,6 +598,11 @@ pub fn choose_pix_fmt(src: PixelFormat, accepted: &[PixelFormat]) -> PixelFormat
         return src;
     }
     let s = src.desc();
+    if accepted == [PixelFormat::Yuv420p, PixelFormat::Yuv422p] {
+        // (the MPEG-2 encoder) ffmpeg takes 4:2:2 only where no chroma is lost with it
+        let kept = !src.is_gray() && !src.is_rgb() && s.log2_cw > 0 && s.log2_ch == 0;
+        return accepted[usize::from(kept)];
+    }
     let mut best = accepted[0];
     let mut best_score = i32::MAX;
     for &a in accepted {

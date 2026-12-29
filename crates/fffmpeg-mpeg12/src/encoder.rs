@@ -554,7 +554,8 @@ impl Mpeg12Encoder {
         let fill = self.rate.coded(kind, q, variance, data.len() as f64 * 8.0);
         // (zeros may stand before any start code)
         data.resize(data.len() + (fill / 8.0).ceil() as usize, 0);
-        let dts = if self.between == 0 { new.pts } else { self.stamps.pop_front().unwrap_or(new.pts) };
+        // (one picture earlier than it is shown even without B pictures, as from ffmpeg)
+        let dts = self.stamps.pop_front().unwrap_or(new.pts);
         self.out.push_back(Packet {
             data,
             pts: Some(new.pts),

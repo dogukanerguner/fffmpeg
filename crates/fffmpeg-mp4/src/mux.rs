@@ -1885,7 +1885,8 @@ impl Mp4Muxer {
                 // (An MJPEG stream copied from AVI has none; one ffmpeg encodes does.)
                 let encoded = t.stream.metadata.get_ci("encoder").is_some();
                 if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) || (p.codec_id == Mjpeg && encoded) {
-                    w.bx(b"fiel", |w| w.u16(0x0100));
+                    let fields = if p.field_order == 0 { 0x0100 } else { 0x0200 | u16::from(p.field_order) };
+                    w.bx(b"fiel", |w| w.u16(fields));
                 }
                 let c = &p.color;
                 if self.flags.write_colr {

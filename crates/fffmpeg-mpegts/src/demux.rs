@@ -283,6 +283,7 @@ fn apply(p: &mut CodecParameters, vi: &es::VideoInfo) {
     if vi.frame_rate.num > 0 && vi.frame_rate.den > 0 {
         p.frame_rate = vi.frame_rate;
     }
+    p.field_order = vi.field_order;
     if vi.sar.0 > 0 && vi.sar.1 > 0 {
         p.sar = Rational::new(vi.sar.0 as i64, vi.sar.1 as i64);
     }

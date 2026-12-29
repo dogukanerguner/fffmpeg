@@ -63,6 +63,7 @@ impl Deint {
         let fields = if self.mode & 1 != 0 { 2 } else { 1 };
         for second in 0..fields {
             let mut o = like(cur);
+            o.field = 0;
             o.time_base = half_tb;
             o.duration = if fields == 2 { cur.duration } else { cur.duration.saturating_mul(2) };
             o.pts = if second == 0 {

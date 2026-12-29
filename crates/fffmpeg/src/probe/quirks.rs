@@ -638,7 +638,9 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
             continue;
         };
         let quicktime = movie.as_ref().is_some_and(|m| m.quicktime);
-        if let (None, MediaType::Video, Some(f)) = (s.field_order, s.media, t.fields) {
+        if let (true, MediaType::Video, Some(f)) =
+            (s.field_order.is_none() || t.fields.is_some_and(|f| f.0 == 2), s.media, t.fields)
+        {
             s.field_order = match f {
                 (1, _) => Some("progressive"),
                 (2, 1) => Some("tt"),

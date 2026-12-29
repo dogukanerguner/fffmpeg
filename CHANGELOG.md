@@ -10,6 +10,7 @@
 - `ffprobe` shows profile, level, sample aspect ratio, field order and buffer size of MPEG-1 and MPEG-2 video.
 - MPEG-TS files that begin in the last minute before the time stamps start over have negative times at first, as in ffmpeg.
 - `yadif` and `bwdif` with `parity=auto` follow the field order of the picture.
+- MP4, MOV and Matroska say in which order the fields of interlaced pictures come, and `ffprobe` shows it.
 - **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
   reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
   flushes files, too.
