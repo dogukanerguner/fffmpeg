@@ -1515,15 +1515,15 @@ fn select_streams(spec: Option<&str>, media: &Media) -> Result<Vec<bool>, String
     let mut out = vec![false; n];
     let mut seen = 0;
     for (i, s) in media.streams.iter().enumerate() {
-        let matches = parsed.media.map_or(true, |m| m == s.media)
+        let matches = parsed.media.is_none_or(|m| m == s.media)
             && !(parsed.no_pictures && s.disposition & info::DISP_ATTACHED_PIC != 0)
-            && parsed.program.map_or(true, |id| media.programs.iter().any(|p| p.id == id && p.streams.contains(&i)))
-            && parsed.id.map_or(true, |id| s.id == Some(id))
-            && parsed.tag.as_ref().map_or(true, |(k, v)| {
-                s.tags.iter().any(|(tk, tv)| tk.eq_ignore_ascii_case(k) && v.as_ref().map_or(true, |v| v == tv))
+            && parsed.program.is_none_or(|id| media.programs.iter().any(|p| p.id == id && p.streams.contains(&i)))
+            && parsed.id.is_none_or(|id| s.id == Some(id))
+            && parsed.tag.as_ref().is_none_or(|(k, v)| {
+                s.tags.iter().any(|(tk, tv)| tk.eq_ignore_ascii_case(k) && v.as_ref().is_none_or(|v| v == tv))
             });
         if matches {
-            out[i] = parsed.index.map_or(true, |want| want == seen);
+            out[i] = parsed.index.is_none_or(|want| want == seen);
             seen += 1;
         }
     }

@@ -459,7 +459,7 @@ impl VideoFilter for FieldOrder {
         use PixelFormat::*;
         let mut v = vec![Yuyv422, Uyvy422];
         v.extend(planar().into_iter().filter(|f| f.desc().log2_ch == 0));
-        v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Bgr0]);
+        v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Bgr0, Rgb0]);
         Some(v)
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {

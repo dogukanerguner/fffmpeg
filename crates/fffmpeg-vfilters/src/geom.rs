@@ -951,7 +951,7 @@ impl Filter for Rotate {
             out.push((0, Frame::Video(f)));
             return Ok(());
         }
-        if self.fill.as_ref().map_or(false, |c| c.format != f.format) {
+        if self.fill.as_ref().is_some_and(|c| c.format != f.format) {
             self.fill = self.rgba.map(|c| util::fill_color(f.format, &f.color, c));
         }
         let (sin, cos) = a.sin_cos();

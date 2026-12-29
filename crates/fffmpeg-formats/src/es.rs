@@ -1412,7 +1412,7 @@ impl<P: EsParser> EsDemuxer<P> {
     fn unit(&mut self, data: Vec<u8>, pos: u64, info: UnitInfo) -> RawUnit {
         let index = self.next_index;
         self.next_index += 1;
-        if (info.key || self.index.is_empty()) && self.index.last().map_or(true, |&(p, _)| pos > p) {
+        if (info.key || self.index.is_empty()) && self.index.last().is_none_or(|&(p, _)| pos > p) {
             self.index.push((pos, index));
         }
         RawUnit { data, pos, info, index }
@@ -1521,7 +1521,7 @@ impl<P: EsParser> Demuxer for EsDemuxer<P> {
         }
         let target = rescale(ts_us, Rational::MICROS, self.streams[0].time_base).max(0);
         // Extend the key frame index by reading forward from its last entry.
-        if self.index.last().map_or(true, |&(_, i)| i <= target) {
+        if self.index.last().is_none_or(|&(_, i)| i <= target) {
             let (pos, idx) = self.index.last().copied().unwrap_or((0, 0));
             self.restart(pos, idx)?;
             while let Some(u) = self.next_raw()? {

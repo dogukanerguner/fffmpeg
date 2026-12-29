@@ -1,6 +1,6 @@
 //! Time the decoding of a raw H.265 stream, without reading the file, hashing or writing.
 //!
-//! `cargo run --release -p fffmpeg-hevc --example decode_bench -- in.hevc [--loops N] [--threads N]`
+//! `cargo run --release -p fffmpeg-hevc --example hevc_decode_bench -- in.hevc [--loops N] [--threads N]`
 use fffmpeg_core::{planepool, CodecId, CodecParameters, Options, Packet, PixelFormat};
 use std::time::Instant;
 

@@ -458,7 +458,7 @@ fn parse_pan(spec: &str) -> Result<PanSpec> {
         for (k, &c) in bytes.iter().enumerate() {
             let exp = k > 0
                 && matches!(bytes[k - 1], 'e' | 'E')
-                && cur.trim().chars().next().map_or(false, |f| f.is_ascii_digit() || f == '.')
+                && cur.trim().chars().next().is_some_and(|f| f.is_ascii_digit() || f == '.')
                 && !cur.contains('*');
             if (c == '+' || c == '-') && !exp {
                 if cur.trim().is_empty() {

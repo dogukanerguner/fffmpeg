@@ -338,7 +338,7 @@ impl CommandLine {
         self.global.iter().rev().find(|o| o.name == name).map(|o| o.value.as_str())
     }
     pub fn global_flag(&self, name: &str) -> bool {
-        self.global(name).map_or(false, |v| v != "0")
+        self.global(name).is_some_and(|v| v != "0")
     }
     pub fn globals(&self, name: &str) -> Vec<&str> {
         self.global.iter().filter(|o| o.name == name).map(|o| o.value.as_str()).collect()
@@ -414,11 +414,11 @@ pub fn spec_matches(spec: &str, id: StreamIdent) -> bool {
             }
             match parts.next() {
                 None | Some("" | "u") => true,
-                Some(n) => n.parse::<usize>().map_or(false, |n| n == id.type_index),
+                Some(n) => n.parse::<usize>() == Ok(id.type_index),
             }
         }
         None if first == "u" => matches!(id.media, MediaType::Video | MediaType::Audio),
-        None => first.parse::<usize>().map_or(false, |n| n == id.index),
+        None => first.parse::<usize>() == Ok(id.index),
     }
 }
 
@@ -428,7 +428,7 @@ impl FileOpts {
         self.opts.iter().rev().find(|o| o.name == name).map(|o| o.value.as_str())
     }
     pub fn flag(&self, name: &str) -> bool {
-        self.get(name).map_or(false, |v| v != "0")
+        self.get(name).is_some_and(|v| v != "0")
     }
     pub fn all(&self, name: &str) -> Vec<&Opt> {
         self.opts.iter().filter(|o| o.name == name).collect()

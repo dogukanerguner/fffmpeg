@@ -41,6 +41,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
 | HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
+| MXF (OP1a; write: H.264 stream copies with PCM; read also MPEG-2 and other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
@@ -51,6 +52,9 @@ hundreds of people; this project covers the common paths and is honest about the
 | SRT, WebVTT, ASS/SSA subtitles | ✓ | ✓ |
 | `concat` lists, `lavfi` virtual inputs | ✓ | – |
 | `segment`, `framemd5`, `framecrc`, `md5`, `hash`, `null` | – | ✓ |
+
+There are no encoders for MPEG-1 / MPEG-2 video, Theora, VP8 and WMV, so formats that need one (`.mpg`, `.vob`, `.wmv`, `.ogv`)
+cannot be written; `.mxf` takes `-c:v copy` of H.264. Encoders for Theora, VP8 and WMV are not planned.
 
 ### Codecs
 
@@ -735,11 +739,14 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 558 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 671 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 677 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
 | `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
+| `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
+| `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
+| `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -983,7 +990,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to
-  16 bits per sample in and 12 out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
+  16 bits per sample in and out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
   2,393 conversions recorded from ffmpeg 8.1.2). Which ffmpeg that is:
   * On arm64, ffmpeg as it comes (compare with `-filter_threads 1`; its slice threads change some pictures).
   * On x86-64, ffmpeg with `-sws_flags +bitexact` or `+accurate_rnd`, or with `-cpuflags 0` (checked with 8.0.1 and
@@ -1024,14 +1031,14 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,
   here as there, work `drawbox`, `drawgrid`, `eq`, `colormatrix`, `histeq`, `delogo`, `edgedetect`, `zoompan`, `vignette`,
   `minterpolate`, `perspective`, `smartblur`, `mpdecimate`, `blackframe` and `hqx`.
-  ffmpeg's `noise` works with 16 bits, ours with 8. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
+  `noise`, `gblur` and `cas` also take planar YUV and gray with 16 bits. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
   65535 off). No other filter takes 9, 14 or 16 bits unless it only moves pixels.
 * **FFV1** has gray, RGB and alpha with 10 bits, gray and RGB with 12 bits. Files with 9 or 14 bits, or with YUV and an alpha channel
   in 12 or 16 bits, are refused, and 16-bit RGB comes out as `rgb48le` instead of `gbrp16le`: the same samples, packed.
 * **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
   amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
-  loses an alpha channel (parts of the lines are black). `gblur`, `cas` and `vibrance` differ by 1 in some samples.
+  loses an alpha channel (parts of the lines are black).
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
 * **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
   and `deint=interlaced` behaves like `deint=all`.
@@ -1040,8 +1047,17 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
   prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
   third decimal can differ.
-* **GIF output**: the options `-global_palette` and `-gifimage` are not known, nor are the pixel formats `rgb4_byte` and `bgr4_byte`.
-* `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
+* **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
+  order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
+  than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+* **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
+  read both alike.
+* **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg
+  writes a file header before every picture, whose delays are then wrong; ours is one animation with the same pictures.
+* **`palettegen`** divides the colours as ffmpeg does. Of palettes with 256 entries 9 to 106 differed on six test clips (115 with
+  noise and `stats_mode=diff`), most by one or two steps of 255; of 64 entries, 2 to 14. The result is as close to the source. With the same palette, `paletteuse`
+  gives ffmpeg's pixels without dither and with `bayer` but for ties between two near colours (up to 0.6 % of the
+  pixels); with error diffusion one such tie changes the pixels after it (0.05 to 28 %).
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text
   (text verified against ffmpeg 8.1.2 on macOS arm64 only). At other input rates the input is brought to 192 kHz by the
@@ -1062,8 +1078,14 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `resampler=soxr` is an error; `resampler=fff` selects the previous 80-tap resampler (sharper, not ffmpeg's
   samples).
 * **Not sample-identical to ffmpeg by design**: `afftdn`, `dynaudnorm` (compress mode),
-  the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
+  the audio visualisers, `noise` and `anoisesrc` (statistically alike; the generator starts elsewhere) are
   independent implementations with the same options, not clones.
+* **Sources**: `color`, `testsrc`, `testsrc2`, `rgbtestsrc`, `yuvtestsrc`, `smptebars`, `smptehdbars`, `pal75bars`, `pal100bars`,
+  `nullsrc`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
+  samples in 100,000 off by one); chosen by `seed` they are others. `mandelbrot`: the first picture is ffmpeg's but for 0.3 % of
+  the pixels; every later one is computed exactly here and approximated by ffmpeg (21 to 22 dB apart), and `convergence` and the
+  `morph` options are refused. Not there: `allrgb`, `allyuv`, `cellauto`, `colorchart`, `colorspectrum`, `haldclutsrc`, `life`,
+  `mptestsrc`, `perlin`, `sierpinski`, `zoneplate`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
 * **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
   ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus

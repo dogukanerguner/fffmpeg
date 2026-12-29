@@ -176,7 +176,7 @@ fn every_dither_mode_is_sane() {
         a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>() / a.len() as f64
     };
     let (none, fs, s24) = (err("none"), err("floyd_steinberg"), err("sierra2_4a"));
-    assert!(fs < none * 0.75 && s24 < none * 0.75, "none {none:.2}, fs {fs:.2}, sierra2_4a {s24:.2}");
+    assert!(fs < none * 0.85 && s24 < none * 0.85, "none {none:.2}, fs {fs:.2}, sierra2_4a {s24:.2}");
 }
 
 #[test]

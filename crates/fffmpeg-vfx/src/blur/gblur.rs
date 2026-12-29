@@ -13,9 +13,10 @@
 //! of [`HB`] rows that they transpose into a scratch buffer (one column of the block =
 //! sixteen adjacent floats), run the recursion over whole columns and transpose back.
 //! Every kernel performs exactly the operations of the portable code on every sample
-//! (single precision multiply, then add; no FMA), so all tiers give the same bytes.
+//! (single precision multiply, then add; no FMA), so all tiers give the same bytes. Only on
+//! Apple's processors, where Clang fuses the two in ffmpeg's code, are they fused here too.
 use super::{col_strips, map_planes, strip_width, Pool};
-use crate::common::{self, VideoFilter};
+use crate::common::{self, madd, VideoFilter};
 use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::{Filter, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
@@ -74,7 +75,7 @@ fn coef(sigma: f64, steps: usize) -> Option<Coef> {
 
 impl VideoFilter for GBlur {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar())
+        Some(common::fmts(&[&common::planar(), common::DEEPEST]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let ch = coef(self.sigma, self.steps);
@@ -106,13 +107,13 @@ fn iir_line(row: &mut [f32], c: Coef, steps: usize) {
         row[0] *= c.bscale;
         let mut prev = row[0];
         for v in row[1..].iter_mut() {
-            prev = *v + c.nu * prev;
+            prev = madd(c.nu, prev, *v);
             *v = prev;
         }
         row[n - 1] *= c.bscale;
         let mut next = row[n - 1];
         for v in row[..n - 1].iter_mut().rev() {
-            next = *v + c.nu * next;
+            next = madd(c.nu, next, *v);
             *v = next;
         }
     }
@@ -133,10 +134,10 @@ fn iir_rows4(chunk: &mut [f32], w: usize, c: Coef, steps: usize) {
         r3[0] *= b;
         let (mut p0, mut p1, mut p2, mut p3) = (r0[0], r1[0], r2[0], r3[0]);
         for x in 1..w {
-            p0 = r0[x] + nu * p0;
-            p1 = r1[x] + nu * p1;
-            p2 = r2[x] + nu * p2;
-            p3 = r3[x] + nu * p3;
+            p0 = madd(nu, p0, r0[x]);
+            p1 = madd(nu, p1, r1[x]);
+            p2 = madd(nu, p2, r2[x]);
+            p3 = madd(nu, p3, r3[x]);
             r0[x] = p0;
             r1[x] = p1;
             r2[x] = p2;
@@ -148,10 +149,10 @@ fn iir_rows4(chunk: &mut [f32], w: usize, c: Coef, steps: usize) {
         r3[w - 1] *= b;
         let (mut p0, mut p1, mut p2, mut p3) = (r0[w - 1], r1[w - 1], r2[w - 1], r3[w - 1]);
         for x in (0..w - 1).rev() {
-            p0 = r0[x] + nu * p0;
-            p1 = r1[x] + nu * p1;
-            p2 = r2[x] + nu * p2;
-            p3 = r3[x] + nu * p3;
+            p0 = madd(nu, p0, r0[x]);
+            p1 = madd(nu, p1, r1[x]);
+            p2 = madd(nu, p2, r2[x]);
+            p3 = madd(nu, p3, r3[x]);
             r0[x] = p0;
             r1[x] = p1;
             r2[x] = p2;
@@ -232,7 +233,7 @@ fn quant_portable(src: &[f32], dst: &mut [u8], post: f32) {
 /// `dst[i] += nu * src[i]`.
 fn axpy_portable(dst: &mut [f32], src: &[f32], nu: f32) {
     for (d, s) in dst.iter_mut().zip(src) {
-        *d += nu * *s;
+        *d = madd(nu, *s, *d);
     }
 }
 

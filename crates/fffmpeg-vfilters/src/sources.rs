@@ -120,7 +120,7 @@ impl<R: Render> Filter for Source<R> {
         Ok(())
     }
     fn is_done(&self) -> bool {
-        self.base.frames.map_or(false, |m| self.base.n >= m)
+        self.base.frames.is_some_and(|m| self.base.n >= m)
     }
     fn is_finite_source(&self) -> bool {
         self.base.frames.is_some()
@@ -319,6 +319,22 @@ fn draw_rgbtestsrc(f: &mut VideoFrame) {
     }
 }
 
+/// With `complement`: a ramp of cyan, magenta and yellow after that of red, green and blue.
+fn draw_rgbtestsrc_complement(f: &mut VideoFrame) {
+    let (w, h) = (f.width, f.height);
+    let stride = f.planes[0].stride;
+    for (y, row) in f.planes[0].data.chunks_mut(stride).take(h).enumerate() {
+        let band = (y * 6 / h.max(1)).min(5);
+        for (x, px) in row[..w * 4].chunks_exact_mut(4).enumerate() {
+            let v = (x * 256 / w.max(1)).min(255) as u8;
+            for (c, out) in px[..3].iter_mut().enumerate() {
+                *out = if (c == band / 2) != (band % 2 == 1) { v } else { 0 };
+            }
+            px[3] = v;
+        }
+    }
+}
+
 fn draw_yuvtestsrc(f: &mut VideoFrame) {
     let (w, h) = (f.width, f.height);
     for p in 0..3 {
@@ -492,7 +508,9 @@ fn make_static(
     boxed(parse_base(o, size)?, Static { fmt, color, draw, cached: None })
 }
 pub fn make_rgbtestsrc(o: &Options) -> Result<Box<dyn Filter>> {
-    make_static(o, (320, 240), PixelFormat::Rgba, ColorInfo::UNSPECIFIED, draw_rgbtestsrc)
+    let complement = o.get_bool("complement", false) || o.get_bool("co", false);
+    let draw = if complement { draw_rgbtestsrc_complement } else { draw_rgbtestsrc };
+    make_static(o, (320, 240), PixelFormat::Rgba, ColorInfo::UNSPECIFIED, draw)
 }
 pub fn make_yuvtestsrc(o: &Options) -> Result<Box<dyn Filter>> {
     make_static(o, (320, 240), PixelFormat::Yuv444p, ColorInfo::UNSPECIFIED, draw_yuvtestsrc)
@@ -981,6 +999,24 @@ pub fn make_testsrc2(o: &Options) -> Result<Box<dyn Filter>> {
 
 // ------------------------------------------------------------------ mandelbrot
 
+/// The colour of a point that escapes.
+#[derive(Clone, Copy, PartialEq)]
+enum Outer {
+    Iterations,
+    Smooth,
+    White,
+    OutZ,
+}
+
+/// The colour of a point that stays.
+#[derive(Clone, Copy, PartialEq)]
+enum Inner {
+    Black,
+    /// The direction from the origin to the point of the orbit nearest to it.
+    Nearest,
+    Period,
+}
+
 struct Mandelbrot {
     maxiter: u32,
     start_x: f64,
@@ -989,74 +1025,88 @@ struct Mandelbrot {
     end_scale: f64,
     end_pts: f64,
     bailout: f64,
-    smooth: bool,
+    outer: Outer,
+    inner: Inner,
 }
 
 impl Mandelbrot {
-    /// Escape time of `c`; `None` when it never escapes.
-    #[inline]
-    fn escape(&self, cr: f64, ci: f64) -> Option<f64> {
-        // Main cardioid and period-2 bulb never escape.
-        let q = (cr - 0.25) * (cr - 0.25) + ci * ci;
-        if q * (q + (cr - 0.25)) <= 0.25 * ci * ci || (cr + 1.0) * (cr + 1.0) + ci * ci <= 0.0625 {
-            return None;
+    fn color(&self, cr: f64, ci: f64) -> [u8; 3] {
+        if self.inner == Inner::Black {
+            // Main cardioid and period-2 bulb never escape.
+            let q = (cr - 0.25) * (cr - 0.25) + ci * ci;
+            if q * (q + (cr - 0.25)) <= 0.25 * ci * ci || (cr + 1.0) * (cr + 1.0) + ci * ci <= 0.0625 {
+                return [0; 3];
+            }
         }
         let bail2 = self.bailout * self.bailout;
         let (mut zr, mut zi) = (0.0f64, 0.0f64);
-        // Brent periodicity detection for interior points.
-        let (mut cr0, mut ci0) = (0.0f64, 0.0f64);
-        let (mut check, mut period) = (8u32, 0u32);
+        let mut nearest = (f64::INFINITY, 0.0, 0.0);
+        // Brent's search for a cycle: a point to compare with, replaced ever more seldom.
+        let (mut mark, mut check, mut since, mut period) = ((0.0f64, 0.0f64), 8u32, 0u32, 0u32);
         for i in 0..self.maxiter {
             let (r2, i2) = (zr * zr, zi * zi);
             if r2 + i2 > bail2 {
-                if !self.smooth {
-                    return Some(i as f64);
-                }
-                let log_zn = (r2 + i2).ln() * 0.5;
-                let nu = (log_zn / self.bailout.ln().max(1e-9)).ln() / std::f64::consts::LN_2;
-                return Some((i as f64 + 1.0 - nu).max(0.0));
+                return self.outside(i, zr, zi, r2 + i2);
+            }
+            if i > 1 && r2 + i2 < nearest.0 {
+                nearest = (r2 + i2, zr, zi);
             }
             zi = 2.0 * zr * zi + ci;
             zr = r2 - i2 + cr;
-            if zr == cr0 && zi == ci0 {
-                return None;
+            since += 1;
+            if (zr - mark.0).abs() < 1e-12 && (zi - mark.1).abs() < 1e-12 {
+                period = since;
+                break;
             }
-            period += 1;
-            if period == check {
-                cr0 = zr;
-                ci0 = zi;
-                period = 0;
+            if since == check {
+                mark = (zr, zi);
+                since = 0;
                 check = check.saturating_mul(2);
             }
         }
-        None
+        match self.inner {
+            Inner::Black => [0; 3],
+            Inner::Nearest => {
+                let len = nearest.0.sqrt();
+                if !(len > 0.0 && len.is_finite()) {
+                    return [128, 128, 0];
+                }
+                let part = |v: f64| (128.0 + 127.0 * v / len) as u8;
+                [part(nearest.1), part(nearest.2), 0]
+            }
+            Inner::Period => [(period << 5) as u8, (period >> 3 << 5) as u8, (period >> 6 << 5) as u8],
+        }
+    }
+
+    fn outside(&self, i: u32, zr: f64, zi: f64, len2: f64) -> [u8; 3] {
+        let z = match self.outer {
+            Outer::White => return [255; 3],
+            Outer::OutZ => {
+                let part = |v: f64| (128.0 * (1.0 + v / (self.bailout * self.bailout))) as i64 as u8;
+                return [part(zi), part(zr), 0];
+            }
+            Outer::Iterations => f64::from(i),
+            Outer::Smooth => f64::from(i) + (self.bailout.ln() / (0.5 * len2.ln())).log2(),
+        } - 2.0;
+        [1.0, 0.01, 0.810_373].map(|speed| (((z * speed).sin() + 1.0) * 127.0).round_ties_even() as u8)
     }
 }
 
 impl Render for Mandelbrot {
     fn format(&self) -> PixelFormat {
-        PixelFormat::Rgb24
+        PixelFormat::Rgb0
     }
     fn render(&mut self, base: &SrcBase, n: i64) -> Result<VideoFrame> {
         let (w, h) = (base.w, base.h);
-        let mut f = VideoFrame::new(PixelFormat::Rgb24, w, h);
+        let mut f = VideoFrame::new(PixelFormat::Rgb0, w, h);
         let scale = self.start_scale * (self.end_scale / self.start_scale).powf(n as f64 / self.end_pts) / h as f64;
         let stride = f.planes[0].stride;
         let this = &*self;
         f.planes[0].data.par_chunks_mut(stride).take(h).enumerate().for_each(|(y, row)| {
             let ci = this.start_y + scale * (y as f64 - h as f64 / 2.0);
-            for (x, px) in row[..w * 3].chunks_exact_mut(3).enumerate() {
-                let cr = this.start_x + scale * (x as f64 - w as f64 / 2.0);
-                let c = match this.escape(cr, ci) {
-                    None => [0, 0, 0],
-                    Some(it) => {
-                        // A smooth cyclic palette.
-                        let t = it.sqrt() * 0.35;
-                        let ch = |phase: f64| ((0.5 + 0.5 * (t + phase).cos()) * 255.0) as u8;
-                        [ch(3.3), ch(4.1), ch(5.0)]
-                    }
-                };
-                px.copy_from_slice(&c);
+            for (x, px) in row[..w * 4].chunks_exact_mut(4).enumerate() {
+                let [r, g, b] = this.color(this.start_x + scale * (x as f64 - w as f64 / 2.0), ci);
+                px.copy_from_slice(&[r, g, b, 255]);
             }
         });
         Ok(f)
@@ -1075,10 +1125,25 @@ pub fn make_mandelbrot(o: &Options) -> Result<Box<dyn Filter>> {
     if !(start_scale > 0.0 && end_scale > 0.0 && end_pts > 0.0 && bailout > 1.0) {
         return Err(Error::arg("mandelbrot: scales, end_pts and bailout must be positive"));
     }
-    let smooth = match get(o, &["outer"]).unwrap_or("normalized_iteration_count") {
-        "iteration_count" => false,
-        "normalized_iteration_count" | "white" | "outz" => true,
+    if util::get_f64(o, &["morphamp"], 0.0)? != 0.0 {
+        return Err(Error::unsupported("mandelbrot: morphamp is not implemented"));
+    }
+    // These two say how it moves, which it does not without `morphamp`.
+    util::get_f64(o, &["morphxf"], 0.01)?;
+    util::get_f64(o, &["morphyf"], 0.0123)?;
+    let outer = match get(o, &["outer"]).unwrap_or("normalized_iteration_count") {
+        "iteration_count" | "0" => Outer::Iterations,
+        "normalized_iteration_count" | "1" => Outer::Smooth,
+        "white" | "2" => Outer::White,
+        "outz" | "3" => Outer::OutZ,
         v => return Err(Error::arg(format!("mandelbrot: invalid outer '{v}'"))),
+    };
+    let inner = match get(o, &["inner"]).unwrap_or("mincol") {
+        "black" | "0" => Inner::Black,
+        "period" | "1" => Inner::Period,
+        "convergence" | "2" => return Err(Error::unsupported("mandelbrot: inner=convergence is not implemented")),
+        "mincol" | "3" => Inner::Nearest,
+        v => return Err(Error::arg(format!("mandelbrot: invalid inner '{v}'"))),
     };
     boxed(
         parse_base(o, (640, 480))?,
@@ -1090,7 +1155,8 @@ pub fn make_mandelbrot(o: &Options) -> Result<Box<dyn Filter>> {
             end_scale,
             end_pts,
             bailout,
-            smooth,
+            outer,
+            inner,
         },
     )
 }
@@ -1156,8 +1222,19 @@ impl Render for Gradients {
         let colors = &self.colors;
         let nc = colors.len();
         let stride = f.planes[0].stride;
-        let tau = 2.0 * std::f32::consts::PI;
-        let base_angle = dy.atan2(dx);
+        let widest = dx.abs().max(dy.abs()).max(1e-3);
+        let turn = x0.max(x1 as f32).max(1e-3);
+        // The way round the first point: half at its right and left, all below, nothing above.
+        // (in double precision: the sine is flat at the ends)
+        let around = |x: f32, y: f32, twist: f32| {
+            let angle = match (x, y) {
+                (0.0, 0.0) => std::f32::consts::FRAC_PI_2,
+                // (a little more than half a turn: 127 between black and white, not 128)
+                (x, 0.0) if x < 0.0 => std::f32::consts::PI,
+                _ => y.atan2(x),
+            };
+            (0.5 + f64::from(angle - twist).sin().asin() / std::f64::consts::PI) as f32
+        };
         f.planes[0].data.par_chunks_mut(stride).take(h).enumerate().for_each(|(y, row)| {
             let py = y as f32 - y0;
             for (x, px) in row[..w * 4].chunks_exact_mut(4).enumerate() {
@@ -1165,11 +1242,10 @@ impl Render for Gradients {
                 let t = match kind {
                     GradType::Linear => (pxx * dx + py * dy) / len2,
                     GradType::Radial => (pxx * pxx + py * py).sqrt() / len,
-                    GradType::Circular => ((py.atan2(pxx) - base_angle) / tau).rem_euclid(1.0),
-                    GradType::Spiral => {
-                        (((py.atan2(pxx) - base_angle) / tau) + (pxx * pxx + py * py).sqrt() / len).rem_euclid(1.0)
-                    }
-                    GradType::Square => pxx.abs().max(py.abs()) / len,
+                    GradType::Circular => around(pxx, py, 0.0),
+                    // (turned by the column, which is what ffmpeg's looks like)
+                    GradType::Spiral => around(pxx, py, x as f32 / turn),
+                    GradType::Square => pxx.abs().max(py.abs()) / widest,
                 }
                 .clamp(0.0, 1.0);
                 let pos = t * (nc - 1) as f32;
@@ -1177,7 +1253,7 @@ impl Render for Gradients {
                 let fr = pos - i as f32;
                 let (a, b) = (&colors[i], &colors[i + 1]);
                 for k in 0..4 {
-                    px[k] = (a[k] + (b[k] - a[k]) * fr + 0.5) as u8;
+                    px[k] = (a[k] + (b[k] - a[k]) * fr).round_ties_even() as u8;
                 }
             }
         });
@@ -1450,20 +1526,53 @@ mod tests {
     #[test]
     fn mandelbrot_zooms() {
         let (li, frames) = pull_all("mandelbrot", "s=96x64:maxiter=200:d=0.2", 100);
-        assert_eq!((li.pix_fmt, frames.len()), (PixelFormat::Rgb24, 5));
+        assert_eq!((li.pix_fmt, frames.len()), (PixelFormat::Rgb0, 5));
         assert_ne!(frames[0].planes[0].data, frames[4].planes[0].data);
         // Centred on the origin with a wide view: the middle is inside the set (black),
         // the corners escape immediately.
-        let (_, frames) = pull_all("mandelbrot", "s=64x64:start_x=-0.5:start_y=0:start_scale=3:maxiter=300:d=0.04", 1);
+        let (_, frames) =
+            pull_all("mandelbrot", "s=64x64:start_x=-0.5:start_y=0:start_scale=3:maxiter=300:inner=black:d=0.04", 1);
         let d = &frames[0].planes[0].data;
-        let px = |x: usize, y: usize| &d[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3];
+        let px = |x: usize, y: usize| &d[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3];
         assert_eq!(px(32, 32), &[0, 0, 0]);
         assert_ne!(px(0, 0), &[0, 0, 0]);
         // The set is symmetric about the real axis.
         for x in 0..64 {
             assert_eq!(px(x, 20), px(x, 44));
         }
+        // The colours ffmpeg gives points that escape after 3, 4, 5 and 8 steps.
+        for (i, c) in
+            [(3, [0xea, 0x80, 0xdb]), (4, [0xf2, 0x82, 0xfe]), (5, [0x91, 0x83, 0xd2]), (8, [0x5c, 0x87, 0x01])]
+        {
+            let m = Mandelbrot {
+                maxiter: 9,
+                start_x: 0.0,
+                start_y: 0.0,
+                start_scale: 3.0,
+                end_scale: 0.3,
+                end_pts: 400.0,
+                bailout: 10.0,
+                outer: Outer::Iterations,
+                inner: Inner::Black,
+            };
+            assert_eq!(m.outside(i, 11.0, 0.0, 121.0), c);
+        }
         assert!(reg().make_filter("mandelbrot", "maxiter=0").is_err());
+        assert!(reg().make_filter("mandelbrot", "inner=convergence").is_err());
+    }
+
+    /// Samples of ffmpeg's output for the same options.
+    #[test]
+    fn gradient_shapes() {
+        let at = |kind: &str| {
+            let args = format!("s=320x240:c0=black:c1=white:x0=160:y0=120:x1=300:y1=200:type={kind}:d=0.04");
+            let (_, f) = pull_all("gradients", &args, 1);
+            let p = &f[0].planes[0];
+            [(180, 120), (160, 140), (120, 120), (160, 80), (160, 120)].map(|(x, y)| p.data[y * p.stride + 4 * x])
+        };
+        assert_eq!(at("circular"), [128, 255, 127, 0, 255]);
+        assert_eq!(at("spiral"), [79, 212, 160, 43, 212]);
+        assert_eq!(at("square"), [36, 36, 73, 73, 0]);
     }
 
     #[test]

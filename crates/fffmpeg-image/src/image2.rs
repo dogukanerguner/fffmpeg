@@ -446,7 +446,7 @@ pub(crate) fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
                 let first = opts.get_parsed::<i64>("start_number")?.unwrap_or(0);
                 let range = opts.get_parsed::<i64>("start_number_range")?.unwrap_or(5).clamp(1, 1 << 20);
                 let start = (first..first.saturating_add(range))
-                    .find(|&n| expand_pattern(&url, n).map_or(false, |p| exists(&p)))
+                    .find(|&n| expand_pattern(&url, n).is_some_and(|p| exists(&p)))
                     .ok_or_else(|| {
                         Error::Io(std::io::Error::new(
                             std::io::ErrorKind::NotFound,
@@ -456,7 +456,7 @@ pub(crate) fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
                             ),
                         ))
                     })?;
-                let at = |i: u64| expand_pattern(&url, start + i as i64).map_or(false, |p| exists(&p));
+                let at = |i: u64| expand_pattern(&url, start + i as i64).is_some_and(|p| exists(&p));
                 if !at(0) {
                     return Err(Error::not_found(format!(
                         "image2: {}: no such file",

@@ -8,7 +8,7 @@
 //! Like ffmpeg the filter works on 4:4:4 planar formats only (the graph converts), and
 //! the arithmetic is done in single precision with truncation, which is what makes the
 //! output identical to the reference for the plain transitions.
-use crate::common::{check_frame, check_known, normalize_planes, opt, opt_time};
+use crate::common::{check_frame, check_known, madd, normalize_planes, opt, opt_time};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{
     flog, rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Plane, Rational,
@@ -192,19 +192,6 @@ impl Sample for u16 {
 #[inline(always)]
 fn mix(a: f32, b: f32, m: f32) -> f32 {
     madd(a, m, b * (1.0 - m))
-}
-
-/// `a * b + c` the way the reference computes it on this target.
-#[inline(always)]
-fn madd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-    {
-        a * b + c
-    }
 }
 
 #[inline(always)]
