@@ -8,7 +8,7 @@ use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit):
 /// `Qstep^2 / lambda`.
-const WEIGHT: i64 = 2400;
+pub(crate) const WEIGHT: i64 = 2400;
 /// What it costs that a block without a transform size of its own has levels at all, in 1/256
 /// bit: its flag, and that the blocks after it expect more of them (measured: best).
 const CODED: i32 = 1000;
@@ -16,8 +16,8 @@ const CODED: i32 = 1000;
 /// Coding states of the levels of a block, last one first: nothing coded yet, one, two or
 /// more levels of 1, and one, two, three or more larger levels. By state, the contexts of
 /// "larger than 1" and of the bins after it, and the states after a 1 and a larger level.
-static CTX1: [usize; 8] = [1, 2, 3, 4, 0, 0, 0, 0];
-static CTX2: [usize; 8] = [5, 5, 5, 5, 6, 7, 8, 9];
+pub(crate) static CTX1: [usize; 8] = [1, 2, 3, 4, 0, 0, 0, 0];
+pub(crate) static CTX2: [usize; 8] = [5, 5, 5, 5, 6, 7, 8, 9];
 static NEXT: [[u8; 8]; 2] = [[1, 2, 3, 3, 4, 5, 6, 7], [4, 4, 4, 4, 5, 6, 7, 7]];
 
 /// The levels of a block with the least squared error plus lambda times their CABAC
@@ -135,7 +135,6 @@ pub fn trellis<const N: usize>(
 /// Quantise the coefficients `scan[first..]` of `coef` (raster order) in place: `mf` and
 /// `shift` as for plain quantisation, `cat` the residual block category of the entropy coder.
 /// Returns the number of non-zero levels.
-#[allow(clippy::too_many_arguments)]
 pub fn quant_rdo<const N: usize>(
     coef: &mut [i16; N],
     mf: &[u16; N],
@@ -144,6 +143,28 @@ pub fn quant_rdo<const N: usize>(
     first: usize,
     cat: usize,
     costs: &BinCosts,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::pixel_avx2::available() {
+        // SAFETY: the processor has the features.
+        return unsafe { crate::rdoq_avx2::quant_rdo(coef, mf, shift, scan, first, cat, costs) };
+    }
+    quant_with(coef, mf, shift, scan, first, cat, |mag, coded, lev| {
+        trellis(N - first, |p| mag[scan[first + p] as usize % N], shift, cat, costs, coded, lev)
+    })
+}
+
+/// [`quant_rdo`] with a choice of levels like [`trellis`], from the magnitudes in raster order.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn quant_with<const N: usize>(
+    coef: &mut [i16; N],
+    mf: &[u16; N],
+    shift: u32,
+    scan: &[u8; N],
+    first: usize,
+    cat: usize,
+    choose: impl Fn(&[u32; N], i32, &mut [u16; N]) -> bool,
 ) -> u32 {
     let half = 1u32 << (shift - 1);
     // The magnitudes in units of `1 << shift`.
@@ -163,12 +184,11 @@ pub fn quant_rdo<const N: usize>(
         }
         return 0;
     }
-    let at = |p: usize| mag[scan[first + p] as usize % N];
     let mut lev = [0u16; N];
     let coded = if cat == 5 { 0 } else { CODED };
     let mut out = [0i16; N];
     let mut nz = 0;
-    if trellis(N - first, at, shift, cat, costs, coded, &mut lev) {
+    if choose(&mag, coded, &mut lev) {
         for p in 0..N - first {
             let idx = scan[first + p] as usize % N;
             let l = lev[p] as i16;
@@ -266,6 +286,13 @@ mod tests {
             };
             let mut lev = [0u16; 64];
             trellis(n, |p| mag[p], SHIFT, cat, &costs, coded, &mut lev);
+            #[cfg(target_arch = "x86_64")]
+            if crate::pixel_avx2::available() {
+                let mut same = [0u16; 64];
+                // SAFETY: the processor has the features.
+                unsafe { crate::rdoq_avx2::trellis(n, |p| mag[p], SHIFT, cat, &costs, coded, &mut same) };
+                assert_eq!(lev, same, "round {round}");
+            }
             let got = cost(&lev.map(|l| l as i16)[..n]);
             let used: Vec<usize> = (0..n).filter(|&p| mag[p] != 0).collect();
             for choice in 0..3usize.pow(used.len() as u32) {

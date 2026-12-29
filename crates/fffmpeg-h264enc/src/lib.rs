@@ -70,6 +70,8 @@ pub mod pixel_neon;
 pub mod pixel_sse2;
 pub mod ratecontrol;
 pub mod rdoq;
+#[cfg(target_arch = "x86_64")]
+mod rdoq_avx2;
 pub mod slice;
 pub mod state;
 pub mod syntax;

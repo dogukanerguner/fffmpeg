@@ -306,6 +306,8 @@ pub struct MbEnc<'a> {
     pub(crate) found: Option<u8>,
     /// A rate-distortion cost above this need not be exact.
     pub(crate) enough: u64,
+    /// SAD cost of the whole-sample vector the last motion search went on from.
+    pub(crate) last_sad: u32,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
     pub cost_sum: u64,
     pub n_intra: u32,
@@ -344,6 +346,7 @@ impl<'a> MbEnc<'a> {
             only: None,
             found: None,
             enough: u64::MAX,
+            last_sad: 0,
             cost_sum: 0,
             n_intra: 0,
             n_skip: 0,
@@ -472,6 +475,7 @@ impl<'a> MbEnc<'a> {
         let f = self.f;
         self.mbx = mbx;
         self.mby = mby;
+        f.st.wide.set(f.st.g.mb(mbx, mby), 0);
         let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
         self.src = [f.src.y.at(px, py), f.src.u.at(px / 2, py / 2), f.src.v.at(px / 2, py / 2)];
         self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(px / 2, py / 2), f.rec.v.at(px / 2, py / 2)];
