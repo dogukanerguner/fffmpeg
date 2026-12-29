@@ -293,11 +293,12 @@ in pure Rust, written from the RFCs:
 fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
 fffmpeg -re -i in.mp4 -c copy -f rtsp rtsp://server:8554/live           # publish (ANNOUNCE, RECORD)
 fffmpeg -listen_timeout 60 -i rtsp://0.0.0.0:8554/live -c copy out.mp4  # wait for a publisher
+fffmpeg -re -i in.mp4 -c copy -rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live  # serve players
 fffmpeg -re -i in.mp4 -map 0:v -c copy -f rtp rtp://host:5004 -map 0:a -c copy -f rtp rtp://host:5006 -sdp_file s.sdp
 fffmpeg -i s.sdp -c copy out.mp4
 ```
 
-* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
+* H.264, H.265, AAC (also as MP4A-LATM; `-rtpflags latm` sends it so), Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
   metadata, are left out with a warning; `-allowed_media_types video` leaves out the sound.
 * `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
   refuses UDP or, for inputs, nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. For inputs
@@ -308,7 +309,12 @@ fffmpeg -i s.sdp -c copy out.mp4
 * Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`), and what is sent has such
   reports, also when each stream is an output of its own.
 * Basic and Digest (MD5, SHA-256) authentication; passwords are not printed, and not sent on to another server after a
-  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). As a listener it asks for no password.
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). A listener whose URL has
+  a user and a password asks for them (Digest, MD5) and goes on waiting when they are wrong.
+* `-rtsp_flags listen` on an output (ffmpeg has no such thing) makes it a server for players: it waits for the first one
+  (`-listen_timeout` in seconds), then goes on whether somebody is there or not. Others can join and leave at any time and
+  begin with a key picture, which libx264 and libfffh264 make when somebody comes. Over UDP or TCP, `rtsps://` with `-cert_file` and
+  `-key_file`; up to 200 connections. A player that is too slow for the stream misses pictures, the others do not.
 * `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media; `stimeout`, the old
   name, works too), `buffer_size`, `min_port` / `max_port`, `user_agent`, `pkt_size`; `-reconnect 1` for outputs as with
   RTMP.
@@ -325,15 +331,19 @@ without gaps, and sound and picture as far apart as there.
 * Inputs (`scripts/rtsp-servers.sh`): MediaMTX, GStreamer's RTSP server, live555 and ffmpeg's packets.
 * `rtp://` with `.sdp` files (`scripts/rtp-servers.sh`), sending and receiving: ffmpeg and GStreamer. Publishing: to
   MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
-  Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
-  GStreamer's server and MediaMTX.
-* H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
-  leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
-  `-bf 0` avoids it.
-* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
+  Listening: to ffmpeg (also with a password) and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555.
+  Multicast: GStreamer's server and MediaMTX.
+* Serving: ffmpeg, GStreamer and MediaMTX as players, over UDP and TCP, several at once and one after the other. MP4A-LATM
+  with ffmpeg (which needs `-copyinkf` to copy it), GStreamer and MediaMTX. IPv6: ffmpeg and MediaMTX, multicast only between
+  two of ours.
+* H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
+  a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
+  time (a delay of a few pictures); after MediaMTX the sound is then within one picture of its place (before: 0.13 s late). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
+  with any sender that sends pictures when they are decoded; `-bf 0` avoids it.
+* Not checked against another implementation: redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
   SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
 
-**Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
+**Missing**: SRTP, serving players by multicast or through HTTP tunnels, seeking, and other payload formats. These
 are refused with an error or left out with a warning.
 
 #### WHIP (WebRTC) output
@@ -370,8 +380,9 @@ relies on `ring` for its cryptography, as TLS does here: that crate has parts in
 Checked in CI on Linux (`scripts/whip-servers.sh`) against MediaMTX 1.23 (also with TLS, passwords, a restart of the server
 and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pictures and packets of sound that are compared
 arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
-stream and about nine of ten packets of sound; at 4 Mbit/s it often gives up on a missing packet before it can be sent again,
-and pictures can break at 2 % already. On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+stream and about nine of ten packets of sound. At 4 Mbit/s it often gives up on a missing packet before it can be sent again;
+once losses are reported, packets are therefore sent again two or three times and key pictures are spread out. Of the pictures
+of 5 s, 98 % were right with 2 % lost, 76 % with 5 % and 60 % with 10 % (five runs each, 38 to 100 % in single runs at 5 %). On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
 both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
 been tried.
 
@@ -383,7 +394,7 @@ RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
 `content_type` (default: by the ending of the mountpoint, or `audio/mpeg`), `ice_name`, `ice_description`, `ice_genre`,
 `ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. Checked in CI against Icecast 2 with MP3, Opus
-and AAC; `tls` is not.
+and AAC, also with `tls`.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -878,6 +889,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
+* **`-shortest`** ends the others where the shortest stream ends. ffmpeg lets through what an encoder with a long lookahead
+  still holds at that moment: 10 to 74 pictures too many with libx264, another number in every run, and none with
+  `-tune zerolatency` or `-shortest_buf_duration 30`, where both write the same.
 * **Several inputs** are read in step: what is ahead of the slowest stream of an output waits, so that packets lie in the
   order of their time in the file and little of them in memory. `-max_interleave_delta` (10 s) ends the wait for a stream only
   where it may really have nothing to say: its input delivers other streams that are so far ahead, or it is live.

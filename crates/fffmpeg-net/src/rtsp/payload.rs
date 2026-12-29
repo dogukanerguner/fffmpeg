@@ -1,6 +1,8 @@
 //! From RTP payloads to the packets of a codec: H.264 (RFC 6184), H.265 (RFC 7798), AAC
-//! (RFC 3640), Opus (RFC 7587) and G.711 (RFC 3551).
+//! (RFC 3640, and RFC 6416 as LATM), Opus (RFC 7587) and G.711 (RFC 3551).
+use super::latm;
 use super::sdp::Media;
+use crate::log::verbose;
 use fffmpeg_core::{h26x, CodecId, CodecParameters, Error, Rational, Result};
 
 /// Damaged input may not collect more than this for one packet.
@@ -26,6 +28,18 @@ enum Kind {
         samples: i64,
         /// A packet that comes in several payloads: its size and what is there.
         part: Option<(usize, Vec<u8>)>,
+    },
+    /// AAC as MP4A-LATM.
+    Latm {
+        /// The packets say how they are made.
+        inside: bool,
+        config: Option<latm::Config>,
+        clock: u32,
+        /// The payloads of an element until the marker.
+        part: Vec<u8>,
+        broken: bool,
+        /// Something is missing before it.
+        gap: bool,
     },
     Opus,
     /// Samples of one byte.
@@ -170,6 +184,22 @@ impl Payload {
                     part: None,
                 }
             }
+            "MP4A-LATM" => {
+                // (the configuration is in the packets unless this says otherwise)
+                let inside = m.number("cpresent") != Some(0);
+                let config = match m.param("config").map(from_hex).filter(|c| !c.is_empty()) {
+                    Some(c) => Some(latm::Config::parse(&c)?),
+                    None if !inside => return unsupported("MPEG-4 audio without its configuration".into()),
+                    None => None,
+                };
+                p.codec_id = CodecId::Aac;
+                p.frame_size = 1024;
+                (p.sample_rate, p.channels) = (m.clock, m.channels.max(1));
+                if let Some(c) = &config {
+                    configured(&mut p, &c.asc)?;
+                }
+                Kind::Latm { inside, config, clock: m.clock, part: Vec::new(), broken: false, gap: false }
+            }
             "OPUS" => {
                 p.codec_id = CodecId::Opus;
                 p.sample_rate = 48_000;
@@ -192,8 +222,15 @@ impl Payload {
         if let Some(r) = m.frame_rate {
             p.frame_rate = Rational::new((r * 1000.0).round() as i64, 1000);
         }
-        let payload = Payload { kind, picture: Vec::new(), time: 0, key: false, slices: false, fragment: None };
+        let payload = Payload { kind, picture: Vec::new(), time: i64::MIN, key: false, slices: false, fragment: None };
         Ok((payload, p))
+    }
+
+    /// What only the packets say about the stream, once it is known.
+    pub fn learned(&self, p: &mut CodecParameters) {
+        if let (Kind::Latm { config: Some(c), .. }, true) = (&self.kind, p.extradata.is_empty()) {
+            let _ = configured(p, &c.asc);
+        }
     }
 
     /// The payload of the next packet. `gap`: some are missing before it.
@@ -206,6 +243,24 @@ impl Payload {
                 }
                 let sizes = (*size, *index, *delta);
                 aac(b, sizes, *samples, part, time, out);
+            }
+            Kind::Latm { inside, config, clock, part, broken, gap: before } => {
+                // (a packet is an element, or a part of one)
+                if time != self.time {
+                    // (the end of the one before is missing, or was not marked)
+                    part.clear();
+                    (*broken, *before, self.time) = (false, gap, time);
+                } else {
+                    *broken |= gap;
+                }
+                part.extend_from_slice(b);
+                *broken |= part.len() > 1 << 20;
+                if marker || *broken {
+                    let data = std::mem::take(part);
+                    if !*broken {
+                        latm(&data, (*inside, *before, *clock), config, time, out);
+                    }
+                }
             }
             Kind::Opus => {
                 if !b.is_empty() {
@@ -312,6 +367,35 @@ impl Payload {
         if marker && self.slices {
             self.finish(out);
         }
+    }
+}
+
+/// The parameters that stand in the configuration of the decoder.
+fn configured(p: &mut CodecParameters, asc: &[u8]) -> Result<()> {
+    let (_, rate, channels) = h26x::aac_parse_asc(asc)?;
+    p.sample_rate = rate;
+    if channels > 0 {
+        p.channels = channels as u16;
+    }
+    p.extradata = asc.to_vec();
+    Ok(())
+}
+
+fn latm(
+    b: &[u8],
+    (inside, gap, clock): (bool, bool, u32),
+    config: &mut Option<latm::Config>,
+    time: i64,
+    out: &mut Vec<Unit>,
+) {
+    let units = match latm::units(b, inside, gap, config) {
+        Ok(u) => u,
+        Err(e) => return verbose!("{e}"),
+    };
+    let rate = config.as_ref().and_then(|c| h26x::aac_parse_asc(&c.asc).ok()).map_or(clock, |(_, rate, _)| rate);
+    let samples = 1024 * clock as i64 / rate.max(1) as i64;
+    for (n, data) in units.into_iter().enumerate().filter(|(_, d)| !d.is_empty()) {
+        out.push(Unit { data, time: time + n as i64 * samples, duration: samples, key: true });
     }
 }
 
@@ -436,6 +520,25 @@ mod tests {
         let want: [(&[u8], i64); 3] = [(&[1, 2], 100), (&[3, 4, 5], 1124), (&[1, 2, 3, 4], 2148)];
         assert_eq!(got.iter().map(|u| (&u.data[..], u.time)).collect::<Vec<_>>(), want);
 
+        // the same in the other packets: 1 + 3 units
+        let (mut p, c) = payload("MP4A-LATM/44100/2", "cpresent=0;config=400024203FC0");
+        assert_eq!((c.sample_rate, c.channels, &c.extradata[..]), (44100, 2, &[0x12, 0x10][..]));
+        let got = units(
+            &mut p,
+            &[
+                (&[2, 1, 2], true, 100, false),
+                (&[5, 1, 2], false, 1124, false),
+                (&[3, 4, 5], true, 1124, false),
+                // its beginning is lost, then its end
+                (&[3, 4, 5], true, 2148, true),
+                (&[5, 1, 2], false, 3172, false),
+                (&[1, 9], true, 4196, true),
+                (&[1, 8], true, 5220, false),
+            ],
+        );
+        let want: [(&[u8], i64); 4] = [(&[1, 2], 100), (&[1, 2, 3, 4, 5], 1124), (&[9], 4196), (&[8], 5220)];
+        assert_eq!(got.iter().map(|u| (&u.data[..], u.time)).collect::<Vec<_>>(), want);
+
         let (mut p, c) = payload("opus/48000/2", "sprop-stereo=1");
         assert_eq!((c.channels, c.extradata.len()), (2, 19));
         assert_eq!(units(&mut p, &[(&[0xfc, 1, 2], true, 5, false)])[0].duration, 960);
@@ -454,8 +557,13 @@ mod tests {
             x
         };
         let aac = "mode=AAC-hbr;config=1210;SizeLength=13;IndexLength=3;IndexDeltaLength=3";
-        for (map, fmtp) in [("H264/90000", ""), ("H265/90000", ""), ("mpeg4-generic/44100/2", aac), ("opus/48000", "")]
-        {
+        for (map, fmtp) in [
+            ("H264/90000", ""),
+            ("H265/90000", ""),
+            ("mpeg4-generic/44100/2", aac),
+            ("opus/48000", ""),
+            ("MP4A-LATM/44100", ""),
+        ] {
             let (mut p, _) = payload(map, fmtp);
             let mut out = Vec::new();
             for i in 0..20_000 {

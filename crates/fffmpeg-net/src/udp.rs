@@ -152,7 +152,7 @@ pub fn open_output(url: &str, options: &Options) -> Result<Output> {
     to_group(url, &s, to.ip(), o.ttl, o.local_addr)?;
     // Not connected: a receiver that is not there yet would make sending fail.
     let w = Sender { socket: s.into(), to, size: o.pkt_size, buf: Vec::with_capacity(PACKET), since: Instant::now() };
-    Ok(Output::from_writer(Box::new(w), url))
+    Ok(Output::buffered(Box::new(w), 0, url))
 }
 
 /// What sending to a multicast group takes; nothing for other addresses.

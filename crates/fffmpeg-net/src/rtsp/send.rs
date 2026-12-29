@@ -19,6 +19,8 @@ fn now() -> f64 {
 pub struct Flags {
     pub skip_rtcp: bool,
     pub mode0: bool,
+    /// AAC as MP4A-LATM.
+    pub latm: bool,
     pub send_bye: bool,
 }
 
@@ -29,6 +31,7 @@ impl Flags {
             match name {
                 "skip_rtcp" => f.skip_rtcp = true,
                 "h264_mode0" => f.mode0 = true,
+                "latm" => f.latm = true,
                 "send_bye" => f.send_bye = true,
                 other => return Err(Error::Unsupported(format!("rtp: the flag '{other}' of -rtpflags"))),
             }
@@ -107,12 +110,9 @@ impl Sending {
         let tb = Rational::new(1, self.packer.clock as i64);
         let time = p.pts.or(p.dts).map_or(0, |t| fffmpeg_core::rescale(t, p.time_base, tb));
         if !self.flags.skip_rtcp && self.reported.is_none_or(|r| r.elapsed() >= REPORTS) {
-            self.reported = Some(Instant::now());
             // (pictures are sent in the order of their dts)
             let at = p.dts.or(p.pts).map_or(0, |t| fffmpeg_core::rescale(t, p.time_base, tb));
-            let seconds = at as f64 / self.packer.clock as f64;
-            let ntp = clock.zero(seconds) + seconds;
-            send(true, &self.report(ntp, self.base.wrapping_add(at as u32), false))?;
+            self.report_at(at as f64 / self.packer.clock as f64, clock, send)?;
         }
         let (kind, ssrc, base) = (self.packer.payload_type, self.ssrc, self.base);
         let (seq, packets, octets) = (&mut self.seq, &mut self.packets, &mut self.octets);
@@ -129,6 +129,13 @@ impl Sending {
             *octets = octets.wrapping_add(data.len() as u32);
             send(false, &b)
         })
+    }
+
+    /// The report that is due at this time of the stream, in seconds, sent now.
+    pub fn report_at(&mut self, seconds: f64, clock: &mut Clock, send: Send) -> Result<()> {
+        self.reported = Some(Instant::now());
+        let at = (seconds * self.packer.clock as f64).round() as i64;
+        send(true, &self.report(clock.zero(seconds) + seconds, self.base.wrapping_add(at as u32), false))
     }
 
     /// The last word, if wanted.
@@ -180,7 +187,7 @@ mod tests {
         o.set("seq", "65535");
         o.set("ssrc", "77");
         o.set("rtpflags", "send_bye");
-        let packer = Packer::new(&c, 97, false, 1472, false).unwrap();
+        let packer = Packer::new(&c, 97, false, 1472, Flags::default()).unwrap();
         let mut s = Sending::new(packer, Flags::parse(&o).unwrap(), "me").numbered(&o).unwrap();
         let (mut media, mut reports, mut clock) = (Vec::new(), Vec::new(), Clock::default());
         for i in 0..3 {
@@ -214,10 +221,10 @@ mod tests {
         for bad in [("seq", "x"), ("seq", "70000"), ("ssrc", "-5")] {
             let mut o = fffmpeg_core::Options::new();
             o.set(bad.0, bad.1);
-            let packer = Packer::new(&c, 97, false, 1472, false).unwrap();
+            let packer = Packer::new(&c, 97, false, 1472, Flags::default()).unwrap();
             assert!(Sending::new(packer, Flags::default(), "").numbered(&o).is_err());
         }
-        o.set("rtpflags", "latm");
+        o.set("rtpflags", "rfc2190");
         assert!(Flags::parse(&o).is_err());
     }
 }
