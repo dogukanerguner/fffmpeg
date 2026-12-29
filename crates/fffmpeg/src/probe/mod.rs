@@ -96,7 +96,8 @@ pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> Stri
     if !s.decoder_name.is_empty() {
         let _ = write!(line, " ({})", s.decoder_name);
     }
-    if let Some(profile) = &s.profile {
+    // (the profiles of VP8 have no names)
+    if let Some(profile) = s.profile.as_ref().filter(|_| s.codec_id != fffmpeg_core::CodecId::Vp8) {
         let _ = write!(line, " ({profile})");
     }
     if s.codec_tag != 0 {
@@ -137,19 +138,19 @@ pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> Stri
                     let r = dar(n, d);
                     let _ = write!(line, " [SAR {n}:{d} DAR {}:{}]", r.num, r.den);
                 }
-                if let Some((n, d)) = s.stream_sar {
-                    let same = s.codec_sar.is_some_and(|(cn, cd)| cn * d == cd * n);
-                    if !same {
-                        let r = dar(n, d);
-                        let _ = write!(line, ", SAR {n}:{d} DAR {}:{}", r.num, r.den);
-                    }
-                }
             }
             if s.output {
                 line.push_str(", q=2-31");
             }
             if let Some(b) = s.bit_rate {
                 let _ = write!(line, ", {} kb/s", b / 1000);
+            }
+            if let (Some((n, d)), true) = (s.stream_sar, s.width > 0) {
+                let same = s.codec_sar.is_some_and(|(cn, cd)| cn * d == cd * n);
+                if !same {
+                    let r = Rational::new(s.width as i64 * n, s.height as i64 * d).reduced();
+                    let _ = write!(line, ", SAR {n}:{d} DAR {}:{}", r.num, r.den);
+                }
             }
             if s.avg_frame_rate.is_valid() && s.avg_frame_rate.num > 0 {
                 let _ = write!(line, ", {} fps", fmt_fps(s.avg_frame_rate.as_f64()));
@@ -224,13 +225,23 @@ pub fn container_start_us(d: &dyn Demuxer) -> Option<i64> {
     d.streams().iter().filter_map(|s| s.start_time.map(|t| rescale(t, s.time_base, Rational::MICROS))).min()
 }
 
-fn dump_stream(out: &mut String, index: usize, s: &StreamInfo, show_ids: bool) {
-    out.push_str(&describe_stream_info(index, s, show_ids));
-    dump_tags(out, &s.tags, "    ");
-    if !s.side_data.is_empty() {
+fn dump_side_data(out: &mut String, all: &[info::SideData]) {
+    if !all.is_empty() {
         out.push_str("    Side data:\n");
-        for sd in &s.side_data {
+        for sd in all {
             match sd {
+                info::SideData::Icc(n) => {
+                    let _ = writeln!(out, "      ICC Profile: ({n} bytes)");
+                }
+                info::SideData::Exif(n) => {
+                    let _ = writeln!(out, "      EXIF metadata: ({n} bytes)");
+                }
+                info::SideData::Cropping([top, bottom, left, right]) => {
+                    let _ = writeln!(out, "      Frame Cropping: {left}/{right}/{top}/{bottom}");
+                }
+                info::SideData::Light(most, average) => {
+                    let _ = writeln!(out, "      Content light level metadata: MaxCLL={most}, MaxFALL={average}");
+                }
                 info::SideData::DisplayMatrix(m) => {
                     let _ = writeln!(out, "      Display Matrix: rotation of {:.2} degrees", info::display_rotation(m));
                 }
@@ -240,6 +251,25 @@ fn dump_stream(out: &mut String, index: usize, s: &StreamInfo, show_ids: bool) {
             }
         }
     }
+}
+
+fn dump_stream(out: &mut String, index: usize, s: &StreamInfo, show_ids: bool) {
+    out.push_str(&describe_stream_info(index, s, show_ids));
+    dump_tags(out, &s.tags, "    ");
+    dump_side_data(out, &s.side_data);
+}
+
+/// A picture of tiles: its first tile, with the size of the whole.
+fn dump_group(out: &mut String, index: usize, i: usize, g: &info::GroupInfo, m: &Media) {
+    let Some(first) = g.grid.tiles.first().and_then(|t| m.streams.get(t.0)) else { return };
+    let mut s = first.clone();
+    (s.width, s.height) = (g.grid.width, g.grid.height);
+    (s.avg_frame_rate, s.r_frame_rate, s.time_base) = Default::default();
+    (s.decoder_name, s.disposition) = ("", g.grid.default as u32);
+    let line = describe_stream_info(index, &s, false);
+    let what = line.split_once(": Video: ").map_or("", |l| l.1);
+    let _ = write!(out, "  Stream group #{index}:{i}[0x{:x}]: Tile Grid: {what}", g.grid.id);
+    dump_side_data(out, &g.side_data);
 }
 
 /// The `Input #0, ...` block of an analyzed input.
@@ -303,6 +333,14 @@ pub fn dump_media(index: usize, url: &str, m: &Media) -> String {
     }
     if !m.programs.is_empty() && printed.iter().any(|p| !p) {
         out.push_str("  No Program\n");
+    }
+    for (i, g) in m.groups.iter().enumerate() {
+        dump_group(&mut out, index, i, g, m);
+        for s in g.streams() {
+            if let Some(p) = printed.get_mut(s) {
+                *p = true;
+            }
+        }
     }
     for (i, s) in m.streams.iter().enumerate() {
         if !printed[i] {

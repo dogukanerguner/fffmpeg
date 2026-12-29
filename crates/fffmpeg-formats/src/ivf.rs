@@ -104,8 +104,12 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         }
     }
     let mut st = Stream::new(0, params, tb);
+    st.start_time = Some(0);
     if nb_frames > 0 && nb_frames != u32::MAX as u64 {
         st.nb_frames = Some(nb_frames);
+        if fps.as_f64() <= 1000.0 {
+            st.duration = Some(nb_frames as i64);
+        }
     }
     let data_start = input.tell();
     Ok(Box::new(IvfDemuxer {

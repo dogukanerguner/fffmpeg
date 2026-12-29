@@ -4,6 +4,8 @@
 //! This crate is the engine: it gathers every format, codec and filter into one
 //! [`Registry`] and runs the threaded transcoding pipeline.
 mod balance;
+#[cfg(target_os = "macos")]
+pub mod blocks;
 pub mod bsf;
 pub mod chunked;
 pub mod cli;

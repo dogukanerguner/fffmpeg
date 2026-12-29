@@ -17,6 +17,14 @@ pub const DISP_ATTACHED_PIC: u32 = 1 << 10;
 pub enum SideData {
     /// 3x3 matrix in 16.16 / 2.30 fixed point.
     DisplayMatrix([i32; 9]),
+    /// Bytes of an ICC profile.
+    Icc(usize),
+    /// Bytes of EXIF metadata.
+    Exif(usize),
+    /// Samples not to be shown: top, bottom, left, right.
+    Cropping([usize; 4]),
+    /// `MaxCLL`, `MaxFALL`.
+    Light(u16, u16),
     /// Any other side data: only its type is known.
     Other(String),
 }
@@ -186,7 +194,43 @@ pub struct Media {
     pub format: FormatInfo,
     pub streams: Vec<StreamInfo>,
     pub programs: Vec<ProgramInfo>,
+    pub groups: Vec<GroupInfo>,
     pub chapters: Vec<ChapterInfo>,
+}
+
+/// Tiles that make one picture, as a stream of their own.
+#[derive(Clone, Debug)]
+pub struct GroupInfo {
+    pub grid: fffmpeg_core::TileGrid,
+    pub side_data: Vec<SideData>,
+}
+
+impl GroupInfo {
+    fn new(grid: &fffmpeg_core::TileGrid) -> GroupInfo {
+        let mut md = fffmpeg_core::Metadata::new();
+        grid.orientation.store(&mut md);
+        let mut side_data = Vec::new();
+        if grid.attached.exif > 0 {
+            side_data.push(SideData::Exif(grid.attached.exif));
+        }
+        if md.get("rotate").is_some() {
+            side_data.push(SideData::DisplayMatrix(grid.orientation.matrix()));
+        }
+        if grid.attached.icc > 0 {
+            side_data.push(SideData::Icc(grid.attached.icc));
+        }
+        GroupInfo { grid: grid.clone(), side_data }
+    }
+    /// The streams, each once, in the order of their first use.
+    pub fn streams(&self) -> Vec<usize> {
+        let mut all = Vec::new();
+        for (s, _, _) in &self.grid.tiles {
+            if !all.contains(s) {
+                all.push(*s);
+            }
+        }
+        all
+    }
 }
 
 impl StreamInfo {
@@ -266,6 +310,7 @@ fn ff_format(desc: &FormatDesc, url: &str, first: Option<CodecId>) -> (String, S
             }
         }
         "lavfi" => ("lavfi", "Libavfilter virtual input device", false, 100),
+        "ivf" => ("ivf", desc.long_name, false, 98),
         "sbc" | "g722" => (desc.name, desc.long_name, false, 50),
         other => (other, desc.long_name, false, 100),
     };
@@ -527,6 +572,8 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
     match p.codec_id {
         CodecId::H264 => h264_details(info, s, data, scan_reorder),
         CodecId::Hevc => hevc_details(info, s, data),
+        #[cfg(feature = "mp4")]
+        CodecId::Av1 => av1_details(info, s, data),
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
         #[cfg(feature = "image")]
@@ -565,7 +612,6 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
             info.pix_fmt = Some("yuv420p".into());
             info.profile = Some(format!("{}", data.first().map_or(0, |b| (b >> 1) & 7)));
             info.field_order = Some("progressive");
-            info.chroma_location = Some("left");
             info.mime = Some("vp8".into());
         }
         CodecId::RawVideo => {
@@ -705,12 +751,9 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
     if let Some(n) = color_name(&MATRICES, sps.matrix) {
         info.color_space = Some(n);
     }
-    if sps.chroma_format_idc == 1 {
-        let loc = sps.chroma_loc.map_or(1, |l| l as usize + 1);
-        info.chroma_location = CHROMA_LOCATIONS.get(loc).copied().filter(|_| loc > 0);
-    } else {
-        info.chroma_location = None;
-    }
+    // (left is what a stream with usability information means when it does not say)
+    let loc = sps.chroma_loc.map_or(1, |l| l as usize + 1);
+    info.chroma_location = CHROMA_LOCATIONS.get(loc).copied().filter(|_| sps.vui);
     if !sps.frame_mbs_only {
         info.field_order = Some("tt");
     }
@@ -767,6 +810,67 @@ fn hevc_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
     } else {
         None
     };
+}
+
+#[cfg(feature = "mp4")]
+fn av1_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
+    use fffmpeg_mp4::codec::{av1_obus, av1c_from_obus, parse_av1_sequence_header};
+    let own = &s.params.extradata;
+    let configured = own.len() >= 4 && own[0] == 0x81;
+    let header = |data: &[u8]| {
+        let obu = av1_obus(data).into_iter().find(|o| o.ty == 1)?;
+        parse_av1_sequence_header(&data[obu.payload..obu.end]).ok()
+    };
+    let told = if configured { header(&own[4..]) } else { header(own) };
+    let Some(seq) = told.or_else(|| header(first)) else { return };
+    if !configured {
+        // without a container's record the header itself is what the decoder is set up with
+        if let (true, Some((c, _))) = (own.is_empty(), av1c_from_obus(first)) {
+            info.extradata = c[4..].to_vec();
+            info.extradata_size = info.extradata.len();
+        }
+    }
+    info.profile = ["Main", "High", "Professional"].get(seq.profile as usize).map(|p| p.to_string());
+    info.level = seq.level as i64;
+    let depth = 8 + 2 * (seq.high_bitdepth as u32 + seq.twelve_bit as u32);
+    let [primaries, transfer, matrix] = seq.color.unwrap_or([2; 3]).map(u32::from);
+    let layout = match (seq.monochrome, seq.ss_x, seq.ss_y) {
+        (true, ..) => "gray",
+        (_, true, true) => "yuv420p",
+        (_, true, false) => "yuv422p",
+        _ if matrix == 0 => "gbrp",
+        _ => "yuv444p",
+    };
+    info.pix_fmt = Some(if depth > 8 { format!("{layout}{depth}le") } else { layout.to_string() });
+    let tier = if seq.tier > 0 { 'H' } else { 'M' };
+    let mut mime = format!("av01.{}.{:02}{tier}.{depth:02}", seq.profile, seq.level);
+    if let (Some([p, t, m]), true) = (seq.color, told.is_some() || !configured) {
+        let place = if seq.ss_x && seq.ss_y { seq.chroma_pos } else { 0 };
+        mime += &format!(
+            ".{}.{}{}{place}.{p:02}.{t:02}.{m:02}.{}",
+            seq.monochrome as u8, seq.ss_x as u8, seq.ss_y as u8, seq.full_range as u8
+        );
+    }
+    info.mime = Some(mime);
+    info.coded_width = seq.width;
+    info.coded_height = seq.height;
+    info.codec_sar = Some((1, 1));
+    info.color_range = Some(if seq.full_range { "pc" } else { "tv" });
+    if let Some(n) = color_name(&PRIMARIES, primaries) {
+        info.color_primaries = Some(n);
+    }
+    if let Some(n) = color_name(&TRANSFERS, transfer) {
+        info.color_transfer = Some(n);
+    }
+    if let Some(n) = color_name(&MATRICES, matrix) {
+        info.color_space = Some(n);
+    }
+    info.chroma_location = match seq.chroma_pos {
+        1 => Some("left"),
+        2 => Some("topleft"),
+        _ => None,
+    };
+    info.field_order = configured.then_some("progressive");
 }
 
 fn mjpeg_details(info: &mut StreamInfo, data: &[u8]) {
@@ -901,7 +1005,7 @@ fn layout_of(s: &Stream, format: &str) -> Option<String> {
 
 /// Does ffmpeg's demuxer for this container count the frames of a stream?
 fn has_nb_frames(format: &str) -> bool {
-    matches!(format, "mp4" | "mov" | "avi" | "gif")
+    matches!(format, "mp4" | "mov" | "avi" | "gif" | "ivf")
 }
 
 fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
@@ -1166,6 +1270,7 @@ pub fn analyze(url: &str, format: &FormatDesc, d: &dyn Demuxer, options: &fffmpe
         },
         streams: infos,
         programs: Vec::new(),
+        groups: d.tile_grids().iter().map(GroupInfo::new).collect(),
         chapters: d
             .chapters()
             .iter()

@@ -164,23 +164,34 @@ impl Filter<'_> {
         for uy in (first..end).step_by(2) {
             let line = &edges[uy * w..][..w];
             let other = if vertical { &edges[(uy + 1) * w..][..w] } else { &line[1..] };
-            let mut next = 0;
-            while next < w {
-                let ux = next;
-                // most blocks have no edge: look at eight units at a time
-                if let (Some(Ok(a)), Some(Ok(b))) =
-                    (line.get(ux..ux + 8).map(<[u8; 8]>::try_from), other.get(ux..ux + 8).map(<[u8; 8]>::try_from))
-                {
-                    if u64::from_ne_bytes(a) | u64::from_ne_bytes(b) == 0 {
-                        next += 8;
-                        continue;
+            // most blocks have no edge: eight units at a time, a byte of `some` for each
+            let mut some = 0;
+            let mut group = 0;
+            loop {
+                if some == 0 {
+                    if group >= w {
+                        break;
                     }
-                }
-                next += 2;
-                let kinds = [line[ux], other[ux]];
-                if kinds == [0, 0] {
+                    let eight = |from: &[u8]| {
+                        let mut b = [0; 8];
+                        match from.get(group..group + 8) {
+                            Some(from) => b.copy_from_slice(from),
+                            None => {
+                                let from = from.get(group..).unwrap_or(&[]);
+                                b[..from.len()].copy_from_slice(from);
+                            }
+                        }
+                        u64::from_le_bytes(b)
+                    };
+                    // (edges lie at every second unit, and kinds are not above 2)
+                    some = (eight(line) | eight(other)) & 0x0003_0003_0003_0003;
+                    group += 8;
                     continue;
                 }
+                let place = some.trailing_zeros() / 16;
+                some &= !(3 << (place * 16));
+                let ux = group - 8 + 2 * place as usize;
+                let kinds = [line[ux], other[ux]];
                 let q = uy * w + ux;
                 let cq = to_cb(ux, uy);
                 let cp = if vertical { to_cb(ux - 1, uy) } else { to_cb(ux, uy - 1) };
