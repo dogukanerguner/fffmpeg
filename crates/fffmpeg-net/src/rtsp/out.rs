@@ -242,7 +242,7 @@ pub fn open_ts_output(url: &str, options: &fffmpeg_core::Options) -> Result<Outp
         start: Instant::now(),
         since: Instant::now(),
     };
-    Ok(Output::from_writer(Box::new(w), url))
+    Ok(Output::buffered(Box::new(w), 0, url))
 }
 
 struct TsWriter {

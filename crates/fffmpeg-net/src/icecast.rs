@@ -125,7 +125,7 @@ pub fn open_output(url: &str, options: &Options) -> Result<Output> {
     answer(&mut link, limit.unwrap_or(ANSWER))?;
     verbose!("icecast: {} is ours, {content}", t.mount);
     let w = Source { link, buf: Vec::new(), since: Instant::now(), content, looked: false };
-    Ok(Output::from_writer(Box::new(w), url))
+    Ok(Output::buffered(Box::new(w), 0, url))
 }
 
 /// The server lets us begin, or says why not.
