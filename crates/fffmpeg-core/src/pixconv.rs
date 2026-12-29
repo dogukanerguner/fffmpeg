@@ -115,7 +115,7 @@ fn change_alpha(mut v: VideoFrame, dst_fmt: PixelFormat, color: ColorInfo) -> Vi
         let n = stride * dst_fmt.plane_height(3, v.height);
         let data =
             if d.depth == 8 { vec![255; n] } else { (((1u32 << d.depth) - 1) as u16).to_le_bytes().repeat(n / 2) };
-        v.planes.push(Plane { data, stride });
+        v.planes.push(Plane { data: data.into(), stride });
     }
     v.format = dst_fmt;
     v.color = color;
