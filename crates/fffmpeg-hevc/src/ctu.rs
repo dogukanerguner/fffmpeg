@@ -1374,16 +1374,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 if EXTENDED && alone { (&[0; 16], SIG_COEFF_SKIP + chroma as usize) } else { (table, base) };
             // (more than are used, so that no index needs a check)
             let set = <&mut [State; 16]>::try_from(&mut ctx[base..base + 16]).expect("16");
-            #[cfg(target_arch = "x86_64")]
-            if BMI && from > 0 {
-                // SAFETY: the processor has the instructions; `table` has 16 entries, all
-                // below 16, and `from` is at most 15, so that `found` has room behind `count`
-                // (which is 1 only if `from` is less).
-                count += unsafe {
-                    e.sig_run_bmi(set.as_mut_ptr(), table.as_ptr(), from as usize, found.as_mut_ptr().add(count))
-                };
-            }
-            for k in (1..=if cfg!(target_arch = "x86_64") && BMI { 0 } else { from }).rev() {
+            for k in (1..=from).rev() {
                 let bit = e.decode_x::<BMI>(&mut set[table[k as usize & 15] as usize & 15]) as usize;
                 found[count & 15] = k as u8;
                 count += bit;
