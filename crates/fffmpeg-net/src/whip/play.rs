@@ -79,7 +79,7 @@ pub fn demuxer(input: Input, options: &Options, describe: Describe) -> Result<Bo
         // (the whole of it is kept, not only the part that is used here)
         let keep = &keep;
         keep.0.session().send(true, report, Instant::now(), &mut out);
-        keep.0.port.send(&out);
+        keep.0.send(&out);
     };
     rtsp::open_fed(&media, data, Box::new(back), options, describe)
 }

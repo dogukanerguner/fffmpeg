@@ -10,11 +10,13 @@
 //! | `whip_flags` | `dtls_active`: begin the handshake ourselves; otherwise the server chooses. `rtx`: send lost packets again in a stream of their own (RFC 4588) |
 //! | `cert_file`, `key_file` | the certificate for DTLS (PEM, P-256), default: a new one each time |
 //! | `ts_buffer_size` | of the socket, in bytes |
+//! | `ice_server` | TURN servers, separated by spaces, for networks that let no UDP through to the server: `turn:user:password@host:port`, with `?transport=tcp` by TCP, `turns:` by TLS. Those that the server names (`Link`) are used without it |
+//! | `ice_transport_policy` | `all`, or `relay`: only through a TURN server |
 //!
 //! and those of `https://` (`headers`, `tls_verify`, `ca_file`, `timeout`, ...).
 //!
 //! One UDP port does everything. ICE is the part of a caller who talks to a server that is
-//! reachable: no STUN or TURN servers, no TCP. When the server loses something (NACK) it is
+//! reachable: no STUN servers, and TURN servers (RFC 8656) only where they are named. When the server loses something (NACK) it is
 //! sent again; when it wants a key picture (PLI) the encoder makes one, and with `-c copy`
 //! the next one has to do.
 mod cert;
@@ -27,6 +29,8 @@ mod rate;
 mod receive;
 mod session;
 mod srtp;
+mod through;
+mod turn;
 
 pub use play::demuxer;
 
@@ -45,6 +49,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use through::Through;
+use turn::Place;
 
 /// How long the thread sleeps on the socket at most, and so how late a timer may be.
 const TICK: Duration = Duration::from_millis(10);
@@ -68,6 +74,9 @@ struct Settings {
     certificate: Option<dimpl::DtlsCertificate>,
     /// RTP time of time 0.
     base: Option<u32>,
+    servers: Vec<Place>,
+    /// Only through them.
+    relay: bool,
 }
 
 impl Settings {
@@ -97,7 +106,21 @@ impl Settings {
             }
             _ => return Err(Error::arg("whip: -cert_file and -key_file belong together")),
         };
+        let mut servers = Vec::new();
+        for s in options.get("ice_server").unwrap_or("").split_whitespace() {
+            // (without the value, which has a password in it)
+            let bad = || Error::arg("whip: -ice_server must be like turn:user:password@host:3478?transport=udp");
+            servers.push(Place::parse(s).ok_or_else(bad)?);
+        }
+        servers.iter().filter(|s| !s.password.is_empty()).for_each(|s| redact::secret(&s.password));
+        let relay = match options.get("ice_transport_policy") {
+            None | Some("all") => false,
+            Some("relay") => true,
+            Some(_) => return Err(Error::arg("whip: -ice_transport_policy is all or relay")),
+        };
         Ok(Settings {
+            servers,
+            relay,
             limit: Duration::from_millis(number("handshake_timeout", 10_000, 1, 3_600_000)? as u64),
             size: number("pkt_size", 1200, 200, 65_000)?,
             history: number("rtp_history", 512, 64, 2048)?,
@@ -186,6 +209,9 @@ impl Port {
 
 struct Shared {
     port: Port,
+    through: Vec<Arc<Through>>,
+    /// Only through them.
+    relay: bool,
     session: Mutex<Session>,
     changed: Condvar,
     stop: AtomicBool,
@@ -196,22 +222,45 @@ impl Shared {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn send(&self, all: &[(SocketAddr, Vec<u8>)]) {
+        if self.through.is_empty() {
+            return self.port.send(all);
+        }
+        for one in all {
+            if !self.through.iter().any(|t| t.send(&self.port, one.0, &one.1)) {
+                self.port.send(std::slice::from_ref(one));
+            }
+        }
+    }
+
     /// The thread that listens.
     fn listen(&self) {
         let mut buf = vec![0; 65_536];
         let mut out = Out::new();
         while !self.stop.load(Ordering::Relaxed) {
-            let got = self.port.receive(&mut buf);
+            let mut got = self.port.receive(&mut buf).map(|(n, from)| (from, &buf[..n]));
+            if let Some((from, data)) = got {
+                let now = Instant::now();
+                got = match self.through.iter().find_map(|t| t.input(from, data, now)) {
+                    Some(inner) => inner,
+                    None => got.filter(|_| !self.relay),
+                };
+            }
+            for t in &self.through {
+                t.poll(&self.port, Instant::now(), |from, data| {
+                    self.session().input(from, data, Instant::now(), &mut out);
+                });
+            }
             let mut s = self.session();
             match got {
-                Some((n, from)) => s.input(from, &buf[..n], Instant::now(), &mut out),
+                Some((from, data)) => s.input(from, data, Instant::now(), &mut out),
                 None => s.poll(Instant::now(), &mut out),
             }
             if s.is_ready() || s.failure().is_some() {
                 self.changed.notify_all();
             }
             drop(s);
-            self.port.send(&out);
+            self.send(&out);
             out.clear();
         }
     }
@@ -242,7 +291,8 @@ impl Connection {
             s.close(&mut out);
             s.resent
         };
-        self.shared.port.send(&out);
+        self.shared.send(&out);
+        self.shared.through.iter().for_each(|t| t.close(&self.shared.port));
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -410,7 +460,7 @@ impl Connection {
         let port = Port::open(o.buffer).map_err(|e| trouble(e.kind(), format!("no UDP port: {e}")))?;
         let number = port.socket.local_addr()?.port();
         let hosts: Vec<SocketAddr> = local_address(&authority(url))
-            .filter(|ip| ip.is_ipv4() || port.six)
+            .filter(|ip| (ip.is_ipv4() || port.six) && !o.relay)
             .map(|ip| SocketAddr::new(ip, number))
             .into_iter()
             .collect();
@@ -422,6 +472,7 @@ impl Connection {
             setup: if o.active { "active" } else { "actpass" },
             cname,
             hosts: &hosts,
+            more: !o.servers.is_empty(),
         }
         .write();
 
@@ -429,15 +480,25 @@ impl Connection {
         let origin = url::host_of(url);
         let kind = [("Content-Type", "application/sdp"), ("Accept", "application/sdp")];
         let mut r = client.request(url, &origin, "POST", &kind, Some(text.as_bytes()))?;
+        let etag = r.header("etag").map(str::to_string);
+        // Whoever names servers here also says how to log in there (RFC 9725, 4.6).
+        let mut servers = o.servers.clone();
+        if servers.is_empty() {
+            servers = r.headers.iter().filter(|h| h.0 == "link").flat_map(|h| Place::from_link(&h.1)).collect();
+            servers.iter().filter(|s| !s.password.is_empty()).for_each(|s| redact::secret(&s.password));
+        }
         let resource = r.header("location").map(|l| url::resolve(&r.url, l));
         let mut answer = String::new();
         let read = (&mut r.body).take(1 << 20).read_to_string(&mut answer);
         // From here on the server has a session that must be ended whatever happens.
         let a = offer::parse(&answer);
+        let through = Through::open(&servers, &a.candidates, options, Instant::now());
+        let names: Vec<_> = through.iter().flat_map(|t| t.aliases()).collect();
+        let direct = a.candidates.iter().filter(|c| (c.is_ipv4() || port.six) && !o.relay).copied();
         let ends = Ends {
-            own: login,
+            own: login.clone(),
             peer: a.login.clone(),
-            candidates: a.candidates.iter().filter(|c| c.is_ipv4() || port.six).copied().collect(),
+            candidates: direct.chain(names.iter().map(|n| n.0)).collect(),
             fingerprints: a.fingerprints.clone(),
             // `passive` is what waits. (An answer must not be `actpass`; who says so waits, too.)
             client: a.setup != "active",
@@ -445,8 +506,11 @@ impl Connection {
         let mut session = Session::new(ends, certificate, o.history, wishes.key, Instant::now())
             .map_err(|e| trouble(io::ErrorKind::Other, format!("DTLS: {e}")))?;
         session.follow(wishes.rate);
+        session.call(names);
         let shared = Arc::new(Shared {
             port,
+            through,
+            relay: o.relay,
             session: Mutex::new(session),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -466,12 +530,16 @@ impl Connection {
         if a.sections.len() != offered.len() {
             return bad("the server's answer does not fit the offer");
         }
+        if o.relay && c.shared.through.is_empty() {
+            return Err(Error::arg("whip: -ice_transport_policy relay needs a TURN server: -ice_server"));
+        }
         let a = (Answer { text: answer, sections: a.sections }, a.candidates, a.setup);
         check(&a.0, &mut c.shared.session())?;
         verbose!("whip: {} at {:?}, setup:{}", if c.resource.is_some() { "session" } else { "server" }, a.1, a.2);
 
         let (begun, shared) = (Instant::now(), c.shared.clone());
         c.thread = Some(std::thread::Builder::new().name("whip".into()).spawn(move || shared.listen())?);
+        let mut told: Vec<SocketAddr> = Vec::new();
         let mut s = c.shared.session();
         loop {
             if let Some(why) = s.failure() {
@@ -484,15 +552,56 @@ impl Connection {
             }
             let left = o.limit.saturating_sub(begun.elapsed());
             if left.is_zero() {
-                let e = trouble(io::ErrorKind::TimedOut, format!("{} within {} ms", s.stage(), o.limit.as_millis()));
+                let e = trouble(
+                    io::ErrorKind::TimedOut,
+                    format!("{} within {} ms{}", s.stage(), o.limit.as_millis(), c.trouble()),
+                );
                 drop(s);
                 return Err(e);
             }
-            s = c.shared.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+            if c.shared.through.is_empty() {
+                s = c.shared.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+            s = c.shared.changed.wait_timeout(s, left.min(TICK)).unwrap_or_else(|e| e.into_inner()).0;
+            let new = c.shared.through.iter().filter_map(|t| t.own()).find(|a| !told.contains(a));
+            if let Some(new) = new.filter(|_| !s.is_ready()) {
+                drop(s);
+                told.push(new);
+                c.trickle(&login, offered, new, etag.as_deref());
+                s = c.shared.session();
+            }
+            if o.relay && c.shared.through.iter().all(|t| t.trouble().is_some()) {
+                drop(s);
+                return Err(trouble(io::ErrorKind::Other, format!("no way to the server{}", c.trouble())));
+            }
+        }
+        if let Some(t) = s.way().and_then(|w| c.shared.through.iter().find(|t| t.aliases().iter().any(|a| a.0 == w))) {
+            verbose!("whip: the way goes through {}", t.name());
         }
         drop(s);
         verbose!("whip: connected after {} ms", begun.elapsed().as_millis());
         Ok(c)
+    }
+}
+
+impl Connection {
+    /// Tell the server about one more address of ours (RFC 9725, 4.3.1). Not all of them want to
+    /// hear it, and it goes without: they see where our checks come from.
+    fn trickle(&self, login: &Login, offered: &[offer::Track], own: SocketAddr, etag: Option<&str>) {
+        let Some(r) = &self.resource else { return };
+        let text = offer::fragment(login, offered, own);
+        let mut kind = vec![("Content-Type", "application/trickle-ice-sdpfrag")];
+        kind.extend(etag.map(|e| ("If-Match", e)));
+        match self.client.request(r, &self.origin, "PATCH", &kind, Some(text.as_bytes())) {
+            Ok(_) => verbose!("whip: the server knows about {own}"),
+            Err(e) => verbose!("whip: the server does not take another candidate: {e}"),
+        }
+    }
+
+    /// What is wrong with the TURN servers.
+    fn trouble(&self) -> String {
+        self.shared.through.iter().filter_map(|t| t.trouble()).map(|t| format!("; {t}")).collect()
     }
 }
 
@@ -590,7 +699,7 @@ impl Muxer for Whip {
         let pause = s.pause();
         drop(s);
         let Some(pause) = pause else {
-            c.shared.port.send(&out);
+            c.shared.send(&out);
             return Ok(());
         };
         for one in &out {
@@ -598,7 +707,7 @@ impl Muxer for Whip {
             let due = self.due.filter(|d| *d > now).unwrap_or(now);
             std::thread::sleep(due - now);
             self.due = Some(due + pause);
-            c.shared.port.send(std::slice::from_ref(one));
+            c.shared.send(std::slice::from_ref(one));
         }
         Ok(())
     }

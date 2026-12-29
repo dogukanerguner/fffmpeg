@@ -33,7 +33,7 @@ const GONE: Duration = Duration::from_secs(30);
 /// More candidates than this are not looked at.
 const MOST: usize = 32;
 
-type Id = [u8; 12];
+pub type Id = [u8; 12];
 
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
@@ -46,17 +46,17 @@ fn crc32(b: &[u8]) -> u32 {
         .fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
 }
 
-struct Writer(Vec<u8>);
+pub struct Writer(Vec<u8>);
 
 impl Writer {
-    fn new(kind: u16, id: &Id) -> Writer {
+    pub fn new(kind: u16, id: &Id) -> Writer {
         let mut b = [kind.to_be_bytes(), [0; 2]].concat();
         b.extend_from_slice(&COOKIE.to_be_bytes());
         b.extend_from_slice(id);
         Writer(b)
     }
 
-    fn put(&mut self, kind: u16, value: &[u8]) {
+    pub fn put(&mut self, kind: u16, value: &[u8]) {
         self.0.extend_from_slice(&kind.to_be_bytes());
         self.0.extend_from_slice(&(value.len() as u16).to_be_bytes());
         self.0.extend_from_slice(value);
@@ -70,8 +70,13 @@ impl Writer {
         self.0[2..4].copy_from_slice(&n.to_be_bytes());
     }
 
+    /// Without a signature.
+    pub fn plain(self) -> Vec<u8> {
+        self.0
+    }
+
     /// Sign it. Both attributes at the end count what is in front of them, and themselves.
-    fn done(mut self, password: &str) -> Vec<u8> {
+    pub fn done(mut self, password: &[u8]) -> Vec<u8> {
         self.length(24);
         let tag = sign(password, &self.0);
         self.put(INTEGRITY, tag.as_ref());
@@ -82,20 +87,20 @@ impl Writer {
     }
 }
 
-fn sign(password: &str, message: &[u8]) -> hmac::Tag {
-    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes()), message)
+fn sign(password: &[u8], message: &[u8]) -> hmac::Tag {
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password), message)
 }
 
-struct Message<'a> {
-    kind: u16,
-    id: Id,
+pub struct Message<'a> {
+    pub kind: u16,
+    pub id: Id,
     attributes: Vec<(u16, &'a [u8])>,
     /// The message up to its signature, and the signature.
     signed: Option<(&'a [u8], &'a [u8])>,
 }
 
 impl<'a> Message<'a> {
-    fn parse(b: &'a [u8]) -> Option<Message<'a>> {
+    pub fn parse(b: &'a [u8]) -> Option<Message<'a>> {
         let len = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) as usize;
         if b[0] & 0xc0 != 0 || b.len() != len + 20 || !len.is_multiple_of(4) || b[4..8] != COOKIE.to_be_bytes() {
             return None;
@@ -123,11 +128,11 @@ impl<'a> Message<'a> {
         Some(m)
     }
 
-    fn get(&self, kind: u16) -> Option<&'a [u8]> {
+    pub fn get(&self, kind: u16) -> Option<&'a [u8]> {
         self.attributes.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
     }
 
-    fn is_from(&self, password: &str) -> bool {
+    pub fn is_from(&self, password: &[u8]) -> bool {
         let Some((message, tag)) = self.signed else { return false };
         // (the length as it was when it was signed)
         let mut b = message.to_vec();
@@ -136,7 +141,7 @@ impl<'a> Message<'a> {
     }
 }
 
-fn xor_address(a: SocketAddr, id: &Id) -> Vec<u8> {
+pub fn xor_address(a: SocketAddr, id: &Id) -> Vec<u8> {
     let port = (a.port() ^ (COOKIE >> 16) as u16).to_be_bytes();
     let mask = [&COOKIE.to_be_bytes()[..], id].concat();
     let (family, ip) = match a.ip().to_canonical() {
@@ -145,6 +150,19 @@ fn xor_address(a: SocketAddr, id: &Id) -> Vec<u8> {
     };
     let ip = ip.iter().zip(mask).map(|(a, m)| a ^ m);
     [0, family, port[0], port[1]].into_iter().chain(ip).collect()
+}
+
+/// What [`xor_address`] has written.
+pub fn address_of(b: &[u8], id: &Id) -> Option<SocketAddr> {
+    let mask = [&COOKIE.to_be_bytes()[..], id].concat();
+    let port = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) ^ (COOKIE >> 16) as u16;
+    let ip: Vec<u8> = b[4..].iter().zip(mask).map(|(a, m)| a ^ m).collect();
+    let ip = match b[1] {
+        1 => IpAddr::from(*ip.first_chunk::<4>()?),
+        2 => IpAddr::from(*ip.first_chunk::<16>()?),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
 }
 
 /// `a=ice-ufrag` and `a=ice-pwd`.
@@ -195,13 +213,16 @@ pub struct Ice {
     tie: [u8; 8],
     ways: Vec<Way>,
     chosen: Option<SocketAddr>,
+    /// Names that addresses have only here, and the addresses.
+    names: Vec<(SocketAddr, SocketAddr)>,
     /// Of the way that is chosen: the last answer.
     heard: Instant,
 }
 
 impl Ice {
     pub fn new(own: Login, peer: Login, candidates: &[SocketAddr], now: Instant) -> Ice {
-        let mut ice = Ice { own, peer, controlling: true, tie: random(), ways: vec![], chosen: None, heard: now };
+        let mut ice =
+            Ice { own, peer, controlling: true, tie: random(), ways: vec![], chosen: None, names: vec![], heard: now };
         candidates.iter().for_each(|c| ice.add(*c, now));
         ice
     }
@@ -214,6 +235,15 @@ impl Ice {
         }
     }
 
+    /// These are other names for addresses that are reached in another way.
+    pub fn call(&mut self, names: Vec<(SocketAddr, SocketAddr)>) {
+        self.names = names;
+    }
+
+    fn real(&self, a: SocketAddr) -> Option<SocketAddr> {
+        self.names.iter().find(|n| n.0 == a).map(|n| n.1)
+    }
+
     /// Where to send, once there is a way that both sides have agreed on.
     pub fn chosen(&self) -> Option<SocketAddr> {
         self.chosen
@@ -224,9 +254,9 @@ impl Ice {
         self.chosen.is_some() && now.saturating_duration_since(self.heard) > GONE
     }
 
-    /// Nobody has answered yet: where we have asked.
+    /// Nobody has answered yet: where we have asked ourselves.
     pub fn tried(&self) -> Vec<SocketAddr> {
-        self.ways.iter().map(|w| w.to).collect()
+        self.ways.iter().map(|w| w.to).filter(|a| self.real(*a).is_none()).collect()
     }
 
     pub fn is_known(&self, from: SocketAddr) -> bool {
@@ -251,7 +281,7 @@ impl Ice {
             if self.controlling && named == Some(i) {
                 m.put(USE_CANDIDATE, &[]);
             }
-            out.push((self.ways[i].to, m.done(&self.peer.password)));
+            out.push((self.ways[i].to, m.done(self.peer.password.as_bytes())));
             let w = &mut self.ways[i];
             if w.sent.len() >= 16 {
                 w.sent.remove(0);
@@ -272,12 +302,12 @@ impl Ice {
         match m.kind {
             REQUEST => {
                 let to_us = m.get(USERNAME).is_some_and(|u| u.starts_with(format!("{}:", self.own.name).as_bytes()));
-                if !to_us || !m.is_from(&self.own.password) {
+                if !to_us || !m.is_from(self.own.password.as_bytes()) {
                     return;
                 }
                 let mut a = Writer::new(SUCCESS, &m.id);
-                a.put(XOR_ADDRESS, &xor_address(from, &m.id));
-                out.push((from, a.done(&self.own.password)));
+                a.put(XOR_ADDRESS, &xor_address(self.real(from).unwrap_or(from), &m.id));
+                out.push((from, a.done(self.own.password.as_bytes())));
                 self.add(from, now);
                 if !self.controlling && m.get(USE_CANDIDATE).is_some() && self.chosen.is_none() {
                     if let Some(w) = self.ways.iter_mut().find(|w| w.to == from) {
@@ -290,7 +320,7 @@ impl Ice {
             }
             SUCCESS | REFUSED => {
                 let Some(i) = self.ways.iter().position(|w| w.to == from && w.sent.contains(&m.id)) else { return };
-                if !m.is_from(&self.peer.password) {
+                if !m.is_from(self.peer.password.as_bytes()) {
                     return;
                 }
                 self.ways[i].sent.retain(|s| *s != m.id);
@@ -346,7 +376,7 @@ mod tests {
              002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020
              000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf");
         let m = Message::parse(&request).unwrap();
-        assert!(m.is_from(password) && !m.is_from("x"));
+        assert!(m.is_from(password.as_bytes()) && !m.is_from(b"x"));
         assert_eq!((m.kind, m.get(USERNAME)), (REQUEST, Some(&b"evtj:h6vY"[..])));
         assert_eq!(crc32(&request[..request.len() - 8]) ^ 0x5354_554e, 0xe57a_3bcf);
         let v4 = hex("0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220
@@ -356,14 +386,17 @@ mod tests {
              00080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c");
         for (b, a) in [(v4, "192.0.2.1:32853"), (v6, "[2001:db8:1234:5678:11:2233:4455:6677]:32853")] {
             let m = Message::parse(&b).unwrap();
-            assert!(m.is_from(password));
+            assert!(m.is_from(password.as_bytes()));
             assert_eq!(m.get(XOR_ADDRESS).unwrap(), xor_address(a.parse().unwrap(), &m.id));
             // damaged or cut
             for n in 0..b.len() {
                 assert!(Message::parse(&b[..n]).is_none());
                 let mut bad = b.clone();
                 bad[n] ^= 0x10;
-                assert!(n >= b.len() - 8 || !Message::parse(&bad).is_some_and(|m| m.is_from(password)), "{n}");
+                assert!(
+                    n >= b.len() - 8 || !Message::parse(&bad).is_some_and(|m| m.is_from(password.as_bytes())),
+                    "{n}"
+                );
             }
         }
     }
@@ -372,9 +405,9 @@ mod tests {
     fn own_messages() {
         let mut w = Writer::new(REQUEST, &[7; 12]);
         w.put(USERNAME, b"abc:d");
-        let b = w.done("secret");
+        let b = w.done(b"secret");
         let m = Message::parse(&b).unwrap();
-        assert!(m.is_from("secret") && m.get(USERNAME) == Some(b"abc:d"));
+        assert!(m.is_from(b"secret") && m.get(USERNAME) == Some(b"abc:d"));
         assert_eq!(b[b.len() - 4..], (crc32(&b[..b.len() - 8]) ^ 0x5354_554e).to_be_bytes());
     }
 
@@ -447,7 +480,7 @@ mod tests {
         // a stranger's answer changes nothing
         let mut w = Writer::new(SUCCESS, &i.ways[0].sent[0]);
         w.put(XOR_ADDRESS, &xor_address(to, &[0; 12]));
-        let forged = w.done("guess");
+        let forged = w.done(b"guess");
         i.input(to, &forged, start + GONE * 2, &mut out);
         assert!(i.is_gone(start + GONE * 2));
     }

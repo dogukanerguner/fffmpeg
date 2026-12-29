@@ -285,6 +285,16 @@ impl Session {
         })
     }
 
+    /// These candidates are reached through other servers.
+    pub fn call(&mut self, names: Vec<(SocketAddr, SocketAddr)>) {
+        self.ice.call(names);
+    }
+
+    /// The way that was chosen.
+    pub fn way(&self) -> Option<SocketAddr> {
+        self.ice.chosen()
+    }
+
     /// Media can go out.
     pub fn is_ready(&self) -> bool {
         self.failed.is_none() && self.trusted && self.keys.is_some() && self.ice.chosen().is_some()

@@ -17,7 +17,8 @@ const SECRET_KEYS: [&str; 8] = [
     "pwd=",
 ];
 /// Command line options with a secret for a value.
-const SECRET_OPTIONS: [&str; 8] = [
+const SECRET_OPTIONS: [&str; 9] = [
+    "ice_server",
     "password",
     "passphrase",
     "streamid",
