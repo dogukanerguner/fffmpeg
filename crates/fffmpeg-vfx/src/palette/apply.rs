@@ -152,7 +152,7 @@ impl PaletteUse {
         let mut out = out.unwrap_or_else(|| VideoFrame::new(PixelFormat::Pal8, w, h));
         out.copy_props(&frame);
         out.color = frame.color;
-        out.planes[1].data = map.pal_plane();
+        out.planes[1].data = map.pal_plane().into();
         if let Some(r) = rect {
             match self.dither {
                 Dither::None | Dither::Bayer => {

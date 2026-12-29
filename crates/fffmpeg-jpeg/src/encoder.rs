@@ -676,11 +676,12 @@ pub(crate) fn copy_frame_into(dst: &mut VideoFrame, src: &VideoFrame) {
     dst.height = src.height;
     dst.color = src.color;
     dst.sar = src.sar;
-    dst.planes.resize_with(src.planes.len(), || fffmpeg_core::Plane { data: Vec::new(), stride: 0 });
+    dst.planes.resize_with(src.planes.len(), || fffmpeg_core::Plane { data: Default::default(), stride: 0 });
     for (d, s) in dst.planes.iter_mut().zip(src.planes.iter()) {
         d.stride = s.stride;
-        d.data.clear();
-        d.data.extend_from_slice(&s.data);
+        let data = d.data.to_mut();
+        data.clear();
+        data.extend_from_slice(&s.data);
     }
 }
 

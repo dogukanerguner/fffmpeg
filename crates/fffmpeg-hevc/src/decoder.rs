@@ -631,8 +631,9 @@ fn matrix_of(code: u8) -> ColorMatrix {
     }
 }
 
-/// Copy the visible part of a picture into the planes of a frame, once it is finished.
-fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
+/// The visible part of a picture, once it is finished: the picture itself where all of its
+/// columns are visible, otherwise a copy.
+fn planes(p: &Arc<Picture>, s: &Sps) -> Vec<Plane> {
     p.wait(DONE);
     let depths = [s.bit_depth_luma, s.bit_depth_chroma, s.bit_depth_chroma];
     (0..s.planes())
@@ -641,6 +642,19 @@ fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
             let (x, y) = (s.crop[0] >> across, s.crop[2] >> down);
             let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> across, (s.height - s.crop[2] - s.crop[3]) >> down);
             let (stride, len) = (p.size[c].0, p.size[c].0 * p.size[c].1);
+            if w == stride && depths[c] == frame_depth(s) && cfg!(target_endian = "little") {
+                // SAFETY: finished, and not written again while somebody holds the picture
+                // (`Decoder::picture`), as the plane does from now on.
+                let (start, bytes) = unsafe {
+                    match &p.samples {
+                        Samples::Eight(d) => (d[c].get(y * w..(y + h) * w).as_ptr(), 1),
+                        Samples::High(d) => (d[c].get(y * w..(y + h) * w).as_ptr().cast::<u8>(), 2),
+                    }
+                };
+                // SAFETY: as above.
+                let data = unsafe { fffmpeg_core::Samples::lent(start, w * h * bytes, p.clone()) };
+                return Plane { data, stride: w * bytes };
+            }
             let rows = (y..y + h).map(|r| r * stride + x..r * stride + x + w);
             match &p.samples {
                 Samples::Eight(d) => {
@@ -648,7 +662,7 @@ fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
                     let d = unsafe { d[c].get(0..len) };
                     let mut data = planepool::take(w * h);
                     rows.for_each(|r| data.extend_from_slice(&d[r]));
-                    Plane { data, stride: w }
+                    Plane { data: data.into(), stride: w }
                 }
                 Samples::High(d) => {
                     let d = unsafe { d[c].get(0..len) };
@@ -666,7 +680,7 @@ fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
                             data.extend(row.iter().flat_map(|v| (v << up).to_le_bytes()));
                         }
                     }
-                    Plane { data, stride: w * 2 }
+                    Plane { data: data.into(), stride: w * 2 }
                 }
             }
         })

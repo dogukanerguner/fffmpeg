@@ -602,6 +602,11 @@ impl H264Decoder {
             if let Some(i) = self.pics.iter().position(free) {
                 break i;
             }
+            // Whoever holds many frames holds these buffers: leave them to the frames.
+            if let Some(i) = self.pics.iter().position(|p| p.is_unused() && p.buf.is_some()) {
+                self.pics[i].buf = None;
+                break i;
+            }
             // Pictures held only by the output queue become free when they are copied,
             // those held by running jobs when the jobs end.
             if self.copy_queued_outputs() {
@@ -1585,9 +1590,12 @@ impl H264Decoder {
                         planes
                     }
                     (None, Some(buf)) => {
-                        let mut planes = alloc_frame_planes(p.mb_w, p.mb_h);
-                        copy_planes(buf, p.crop, &mut planes, false);
-                        planes
+                        // SAFETY: as in `receive_frame`; the picture has been ended.
+                        unsafe { lend_planes(buf, p.crop) }.unwrap_or_else(|| {
+                            let mut planes = alloc_frame_planes(p.mb_w, p.mb_h);
+                            copy_planes(buf, p.crop, &mut planes, false);
+                            planes
+                        })
                     }
                     (None, None) => return,
                 };
@@ -1701,8 +1709,13 @@ impl Decoder for H264Decoder {
                         if let Some(planes) = job.take_planes() {
                             f.planes = planes;
                         } else if let Some((buf, crop)) = source {
-                            f.planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
-                            copy_planes(&buf, crop, &mut f.planes, true);
+                            // SAFETY: the job has ended, and a buffer is used again only
+                            // when nobody else holds it (`Picture::is_free`).
+                            f.planes = unsafe { lend_planes(&buf, crop) }.unwrap_or_else(|| {
+                                let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+                                copy_planes(&buf, crop, &mut planes, true);
+                                planes
+                            });
                         }
                         // Else the picture was copied by `copy_queued_outputs`.
                         if !f.planes.is_empty() {

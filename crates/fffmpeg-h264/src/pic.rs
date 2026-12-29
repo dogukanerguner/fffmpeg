@@ -511,11 +511,14 @@ impl Picture {
         }
     }
 
-    /// Not needed by the decoder thread any more and not held by any decode job.
+    /// Not needed by the decoder thread any more.
+    pub fn is_unused(&self) -> bool {
+        self.reference == REF_NONE && !self.output_pending && !self.busy
+    }
+
+    /// Not needed by the decoder thread any more, and not held by any decode job or by a
+    /// frame that was given out.
     pub fn is_free(&self) -> bool {
-        self.reference == REF_NONE
-            && !self.output_pending
-            && !self.busy
-            && self.buf.as_ref().is_none_or(|b| Arc::strong_count(b) == 1)
+        self.is_unused() && self.buf.as_ref().is_none_or(|b| Arc::strong_count(b) == 1)
     }
 }

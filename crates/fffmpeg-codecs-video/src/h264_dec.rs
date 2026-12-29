@@ -207,7 +207,7 @@ fn copy_picture(yuv: &DecodedYUV<'_>) -> Result<VideoFrame> {
                 data.extend_from_slice(&row[..pw]);
             }
         }
-        Ok(Plane { data, stride: pw })
+        Ok(Plane { data: data.into(), stride: pw })
     };
     let planes = vec![copy(yuv.y(), sy, w, h)?, copy(yuv.u(), su, cw, ch)?, copy(yuv.v(), sv, cw, ch)?];
     let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);

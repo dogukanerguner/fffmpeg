@@ -14,7 +14,7 @@ use crate::tables::{
     CHROMA_QP, FIELD4, FIELD4_T, FIELD8_CAVLC, FIELD8_T, SIG_CTX_8X8, SIG_CTX_8X8_FIELD, ZIGZAG4, ZIGZAG4_T,
     ZIGZAG8_CAVLC, ZIGZAG8_T,
 };
-use fffmpeg_core::Plane;
+use fffmpeg_core::{Plane, Samples};
 use std::sync::Arc;
 
 // Macroblock type flags.
@@ -185,7 +185,7 @@ pub fn alloc_frame_planes(mb_w: usize, mb_h: usize) -> Vec<Plane> {
     let (w, h) = (mb_w * 16, mb_h * 16);
     [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
         .iter()
-        .map(|&(w, h)| Plane { data: fffmpeg_core::planepool::take(w * h + 64), stride: w })
+        .map(|&(w, h)| Plane { data: fffmpeg_core::planepool::take(w * h + 64).into(), stride: w })
         .collect()
 }
 
@@ -194,6 +194,26 @@ pub fn alloc_frame_planes(mb_w: usize, mb_h: usize) -> Vec<Plane> {
 /// pictures (see [`PicBuf::luma_stride`]).
 pub fn frame_planes_possible(mb_w: usize, crop: [usize; 4]) -> bool {
     crop[0] == 0 && crop[1] == 0 && crop[2] == 0 && PicBuf::luma_stride(mb_w) == mb_w * 16
+}
+
+/// The visible part of a finished picture as planes that keep `buf` alive, if its rows
+/// follow each other without gaps ([`frame_planes_possible`], but rows cut off at the top
+/// do no harm).
+///
+/// # Safety
+/// The picture is finished, and nobody writes to the buffer before the planes are gone.
+pub unsafe fn lend_planes(buf: &Arc<PicBuf>, crop: [usize; 4]) -> Option<Vec<Plane>> {
+    if crop[0] != 0 || crop[1] != 0 || buf.ls != buf.mb_w * 16 {
+        return None;
+    }
+    let h = buf.mb_h * 16 - crop[2] - crop[3];
+    let dims = [(buf.ls, crop[2], h), (buf.cs, crop[2] / 2, h.div_ceil(2)), (buf.cs, crop[2] / 2, h.div_ceil(2))];
+    let lend = |(i, &(w, y, rows)): (usize, &(usize, usize, usize))| {
+        // SAFETY: rows of the picture; the rest is up to the caller.
+        let data = unsafe { Samples::lent(buf.row(i, 0, y, w * rows).as_ptr(), w * rows, buf.clone()) };
+        Plane { data, stride: w }
+    };
+    Some(dims.iter().enumerate().map(lend).collect())
 }
 
 /// Give planes from [`alloc_frame_planes`] the length of the visible rows.
@@ -207,7 +227,7 @@ pub unsafe fn finish_frame_planes(planes: &mut [Plane], mb_h: usize, crop: [usiz
         let rows = if i == 0 { h } else { h.div_ceil(2) };
         debug_assert!(rows * p.stride <= p.data.capacity());
         // SAFETY: the bytes are initialised per the contract and inside the capacity.
-        unsafe { p.data.set_len(rows * p.stride) };
+        unsafe { p.data.to_mut().set_len(rows * p.stride) };
     }
 }
 
@@ -267,17 +287,18 @@ fn stream_rows_done() {
 pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>, stream: bool) {
     let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    planes.resize_with(3, || Plane { data: Vec::new(), stride: 0 });
+    planes.resize_with(3, || Plane { data: Default::default(), stride: 0 });
     let dims = [(crop[0], crop[2], w, h), (crop[0] / 2, crop[2] / 2, cw, ch), (crop[0] / 2, crop[2] / 2, cw, ch)];
     for (i, &(x0, y0, pw, ph)) in dims.iter().enumerate() {
         let p = &mut planes[i];
         p.stride = pw;
-        p.data.clear();
-        p.data.reserve(pw * ph);
+        let data = p.data.to_mut();
+        data.clear();
+        data.reserve(pw * ph);
         if !stream {
             for y in 0..ph {
                 // SAFETY: the caller passes a finished picture; the rows are inside it.
-                p.data.extend_from_slice(unsafe { buf.row(i, x0, y0 + y, pw) });
+                data.extend_from_slice(unsafe { buf.row(i, x0, y0 + y, pw) });
             }
             continue;
         }
@@ -286,11 +307,11 @@ pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>, stre
             // the destination row is inside the capacity reserved above.
             unsafe {
                 let src = buf.row(i, x0, y0 + y, pw);
-                stream_row(p.data.as_mut_ptr().add(y * pw), src.as_ptr(), pw);
+                stream_row(data.as_mut_ptr().add(y * pw), src.as_ptr(), pw);
             }
         }
         // SAFETY: all `pw * ph` bytes have been written.
-        unsafe { p.data.set_len(pw * ph) };
+        unsafe { data.set_len(pw * ph) };
     }
     if stream {
         stream_rows_done();
@@ -818,7 +839,7 @@ impl Ctx {
         if self.poison {
             for p in planes.iter_mut() {
                 // SAFETY: the whole spare capacity is written; the length stays zero.
-                unsafe { std::ptr::write_bytes(p.data.as_mut_ptr(), 0x5a ^ st.poc as u8, p.data.capacity()) };
+                unsafe { std::ptr::write_bytes(p.data.to_mut().as_mut_ptr(), 0x5a ^ st.poc as u8, p.data.capacity()) };
             }
             crate::pic::poison_motion(
                 st.poc as u32,
@@ -828,7 +849,7 @@ impl Ctx {
                 &mut self.own_mb_type,
             );
         }
-        self.frame_planes = [planes[0].data.as_mut_ptr(), planes[1].data.as_mut_ptr(), planes[2].data.as_mut_ptr()];
+        self.frame_planes = [0, 1, 2].map(|i| planes[i].data.to_mut().as_mut_ptr());
         self.cur_mv = self.own_mv.as_mut_ptr();
         self.cur_ref_idx = self.own_ref_idx.as_mut_ptr();
         self.cur_ref_id = self.own_ref_id.as_mut_ptr();

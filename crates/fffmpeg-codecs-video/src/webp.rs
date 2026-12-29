@@ -59,7 +59,7 @@ impl Decoder for WebpDecoder {
             f.format = format;
             f.width = w;
             f.height = h;
-            f.planes = vec![Plane { data, stride: size / h }];
+            f.planes = vec![Plane { data: data.into(), stride: size / h }];
             f.pts = pts;
             f.duration = duration;
             f.time_base = time_base;

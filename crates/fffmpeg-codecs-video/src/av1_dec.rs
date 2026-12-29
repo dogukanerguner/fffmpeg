@@ -25,7 +25,7 @@ use crate::obu;
 use crate::util::opt_num;
 use fffmpeg_core::{
     CodecParameters, ColorInfo, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane,
-    Rational, Result, VideoFrame,
+    Rational, Result, Samples, VideoFrame,
 };
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
@@ -42,6 +42,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 /// `DAV1D_ERR(EAGAIN)`.
 const AGAIN: c_int = -libc::EAGAIN;
@@ -49,6 +50,13 @@ const AGAIN: c_int = -libc::EAGAIN;
 const NO_PTS: i64 = i64::MIN;
 /// Largest picture accepted by default (pixels): 16384 x 16384.
 const DEFAULT_MAX_PIXELS: u32 = 1 << 28;
+
+/// Pictures decoded at the same time, if there are as many threads. Left to itself the library
+/// takes the square root of the number of threads: two pictures for four threads. Up to full
+/// HD those do not keep the threads busy; larger ones have enough rows for all, and each
+/// takes a lot of memory.
+const IN_FLIGHT: c_int = 6;
+const IN_FLIGHT_PIXELS: usize = 1920 * 1088;
 
 /// Owner of a rav1d decoder context.
 struct Context(Option<Dav1dContext>);
@@ -68,6 +76,12 @@ impl Drop for Context {
 
 /// A `Dav1dPicture` that is unreferenced on drop.
 struct Picture(Dav1dPicture);
+
+// SAFETY: the picture consists of counted references to buffers and headers that rav1d
+// itself shares between its threads; here it is only read, and let go of by its last owner.
+unsafe impl Send for Picture {}
+// SAFETY: as above.
+unsafe impl Sync for Picture {}
 
 impl Drop for Picture {
     fn drop(&mut self) {
@@ -95,6 +109,16 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         opt_num::<c_int>(opts, &["frame_delay", "max_frame_delay", "framedelay"])?.unwrap_or(0).clamp(0, 256);
     if opts.get_bool("low_delay", false) {
         frame_delay = 1;
+    }
+    if frame_delay == 0 && params.width * params.height <= IN_FLIGHT_PIXELS {
+        let threads = match threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()) as c_int,
+            n => n,
+        };
+        // (0, the choice of the library, where it is as good)
+        if threads <= IN_FLIGHT * IN_FLIGHT {
+            frame_delay = threads.min(IN_FLIGHT);
+        }
     }
     let max_pixels = opt_num::<u64>(opts, &["max_pixels"])?.unwrap_or(DEFAULT_MAX_PIXELS as u64);
 
@@ -153,12 +177,15 @@ impl Av1Decoder {
         if rc.0 != 0 {
             return Err(Error::invalid(format!("rav1d: decoding failed (error {})", rc.0)));
         }
-        let frame = self.convert(&pic.0)?;
+        let frame = self.convert(&Arc::new(pic))?;
         self.out.push_back(frame);
         Ok(true)
     }
 
-    fn convert(&self, pic: &Dav1dPicture) -> Result<VideoFrame> {
+    /// The picture as a frame. Its planes are lent where the rows follow each other without
+    /// gaps, otherwise copied.
+    fn convert(&self, picture: &Arc<Picture>) -> Result<VideoFrame> {
+        let pic = &picture.0;
         let (w, h) = (pic.p.w, pic.p.h);
         if w <= 0 || h <= 0 || w > 65536 || h > 65536 {
             return Err(Error::invalid("rav1d: picture with an invalid size"));
@@ -180,15 +207,15 @@ impl Av1Decoder {
             (DAV1D_PIXEL_LAYOUT_I444, 12) => PixelFormat::Yuv444p12le,
             _ => return Err(Error::unsupported(format!("rav1d: unsupported picture layout {layout} at {bpc} bits"))),
         };
-        let mut frame = VideoFrame::new(format, w, h);
+        let mut frame = VideoFrame::new(format, 0, 0);
+        (frame.width, frame.height) = (w, h);
         let coded_planes = if layout == DAV1D_PIXEL_LAYOUT_I400 { 1 } else { 3 };
         for (i, plane) in frame.planes.iter_mut().enumerate() {
             if i >= coded_planes {
                 // Monochrome delivered as 4:2:0: neutral chroma.
                 let mid = (1u16 << (bpc - 1)).to_le_bytes();
-                for px in plane.data.chunks_exact_mut(2) {
-                    px.copy_from_slice(&mid);
-                }
+                plane.stride = format.plane_row_bytes(i, w);
+                plane.data = mid.repeat(plane.stride * format.plane_height(i, h) / 2).into();
                 continue;
             }
             let rows = format.plane_height(i, h);
@@ -200,6 +227,14 @@ impl Av1Decoder {
             if stride < row_bytes as isize {
                 return Err(Error::invalid("rav1d: picture stride is smaller than a row"));
             }
+            plane.stride = row_bytes;
+            if stride == row_bytes as isize && !(wide && cfg!(target_endian = "big")) {
+                // SAFETY: a dav1d picture plane has `rows` rows, `stride` bytes apart; they are
+                // finished, and stay as they are while the picture is referenced.
+                plane.data = unsafe { Samples::lent(base.as_ptr().cast::<u8>(), rows * row_bytes, picture.clone()) };
+                continue;
+            }
+            plane.data = vec![0; rows * row_bytes].into();
             copy_plane(plane, base.as_ptr().cast::<u8>(), stride, rows, row_bytes);
             if wide && cfg!(target_endian = "big") {
                 // rav1d stores native-endian 16 bit samples; the pixel formats are LE.

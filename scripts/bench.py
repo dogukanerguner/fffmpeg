@@ -565,6 +565,10 @@ def run_job(job, d, runs):
         for tool in ("ffmpeg", "fffmpeg"):
             if tool in errs:
                 continue
+            # Writing over the file of the last run waits until the disk has it all: that would
+            # be a measurement of the disk (0.5 s for 120 MB that take 0.07 s otherwise).
+            if os.path.isfile(outs[tool]):
+                os.remove(outs[tool])
             b, err = timed(cmds[tool], 1)
             if b is None:
                 errs[tool] = err
