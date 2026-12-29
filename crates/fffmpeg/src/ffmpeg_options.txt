@@ -910,6 +910,7 @@ rtmp_swfverify
 rtmp_tcurl
 rtp_flags
 rtp_history
+rtp_timestamp
 rtp_muxer_options
 rtpflags
 rtsp_flags

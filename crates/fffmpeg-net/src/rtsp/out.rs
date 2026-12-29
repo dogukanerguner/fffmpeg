@@ -6,6 +6,7 @@
 //! | `pkt_size` | largest RTP packet (default 1472, what fits an Ethernet frame) |
 //! | `rtpflags` | `skip_rtcp`, `h264_mode0`, `send_bye`, `latm` |
 //! | `payload_type`, `ssrc`, `seq` | numbers in the packets (`rtp`) |
+//! | `rtp_timestamp` | RTP time of time 0 (`rtp`; default: random; ffmpeg has no such option) |
 //! | `ttl` | for multicast (`rtp`, default 16) |
 //! | `rtcp_port`, `local_rtpport`, `local_rtcpport`, `localaddr`, `buffer_size` | ports and socket (`rtp`) |
 //! | `rtsp_transport`, `min_port`, `max_port`, `timeout`, `user_agent`, `tls_verify`, ... | as for the input (`rtsp`) |

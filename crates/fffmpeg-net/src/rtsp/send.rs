@@ -93,7 +93,7 @@ impl Sending {
         }
     }
 
-    /// `-seq` and `-ssrc`.
+    /// `-seq`, `-ssrc` and `-rtp_timestamp` (the RTP time of time 0; to try what happens when it runs over).
     pub fn numbered(mut self, options: &fffmpeg_core::Options) -> Result<Sending> {
         let number = |key: &str, max: i64| -> Result<Option<i64>> {
             let Some(v) = options.get(key) else { return Ok(None) };
@@ -103,6 +103,7 @@ impl Sending {
         };
         self.seq = number("seq", 65_535)?.map_or(self.seq, |n| n as u16);
         self.ssrc = number("ssrc", u32::MAX as i64)?.filter(|n| *n > 0).map_or(self.ssrc, |n| n as u32);
+        self.base = number("rtp_timestamp", u32::MAX as i64)?.map_or(self.base, |n| n as u32);
         Ok(self)
     }
 
