@@ -1,9 +1,10 @@
 //! Sending: `rtp://` (one stream per output), and to an RTSP server (ANNOUNCE and RECORD).
+//! With `-rtsp_flags listen` it is the server (`serve.rs`).
 //!
 //! | option | meaning |
 //! |---|---|
 //! | `pkt_size` | largest RTP packet (default 1472, what fits an Ethernet frame) |
-//! | `rtpflags` | `skip_rtcp`, `h264_mode0`, `send_bye` |
+//! | `rtpflags` | `skip_rtcp`, `h264_mode0`, `send_bye`, `latm` |
 //! | `payload_type`, `ssrc`, `seq` | numbers in the packets (`rtp`) |
 //! | `ttl` | for multicast (`rtp`, default 16) |
 //! | `rtcp_port`, `local_rtpport`, `local_rtcpport`, `localaddr`, `buffer_size` | ports and socket (`rtp`) |
@@ -13,6 +14,7 @@
 use super::client::{interleaved, Client, Url};
 use super::pack::Packer;
 use super::send::{Clock, Flags, Sending};
+use super::serve::Serve;
 use super::{bind_pair, control_url, failed, number_pair, sdp, transport_field, Lower, Options, Pair};
 use crate::log::{verbose, warning};
 use crate::udp;
@@ -142,7 +144,7 @@ impl Way {
 }
 
 /// What fits an Ethernet frame.
-fn packet_size(to: IpAddr) -> usize {
+pub fn packet_size(to: IpAddr) -> usize {
     if to.is_ipv6() {
         1452
     } else {
@@ -150,7 +152,7 @@ fn packet_size(to: IpAddr) -> usize {
     }
 }
 
-fn own_name() -> String {
+pub fn own_name() -> String {
     format!("{:08x}@fffmpeg", super::random())
 }
 
@@ -186,7 +188,7 @@ impl Muxer for Rtp {
             _ => return Err(Error::arg("rtp: payload_type is a number from 0 to 127")),
         };
         let number = given.unwrap_or(if s.media_type() == MediaType::Video { 96 } else { 97 });
-        let packer = Packer::new(&s.params, number, given.is_some(), way.size, flags.mode0)?;
+        let packer = Packer::new(&s.params, number, given.is_some(), way.size, flags)?;
         // Only what differs from the rule is written down.
         let mut more = String::new();
         if way.report_to.port() != way.to.port().wrapping_add(1) {
@@ -316,9 +318,6 @@ struct Record {
 pub fn rtsp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dyn Muxer>> {
     let url = Url::parse(out.name())?;
     let o = Options::parse(options, url.tls)?;
-    if o.listen {
-        return Err(Error::Unsupported("rtsp: listening for players (send to a server instead)".into()));
-    }
     if o.lower.contains(&Lower::Multicast) {
         return Err(Error::Unsupported("rtsp: sending to a server by multicast".into()));
     }
@@ -328,7 +327,23 @@ pub fn rtsp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dy
         Some((v, _)) => return Err(Error::arg(format!("rtsp: invalid value '{v}' for option 'pkt_size'"))),
     };
     let flags = Flags::parse(options)?;
+    if o.listen {
+        return Ok(Box::new(Serve::new(url, o, flags, size, options)));
+    }
     Ok(Box::new(Record { url, options: o, flags, size, session: None, clock: Clock::default() }))
+}
+
+/// All streams, and their part of the description. Each is called `streamid=` and its number.
+pub fn packers(streams: &[Stream], size: usize, flags: Flags) -> Result<(Vec<Packer>, String)> {
+    let (mut packers, mut media) = (Vec::new(), String::new());
+    for (i, s) in streams.iter().enumerate() {
+        let number = u8::try_from(96 + i).ok().filter(|n| *n < 128);
+        let number = number.ok_or_else(|| Error::arg("rtsp: too many streams"))?;
+        let p = Packer::new(&s.params, number, false, size, flags)?;
+        media += &p.describe(0, &format!("a=control:streamid={i}\r\n"));
+        packers.push(p);
+    }
+    Ok((packers, media))
 }
 
 impl Record {
@@ -338,14 +353,7 @@ impl Record {
         let mut client = Client::connect(self.url.clone(), o)?;
         let server = client.link.peer()?.ip().to_canonical();
         let size = self.size.unwrap_or(packet_size(server));
-        let (mut packers, mut media) = (Vec::new(), String::new());
-        for (i, s) in streams.iter().enumerate() {
-            let number = u8::try_from(96 + i).ok().filter(|n| *n < 128);
-            let number = number.ok_or_else(|| Error::arg("rtsp: too many streams"))?;
-            let p = Packer::new(&s.params, number, false, size, self.flags.mode0)?;
-            media += &p.describe(0, &format!("a=control:streamid={i}\r\n"));
-            packers.push(p);
-        }
+        let (packers, media) = packers(streams, size, self.flags)?;
         client.options()?;
         let uri = self.url.plain.clone();
         let text = sdp::write(title, Some(server), &media);

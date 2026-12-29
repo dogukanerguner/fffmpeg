@@ -300,7 +300,7 @@ fn track(s: &Stream, size: usize, cname: &str) -> Result<(Sending, offer::Track)
         }
     };
     let payload = if video { VIDEO } else { AUDIO };
-    let packer = Packer::new(&s.params, payload, true, size, false)?;
+    let packer = Packer::new(&s.params, payload, true, size, Flags::default())?;
     let (map, format, feedback): (_, _, &[&str]) = if video {
         let [a, b, c] = packer.profile().unwrap_or([0x42, 0xe0, 0x1f]);
         let format = format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={a:02x}{b:02x}{c:02x}");

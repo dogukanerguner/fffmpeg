@@ -176,6 +176,73 @@ fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     Ok(addrs)
 }
 
+fn nobody() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "nobody connected in time")
+}
+
+/// A port on which peers may connect.
+pub struct Listener {
+    tcp: TcpListener,
+    options: LinkOptions,
+    #[cfg(feature = "http")]
+    config: Option<std::sync::Arc<rustls::ServerConfig>>,
+}
+
+impl Listener {
+    pub fn open(o: &LinkOptions, host: &str, port: u16, tls: bool) -> io::Result<Listener> {
+        #[cfg(not(feature = "http"))]
+        if tls {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "TLS is not available in this build"));
+        }
+        // Before the wait, so that a missing certificate is not found out only then.
+        #[cfg(feature = "http")]
+        let config = match tls {
+            true => Some(crate::tls::server("rtmps", &o.tls).map_err(crate::to_io)?),
+            false => None,
+        };
+        let addrs = resolve(if host.is_empty() { "0.0.0.0" } else { host }, port)?;
+        let tcp =
+            TcpListener::bind(&addrs[..]).map_err(|e| context(format_args!("cannot listen on port {port}"), e))?;
+        tcp.set_nonblocking(true)?;
+        verbose!("waiting for a connection on {}", tcp.local_addr()?);
+        Ok(Listener {
+            tcp,
+            options: o.clone(),
+            #[cfg(feature = "http")]
+            config,
+        })
+    }
+
+    /// Who has connected, without waiting.
+    pub fn next(&self) -> io::Result<Option<Link>> {
+        let tcp = match self.tcp.accept() {
+            Ok((s, from)) => {
+                verbose!("connection from {from}");
+                // Whether the mode is inherited depends on the system.
+                s.set_nonblocking(false)?;
+                s
+            }
+            Err(e)
+                if would_block(&e)
+                    || matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(context("accept failed", e)),
+        };
+        let link = Link::new(tcp, &self.options)?;
+        #[cfg(feature = "http")]
+        if let Some(config) = &self.config {
+            let conn = rustls::ServerConnection::new(config.clone())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS setup failed: {e}")))?;
+            let Sock::Plain(tcp) = link.sock else { unreachable!("a new link is plain") };
+            let sock = Sock::Server(Box::new(rustls::StreamOwned::new(conn, tcp)));
+            return Ok(Some(Link { sock, ..link }));
+        }
+        Ok(Some(link))
+    }
+}
+
 impl Link {
     fn new(tcp: TcpStream, o: &LinkOptions) -> io::Result<Link> {
         // Every message is handed over in one piece, so nothing is gained by holding back
@@ -205,54 +272,20 @@ impl Link {
 
     /// Wait for one peer. Later connections are refused.
     pub fn accept(o: &LinkOptions, host: &str, port: u16, tls: bool) -> io::Result<Link> {
-        // Before the wait, so that a missing certificate is not found out only then.
-        #[cfg(feature = "http")]
-        let config = match tls {
-            true => Some(crate::tls::server("rtmps", &o.tls).map_err(crate::to_io)?),
-            false => None,
-        };
-        let addrs = resolve(if host.is_empty() { "0.0.0.0" } else { host }, port)?;
-        let listener =
-            TcpListener::bind(&addrs[..]).map_err(|e| context(format_args!("cannot listen on port {port}"), e))?;
-        listener.set_nonblocking(true)?;
-        verbose!("waiting for a connection on {}", listener.local_addr()?);
+        let listener = Listener::open(o, host, port, tls)?;
         let start = Instant::now();
-        let tcp = loop {
-            match listener.accept() {
-                Ok((s, from)) => {
-                    verbose!("connection from {from}");
-                    // Whether the mode is inherited depends on the system.
-                    s.set_nonblocking(false)?;
-                    break s;
-                }
-                Err(e)
-                    if would_block(&e)
-                        || matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
-                Err(e) => return Err(context("accept failed", e)),
+        loop {
+            if let Some(link) = listener.next()? {
+                return Ok(link);
             }
             if interrupted() {
                 return Err(stopped());
             }
             if o.listen_timeout.is_some_and(|t| start.elapsed() >= t) {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "nobody connected in time"));
+                return Err(nobody());
             }
             std::thread::sleep(Duration::from_millis(5));
-        };
-        drop(listener);
-        let link = Link::new(tcp, o)?;
-        #[cfg(feature = "http")]
-        if let Some(config) = config {
-            let conn = rustls::ServerConnection::new(config)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS setup failed: {e}")))?;
-            let Sock::Plain(tcp) = link.sock else { unreachable!("a new link is plain") };
-            let sock = Sock::Server(Box::new(rustls::StreamOwned::new(conn, tcp)));
-            return Ok(Link { sock, ..link });
         }
-        #[cfg(not(feature = "http"))]
-        if tls {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "TLS is not available in this build"));
-        }
-        Ok(link)
     }
 
     #[cfg(feature = "http")]
