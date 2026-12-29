@@ -1600,7 +1600,8 @@ impl Component {
             let at = rows.iter().position(|(r, _)| *r == row).unwrap_or_else(|| {
                 let mut samples = self.wide_row(src, row as usize, words);
                 if let Some((mul, add)) = self.wide_range {
-                    samples.iter_mut().for_each(|v| *v = ((*v as i64 * mul + add) >> 18) as i32);
+                    let top = (1 << 19) - 1;
+                    samples.iter_mut().for_each(|v| *v = ((*v as i64 * mul + add) >> 18).min(top) as i32);
                 }
                 rows.push((row, samples));
                 rows.len() - 1

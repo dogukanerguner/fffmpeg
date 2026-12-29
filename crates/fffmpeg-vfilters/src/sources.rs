@@ -1227,7 +1227,12 @@ impl Render for Gradients {
         // The way round the first point: half at its right and left, all below, nothing above.
         // (in double precision: the sine is flat at the ends)
         let around = |x: f32, y: f32, twist: f32| {
-            let angle = if (x, y) == (0.0, 0.0) { std::f32::consts::FRAC_PI_2 } else { y.atan2(x) };
+            let angle = match (x, y) {
+                (0.0, 0.0) => std::f32::consts::FRAC_PI_2,
+                // (a little more than half a turn: 127 between black and white, not 128)
+                (x, 0.0) if x < 0.0 => std::f32::consts::PI,
+                _ => y.atan2(x),
+            };
             (0.5 + f64::from(angle - twist).sin().asin() / std::f64::consts::PI) as f32
         };
         f.planes[0].data.par_chunks_mut(stride).take(h).enumerate().for_each(|(y, row)| {

@@ -981,6 +981,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
   order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
   than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+* **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
+  read both alike.
 * **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known.
 * **`palettegen`** divides the colours as ffmpeg does. Of palettes with 256 entries 9 to 65 differed on five test clips (115 with
   noise and `stats_mode=diff`), nearly all by one or two steps of 255; of 64 entries, 2 to 14. With the same palette, `paletteuse`
