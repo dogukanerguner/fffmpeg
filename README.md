@@ -1019,8 +1019,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
   loses an alpha channel (parts of the lines are black).
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
-* **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
-  and `deint=interlaced` behaves like `deint=all`.
+* **Interlacing flags**: `yadif` / `bwdif` with `parity=auto` follow the field order that the MPEG-2 decoder or `setfield` gave
+  to the picture; the other decoders give none, and then they assume top field first; `deint=interlaced` behaves like `deint=all`.
 * **`drawtext`** uses a built-in stroke font unless `fontfile=` is given; there is no text shaping, no lookup by
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
@@ -1035,8 +1035,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no
-  `-mpv_flags`, no motion estimation or macroblock decision options, no key pictures at scene changes (ffmpeg makes some by
-  itself; here only `-g` and `-force_key_frames` do), no closed captions. Interlaced pictures without a known field order are coded top field first
+  `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
+  becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
+  the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
   (ffmpeg: bottom).
 * **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have

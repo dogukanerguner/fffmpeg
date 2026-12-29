@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
+  interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
+- **MPEG program streams** are read and written: `.mpg`, `.vob`, `-f mpeg` / `vob` / `dvd` / `svcd` / `vcd`, and
+  `-target [pal-|ntsc-|film-]dvd` / `svcd` / `vcd`.
+- MXF takes MPEG-2 video, and `.mxf`, `.mpg` and `.vob` get ffmpeg's default codecs.
+- `ffprobe` shows profile, level, sample aspect ratio, field order and buffer size of MPEG-1 and MPEG-2 video.
+- MPEG-TS files that begin in the last minute before the time stamps start over have negative times at first, as in ffmpeg.
+- `yadif` and `bwdif` with `parity=auto` follow the field order of the picture.
 - **H.265 software decoding is faster than ffmpeg's on every measured job.** Motion compensation by hand for SSE4.1,
   AVX2, AVX-512 and NEON; residual parsing, motion vector prediction and deblocking rewritten. Two camera clips in
   1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on x86-64 (EPYC 7763 and 9V74) 1.04–1.10
