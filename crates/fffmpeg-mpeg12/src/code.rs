@@ -1,0 +1,627 @@
+//! Coding one frame: the choice of the prediction, and the slices.
+use crate::bits::Writer;
+use crate::dct;
+use crate::header::{Picture, Scan, Sequence, FRAME};
+use crate::motion::{Block16, Search};
+use crate::slice::{bands, saturate, shifts, Band, Job, Mode, Planes};
+use crate::tables::*;
+use rayon::prelude::*;
+use std::sync::LazyLock;
+
+/// Codes by run and level, with a place for the sign: `(code, length)`, length 0 if there is none.
+struct Codes([[(u32, u8); 41]; 32]);
+
+static CODES: LazyLock<[Codes; 2]> = LazyLock::new(|| {
+    [&COEFFICIENTS_ZERO, &COEFFICIENTS_ONE].map(|list| {
+        let mut t = Codes([[(0, 0); 41]; 32]);
+        for &(code, len, run, level) in list {
+            t.0[usize::from(run)][usize::from(level)] = (u32::from(code) << 1, len + 1);
+        }
+        t
+    })
+});
+
+/// How a macroblock is predicted.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Choice {
+    pub intra: bool,
+    pub mode: Mode,
+    /// [`FORWARD`], [`BACKWARD`] or both.
+    pub dirs: u8,
+    /// `[first or second][forward or backward]`
+    pub mv: [[[i32; 2]; 2]; 2],
+    pub select: [[usize; 2]; 2],
+}
+
+/// What the coding of a frame needs besides [`Job`].
+#[derive(Clone, Copy)]
+pub(crate) struct Settings {
+    /// quantiser_scale_code.
+    pub quantiser: u8,
+    /// What is added before a level is cut off: in intra blocks and in others.
+    pub rounding: [f32; 2],
+    /// Search field vectors and choose the field DCT where they are better.
+    pub fields: bool,
+    /// The farthest vectors in half samples.
+    pub reach: [i32; 2],
+    pub parallel: bool,
+}
+
+pub(crate) struct Coded {
+    /// The slices.
+    pub data: Vec<u8>,
+    pub picture: Picture,
+    pub choices: Vec<Choice>,
+    pub recon: Planes,
+}
+
+/// Code `source` as the picture `pic` says; `before` are the choices of the last picture
+/// of its kind, which are a good place to begin the search.
+pub(crate) fn frame(
+    seq: &Sequence,
+    pic: &Picture,
+    matrices: &Scan,
+    source: &Planes,
+    refs: [Option<&Planes>; 2],
+    before: &[Choice],
+    set: &Settings,
+) -> Coded {
+    let (across, down) = seq.blocks();
+    let mut pic = *pic;
+    let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
+    let choices: Vec<Choice> = if pic.kind == 1 {
+        vec![Choice { intra: true, ..Default::default() }; across * down]
+    } else {
+        let rows = |row| Chooser { job: &job, source, before, set, row }.run();
+        if set.parallel {
+            (0..down).into_par_iter().flat_map_iter(rows).collect()
+        } else {
+            (0..down).flat_map(rows).collect()
+        }
+    };
+    let codes = f_codes(seq.mpeg2, pic.kind, &choices);
+    pic.f_code = codes;
+    let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
+    let mut recon = Planes::new(across, down, seq.chroma);
+    let mut done = vec![false; across * down];
+    let coder = Coder::new(&job, source, set);
+    let one = |mut band: Band| {
+        let at = band.first * across;
+        coder.row(&mut band, &choices[at..at + across])
+    };
+    let work = bands(&mut recon, &mut done, across, 1, seq.chroma, FRAME);
+    let slices: Vec<Vec<u8>> =
+        if set.parallel { work.into_par_iter().map(one).collect() } else { work.into_iter().map(one).collect() };
+    let data = slices.concat();
+    Coded { data, picture: pic, choices, recon }
+}
+
+/// The smallest f_code that reaches every vector.
+fn f_codes(mpeg2: bool, kind: u8, choices: &[Choice]) -> [[u8; 2]; 2] {
+    let mut far = [[1i32; 2]; 2];
+    for c in choices.iter().filter(|c| !c.intra) {
+        for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+            if c.dirs & flag == 0 {
+                continue;
+            }
+            for r in 0..1 + usize::from(c.mode == Mode::Two) {
+                for t in 0..2 {
+                    // (the predictor of a field vector is kept with twice its height)
+                    let v = c.mv[r][s][t] * if c.mode == Mode::Two && t == 1 { 2 } else { 1 };
+                    far[s][t] = far[s][t].max(if v < 0 { -v } else { v + 1 });
+                }
+            }
+        }
+    }
+    let code = |far: i32| (1..9).find(|f| far <= 16 << (f - 1)).unwrap_or(9) as u8;
+    let mut codes = far.map(|f| f.map(code));
+    if !mpeg2 {
+        codes = codes.map(|c| [c[0].max(c[1]); 2]);
+    }
+    for (s, c) in codes.iter_mut().enumerate() {
+        if usize::from(kind) < s + 2 {
+            *c = [15; 2];
+        }
+    }
+    codes
+}
+
+struct Chooser<'a> {
+    job: &'a Job<'a>,
+    source: &'a Planes,
+    before: &'a [Choice],
+    set: &'a Settings,
+    row: usize,
+}
+
+impl Chooser<'_> {
+    fn run(&self) -> Vec<Choice> {
+        let across = self.job.across;
+        let mut out: Vec<Choice> = Vec::with_capacity(across);
+        let mut left = [[0; 2]; 2];
+        for x in 0..across {
+            let c = self.choose(x, left, out.last());
+            for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+                if c.intra {
+                    left[s] = [0, 0];
+                } else if c.dirs & flag != 0 {
+                    left[s] = c.mv[0][s];
+                    if c.mode == Mode::Two {
+                        left[s][1] *= 2;
+                    }
+                }
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn choose(&self, x: usize, left: [[i32; 2]; 2], last: Option<&Choice>) -> Choice {
+        let (across, down) = (self.job.across, self.job.down);
+        let pitch = self.source.stride[0];
+        let block = &self.source.data[0][self.row * 16 * pitch + x * 16..];
+        let price = u32::from(self.set.quantiser) * if self.job.pic.coarse { 10 } else { 20 };
+        // what was found here and around in the picture before
+        let mut near: [[[i32; 2]; 6]; 2] = [[[0; 2]; 6]; 2];
+        let around = [(0i32, 0i32), (1, 0), (0, 1), (-1, 0), (0, -1)];
+        for (s, near) in near.iter_mut().enumerate() {
+            near[0] = left[s];
+            for (n, (dx, dy)) in near[1..].iter_mut().zip(around) {
+                let (a, b) = (x as i32 + dx, self.row as i32 + dy);
+                if a >= 0 && b >= 0 && (a as usize) < across && (b as usize) < down {
+                    if let Some(c) = self.before.get(b as usize * across + a as usize) {
+                        *n = c.mv[0][s];
+                        if c.mode == Mode::Two {
+                            n[1] *= 2;
+                        }
+                    }
+                }
+            }
+        }
+        let search = |s: usize, field: Option<(usize, usize)>, more: &[[i32; 2]]| {
+            let from = self.job.refs[s].map(|r| r.source(0))?;
+            // `field`: which one is coded, and from which
+            let (from, block, pitch, h, y) = match field {
+                None => (from, block, pitch, 16, self.row * 16),
+                Some((mine, other)) => (from.field(other), &block[mine * pitch..], pitch * 2, 8, self.row * 8),
+            };
+            let mut near = left[s];
+            let mut reach = self.set.reach;
+            if field.is_some() {
+                near[1] /= 2;
+                reach[1] /= 2;
+            }
+            Some(Search { from, block, pitch, x: x as i32 * 16, y: y as i32, h, reach, price, near }.run(more))
+        };
+        let mut best = Choice { intra: true, ..Default::default() };
+        let mut cost = flatness(block, pitch) + ((40 * price) >> 4);
+        let bidirectional = self.job.pic.kind == 3;
+        // (a macroblock that goes on like the last one may cost nothing)
+        let extra = |dirs: u8| match (bidirectional, last) {
+            (true, Some(l)) if !l.intra && l.dirs == dirs => 0,
+            (true, _) => (2 * price) >> 4,
+            _ => 0,
+        };
+        let mut found = [None, None];
+        for s in 0..1 + usize::from(bidirectional) {
+            found[s] = search(s, None, &near[s]);
+            if let Some((v, c)) = found[s] {
+                let dirs = [FORWARD, BACKWARD][s];
+                let c = c + extra(dirs);
+                if c < cost {
+                    let mut mv = [[[0; 2]; 2]; 2];
+                    mv[0][s] = v;
+                    (best, cost) = (Choice { intra: false, dirs, mv, ..Default::default() }, c);
+                }
+            }
+        }
+        if let [Some((f, cf)), Some((b, cb))] = found {
+            let mut patch: Block16 = [0; 256];
+            let (px, py) = (x as i32 * 32, self.row as i32 * 32);
+            for (s, v, average) in [(0, f, false), (1, b, true)] {
+                if let Some(r) = self.job.refs[s] {
+                    crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, average);
+                }
+            }
+            let dirs = FORWARD | BACKWARD;
+            // the vectors cost what they cost alone
+            let rates =
+                [(0, f, cf), (1, b, cb)].map(|(s, v, c)| c - self.distance(s, v, x, block, pitch)).iter().sum::<u32>();
+            let c = crate::motion::sad(block, pitch, &patch, 16, 16) + rates + extra(dirs);
+            if c < cost {
+                (best, cost) = (Choice { intra: false, dirs, mv: [[f, b]; 2], ..Default::default() }, c);
+            }
+        }
+        if self.set.fields {
+            for s in 0..1 + usize::from(bidirectional) {
+                let whole = found[s].map_or([0, 0], |f| f.0);
+                let mut c = Choice { mode: Mode::Two, dirs: [FORWARD, BACKWARD][s], ..Default::default() };
+                let mut sum = extra(0) + ((4 * price) >> 4);
+                for mine in 0..2 {
+                    let hint = [[whole[0], whole[1] / 2]];
+                    let tries = [0, 1].map(|other| search(s, Some((mine, other)), &hint).map(|(v, c)| (c, v, other)));
+                    if let Some((cost, v, other)) = tries.into_iter().flatten().min() {
+                        sum += cost;
+                        c.mv[mine][s] = v;
+                        c.select[mine][s] = other;
+                    }
+                }
+                if sum < cost {
+                    (best, cost) = (c, sum);
+                }
+            }
+        }
+        best
+    }
+
+    /// The differences of the prediction from `v` alone.
+    fn distance(&self, s: usize, v: [i32; 2], x: usize, block: &[u8], pitch: usize) -> u32 {
+        let Some(r) = self.job.refs[s] else { return 0 };
+        let mut patch: Block16 = [0; 256];
+        let (px, py) = (x as i32 * 32, self.row as i32 * 32);
+        crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, false);
+        crate::motion::sad(block, pitch, &patch, 16, 16)
+    }
+}
+
+/// The differences from the mean of each 8x8 block: what an intra macroblock has to code.
+fn flatness(block: &[u8], pitch: usize) -> u32 {
+    let mut total = 0;
+    for (by, bx) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
+        let rows = || (by..by + 8).map(|y| &block[y * pitch + bx..][..8]);
+        let mean = (rows().flatten().map(|&v| u32::from(v)).sum::<u32>() + 32) >> 6;
+        total += rows().flatten().map(|&v| u32::from(v).abs_diff(mean)).sum::<u32>();
+    }
+    total
+}
+
+/// A block after the quantisation.
+#[derive(Clone, Copy)]
+struct Levels {
+    /// In the order of the scan.
+    level: [i16; 64],
+    /// One behind the last that is not zero.
+    end: usize,
+}
+
+struct Coder<'a> {
+    job: &'a Job<'a>,
+    source: &'a Planes,
+    set: &'a Settings,
+    /// quantiser_scale.
+    scale: i32,
+    /// Levels per unit of a coefficient, by its place in a block.
+    recip: [[f32; 64]; 4],
+    most: f32,
+}
+
+struct Memory {
+    pmv: [[[i32; 2]; 2]; 2],
+    dc: [i32; 3],
+    /// Macroblocks that were skipped.
+    skipped: usize,
+    last: Option<Choice>,
+}
+
+impl<'a> Coder<'a> {
+    fn new(job: &'a Job<'a>, source: &'a Planes, set: &'a Settings) -> Coder<'a> {
+        let code = usize::from(set.quantiser) & 31;
+        let scale = if job.pic.coarse { i32::from(COARSE_SCALE[code]) } else { code as i32 * 2 };
+        let mut recip = [[0f32; 64]; 4];
+        for (w, r) in recip.iter_mut().enumerate() {
+            for n in 0..64 {
+                r[usize::from(job.scan.place[n])] = 16.0 / (f32::from(job.scan.weight[w][n]) * scale as f32);
+            }
+        }
+        Coder { job, source, set, scale, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 } }
+    }
+
+    fn row(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+        let row = band.first;
+        let mut w = Writer::default();
+        if self.job.seq.tall() {
+            w.start_code((row as u8 & 127) + 1);
+            w.put((row >> 7) as u32, 3);
+        } else {
+            w.start_code(row as u8 + 1);
+        }
+        w.put(u32::from(self.set.quantiser), 5);
+        w.put(0, 1);
+        let mut m = Memory { pmv: Default::default(), dc: [0; 3], skipped: 0, last: None };
+        self.reset_dc(&mut m);
+        for (x, c) in choices.iter().enumerate() {
+            let edge = x == 0 || x + 1 == choices.len();
+            self.macroblock(&mut w, &mut m, band, x, c, edge);
+        }
+        w.finish()
+    }
+
+    fn reset_dc(&self, m: &mut Memory) {
+        m.dc = [128 << self.job.pic.dc_precision; 3];
+    }
+
+    fn macroblock(&self, w: &mut Writer, m: &mut Memory, band: &mut Band, x: usize, c: &Choice, edge: bool) {
+        let job = self.job;
+        let at = band.first * job.across + x;
+        if !c.intra {
+            // the prediction goes where the reconstruction will be
+            let _ = job.predict(band, at, c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
+        }
+        let blocks = [6, 8, 12][usize::from(job.seq.chroma) - 1];
+        let mut res = [[[0i16; 8]; 8]; 12];
+        let split = !job.pic.plain && self.field_lines(band, x, c.intra);
+        for (i, r) in res.iter_mut().enumerate().take(blocks) {
+            self.residual(band, x, i, split, c.intra, r);
+        }
+        let mut levels = [Levels { level: [0; 64], end: 0 }; 12];
+        let mut pattern = 0u32;
+        for i in 0..blocks {
+            let coef = dct::fdct(&res[i]);
+            levels[i] = self.quantise(&coef, i, c.intra);
+            if c.intra || levels[i].end > 0 {
+                pattern |= 0x800 >> i;
+            }
+        }
+        // may it be left out?
+        if !c.intra && pattern == 0 && !edge {
+            let same = if job.pic.kind == 2 {
+                c.mode == Mode::Whole && c.mv[0][0] == [0, 0]
+            } else {
+                m.last.is_some_and(|l| !l.intra && l.dirs == c.dirs)
+                    && c.mode == Mode::Whole
+                    && [(0, FORWARD), (1, BACKWARD)].iter().all(|&(s, f)| c.dirs & f == 0 || c.mv[0][s] == m.pmv[0][s])
+            };
+            if same {
+                m.skipped += 1;
+                self.reset_dc(m);
+                if job.pic.kind == 2 {
+                    m.pmv = Default::default();
+                }
+                return;
+            }
+        }
+        let mut n = m.skipped + 1;
+        while n > 33 {
+            w.put(0b00000001000, 11);
+            n -= 33;
+        }
+        put(w, ADDRESS_INCREMENT[n - 1]);
+        m.skipped = 0;
+        // a P macroblock without a vector has to have coefficients
+        let still = job.pic.kind == 2 && c.mode == Mode::Whole && c.mv[0][0] == [0, 0] && pattern != 0;
+        let flags =
+            if c.intra { INTRA } else { (if still { 0 } else { c.dirs }) | if pattern != 0 { PATTERN } else { 0 } };
+        let types: &[(u16, u8, u8)] = match job.pic.kind {
+            1 => &TYPE_I,
+            2 => &TYPE_P,
+            _ => &TYPE_B,
+        };
+        if let Some(t) = types.iter().find(|t| t.2 == flags) {
+            put(w, (t.0, t.1));
+        }
+        let moves = flags & (FORWARD | BACKWARD) != 0;
+        if !job.pic.plain {
+            if moves {
+                w.put(if c.mode == Mode::Two { 1 } else { 2 }, 2);
+            }
+            if flags & (INTRA | PATTERN) != 0 {
+                w.put(u32::from(split), 1);
+            }
+        }
+        if moves {
+            for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+                if flags & flag == 0 {
+                    continue;
+                }
+                let two = c.mode == Mode::Two;
+                for r in 0..1 + usize::from(two) {
+                    if two {
+                        w.put(c.select[r][s] as u32, 1);
+                    }
+                    self.vector(w, m, r, s, c.mv[r][s], two);
+                }
+                if !two {
+                    m.pmv[1][s] = m.pmv[0][s];
+                }
+            }
+        } else {
+            m.pmv = Default::default();
+        }
+        if !c.intra {
+            self.reset_dc(m);
+            if pattern != 0 {
+                put(w, BLOCK_PATTERN[(pattern >> 6) as usize & 63]);
+                match blocks {
+                    8 => w.put((pattern >> 4) & 3, 2),
+                    12 => w.put(pattern & 63, 6),
+                    _ => {}
+                }
+            }
+        }
+        for (i, l) in levels.iter().enumerate().take(blocks) {
+            if pattern & (0x800 >> i) != 0 {
+                self.block(w, m, i, l, c.intra);
+                self.rebuild(band, x, i, split, l, c.intra);
+            }
+        }
+        m.last = Some(*c);
+    }
+
+    /// Where block `i` lies in the planes of a band, and the distance of its lines.
+    fn place(&self, stride: [usize; 3], x: usize, i: usize, split: bool) -> (usize, usize, usize) {
+        let (p, bx, lower) = match i {
+            0..=3 => (0, (i & 1) * 8, i >> 1),
+            _ => (1 + (i & 1), ((i - 4) >> 2) * 8, ((i - 4) >> 1) & 1),
+        };
+        let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
+        let split = split && sy == 0;
+        let line = if split { lower } else { lower * 8 };
+        (p, line * stride[p] + (x * 16 >> sx) + bx, if split { stride[p] * 2 } else { stride[p] })
+    }
+
+    fn residual(&self, band: &Band, x: usize, i: usize, split: bool, intra: bool, out: &mut [[i16; 8]; 8]) {
+        let (p, from, step) = self.place(band.stride, x, i, split);
+        let (_, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
+        let base = (band.first * 16 >> sy) * band.stride[p];
+        let source = &self.source.data[p][base + from..];
+        let pred = &band.planes[p][from..];
+        for (y, row) in out.iter_mut().enumerate() {
+            let s = &source[y * step..y * step + 8];
+            if intra {
+                for (o, &s) in row.iter_mut().zip(s) {
+                    *o = i16::from(s);
+                }
+            } else {
+                for (o, (&s, &q)) in row.iter_mut().zip(s.iter().zip(&pred[y * step..y * step + 8])) {
+                    *o = i16::from(s) - i16::from(q);
+                }
+            }
+        }
+    }
+
+    /// Are the lines of a field more alike than those of the frame?
+    fn field_lines(&self, band: &Band, x: usize, intra: bool) -> bool {
+        let stride = band.stride[0];
+        let source = &self.source.data[0][band.first * 16 * stride + x * 16..];
+        let pred = &band.planes[0][x * 16..];
+        let mut d = [[0i16; 16]; 16];
+        for (y, row) in d.iter_mut().enumerate() {
+            for (i, o) in row.iter_mut().enumerate() {
+                let at = y * stride + i;
+                *o = i16::from(source[at]) - if intra { 0 } else { i16::from(pred[at]) };
+            }
+        }
+        let change = |step: usize| -> u32 {
+            let pairs = (0..16 - step).filter(|y| step == 2 || y % 8 != 7);
+            pairs.map(|y| d[y].iter().zip(&d[y + step]).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>()).sum()
+        };
+        change(2) < change(1)
+    }
+
+    fn quantise(&self, coef: &[f32; 64], i: usize, intra: bool) -> Levels {
+        let chroma = i >= 4 && self.job.seq.chroma > 1;
+        let recip = &self.recip[usize::from(!intra) + if chroma { 2 } else { 0 }];
+        let bias = self.set.rounding[usize::from(!intra)];
+        let mut q = [0i16; 64];
+        for ((q, c), r) in q.iter_mut().zip(coef).zip(recip) {
+            let l = (c.abs() * r + bias).min(self.most) as i16;
+            *q = if *c < 0.0 { -l } else { l };
+        }
+        let mut out = Levels { level: [0; 64], end: 0 };
+        for (n, (l, &p)) in out.level.iter_mut().zip(&self.job.scan.place).enumerate() {
+            *l = q[usize::from(p)];
+            if *l != 0 {
+                out.end = n + 1;
+            }
+        }
+        if intra {
+            let precision = self.job.pic.dc_precision;
+            let step = (8 >> precision) as f32;
+            out.level[0] = (coef[0] / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
+            out.end = out.end.max(1);
+        }
+        out
+    }
+
+    fn block(&self, w: &mut Writer, m: &mut Memory, i: usize, l: &Levels, intra: bool) {
+        let one = intra && self.job.pic.intra_vlc;
+        let codes = &CODES[usize::from(one)].0;
+        let mut n = 0;
+        if intra {
+            let plane = if i < 4 { 0 } else { 1 + (i & 1) };
+            let d = i32::from(l.level[0]) - m.dc[plane];
+            m.dc[plane] = i32::from(l.level[0]);
+            let size = 32 - d.unsigned_abs().leading_zeros();
+            put(w, if plane == 0 { DC_SIZE_LUMA } else { DC_SIZE_CHROMA }[size as usize]);
+            if size > 0 {
+                w.put(if d > 0 { d } else { d + (1 << size) - 1 } as u32, size);
+            }
+            n = 1;
+        } else if l.level[0].unsigned_abs() == 1 {
+            // the first coefficient of a block has a code of its own
+            w.put(0b10 | u32::from(l.level[0] < 0), 2);
+            n = 1;
+        }
+        let mut run = 0;
+        for &v in &l.level[n..l.end.max(n)] {
+            if v == 0 {
+                run += 1;
+                continue;
+            }
+            let (size, sign) = (usize::from(v.unsigned_abs()), u32::from(v < 0));
+            match codes.get(run).and_then(|r| r.get(size)) {
+                Some(&(code, len)) if len > 0 => w.put(code | sign, u32::from(len)),
+                _ => {
+                    put(w, ESCAPE);
+                    w.put(run as u32, 6);
+                    if self.job.seq.mpeg2 {
+                        w.put(v as u32 & 0xfff, 12);
+                    } else if size < 128 {
+                        w.put(v as u32 & 0xff, 8);
+                    } else {
+                        w.put(u32::from(v < 0) << 15 | (v as u32 & 0xff), 16);
+                    }
+                }
+            }
+            run = 0;
+        }
+        put(w, END[usize::from(one)]);
+    }
+
+    fn vector(&self, w: &mut Writer, m: &mut Memory, r: usize, s: usize, v: [i32; 2], two: bool) {
+        for t in 0..2 {
+            let size = u32::from(self.job.pic.f_code[s][t]) - 1;
+            let halve = two && t == 1;
+            let before = if halve { m.pmv[r][s][t] >> 1 } else { m.pmv[r][s][t] };
+            m.pmv[r][s][t] = if halve { v[t] * 2 } else { v[t] };
+            let unused = 32 - (5 + size);
+            let d = (v[t] - before) << unused >> unused;
+            if d == 0 || size == 0 {
+                put(w, MOTION_CODE[(d + 16) as usize]);
+                continue;
+            }
+            let rest = d.unsigned_abs() - 1;
+            let code = (rest >> size) as i32 + 1;
+            put(w, MOTION_CODE[(16 + if d < 0 { -code } else { code }) as usize]);
+            w.put(rest & ((1 << size) - 1), size);
+        }
+    }
+
+    /// What a decoder makes of the block.
+    fn rebuild(&self, band: &mut Band, x: usize, i: usize, split: bool, l: &Levels, intra: bool) {
+        let mpeg2 = self.job.seq.mpeg2;
+        let chroma = i >= 4 && self.job.seq.chroma > 1;
+        let weight = &self.job.scan.weight[usize::from(!intra) + if chroma { 2 } else { 0 }];
+        let mut block = [0i16; 64];
+        let mut sum = 0;
+        for (n, &v) in l.level[..l.end].iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            let r = if intra && n == 0 {
+                i32::from(v) << (3 - self.job.pic.dc_precision)
+            } else {
+                let twice = i32::from(v.unsigned_abs()) * 2 + i32::from(!intra);
+                saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v < 0)
+            };
+            block[usize::from(self.job.scan.place[n])] = r as i16;
+            sum ^= r;
+        }
+        if mpeg2 && sum & 1 == 0 {
+            block[63] ^= 1;
+        }
+        let residual = dct::idct(&block);
+        let (p, from, step) = self.place(band.stride, x, i, split);
+        let out = &mut band.planes[p][from..];
+        if intra {
+            dct::put(&residual, out, step);
+        } else {
+            dct::add(&residual, out, step);
+        }
+    }
+}
+
+#[inline(always)]
+fn put(w: &mut Writer, code: (u16, u8)) {
+    w.put(u32::from(code.0), u32::from(code.1));
+}

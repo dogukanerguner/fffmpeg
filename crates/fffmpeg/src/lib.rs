@@ -162,6 +162,8 @@ fn build_registry() -> Registry {
     fffmpeg_aac::register(&mut reg);
     #[cfg(feature = "ac3")]
     fffmpeg_ac3::register(&mut reg);
+    #[cfg(feature = "mpeg12")]
+    fffmpeg_mpeg12::register(&mut reg);
     #[cfg(feature = "ffv1")]
     fffmpeg_ffv1::register(&mut reg);
     #[cfg(feature = "h264")]

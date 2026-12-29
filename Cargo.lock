@@ -562,6 +562,7 @@ dependencies = [
  "fffmpeg-jpeg",
  "fffmpeg-matroska",
  "fffmpeg-mp4",
+ "fffmpeg-mpeg12",
  "fffmpeg-mpegts",
  "fffmpeg-net",
  "fffmpeg-pcm",
@@ -749,6 +750,14 @@ name = "fffmpeg-mp4"
 version = "0.6.1"
 dependencies = [
  "fffmpeg-core",
+]
+
+[[package]]
+name = "fffmpeg-mpeg12"
+version = "0.6.1"
+dependencies = [
+ "fffmpeg-core",
+ "rayon",
 ]
 
 [[package]]
