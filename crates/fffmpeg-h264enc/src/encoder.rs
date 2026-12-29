@@ -1969,7 +1969,7 @@ mod tests {
             &[("b", "300000")],
             &[("b", "200000"), ("maxrate", "200000"), ("bufsize", "100000")],
             &[("crf", "20"), ("maxrate", "400000"), ("bufsize", "300000")],
-            &[("qp", "0")],
+            &[("qp", "1")],
         ];
         const SIZES: [(usize, usize); 8] =
             [(2, 2), (16, 16), (18, 14), (2, 64), (66, 2), (130, 98), (82, 50), (322, 242)];
@@ -2124,6 +2124,67 @@ mod tests {
             let e = H264Encoder::new(&cfg).err().expect("no such video in this profile").to_string();
             assert!(e.contains(if format == FORMAT444 { "high444" } else { "high422" }), "{e}");
         }
+    }
+
+    /// The lowest quantiser is lossless, in every format, whatever the number of threads.
+    #[test]
+    fn lossless() {
+        for (format, w, h) in [(FORMAT, 98, 66), (FORMAT422, 98, 65), (FORMAT444, 97, 65)] {
+            for preset in ["ultrafast", "superfast", "veryfast", "medium", "slower"] {
+                for more in [&[][..], &[("coder", "cavlc")], &[("bf", "0"), ("refs", "3")]] {
+                    let run = |threads: &str| {
+                        let mut o = vec![("preset", preset), ("qp", "0"), ("threads", threads)];
+                        o.extend(more);
+                        let mut cfg = config(w, h, &o);
+                        cfg.params.pix_fmt = Some(format);
+                        let mut enc = H264Encoder::new(&cfg).unwrap();
+                        assert_eq!(enc.params().profile, Some(244));
+                        let mut sent = Vec::new();
+                        for n in 0..6 {
+                            let f = picture(w + 1 & !1, h + 1 & !1, n);
+                            let mut out = VideoFrame::new(format, w, h);
+                            for (d, s) in out.planes.iter_mut().zip(&f.planes) {
+                                let row = d.stride.min(s.stride);
+                                let rows = s.data.len() / s.stride;
+                                for (y, d) in d.data.chunks_mut(d.stride).enumerate() {
+                                    let s = &s.data[y % rows * s.stride..][..s.stride];
+                                    // (Chroma that is wider than 4:2:0 repeats itself.)
+                                    for (x, v) in d.iter_mut().enumerate() {
+                                        *v = s[x % row.max(1) % s.len()];
+                                    }
+                                }
+                            }
+                            (out.pts, out.time_base) = (f.pts, f.time_base);
+                            sent.push(out.to_packed_bytes());
+                            enc.send_frame(&Frame::Video(out)).unwrap();
+                        }
+                        enc.flush().unwrap();
+                        let mut dec = fffmpeg_h264::H264Decoder::new(enc.params()).unwrap();
+                        let (mut stream, mut got) = (Vec::new(), Vec::new());
+                        while let Ok(p) = enc.receive_packet() {
+                            stream.extend_from_slice(&p.data);
+                            dec.send_packet(&p).unwrap();
+                        }
+                        dec.flush().unwrap();
+                        while let Ok(Frame::Video(f)) = dec.receive_frame() {
+                            got.push(f.to_packed_bytes());
+                        }
+                        assert!(got == sent, "{format} {o:?}");
+                        stream
+                    };
+                    assert!(run("1") == run("4"), "{format} {preset} {more:?}");
+                }
+            }
+        }
+        let e =
+            H264Encoder::new(&config(64, 48, &[("qp", "0"), ("profile", if DEPTH > 8 { "high10" } else { "high" })]))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(e.contains("lossless"), "{e}");
+        // CRF 0 is lossless with 8 bits, as with libx264.
+        let p = Params::from_config(&config(64, 48, &[("crf", "0")])).unwrap();
+        assert_eq!(p.lossless, DEPTH == 8);
     }
 
     #[test]

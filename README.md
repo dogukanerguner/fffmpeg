@@ -69,7 +69,7 @@ There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`,
 | TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
-| H.264 / AVC decoder: Baseline, Main, High, High 10 and High 4:2:2; 4:2:0, 4:2:2 and gray with 8 and 10 bits; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
+| H.264 / AVC decoder: Baseline, Main, High, High 10, High 4:2:2 and High 4:4:4 Predictive; 4:2:0, 4:2:2, 4:4:4, RGB and gray with 8 and 10 bits; lossless; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
 | AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
@@ -528,11 +528,13 @@ late. The worst one was 2.4 dB lower than libx264's at 1 Mbit/s, where that one'
 with 10 bits is encoded with 10 bits unless `-pix_fmt yuv420p` asks for 8 (WHIP outputs always get 8), `-crf` means the same as
 with 8 bits, and `-qp` runs from 0 to 63: 12 more than with 8 bits for the same quantiser.
 
-4:2:2 (High 4:2:2, `-pix_fmt yuv422p` or `yuv422p10le`) works in the same way, with every preset. A 4:2:2 source stays 4:2:2, as with libx264; most
+4:2:2 (High 4:2:2, `-pix_fmt yuv422p` or `yuv422p10le`) and 4:4:4 (High 4:4:4 Predictive, `yuv444p` or `yuv444p10le`) work in the same way, with
+every preset. As with libx264 a 4:2:2 source stays 4:2:2, and 4:4:4 and RGB sources (PNG and GIF pictures, many filters) become 4:4:4; most
 browsers and hardware decoders play only 4:2:0, which `-pix_fmt yuv420p` gives (WHIP outputs always get it).
 
-Not there: interlaced coding, 4:4:4, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
-are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
+`-crf 0` with 8 bits and `-qp 0` are lossless, as with libx264 (High 4:4:4 Predictive, which few players take).
+
+Not there: interlaced coding, RGB without conversion to YUV (`libx264rgb`).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
 clips; negative is better), overall PSNR / SSIM:
@@ -612,13 +614,17 @@ With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at 
 | x86-64 (EPYC 7763), one thread / all | 1.84 / 1.63 | 1.21 / 1.05 | 0.98 / 0.94 | 0.90 / 0.83 | 0.87 / 0.78 | 0.94 / 0.84 | 0.98 / 0.90 |
 | arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
 
-4:2:2 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
-all planes / SSIM). Screen content is the weak spot: at `medium` that clip needs 10 % (8 bits) and 26 % (10 bits) more than with libx264.
+4:2:2 and 4:4:4 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
+all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that clip needs 10 % (8 bits) and 26 % (10 bits) more than with libx264.
 
 | | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---|---|---|---|---|---|
-| 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −5 / −4 / −7 % | −1 / +1 / −2 % | −6 / −2 / 0 % | −10 / −5 / −4 % | −13 / −8 / −6 % |
-| 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −4 / −2 / −5 % | 0 / +2 / 0 % | −5 / 0 / +3 % | −9 / −4 / 0 % | −12 / −7 / −3 % |
+| 4:2:2, 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −5 / −4 / −7 % | −1 / +1 / −2 % | −6 / −2 / 0 % | −10 / −5 / −4 % | −13 / −8 / −6 % |
+| 4:2:2, 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −4 / −2 / −5 % | 0 / +2 / 0 % | −5 / 0 / +3 % | −9 / −4 / 0 % | −12 / −7 / −3 % |
+| 4:4:4, 8 bits | −35 / −43 / −54 % | −11 / −16 / −11 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
+| 4:4:4, 10 bits | −36 / −45 / −56 % | −11 / −16 / −12 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
+
+Lossless files are 0 to 4 % smaller than libx264's at the same preset (five clips of 640x360 and 960x540, 4:2:0 with 8 bits).
 
 ### Things ffmpeg does not have
 
@@ -783,7 +789,7 @@ where ffmpeg works, (b) the output differs materially, or (c) the stdout / stder
 differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
 any row that is not in that list.
 `tests/compat/known_failures_no_x264.txt` has the rows that fail on top of these in a build without libx264, as the
-prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` writes as 4:2:0.
+prebuilt binaries are (`--no-x264`).
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
@@ -938,7 +944,7 @@ This list is long on purpose.
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
-  no VP8/VP9 encoder; no 4:4:4 or lossless H.264 decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
+  no VP8/VP9 encoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
   FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
@@ -1075,7 +1081,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   (131 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
-  does not take (4:4:4, lossless, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
+  does not take (separately coded colour planes, 9 or 14 bits, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
   not bit-exact with ffmpeg on B-frames. Streams with 10 bits decode faster than with ffmpeg on arm64, but on x86-64 they take 1.2 to 1.4 times
   as long with four threads and 1.4 to 1.6 times with one (EPYC 7763, 1080p).
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same

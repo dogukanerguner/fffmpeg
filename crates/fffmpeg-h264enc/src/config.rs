@@ -85,6 +85,8 @@ pub struct Params {
     /// Bits per sample. Quantisers are those of the standard here: with more than 8 bits they
     /// go below 0, by [`Params::qp_bd`].
     pub depth: u32,
+    /// The levels are the residual itself (`-qp 0`).
+    pub lossless: bool,
     /// Columns of a macroblock's chroma blocks: 8, or 16 with 4:4:4.
     pub mb_cw: usize,
     /// Rows of a macroblock's chroma blocks: 8 with 4:2:0, 16 with 4:2:2 and 4:4:4.
@@ -616,6 +618,7 @@ impl Params {
                 Profile::High
             },
             depth,
+            lossless: false,
             mb_cw,
             mb_ch,
             level_idc: 0,
@@ -1019,13 +1022,33 @@ impl Params {
         } else {
             RateControl::Crf(23.0)
         };
-        if p.rc == RateControl::Cqp(-qp_bd) || p.rc == RateControl::Crf(-qp_bd as f32) {
-            warn_once(String::from(
-                "[libfffh264] CRF 0 and QP 0 are lossless with libx264; this encoder has no lossless mode and uses its finest quantiser. For a lossless file use -c:v ffv1.",
-            ));
-            // Every picture at the finest quantiser.
+        // As with libx264, whose CRF 0 is this with 8 bits only.
+        let finest = match p.rc {
+            RateControl::Cqp(q) => q == -qp_bd,
+            RateControl::Crf(c) => c < 1.0 - qp_bd as f32,
+            RateControl::Abr(_) => false,
+        };
+        if finest {
+            if let Some(v) =
+                opt(o, &["profile"]).filter(|v| !matches!(&v.to_ascii_lowercase()[..], "high444" | "high444p" | "244"))
+            {
+                return Err(Error::arg(format!(
+                    "libfffh264: profile '{v}' has no lossless coding, which -qp 0 and -crf 0 ask for; use -profile:v high444 or a higher -crf"
+                )));
+            }
+            p.lossless = true;
+            p.profile = Profile::High444;
             p.rc = RateControl::Cqp(-qp_bd);
-            p.pb_factor = 1.0;
+            (p.qmin, p.qmax) = (-qp_bd, -qp_bd);
+            p.chroma_qp_offset = 0;
+            p.aq_strength = 0.0;
+            p.trellis = 0;
+            p.mbtree = false;
+            p.deblock = false;
+            p.fast_pskip = true;
+            // More comparisons save 1 % here and take half as long again (measured).
+            p.rd_level = p.rd_level.min(1);
+            p.modes_rd = 0;
         }
         p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
         p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);

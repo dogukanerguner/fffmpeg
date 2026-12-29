@@ -10,6 +10,7 @@ use crate::bits::ue_len;
 use crate::cabac::{CabacCost, FEW_CTX, NUM_CTX};
 use crate::state::*;
 use crate::syntax::{categories, part_geom, write_mb_cabac, CabacMbState};
+use fffmpeg_h264::tables::ZIGZAG8;
 
 type Mv = [i16; 2];
 
@@ -394,8 +395,47 @@ impl<'a> MbEnc<'a> {
         self.enc_plane_inter(pl, &mut self.more()[pl - 1].luma, t8, dry)
     }
 
+    /// [`Self::enc_plane_inter`] without loss.
+    fn raw_plane_inter(&mut self, pl: usize, luma: &mut [i16; 256], t8: bool, dry: bool) -> u8 {
+        if dry {
+            // SAFETY: the macroblock is inside both planes.
+            let sad = unsafe { pixel::sad(self.src[pl], self.ss, self.rec[pl], self.rs, 16, 16) };
+            return if sad == 0 { 0 } else { 15 };
+        }
+        let st = self.f.st;
+        let (mut cbp, mut nzmask) = (0, 0u16);
+        for (b, lv) in luma.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let (x, y) = (b & 1, b >> 1);
+            let r = self.raw::<64>(pl, 8 * x, 8 * y, 8, Along::No);
+            let any = r != [0; 64];
+            cbp |= (any as u8) << b;
+            if t8 {
+                for (l, &at) in lv.iter_mut().zip(&ZIGZAG8) {
+                    *l = r[at as usize];
+                }
+                self.set_nnz8(pl, b, lv, r.iter().filter(|&&l| l != 0).count() as u32);
+                nzmask |= (any as u16 * 0x33) << (x * 2 + y * 8);
+                continue;
+            }
+            for (k, lv) in lv.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                let nz;
+                (*lv, nz) = Self::raw_levels(&r, 8, 4 * (k & 1), 4 * (k >> 1), 0);
+                let (x, y) = (2 * x + (k & 1), 2 * y + (k >> 1));
+                self.counts(pl).set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
+                nzmask |= ((nz != 0) as u16) << (y * 4 + x);
+            }
+        }
+        if pl == 0 {
+            st.nzmask.set(st.g.mb(self.mbx, self.mby), nzmask);
+        }
+        cbp
+    }
+
     #[inline(always)]
     fn enc_plane_inter(&mut self, pl: usize, luma: &mut [i16; 256], t8: bool, dry: bool) -> u8 {
+        if self.f.p.lossless {
+            return self.raw_plane_inter(pl, luma, t8, dry);
+        }
         let f = self.f;
         let st = f.st;
         let (nnz, cats, qp) = (self.counts(pl), categories(pl), self.qp_of(pl));
@@ -1076,6 +1116,8 @@ impl<'a> MbEnc<'a> {
     /// leave the macroblock coded as the winner.
     fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
         let level = self.f.p.rd_level;
+        // (Where skipping is lossless it has been chosen already.)
+        let skip = skip.filter(|_| !self.f.p.lossless);
         let (best, class) = cands.best();
         let mut win = (u64::MAX, 2u8);
         if let Some(sm) = skip {
@@ -1339,6 +1381,11 @@ impl<'a> MbEnc<'a> {
         let f = self.f;
         if f.p.full() {
             return (1..3).all(|pl| self.enc_more_inter(pl, false, true) == 0);
+        }
+        if f.p.lossless {
+            // SAFETY: the chroma blocks are inside both planes.
+            let sad = |k: usize| unsafe { pixel::sad(self.src[k], self.ssc, self.rec[k], self.rsc, 8, f.p.mb_ch) };
+            return sad(1) + sad(2) == 0;
         }
         let q = qparams(self.qpc(), false);
         let (qd, rows) = (self.chroma_dc_q(false), f.p.mb_ch);

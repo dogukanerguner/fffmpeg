@@ -62,7 +62,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
         }
         w.ue(p.depth - 8); // bit_depth_luma_minus8
         w.ue(p.depth - 8); // bit_depth_chroma_minus8
-        w.put(1, 0); // qpprime_y_zero_transform_bypass_flag
+        w.put(1, p.lossless as u32); // qpprime_y_zero_transform_bypass_flag
         w.put(1, 0); // seq_scaling_matrix_present_flag
     }
     w.ue(p.log2_max_frame_num() - 4);

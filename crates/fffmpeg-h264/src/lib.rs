@@ -1,9 +1,9 @@
 //! # fffmpeg-h264
 //!
-//! A native H.264 / AVC video decoder: Baseline, Main, High, High 10 and High 4:2:2 profile
-//! (4:0:0, 4:2:0 and 4:2:2 with 8, 10 or 12 bits), CAVLC and CABAC, progressive and interlaced coding (field pictures, macroblock-
-//! adaptive frames, and both in one stream). Streams outside that scope (4:4:4,
-//! lossless macroblocks, 9 and 14 bits, FMO / ASO, SP / SI slices, data partitioning) are
+//! A native H.264 / AVC video decoder: Baseline, Main, High, High 10, High 4:2:2 and High 4:4:4
+//! Predictive profile (4:0:0 to 4:4:4, also RGB, with 8, 10 or 12 bits, and lossless macroblocks), CAVLC and CABAC, progressive and interlaced coding (field pictures, macroblock-
+//! adaptive frames, and both in one stream). Streams outside that scope (separately coded colour planes,
+//! 9 and 14 bits, FMO / ASO, SP / SI slices, data partitioning) are
 //! rejected with `Error::Unsupported`, at construction when the parameter sets are in
 //! the extradata.
 //!
