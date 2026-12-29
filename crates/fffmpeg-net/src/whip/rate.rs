@@ -122,6 +122,8 @@ pub struct Rate {
     clear: u32,
     /// The queue at the last cut (seconds).
     queue: f64,
+    /// Since there is a limit, packets have waited in a queue.
+    waited: bool,
     /// Cuts because of losses: how many there were before the first and the last one, and the
     /// limit then.
     trial: Option<(f64, f64, Option<f64>)>,
@@ -148,6 +150,7 @@ impl Rate {
             changed: None,
             clear: 0,
             queue: f64::MAX,
+            waited: false,
             trial: None,
             random: None,
             sent: (now, 0.0, 0.0),
@@ -161,7 +164,7 @@ impl Rate {
 
     /// The limit is above everything that will ever be sent.
     pub fn release(&mut self) {
-        self.limit = None;
+        (self.limit, self.waited) = (None, false);
     }
 
     /// A packet goes out again just as it was.
@@ -173,6 +176,12 @@ impl Rate {
     pub fn is_tight(&self) -> bool {
         // (not while it is only being tried whether fewer packets help)
         self.queue < f64::MAX || self.limit.is_some() && self.random.is_none() && self.trial.is_none()
+    }
+
+    /// The way is too narrow for certain: packets have waited. (Losses alone say that only if fewer
+    /// bits have been tried, which needs an encoder.)
+    pub fn is_narrow(&self) -> bool {
+        self.waited && self.is_tight()
     }
 
     /// A packet goes out: its number.
@@ -258,6 +267,7 @@ impl Rate {
                     to = to.min(self.limit.unwrap_or(to) * 0.85);
                 }
                 self.cut(to, knee, now);
+                self.waited = true;
             }
             return;
         }
@@ -282,6 +292,7 @@ impl Rate {
             if loss > first * 0.6 {
                 // They have nothing to do with us.
                 (self.limit, self.random) = (full, Some((now, loss)));
+                self.waited &= full.is_some();
             } else if loss > last * 0.6 {
                 // Nor has what is left of them.
                 self.random = Some((now, loss));
@@ -473,6 +484,7 @@ mod tests {
             });
             r.arrivals(&Arrivals { first, times: times.collect() }, now + Duration::from_millis(95));
             worst = r.limit().unwrap_or(f64::MAX).min(worst);
+            assert!(!r.is_narrow(), "nothing waits here");
         }
         assert!(worst > 5e5, "{worst}");
         assert!(r.limit().is_none_or(|l| l > 9e5), "{:?}", r.limit());

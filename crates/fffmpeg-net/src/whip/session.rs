@@ -530,7 +530,7 @@ impl Session {
     /// The limit for pictures, if there are too many bits and no encoder can make fewer.
     fn room(&self) -> Option<f64> {
         let nobody = self.wish.full.load(Ordering::Relaxed) == 0;
-        self.rate.limit().filter(|_| nobody && self.rate.is_tight()).map(|l| (l / 1.03 - 100_000.0).max(64_000.0))
+        self.rate.limit().filter(|_| nobody && self.rate.is_narrow()).map(|l| (l / 1.03 - 100_000.0).max(64_000.0))
     }
 
     /// Whether a picture goes out.
