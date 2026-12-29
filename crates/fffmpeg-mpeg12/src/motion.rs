@@ -129,7 +129,7 @@ impl Search<'_> {
                 let centre = best;
                 let (v, valid) = around(centre, [[step, 0], [-step, 0], [0, step], [0, -step]]);
                 self.four(v, valid, &mut best, &mut cost);
-                if best == centre && step == 2 && cost >= GOOD {
+                if best == centre && step == 2 && cost >= GOOD / 2 {
                     // a valley may go down between the arms
                     let (v, valid) = around(centre, [[-2, -2], [2, -2], [-2, 2], [2, 2]]);
                     self.four(v, valid, &mut best, &mut cost);
@@ -166,7 +166,7 @@ impl Search<'_> {
         // (the second one beside the better of the two arms)
         let next = if costs[0].min(costs[1]) < costs[2].min(costs[3]) { [side, -line] } else { [-side, line] };
         let corners = [[side, line], next];
-        for d in &corners[..if cost < GOOD { 1 } else { 2 }] {
+        for d in corners {
             let v = [whole[0] + d[0], whole[1] + d[1]];
             if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
                 let c = self.cost(v, cost);
