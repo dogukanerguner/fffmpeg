@@ -357,7 +357,8 @@ fffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a libopus -f whip -
 
 H.264 and Opus, one stream of each at most; other codecs are refused. WebRTC has no B pictures: libx264 and libfffh264
 get `-bf 0` unless you say otherwise, and a copied stream that has some is refused. A key picture is made when the server
-asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again. Some servers take
+asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again, in a stream
+of their own (RTX, RFC 4588) if the server agrees. Some servers take
 no profile but baseline: `-profile:v baseline`.
 
 | option | meaning |
@@ -368,6 +369,7 @@ no profile but baseline: `-profile:v baseline`.
 | `pkt_size` | largest packet, default 1200 bytes |
 | `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `rtp_timestamp` | RTP time of time 0, default: random |
 | `reconnect 1` | come back when the server was away, as for `rtmp://` |
 
 and those of `https://` (`ca_file`, `tls_verify`, `headers`, `timeout`).
@@ -387,7 +389,21 @@ both roles and that picture and sound come through. Browsers, and hosted service
 been tried.
 
 **Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
-RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).
+H.265, VP8, VP9 and AV1, and simulcast.
+
+**When the network has less room** the encoder makes fewer bits. The server's reports about arrivals (transport-wide
+congestion control; or its own number, REMB) show that packets wait or get lost, and libx264, libfffh264 and VideoToolbox go
+down to what comes through, never above `-b:v`, and up again afterwards. libx264 can only do that with a buffer: with `-b:v`
+alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself. With
+`-c copy` nothing can be done about it. In the same CI run, 4 Mbit/s of libx264 through a way that had room for 1.5 Mbit/s for half
+a minute (MediaMTX, two runs each): 416 and 418 of 420 pictures and no damage, at about 1.2 Mbit/s; without this response 293 and
+294 pictures and some 300 complaints of the decoder.
+
+#### WHEP (WebRTC) input
+
+`-f whep -i https://server/path/whep` watches a stream of a WebRTC server (ffmpeg has no such input): H.264 or H.265, and Opus or
+G.711. Missing packets are asked for again and waited for (`-max_delay`, µs, default 400000), and a key picture is asked for at the
+beginning. `authorization`, `handshake_timeout`, `cert_file` and the options of `https://` as for WHIP.
 
 #### Icecast output
 
@@ -858,7 +874,7 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
-  input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
+  input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with

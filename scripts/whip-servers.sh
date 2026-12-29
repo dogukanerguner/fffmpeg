@@ -117,7 +117,9 @@ Y
       sudo tc qdisc del dev lo root
     done
     # and we watch (WHEP)
-    for x in "h264-opus 0" "slow-opus 0" "h264-opus 5" "slow-opus 5"; do
+    source_file hevc-pcmu.mkv -c:v libx265 -preset ultrafast -b:v 2M -bf 0 -x265-params log-level=error -c:a pcm_mulaw -ar 8000 -ac 1
+    source_file h264-pcma.mkv $H264 -bf 0 -c:a pcm_alaw -ar 8000 -ac 1
+    for x in "h264-opus 0" "slow-opus 0" "hevc-pcmu 0" "h264-pcma 0" "h264-opus 5" "slow-opus 5"; do
       set -- $x; l=$2 f=$1; rm -f got.mkv
       [ $l = 0 ] || sudo tc qdisc replace dev lo root handle 1: prio && [ $l = 0 ] || sudo tc qdisc replace dev lo parent 1:3 handle 30: netem loss $l% &&
         [ $l = 0 ] || sudo tc filter replace dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff flowid 1:3
