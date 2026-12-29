@@ -379,7 +379,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
 | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
 | `pkt_size` | largest packet, default 1200 bytes |
-| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `whip_flags dtls_active` | begin the DTLS handshake whatever the server says. Without a flag that is offered, and left to the server if it refuses (RFC 9725) |
+| `whip_flags dtls_actpass` | leave it to the server from the start |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
 | `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
