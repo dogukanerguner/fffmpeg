@@ -11,7 +11,7 @@
 - **`-` , named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
   reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
   flushes files, too.
-- `-c copy` takes about half the time where the disk is not the limit: packets go to the muxer in groups.
+- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 - `-max_interleave_delta`, `-max_muxing_queue_size` and `-muxing_queue_data_threshold` work.
