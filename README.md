@@ -839,7 +839,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
-* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
+* **Several inputs** are read in step: what is ahead of the slowest stream of an output waits, so that packets lie in the
+  order of their time in the file and little of them in memory. `-max_interleave_delta` (10 s) ends the wait for a stream only
+  where it may really have nothing to say: its input delivers other streams that are so far ahead, or it is live.
+  `-max_muxing_queue_size` and `-muxing_queue_data_threshold` count when the first is given; without it there is no limit.
+* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg

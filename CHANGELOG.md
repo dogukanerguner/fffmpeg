@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — 2026-12-29
 
+- **H.265 decoding no longer panics when a stream changes its picture size** while several threads decode: a
+  picture of the old size, let go by a thread at the wrong moment, could be taken for the new size.
+- **Packets of several inputs lie in the right order in the file.** With picture and sound from two files (`-i video -i audio`),
+  encoded or copied, the sound could be written up to 30 s and more ahead of the picture in every format (MP4, Matroska,
+  MPEG-TS, FLV, ...), which makes players that cannot jump about in the file stall or stay silent. Inputs that are ahead now
+  wait. All versions up to 0.6.0 do this with inputs of more than about ten seconds; files made from one input are not
+  affected. `-map 0 -c copy -max_interleave_delta 0` puts such a file right (MP4, Matroska and FLV; not MPEG-TS, which has
+  to be made again).
+- `-max_interleave_delta`, `-max_muxing_queue_size` and `-muxing_queue_data_threshold` work.
 - **Change of default: JPEG and MJPEG come out at ffmpeg's size when no quality is given** (0.97 to 1.03 times on the test clips;
   before, 1.5 times for a picture and 3.4 times for a video, at higher quality). As in ffmpeg the encoder then aims at 200 kbit/s
   or `-b:v`, between `-qmin` and `-qmax`; most videos end at the coarsest quantiser. **Give `-q:v 2` to `-q:v 5` for good
