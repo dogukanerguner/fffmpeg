@@ -290,6 +290,7 @@ impl Sps {
             0 => "gray",
             1 => "yuv420p",
             2 => "yuv422p",
+            _ if self.matrix == 0 => "gbrp",
             _ => "yuv444p",
         };
         Some(match (self.bit_depth, self.chroma_format_idc) {

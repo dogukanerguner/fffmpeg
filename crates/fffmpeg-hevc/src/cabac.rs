@@ -31,11 +31,26 @@ pub const CODED_SUB_BLOCK: usize = 78;
 pub const SIG_COEFF: usize = 82;
 pub const GREATER1: usize = 124;
 pub const GREATER2: usize = 148;
-pub const CONTEXTS: usize = 154;
+/// Those of the range extensions: significance in blocks without a transform (luma, chroma),
+/// residuals as differences, chroma quantiser offsets, prediction of chroma residuals from
+/// luma, and chroma blocks as deep in the tree as only 4:4:4 has them.
+pub const SIG_COEFF_SKIP: usize = 154;
+pub const EXPLICIT_RDPCM: usize = 156;
+pub const EXPLICIT_RDPCM_DIR: usize = 158;
+pub const CU_CHROMA_QP_OFFSET: usize = 160;
+pub const CU_CHROMA_QP_OFFSET_IDX: usize = 161;
+pub const RES_SCALE_ABS: usize = 162;
+pub const RES_SCALE_SIGN: usize = 170;
+pub const CBF_CHROMA_DEEP: usize = 172;
+/// Not contexts but the four counters (`StatCoeff`) that go wherever the contexts go.
+pub const RICE: usize = 173;
+pub const CONTEXTS: usize = 177;
+/// How many the tables below have.
+const VERSION_1: usize = 154;
 
 /// Initial values by initType (tables 9-5 to 9-37); 154 where a type has no such element.
 #[rustfmt::skip]
-const INIT: [[u8; CONTEXTS]; 3] = [
+const INIT: [[u8; VERSION_1]; 3] = [
     [
         153, 200, 139, 141, 157, 154, 154, 154, 154, 154,
         184, 154, 154, 154, 184, 63, 154, 154, 154,
@@ -82,11 +97,20 @@ pub type Contexts = [State; CONTEXTS];
 /// Contexts for a slice of `init_type` with this quantiser (9.3.2.2).
 pub fn init_contexts(init_type: usize, qp: i32) -> Contexts {
     let qp = qp.clamp(0, 51);
-    INIT[init_type].map(|v| {
+    let start = |v: u8| {
         let slope = (v >> 4) as i32 * 5 - 45;
         let offset = (((v & 15) as i32) << 3) - 16;
         let pre = (((slope * qp) >> 4) + offset).clamp(1, 126);
         context(if pre <= 63 { (63 - pre) << 1 } else { (pre - 64) << 1 | 1 } as u8)
+    };
+    std::array::from_fn(|i| match i {
+        ..VERSION_1 => start(INIT[init_type][i]),
+        SIG_COEFF_SKIP if init_type == 0 => start(141),
+        155 if init_type == 0 => start(111),
+        SIG_COEFF_SKIP | 155 => start(140),
+        EXPLICIT_RDPCM..CU_CHROMA_QP_OFFSET => start(139),
+        CU_CHROMA_QP_OFFSET..RICE => start(154),
+        _ => 0,
     })
 }
 

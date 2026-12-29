@@ -24,14 +24,30 @@ pub struct ScalingList {
     pub m4: [[u8; 16]; 6],
     pub m8: [[u8; 64]; 6],
     pub m16: [Vec<u8>; 6],
-    /// 32x32: intra and inter luma; chroma (4:4:4 only) is not kept.
-    pub m32: [Vec<u8>; 2],
+    /// (that of chroma is for 4:4:4)
+    pub m32: [Vec<u8>; 6],
+}
+
+/// The tools of the range extensions a sequence uses (`sps_range_extension()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RangeTools {
+    pub skip_rotation: bool,
+    pub skip_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub no_smoothing: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub bypass_alignment: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Sps {
     pub id: u8,
     pub chroma_format_idc: u8,
+    /// `separate_colour_plane_flag`
+    pub separate_planes: bool,
     pub width: usize,
     pub height: usize,
     /// Cropping in luma samples: left, right, top, bottom.
@@ -65,6 +81,9 @@ pub struct Sps {
     /// `chroma_sample_loc_type_top_field`
     pub chroma_loc: Option<u8>,
     pub field_seq: bool,
+    pub range: RangeTools,
+    /// The screen content coding extension is in use.
+    pub screen_content: bool,
     pub ctb_w: usize,
     pub ctb_h: usize,
 }
@@ -114,6 +133,14 @@ pub struct Pps {
     pub lists_modification: bool,
     pub log2_par_mrg_level: u32,
     pub slice_header_extension: bool,
+    /// Range extension: largest block without a transform; prediction of chroma residuals
+    /// from luma; log2 of the block that has a chroma quantiser offset, and the offsets (Cb,
+    /// Cr) to choose from; scale of the sample adaptive offsets of luma and chroma.
+    pub log2_max_transform_skip: u32,
+    pub cross_component: bool,
+    pub diff_cu_chroma_qp_offset_depth: u32,
+    pub chroma_qp_offsets: Vec<(i32, i32)>,
+    pub log2_sao_scale: [u32; 2],
 }
 
 /// What a PPS means for pictures of a certain SPS: tile and scan conversion (6.5).
@@ -224,7 +251,11 @@ impl ScalingList {
             m4: [[0; 16]; 6],
             m8: [[0; 64]; 6],
             m16: std::array::from_fn(|i| spread(&l.1[1][i], l.2[0][i], 2)),
-            m32: std::array::from_fn(|i| spread(&l.1[2][i * 3], l.2[1][i * 3], 4)),
+            m32: std::array::from_fn(|i| {
+                // (chroma has no list of its own of this size)
+                let size = if i % 3 == 0 { 2 } else { 1 };
+                spread(&l.1[size][i], l.2[size - 1][i], 4)
+            }),
         };
         for m in 0..6 {
             for (i, &(x, y)) in d2.iter().enumerate() {
@@ -393,9 +424,7 @@ impl Sps {
         skip_ptl(r, sub_layers)?;
         let id = ue(r, 15, "SPS id")? as u8;
         let chroma_format_idc = ue(r, 3, "chroma format")? as u8;
-        if chroma_format_idc == 3 {
-            r.read_bit()?;
-        }
+        let separate_planes = chroma_format_idc == 3 && r.read_bit()?;
         let (width, height) = (r.read_ue()? as usize, r.read_ue()? as usize);
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(invalid("picture size"));
@@ -467,6 +496,7 @@ impl Sps {
         let mut s = Sps {
             id,
             chroma_format_idc,
+            separate_planes,
             width,
             height,
             crop,
@@ -496,14 +526,73 @@ impl Sps {
             colour: None,
             chroma_loc: None,
             field_seq: false,
+            range: RangeTools::default(),
+            screen_content: false,
             ctb_w: width.div_ceil(1 << log2_ctb),
             ctb_h: height.div_ceil(1 << log2_ctb),
         };
         if r.read_bit()? {
             // Broken VUI is common enough; what precedes it is all that decoding needs.
-            let _ = s.vui(r, sub_layers);
+            if s.vui(r, sub_layers).is_err() {
+                return Ok(s);
+            }
+        }
+        if r.read_bit().unwrap_or(false) {
+            // range, multilayer, 3D and screen content extensions
+            let kinds = r.read(8)?;
+            if kinds & 0x80 != 0 {
+                s.range = RangeTools {
+                    skip_rotation: r.read_bit()?,
+                    skip_context: r.read_bit()?,
+                    implicit_rdpcm: r.read_bit()?,
+                    explicit_rdpcm: r.read_bit()?,
+                    extended_precision: r.read_bit()?,
+                    no_smoothing: r.read_bit()?,
+                    high_precision_offsets: r.read_bit()?,
+                    persistent_rice: r.read_bit()?,
+                    bypass_alignment: r.read_bit()?,
+                };
+            }
+            s.screen_content = kinds & 0x10 != 0;
         }
         Ok(s)
+    }
+
+    /// How many planes there are to decode.
+    #[inline]
+    pub fn planes(&self) -> usize {
+        if self.chroma_format_idc == 0 {
+            1
+        } else {
+            3
+        }
+    }
+
+    /// log2 of the luma samples a sample of plane `c` stands for: across, and down.
+    #[inline]
+    pub fn sub(&self, c: usize) -> (u32, u32) {
+        if c == 0 {
+            return (0, 0);
+        }
+        ((self.chroma_format_idc != 3) as u32, (self.chroma_format_idc < 2) as u32)
+    }
+
+    /// What the decoder has no way to decode, if anything.
+    pub fn unsupported(&self) -> Option<String> {
+        let depth = self.bit_depth_luma.max(self.bit_depth_chroma);
+        if self.separate_planes {
+            Some("three separately coded colour planes".into())
+        } else if self.screen_content {
+            Some("the screen content coding extensions".into())
+        } else if depth > 12 {
+            Some(format!("{depth} bits a sample (up to 12 are)"))
+        } else if self.range.extended_precision {
+            Some("extended precision processing (16-bit profiles)".into())
+        } else if self.range.bypass_alignment {
+            Some("aligned bypass decoding (high throughput profile)".into())
+        } else {
+            None
+        }
     }
 
     fn vui(&mut self, r: &mut BitReader, sub_layers: u32) -> Result<()> {
@@ -562,6 +651,13 @@ impl Sps {
                 skip_hrd(r, true, sub_layers)?;
             }
         }
+        if r.read_bit()? {
+            // restrictions of the bitstream
+            r.read(3)?;
+            for _ in 0..5 {
+                r.read_ue()?;
+            }
+        }
         Ok(())
     }
 }
@@ -615,18 +711,25 @@ impl Pps {
         let lists_modification = r.read_bit()?;
         let log2_par_mrg_level = ue(r, 4, "merge level")? + 2;
         let slice_header_extension = r.read_bit()?;
+        let (mut log2_max_transform_skip, mut cross_component, mut diff_cu_chroma_qp_offset_depth) = (2, false, 0);
+        let (mut chroma_qp_offsets, mut log2_sao_scale) = (Vec::new(), [0; 2]);
         if r.read_bit()? {
             // range, multilayer, 3D and screen content extensions
             let range = r.read_bit()?;
             let more = r.read(7)?;
             if range {
                 if transform_skip {
-                    ue(r, 3, "transform skip size")?;
+                    log2_max_transform_skip = 2 + ue(r, 3, "transform skip size")?;
                 }
-                // cross-component prediction, chroma QP offset lists, SAO offset scales
-                if r.read_bit()? || r.read_bit()? || r.read_ue()? != 0 || r.read_ue()? != 0 {
-                    return Err(Error::unsupported("hevc: range extensions"));
+                cross_component = r.read_bit()?;
+                if r.read_bit()? {
+                    diff_cu_chroma_qp_offset_depth = ue(r, 3, "chroma QP offset depth")?;
+                    for _ in 0..=ue(r, 5, "chroma QP offsets")? {
+                        let mut one = || se(r, -12, 12, "chroma QP offset");
+                        chroma_qp_offsets.push((one()?, one()?));
+                    }
                 }
+                log2_sao_scale = [ue(r, 6, "SAO scale")?, ue(r, 6, "SAO scale")?];
             }
             if more & 0x10 != 0 {
                 return Err(Error::unsupported("hevc: screen content coding extensions"));
@@ -666,6 +769,11 @@ impl Pps {
             lists_modification,
             log2_par_mrg_level,
             slice_header_extension,
+            log2_max_transform_skip,
+            cross_component,
+            diff_cu_chroma_qp_offset_depth,
+            chroma_qp_offsets,
+            log2_sao_scale,
         })
     }
 

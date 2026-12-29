@@ -158,10 +158,11 @@ fn substitute<P: Pixel>(
 ) {
     let s = &*job.sps;
     let (cx, cy) = (ctb % s.ctb_w, ctb / s.ctb_w);
-    for c in 0..3 {
-        let log2 = s.log2_ctb - (c > 0) as u32;
+    for c in 0..s.planes() {
+        let (across, down) = s.sub(c);
         let (w, h) = job.pic.size[c];
-        let (x0, x1) = (cx << log2, ((cx + 1) << log2).min(w));
+        let (x0, x1) = (cx << (s.log2_ctb - across), ((cx + 1) << (s.log2_ctb - across)).min(w));
+        let log2 = s.log2_ctb - down;
         let depth = if c == 0 { s.bit_depth_luma } else { s.bit_depth_chroma };
         for y in cy << log2..((cy + 1) << log2).min(h) {
             // SAFETY: this row of blocks was not complete and so is not published; the other

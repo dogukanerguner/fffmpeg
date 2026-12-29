@@ -1,11 +1,12 @@
 //! ISO base media file format / QuickTime demuxer.
 use crate::boxes::{boxes, find, Rd};
 use crate::codec::{self, parse_asc, parse_esds};
+use crate::heif;
 use fffmpeg_core::rate::base_rate;
 use fffmpeg_core::rational::Rational;
 use fffmpeg_core::{
     rescale, Chapter, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Demuxer, Error, Input, MediaType,
-    Metadata, Options, Packet, PixelFormat, Result, SampleFormat, Stream,
+    Metadata, Options, Packet, PixelFormat, Result, SampleFormat, Stream, TileGrid,
 };
 
 /// Largest `moov` / `moof` box we are willing to load into memory.
@@ -140,6 +141,9 @@ pub struct Mp4Demuxer {
     ignore_editlist: bool,
     trex: Vec<(u32, Trex)>,
     cover: Option<(CodecId, Vec<u8>)>,
+    /// The `meta` box of a file of still pictures.
+    pictures: Option<Vec<u8>>,
+    grids: Vec<TileGrid>,
     chapter_track: Option<(Vec<Sample>, u32)>,
     /// Time code tracks: (stream, drop frame, frames per second, ids of the track).
     timecode_tracks: Vec<(usize, bool, u32, Vec<u32>)>,
@@ -212,6 +216,8 @@ impl Mp4Demuxer {
             ignore_editlist: opts.get_bool("ignore_editlist", false),
             trex: Vec::new(),
             cover: None,
+            pictures: None,
+            grids: Vec::new(),
             chapter_track: None,
             timecode_tracks: Vec::new(),
             timecode_refs: Vec::new(),
@@ -220,6 +226,16 @@ impl Mp4Demuxer {
         d.next_box = d.input.tell();
         while !d.have_moov && !d.scan_done {
             d.step()?;
+            // (a sequence of pictures is a track; the still picture next to it is its cover)
+            if d.pictures.is_some() && !matches!(d.metadata.get("major_brand"), Some("avis" | "hevc" | "msf1")) {
+                break;
+            }
+        }
+        if let (false, Some(meta)) = (d.have_moov, d.pictures.take()) {
+            let pictures = heif::parse(&meta, |extents| d.read_extents(extents))?;
+            d.add_pictures(pictures)?;
+            d.scan_done = true;
+            return Ok(d);
         }
         if !d.have_moov {
             return Err(Error::invalid("moov atom not found"));
@@ -300,7 +316,7 @@ impl Mp4Demuxer {
         }
         let body_len = size.map(|s| s - hlen);
         match &tag {
-            b"ftyp" | b"moov" | b"moof" => {
+            b"ftyp" | b"moov" | b"moof" | b"meta" => {
                 self.input.skip(hlen)?;
                 let body = match body_len {
                     Some(n) => {
@@ -317,6 +333,11 @@ impl Mp4Demuxer {
                 };
                 match &tag {
                     b"ftyp" => self.parse_ftyp(&body),
+                    b"meta" => {
+                        if self.pictures.is_none() && heif::is_pictures(&body) {
+                            self.pictures = Some(body);
+                        }
+                    }
                     b"moov" => {
                         if !self.have_moov {
                             self.parse_moov(&body)?;
@@ -694,6 +715,83 @@ impl Mp4Demuxer {
             shown,
         });
         self.streams.push(st);
+        Ok(())
+    }
+
+    fn read_extents(&mut self, extents: &[(u64, Option<u64>)]) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        for &(at, n) in extents {
+            self.input.seek(at)?;
+            match n {
+                Some(n) => data.extend(self.input.read_vec(n.min(1 << 32) as usize)?),
+                None => data.extend(self.input.read_to_end()?),
+            }
+        }
+        Ok(data)
+    }
+
+    /// Still pictures: every one is a stream of one packet.
+    fn add_pictures(&mut self, pictures: heif::Pictures) -> Result<()> {
+        if pictures.items.is_empty() {
+            return Err(Error::unsupported("no picture in this file is of a known kind"));
+        }
+        for item in pictures.items {
+            let mut params = CodecParameters::new(video_codec(&item.kind));
+            params.media_type = MediaType::Video;
+            params.codec_tag = fourcc_le(item.kind);
+            params.width = item.width;
+            params.height = item.height;
+            params.frame_rate = Rational::new(1, 1);
+            if let Some((h, v)) = item.sar.filter(|s| s.0 > 0 && s.1 > 0) {
+                params.sar = Rational::new(h as i64, v as i64).reduced();
+            }
+            if let Some(c) = item.colr.as_deref().and_then(parse_colr) {
+                params.color = c;
+            }
+            if let Some((_, c)) = item.config {
+                params.extradata = c;
+            }
+            // (a picture in one piece is read when its turn comes)
+            let (inline, at, size) = match (item.inline, &item.extents[..]) {
+                (Some(d), _) => (Some(d), 0, 0),
+                (None, &[(at, Some(n))]) => (None, at, n),
+                (None, extents) => (Some(self.read_extents(extents)?), 0, 0),
+            };
+            let size = inline.as_ref().map_or(size, |d| d.len() as u64);
+            let size = u32::try_from(size).map_err(|_| Error::invalid("heif: a picture too large"))?;
+            let mut st = Stream::new(self.streams.len(), params, Rational::new(1, 1));
+            st.id = item.id as u64;
+            st.start_time = Some(0);
+            st.nb_frames = Some(1);
+            st.base_rate = Some(Rational::new(1, 1));
+            st.crop = item.crop;
+            st.disposition.default = item.primary;
+            st.disposition.set("dependent", item.tile);
+            item.orientation.store(&mut st.metadata);
+            self.streams.push(st);
+            self.tracks.push(Track {
+                track_id: item.id,
+                timescale: 1,
+                samples: vec![Sample { offset: at, size, duration: 1, dts: 0, cto: 0, key: true }],
+                cur: 0,
+                time_offset: 0,
+                next_dts: 0,
+                frag_shift: 0,
+                trex: Trex::default(),
+                is_audio: false,
+                is_wvtt: false,
+                inline,
+                data_size: 0,
+                total_duration: 0,
+                nb_samples: 1,
+                moov_samples: 1,
+                constant_delta: 1,
+                header_duration: 0,
+                bitrate_known: true,
+                shown: None,
+            });
+        }
+        self.grids = pictures.grids;
         Ok(())
     }
 
@@ -1113,6 +1211,9 @@ impl Demuxer for Mp4Demuxer {
     }
     fn chapters(&self) -> &[Chapter] {
         &self.chapters
+    }
+    fn tile_grids(&self) -> &[TileGrid] {
+        &self.grids
     }
     fn duration(&self) -> Option<i64> {
         let us = |t: i64, s: &Stream| rescale(t, s.time_base, Rational::MICROS);
@@ -1780,6 +1881,25 @@ fn parse_sample_entry(handler: &[u8; 4], fourcc: [u8; 4], body: &[u8], is_qt: bo
     }
 }
 
+/// The numbers of a `colr` box (`None`: an ICC profile).
+fn parse_colr(b: &[u8]) -> Option<ColorInfo> {
+    let ty = b.get(..4).filter(|t| b.len() >= 10 && (*t == b"nclx" || *t == b"nclc"))?;
+    let mut c = ColorInfo::UNSPECIFIED;
+    c.primaries = u16::from_be_bytes([b[4], b[5]]).min(255) as u8;
+    c.transfer = u16::from_be_bytes([b[6], b[7]]).min(255) as u8;
+    c.matrix = match u16::from_be_bytes([b[8], b[9]]) {
+        1 => ColorMatrix::Bt709,
+        5 => ColorMatrix::Bt601,
+        6 => ColorMatrix::Smpte170m,
+        9 | 10 => ColorMatrix::Bt2020,
+        _ => ColorMatrix::Unspecified,
+    };
+    if ty == b"nclx" && b.len() >= 11 {
+        c.range = if b[10] & 0x80 != 0 { ColorRange::Full } else { ColorRange::Limited };
+    }
+    Some(c)
+}
+
 fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
     let mut r = Rd::new(body);
     r.skip(24).ok()?;
@@ -1824,25 +1944,8 @@ fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
                     p.sar = Rational::new(h as i64, v as i64).reduced();
                 }
             }
-            b"colr" if b.len() >= 10 => {
-                let ty = &b[0..4];
-                if ty == b"nclx" || ty == b"nclc" {
-                    let prim = u16::from_be_bytes([b[4], b[5]]);
-                    let trc = u16::from_be_bytes([b[6], b[7]]);
-                    let mat = u16::from_be_bytes([b[8], b[9]]);
-                    let mut c = ColorInfo::UNSPECIFIED;
-                    c.primaries = prim.min(255) as u8;
-                    c.transfer = trc.min(255) as u8;
-                    c.matrix = match mat {
-                        1 => ColorMatrix::Bt709,
-                        5 => ColorMatrix::Bt601,
-                        6 => ColorMatrix::Smpte170m,
-                        9 | 10 => ColorMatrix::Bt2020,
-                        _ => ColorMatrix::Unspecified,
-                    };
-                    if ty == b"nclx" && b.len() >= 11 {
-                        c.range = if b[10] & 0x80 != 0 { ColorRange::Full } else { ColorRange::Limited };
-                    }
+            b"colr" => {
+                if let Some(c) = parse_colr(b) {
                     p.color = c;
                 }
             }

@@ -2,7 +2,7 @@
 //!
 //! The kernels here are plain loops over groups of 8 or 16 samples, which the compiler turns
 //! into vector code. Processors with AVX2 or SSE4.1 use those of `x86::mc` instead.
-use crate::pic::{Mv, Pixel};
+use crate::pic::Pixel;
 
 const LUMA: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
@@ -188,11 +188,14 @@ pub fn interpolate_any<P: Pixel + Sample>(
     }
 }
 
+/// A vector across and down, in quarters of a luma or eighths of a chroma sample.
+pub type Vector = (i32, i32);
+
 /// The rows of a plane of height `h` that `fetch` takes in: the first, and the one behind.
 #[inline]
-pub fn rows(y: i32, size: usize, mv: Mv, chroma: bool, h: usize) -> (usize, usize) {
+pub fn rows(y: i32, size: usize, mv: Vector, chroma: bool, h: usize) -> (usize, usize) {
     let (taps, frac) = if chroma { (4, 3) } else { (8, 2) };
-    let first = y + (mv.y as i32 >> frac) - (taps / 2 - 1);
+    let first = y + (mv.1 >> frac) - (taps / 2 - 1);
     let last = h as i32 - 1;
     (first.clamp(0, last) as usize, (first + size as i32 + taps - 1).clamp(0, last) as usize + 1)
 }
@@ -229,7 +232,7 @@ pub fn fetch<P: Pixel>(
     x: i32,
     y: i32,
     size: (usize, usize),
-    mv: Mv,
+    mv: Vector,
     chroma: bool,
     bit_depth: u32,
     spare: Spare<P>,
@@ -238,8 +241,8 @@ pub fn fetch<P: Pixel>(
     let (taps, frac) = if chroma { (4usize, 3) } else { (8, 2) };
     let lead = taps as i32 / 2 - 1;
     let mask = (1 << frac) - 1;
-    let part = ((mv.x as i32 & mask) as usize, (mv.y as i32 & mask) as usize);
-    let (x0, y0) = (x + (mv.x as i32 >> frac) - lead, y + (mv.y as i32 >> frac) - lead);
+    let part = ((mv.0 & mask) as usize, (mv.1 & mask) as usize);
+    let (x0, y0) = (x + (mv.0 >> frac) - lead, y + (mv.1 >> frac) - lead);
     // samples needed, and the columns that are read
     let (ew, eh) = (size.0 + taps, size.1 + taps);
     let wide = size.0.next_multiple_of(16) + 8;
@@ -447,6 +450,7 @@ pub fn combine<P: Pixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pic::Mv;
 
     /// `pass`, which may use special instructions, against the formula.
     fn compare<S: Sample, const N: usize>(make: impl Fn(u32) -> S, f: &[i16; N], shift: u32) {
@@ -547,7 +551,7 @@ mod tests {
             let (ma, mb) = (mv(), mv());
             let mut run = |mv: Mv, target: Target<P>| {
                 let spare = Spare { area: &mut area, block: &mut block };
-                fetch(plane, x, y, size, mv, chroma, depth, spare, target);
+                fetch(plane, x, y, size, (mv.x as i32, mv.y as i32), chroma, depth, spare, target);
             };
             run(ma, Target::Block(&mut a));
             run(mb, Target::Block(&mut b));
@@ -578,6 +582,13 @@ mod tests {
         predictions::<u8>(8);
         predictions::<u16>(8);
         predictions::<u16>(10);
+        predictions::<u16>(12);
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::arm::mc::NO_DOT.store(true, std::sync::atomic::Ordering::Relaxed);
+            predictions::<u8>(8);
+            crate::arm::mc::NO_DOT.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(target_arch = "x86_64")]
         {
             // (whichever kernels another test gets meanwhile, their results are the same)
@@ -586,6 +597,7 @@ mod tests {
                 AT_MOST.store(tier, std::sync::atomic::Ordering::Relaxed);
                 predictions::<u8>(8);
                 predictions::<u16>(10);
+                predictions::<u16>(12);
             }
         }
     }

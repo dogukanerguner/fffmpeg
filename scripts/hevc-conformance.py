@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Fetch the JCT-VC conformance streams of H.265 version 1 (147 streams, about 130 MB).
+"""Fetch the JCT-VC conformance streams of H.265 version 1 (147 streams, about 130 MB), or
+those of the range extensions (49 streams).
 
-    scripts/hevc-conformance.py DIR
+    scripts/hevc-conformance.py DIR [RExt]
 
 Writes NAME.bit and NAME.md5 (all checksums the archive has) into DIR for
 `FFFMPEG_HEVC_CONFORMANCE_DIR=DIR cargo test --release -p fffmpeg-hevc --test conformance`.
@@ -14,7 +15,7 @@ import sys
 import urllib.request
 import zipfile
 
-BASE = "https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/HEVC_v1/"
+BASE = "https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/"
 
 
 def get(url):
@@ -28,11 +29,12 @@ def get(url):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
+    source = f"{BASE}{sys.argv[2] if len(sys.argv) > 2 else 'HEVC_v1'}/"
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
-    page = get(BASE).decode("utf-8", "replace")
+    page = get(source).decode("utf-8", "replace")
     names = sorted({os.path.basename(h) for h in re.findall(r'href="([^"]*\.zip)"', page, re.I)})
     names = [n[:-4] for n in names if re.fullmatch(r"[\w.\-]+\.zip", n)]
     for name in names:
@@ -40,7 +42,7 @@ def main():
         if os.path.exists(bit) and os.path.exists(md5):
             continue
         sums, stream = [], None
-        with zipfile.ZipFile(io.BytesIO(get(BASE + name + ".zip"))) as z:
+        with zipfile.ZipFile(io.BytesIO(get(source + name + ".zip"))) as z:
             for i in z.infolist():
                 base = os.path.basename(i.filename).lower()
                 if i.is_dir() or base.startswith("._"):

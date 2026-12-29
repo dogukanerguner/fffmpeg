@@ -37,6 +37,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | | Read | Write |
 |---|---|---|
 | MP4 / MOV / M4A / 3GP (progressive, faststart, fragmented) | ✓ | ✓ |
+| HEIC / HEIF and AVIF still pictures, also cut into tiles (iPhone photos), turned, mirrored or cropped | ✓ | – |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
 | HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
@@ -93,7 +94,7 @@ There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`,
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
-| H.265 / HEVC (Main and Main 10) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
+| H.265 / HEVC (4:0:0 to 4:4:4, 8, 10 and 12 bits; HEIC pictures) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -772,23 +773,24 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| Intel Xeon 6975P-C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 55 | 51 | 4 | 0 | 1.79× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 55 | 55 | 0 | 0 | 2.92× |
+| AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 66 | 58 | 8 | 0 | 1.89× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 66 | 65 | 1 | 0 | 2.17× |
 
-The Linux tables have more jobs than that of the M5, among them ten that decode H.264 clips of camera pictures.
-(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 7 runs.)
-Their two rows of the native H.264 encoder were measured before its latest speed-up, see
-[H.264 encoding without libx264](#h264-encoding-without-libx264-libfffh264).
+The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
+Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×.
+Against ffmpeg 8.0.1 nearly every row of audio, remuxing, FFV1 and MJPEG is closer (`EQ + compressor` 1.36×, it was 3.00×;
+resampling 3.95×, it was 20×). 2.17× is the number to go by.
 
 **The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.827 s | 1.974 s | 0.93× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.892 s | 3.863 s | 1.01× |
-| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (all cores) | 2.168 s | 2.075 s | 1.04× |
-| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (one thread) | 5.313 s | 4.977 s | 1.07× |
-| H.264 decode → null, camera: crowd run 1080p50, CRF 23 (all cores) | 2.149 s | 1.914 s | 1.12× |
+| AV1 1080p decode → null (rav1d vs dav1d; 0.97× on AArch64) | 1.113 s | 1.182 s | 0.94× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 9.050 s | 8.782 s | 1.03× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.295 s | 4.120 s | 1.04× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 7.667 s | 7.317 s | 1.05× |
+| H.264 decode → null, camera: ducks 720p50, CRF 23 (all cores) | 2.170 s | 1.948 s | 1.11× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -796,11 +798,19 @@ a video call; encoded by libx264 `medium`), every decoded frame identical to ffm
 
 | Machine | ffmpeg | Test pattern, one thread / all cores | Camera pictures, one thread / all cores (geometric mean) |
 |---|---|---|---|
-| Intel Xeon 6975P-C, 4 vCPU | 8.0.1 | 1.32× / 1.41× | 1.17× (1.07–1.23) / 1.16× (1.04–1.32) |
-| Neoverse-V3, 4 vCPU | 6.1.1 | 1.78× / 2.02× | 1.55× (1.39–1.70) / 1.72× (1.54–1.98) |
+| AMD EPYC 7763, 4 vCPU | 8.0.1 | 1.46× / 1.59× | 1.24× (1.16–1.48) / 1.20× (1.11–1.53) |
+| Intel Xeon 6975P-C, 4 vCPU (0.5) | 8.0.1 | 1.32× / 1.41× | 1.17× (1.07–1.23) / 1.16× (1.04–1.32) |
+| Neoverse-V3, 4 vCPU | 8.0.1 | 1.76× / 1.92× | 1.56× (1.40–1.69) / 1.65× (1.51–1.82) |
 
-On x86-64 the rush hour clip is the closest: 1.07× on one thread and 1.04× on all cores.
-CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time there; it is already
+H.265, two clips of camera pictures encoded by libx265 `medium`, every frame identical to ffmpeg's:
+
+| Machine | ffmpeg | 8 bits, one thread / all cores | 10 bits, one thread / all cores |
+|---|---|---|---|
+| Intel Xeon 6973P-C, 4 vCPU (the decoder alone) | 8.0.1 | 1.05–1.11× / 1.09–1.13× | 1.03–1.05× / 1.10–1.11× |
+| AMD EPYC 7763, 4 vCPU | 8.0.1 | 1.03–1.05× / 1.04–1.06× (a tie) | 1.07–1.09× / 1.09–1.16× |
+| Neoverse-V3, 4 vCPU | 8.0.1 | 1.22–1.32× / 1.41–1.46× | 1.77–1.93× / 1.82–1.96× |
+
+In H.264 on x86-64, CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time; it is already
 in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.2× ffmpeg's
 (131 MB against 112 MB at 1080p on the ten cores of the M5).
 
@@ -812,8 +822,7 @@ PCM-to-PCM copies of multichannel float audio (1.1–1.2×, bound by writing the
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
 and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))
-are in place and those jobs win. The AArch64 runner's ffmpeg is an older release, so that row
-is not comparable with the other two. There is no hardware codec path on Linux (no VAAPI /
+are in place and those jobs win. There is no hardware codec path on Linux (no VAAPI /
 NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
 **39 jobs: fffmpeg at least 10 % faster in 34, within ±10 % in 5, at least 10 % slower in none.**
@@ -870,8 +879,8 @@ This list is long on purpose.
   input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with
-  VideoToolbox; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
+* Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
+  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;

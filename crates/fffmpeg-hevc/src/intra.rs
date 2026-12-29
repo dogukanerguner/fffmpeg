@@ -104,6 +104,11 @@ pub fn predict<P: Pixel>(dst: &mut [P], stride: usize, e: &Edges, log2: u32, mod
                 let from = &line[(zero as i32 + whole + 1) as usize..][..n + 1];
                 if part == 0 {
                     row.copy_from_slice(&from[..n]);
+                } else if bit_depth > 11 {
+                    for i in 0..n {
+                        let (a, b, part) = (from[i] as u32, from[i + 1] as u32, part as u32);
+                        row[i] = (((32 - part) * a + part * b + 16) >> 5) as u16;
+                    }
                 } else {
                     let (a, b) = (&from[..n], &from[1..]);
                     for i in 0..n {
