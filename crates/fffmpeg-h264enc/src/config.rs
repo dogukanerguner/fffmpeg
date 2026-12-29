@@ -615,7 +615,7 @@ impl Params {
             modes_rd: if thorough && pi > 5 { 2 } else { (pi >= 5) as u8 },
             intra_near: match pi {
                 0..=2 => 5,
-                5 if !thorough => 4,
+                5 | 7 if !thorough => 4,
                 _ => 2,
             },
             second_look: 64,
