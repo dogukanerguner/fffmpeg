@@ -518,7 +518,8 @@ impl Session {
         // Some servers (pion) do not notice what comes in the other stream when they make their lists.
         // They ask again, and then get it in the first one, by which it is off the list; after a few
         // of these all goes there at once.
-        let copies = if p.plain.is_some() && p.times > 1 || self.rate.is_tight() { 1 } else { self.traffic.copies() };
+        let is_second = p.plain.is_some() && p.times > 1 && !t.is_deaf;
+        let copies = if is_second || self.rate.is_tight() { 1 } else { self.traffic.copies() };
         match p.times {
             _ if t.is_deaf || p.plain.is_none() => {}
             1 => t.by_other.0 += 1,

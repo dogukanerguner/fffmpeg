@@ -105,8 +105,9 @@ pub struct Rate {
     next: u16,
     begun: Instant,
     window: Window,
-    /// Packets lost, all of them, and windows, over a longer time: a few say little.
-    losses: (u32, u32, u32),
+    /// Packets lost, all of them, windows, and the sum of what got through (bits/s in each), over a
+    /// longer time: a few say little.
+    losses: (u32, u32, u32, f64),
     /// The shortest time that a packet took, now and in the time before, and since when.
     shortest: [f64; 2],
     turned: Instant,
@@ -135,7 +136,7 @@ impl Rate {
             next: 0,
             begun: now,
             window: Window::default(),
-            losses: (0, 0, 0),
+            losses: (0, 0, 0, 0.0),
             shortest: [f64::MAX; 2],
             turned: now,
             last_arrival: None,
@@ -167,7 +168,8 @@ impl Rate {
 
     /// Packets get lost because there are too many of them.
     pub fn is_tight(&self) -> bool {
-        self.limit.is_some() && self.random.is_none()
+        // (not while it is only being tried whether fewer packets help)
+        self.queue < f64::MAX || self.limit.is_some() && self.random.is_none() && self.trial.is_none()
     }
 
     /// A packet goes out: its number.
@@ -240,14 +242,19 @@ impl Rate {
                     self.changed = Some(now);
                     return;
                 }
-                // What got through at any time since it began is what the way can take
-                // (the longer the queue is, the more room it needs to get empty).
-                let through = if before < f64::MAX { through.max(self.knee) } else { through };
+                // What got through at any time since it began is what the way can take. (Repetitions
+                // without a number do not count for that: nobody knows how many arrived.)
+                let sure = w.bits / (last - first).max(WINDOW.as_secs_f64() * 0.8);
+                let (through, knee) = match before < f64::MAX {
+                    true => (sure.max(self.knee), sure.max(self.knee)),
+                    false => (through, sure),
+                };
+                // (the longer the queue is, the more room it needs to get empty)
                 let mut to = through * (0.9 - queue / 3.0).clamp(0.5, 0.85);
                 if before < f64::MAX {
                     to = to.min(self.limit.unwrap_or(to) * 0.85);
                 }
-                self.cut(to, through, now);
+                self.cut(to, knee, now);
             }
             return;
         }
@@ -258,13 +265,16 @@ impl Rate {
             return;
         }
         if !settled {
-            self.losses = (0, 0, 0);
+            self.losses = (0, 0, 0, 0.0);
             return;
         }
-        self.losses = (self.losses.0 + w.lost, self.losses.1 + w.lost + w.arrived, self.losses.2 + 1);
+        let (lost, all, windows, sum) = self.losses;
+        self.losses = (lost + w.lost, all + w.lost + w.arrived, windows + 1, sum + through);
         if self.losses.1 >= SAMPLE.0 && self.losses.2 >= SAMPLE.1 {
             let loss = self.losses.0 as f64 / self.losses.1 as f64;
-            self.losses = (0, 0, 0);
+            // (single windows have a key picture in them or not)
+            let through = self.losses.3 / self.losses.2 as f64;
+            self.losses = (0, 0, 0, 0.0);
             let (first, last, full) = self.trial.take().unwrap_or((f64::MAX, f64::MAX, self.limit));
             if loss > first * 0.6 {
                 // They have nothing to do with us.
@@ -275,7 +285,9 @@ impl Rate {
             }
             if loss > LOSS && !self.is_random(loss, now) {
                 self.trial = Some((if first == f64::MAX { loss } else { first }, loss, full));
-                self.cut(through * 0.95, through, now);
+                // An encoder that sends less than it may for the moment is no measure.
+                let to = through.max(self.limit.map_or(0.0, |l| l * 0.75));
+                self.cut(to * 0.95, to, now);
                 return;
             }
         }
@@ -408,6 +420,13 @@ mod tests {
         assert!((0.9e6..1.5e6).contains(&mean(&s[30..80])), "{s:?}");
         let long = s[30..80].iter().filter(|s| s.1 > 0.6).count();
         assert!(long <= 5, "{long} seconds with a long queue: {s:?}");
+        assert!(mean(&s[130..]) > 3.8e6, "back to the top: {s:?}");
+    }
+
+    #[test]
+    fn less_room_and_a_queue_that_overflows() {
+        let s = simulate(150, 0.4, 0, |s| if (20..80).contains(&s) { 1.5e6 } else { 20e6 });
+        assert!((0.9e6..1.5e6).contains(&mean(&s[30..80])), "{s:?}");
         assert!(mean(&s[130..]) > 3.8e6, "back to the top: {s:?}");
     }
 
