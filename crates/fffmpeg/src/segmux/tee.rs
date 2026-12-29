@@ -2,6 +2,7 @@
 //! (`-f tee "[f=mp4]a.mp4|[f=hls:hls_time=4]b.m3u8"`), with `select`, `onfail` and
 //! per-output muxer options.
 use super::{create_inner, dict, fifo, inner_format, strip_file_url};
+use fffmpeg_core::force_key::REQUESTS;
 use fffmpeg_core::traits::Chapter;
 use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
 
@@ -174,6 +175,9 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         if slave.fifo_options.is_none() {
             slave.fifo_options = opts.get("fifo_options").map(str::to_string);
         }
+        if let Some(name) = opts.get(REQUESTS) {
+            slave.options.set(REQUESTS, name);
+        }
         slaves.push(slave);
     }
     if slaves.is_empty() {
@@ -244,7 +248,7 @@ impl Slave {
             // only an output of its own gets the 0.7 s of the command line's -muxdelay
             self.options.set("muxdelay", "0");
         }
-        let live = fifo::wants_reconnect(&self.filename, &self.options)?;
+        let live = fifo::wants_reconnect(desc.name, &self.filename, &self.options)?;
         let mut m: Box<dyn Muxer> = if live || self.use_fifo == Some(true) {
             let mut options = self.options.clone();
             for (k, v) in dict(self.fifo_options.as_deref()).iter() {

@@ -53,6 +53,9 @@
   sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
 - **RTSP output** (`-f rtsp rtsp://server/live`) and **RTP** without a server: `-f rtp rtp://host:port` with `-sdp_file`,
   `.sdp` files as inputs, and `-f rtp_mpegts`.
+- **WHIP output** (`-f whip https://server/live/whip`): H.264 and Opus to a WebRTC server, in pure Rust apart from `ring`,
+  which TLS uses already. Key pictures when the server asks for them, lost packets again, `-reconnect 1`.
+- `h264_videotoolbox` and `hevc_videotoolbox` heed `-force_key_frames` (it was ignored).
 - **Icecast output**: `-f mp3 icecast://source:password@host:8000/live.mp3`.
 - `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
   network (0.5.0 and libsrt with a small `kmrefreshrate`).
