@@ -396,7 +396,10 @@ mod tests {
             blocks.dealloc(a, l(3 << 20));
             let b = blocks.alloc_zeroed(l((3 << 20) - 5));
             assert_eq!(a, b);
-            assert!(std::slice::from_raw_parts(b, (3 << 20) - 5).iter().all(|v| *v == 0));
+            assert!(std::slice::from_raw_parts(b, (3 << 20) - 5)
+                .iter()
+                .step_by(if cfg!(miri) { 997 } else { 1 })
+                .all(|v| *v == 0));
             // across the limit, and back
             b.write(9);
             let c = blocks.realloc(b, l((3 << 20) - 5), 1000);
