@@ -48,6 +48,8 @@ pub(crate) struct Settings {
     pub fields: bool,
     /// The farthest vectors in half samples.
     pub reach: [i32; 2],
+    /// Whether anybody wants to know the variance that [`plan`] finds.
+    pub variance: bool,
     pub parallel: bool,
 }
 
@@ -61,7 +63,8 @@ pub(crate) struct Coded {
 
 /// The prediction of every macroblock of `source`, coded as `pic`, and what is left of the
 /// luma after it: the sum of the variances of the macroblocks. `before` are the choices of
-/// the last picture of its kind, which are a good place to begin the search.
+/// the last picture of its kind, which are a good place to begin the search. (The variance is 0
+/// if [`Settings::variance`] does not ask for it.)
 pub(crate) fn plan(
     seq: &Sequence,
     pic: &Picture,
@@ -76,7 +79,10 @@ pub(crate) fn plan(
     let rows = |row| {
         let c = Chooser { job: &job, source, before, set, row };
         if pic.kind == 1 {
-            let left = (0..across).map(|x| c.left_over(x, &INTRA_CHOICE)).sum::<f64>();
+            let left = match set.variance {
+                true => (0..across).map(|x| c.left_over(x, &INTRA_CHOICE)).sum::<f64>(),
+                false => 0.0,
+            };
             (vec![INTRA_CHOICE; across], left)
         } else {
             c.run()
@@ -195,7 +201,9 @@ impl Chooser<'_> {
                     }
                 }
             }
-            variance += self.left_over(x, &c);
+            if self.set.variance {
+                variance += self.left_over(x, &c);
+            }
             out.push(c);
         }
         (out, variance)
@@ -726,6 +734,9 @@ impl<'a> Coder<'a> {
             w.put(0b10 | u32::from(l.level[0] < 0), 2);
             (left, next) = (left & !1, 1);
         }
+        // (64 of the longest codes, 28 bits, and the end)
+        let (mut pen, out, mut at) = w.lend(240);
+        let mpeg2 = self.job.seq.mpeg2;
         while left != 0 {
             let n = left.trailing_zeros() as usize;
             left &= left - 1;
@@ -733,21 +744,22 @@ impl<'a> Coder<'a> {
             next = n + 1;
             let (size, sign) = (usize::from(v.unsigned_abs()), u32::from(v < 0));
             let code = if run < 32 && size < 64 { codes[run][size] } else { 0 };
-            if code != 0 {
-                w.put(code >> 8 | sign, code & 255);
+            if code == 0 {
+                let escape = (u32::from(ESCAPE.0) << 6 | run as u32, u32::from(ESCAPE.1) + 6);
+                pen.put(out, &mut at, escape.0, escape.1);
+                let (bits, count) = match mpeg2 {
+                    true => (v as u32 & 0xfff, 12),
+                    false if size < 128 => (v as u32 & 0xff, 8),
+                    false => (sign << 15 | (v as u32 & 0xff), 16),
+                };
+                pen.put(out, &mut at, bits, count);
                 continue;
             }
-            put(w, ESCAPE);
-            w.put(run as u32, 6);
-            if self.job.seq.mpeg2 {
-                w.put(v as u32 & 0xfff, 12);
-            } else if size < 128 {
-                w.put(v as u32 & 0xff, 8);
-            } else {
-                w.put(sign << 15 | (v as u32 & 0xff), 16);
-            }
+            pen.put(out, &mut at, code >> 8 | sign, code & 255);
         }
-        put(w, END[usize::from(one)]);
+        let end = END[usize::from(one)];
+        pen.put(out, &mut at, u32::from(end.0), u32::from(end.1));
+        w.back(pen, at);
     }
 
     fn vector(&self, w: &mut Writer, m: &mut Memory, r: usize, s: usize, v: [i32; 2], two: bool) {

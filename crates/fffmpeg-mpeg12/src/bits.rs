@@ -93,47 +93,89 @@ impl<'a> Bits<'a> {
 
 #[derive(Default)]
 pub(crate) struct Writer {
+    /// What is written, and behind it room for more.
     out: Vec<u8>,
+    at: usize,
+    pen: Pen,
+}
+
+/// The bits that do not fill a byte yet, up to 7, the first one highest.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pen {
     cache: u64,
     have: u32,
+}
+
+impl Pen {
+    /// Append the low `n` bits (0 to 32) of `v`; `out` goes on at `at`. (Eight bytes are
+    /// written whatever `n` is, which needs no branch; without room for them nothing is.)
+    #[inline(always)]
+    pub fn put(&mut self, out: &mut [u8], at: &mut usize, v: u32, n: u32) {
+        debug_assert!(n == 32 || v >> n == 0, "{v:#x} in {n} bits");
+        debug_assert!(self.have < 8 && n <= 32);
+        self.have += n;
+        self.cache |= u64::from(v) << (64 - self.have & 63);
+        if let Some(to) = out.get_mut(*at..).and_then(|o| o.first_chunk_mut::<8>()) {
+            *to = self.cache.to_be_bytes();
+        }
+        *at += (self.have >> 3) as usize;
+        self.cache <<= self.have & 56;
+        self.have &= 7;
+    }
 }
 
 impl Writer {
     /// Append the low `n` bits (0 to 32) of `v`.
     #[inline(always)]
     pub fn put(&mut self, v: u32, n: u32) {
-        debug_assert!(n == 32 || v >> n == 0, "{v:#x} in {n} bits");
-        self.cache = (self.cache << n) | u64::from(v);
-        self.have += n;
-        if self.have >= 32 {
-            self.have -= 32;
-            self.out.extend_from_slice(&((self.cache >> self.have) as u32).to_be_bytes());
+        if self.out.len() < self.at + 8 {
+            self.grow(8);
         }
+        self.pen.put(&mut self.out, &mut self.at, v, n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize) {
+        let len = (self.at + more).max(self.out.len() * 2).max(1 << 12);
+        self.out.resize(len, 0);
+    }
+
+    /// For many bits at once, up to `most` bytes: see [`Pen::put`]. [`Writer::back`] has to
+    /// get the pen and the place.
+    #[inline(always)]
+    pub fn lend(&mut self, most: usize) -> (Pen, &mut [u8], usize) {
+        if self.out.len() < self.at + most + 8 {
+            self.grow(most + 8);
+        }
+        (self.pen, &mut self.out, self.at)
+    }
+
+    #[inline(always)]
+    pub fn back(&mut self, pen: Pen, at: usize) {
+        (self.pen, self.at) = (pen, at);
     }
 
     /// Fill the last byte with zeros.
     pub fn align(&mut self) {
-        let fill = (8 - self.have % 8) % 8;
-        self.put(0, fill);
-        while self.have > 0 {
-            self.have -= 8;
-            self.out.push((self.cache >> self.have) as u8);
-        }
+        self.put(0, (8 - self.pen.have) % 8);
     }
 
     pub fn start_code(&mut self, code: u8) {
-        self.align();
-        self.out.extend_from_slice(&[0, 0, 1, code]);
+        self.bytes(&[0, 0, 1, code]);
     }
 
     /// Append whole bytes, after filling the last one.
     pub fn bytes(&mut self, b: &[u8]) {
         self.align();
+        self.out.truncate(self.at);
         self.out.extend_from_slice(b);
+        self.at = self.out.len();
     }
 
     pub fn finish(mut self) -> Vec<u8> {
         self.align();
+        self.out.truncate(self.at);
         self.out
     }
 }

@@ -84,6 +84,11 @@ impl Rate {
         }
     }
 
+    /// Whether the variances of the pictures make a difference.
+    pub fn looks(&self) -> bool {
+        self.w.fixed.is_none() || self.w.buffer.is_some()
+    }
+
     /// The quantiser for a picture of type `kind`, whose macroblocks have `variance` in sum.
     pub fn quantiser(&self, kind: u8, variance: f64) -> f64 {
         if let Some(q) = self.w.fixed {

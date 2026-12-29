@@ -252,6 +252,7 @@ impl Mpeg12Encoder {
             buffer: max_rate.map(|m| (m, buffer * 16384.0)),
             constant,
         };
+        let books = Rate::new(wishes);
         let per_second = (fps.round() as u64).max(1);
         let label = o.get("gop_timecode").or_else(|| o.get("timecode"));
         let (time_code, drop) = match label {
@@ -316,9 +317,10 @@ impl Mpeg12Encoder {
                 rounding: [3.0 / 8.0, 0.0],
                 fields: interlaced,
                 reach: far,
+                variance: books.looks(),
                 parallel: workers > 1 && across * down >= 200,
             },
-            rate: Rate::new(wishes),
+            rate: books,
             frame_duration: rescale(1, Rational::new(rate.den, rate.num), time_base).max(1),
             time_base,
             distance,
