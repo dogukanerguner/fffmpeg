@@ -13,16 +13,16 @@
 - **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
   says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
   turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
-- **AV1 decoding is faster with several threads.** Up to full HD, four pictures are decoded at the same time with four threads
-  or more; it was two for four threads. A synthetic clip in 1080p, against ffmpeg 8.0.1 with dav1d on
+- **AV1 decoding is faster with several threads.** Up to full HD, four pictures are decoded at the same time with four threads,
+  and up to six with more; it was two for four threads. A synthetic clip in 1080p, against ffmpeg 8.0.1 with dav1d on
   four CPUs: 1.31 times as fast on an Intel Xeon 8573C and 1.40 times on a Neoverse-V3 (a tie before, 0.98 and 0.97 times), with 112
   and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
   Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
   Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
-- macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 105, 63 and 106 MB for three camera clips (ffmpeg:
-  118, 63 and 109 MB; 129, 75 and 133 MB before), AV1 116 MB (ffmpeg: 108 MB; 149 MB before).
+- macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
+  112, 63 and 109 MB; 129, 75 and 133 MB before).
 - `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
   one for every tile), and ICC profile, EXIF metadata, cropping and light level are listed as side data, as in ffprobe.
 - `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.

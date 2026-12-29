@@ -54,8 +54,9 @@ const DEFAULT_MAX_PIXELS: u32 = 1 << 28;
 /// Pictures decoded at the same time, if there are as many threads. Left to itself the library
 /// takes the square root of the number of threads: two pictures for four threads. Up to full
 /// HD those do not keep the threads busy; larger ones have enough rows for all, and each
-/// takes a lot of memory. More than four do not make ten threads faster.
-const IN_FLIGHT: c_int = 4;
+/// takes a lot of memory. (Camera video in 1080p with ten threads on an Apple M chip: 1.6 s and 150
+/// MB with six, 1.9 s and 134 MB with five, 2.2 s and 117 MB with four; eight are no faster.)
+const IN_FLIGHT: c_int = 6;
 const IN_FLIGHT_PIXELS: usize = 1920 * 1088;
 
 /// Owner of a rav1d decoder context.
