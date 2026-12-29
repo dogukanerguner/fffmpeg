@@ -435,7 +435,7 @@ pub fn open_input(url: &str, options: &Options) -> Result<Input> {
 pub fn open_output(url: &str, options: &Options) -> Result<Output> {
     let o = SrtOptions::parse(url, options)?;
     match Connection::open(url, &o, true).map_err(Error::Io)? {
-        Some(c) => Ok(Output::from_writer(Box::new(Writer(c)), url)),
+        Some(c) => Ok(Output::buffered(Box::new(Writer(c)), 0, url)),
         None => Err(Error::Io(io::Error::new(io::ErrorKind::Interrupted, format!("{}: interrupted", shown(url))))),
     }
 }

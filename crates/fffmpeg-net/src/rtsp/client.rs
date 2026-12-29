@@ -167,6 +167,71 @@ impl Challenge {
     }
 }
 
+/// The serving side of it: who wants something has to know the name and the password. One for
+/// every connection, so that an answer is of no use on another one.
+pub struct Guard {
+    login: Option<(String, String)>,
+    challenge: Challenge,
+    nonce: String,
+    pub passed: bool,
+    /// Wrong answers so far.
+    wrong: u32,
+}
+
+const REALM: &str = "fffmpeg";
+
+impl Guard {
+    pub fn new(login: Option<(String, String)>) -> io::Result<Guard> {
+        let mut b = [0; 16];
+        getrandom::fill(&mut b).map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
+        let nonce = hex(&b);
+        // (MD5 because SHA-256 is not known to many; Basic would show the password to everybody)
+        let challenge =
+            Challenge::Digest { realm: REALM.into(), nonce: nonce.clone(), opaque: None, qop: false, sha: false };
+        Ok(Guard { passed: login.is_none(), login, challenge, nonce, wrong: 0 })
+    }
+
+    /// Whether the request may be answered. If not, it has been: with an error when the
+    /// other side has guessed often enough.
+    pub fn lets_in(&mut self, c: &mut Client, r: &Request) -> io::Result<bool> {
+        if self.passed || r.method == "OPTIONS" {
+            return Ok(true);
+        }
+        let given = r.with.header("Authorization");
+        if given.is_some_and(|a| self.is_right(a, r)) {
+            self.passed = true;
+            return Ok(true);
+        }
+        let ask = format!("WWW-Authenticate: Digest realm=\"{REALM}\", nonce=\"{}\"\r\n", self.nonce);
+        c.reply(r, "401 Unauthorized", &ask)?;
+        self.wrong += given.is_some() as u32;
+        if self.wrong >= 3 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong user name or password"));
+        }
+        Ok(false)
+    }
+
+    fn is_right(&self, given: &str, r: &Request) -> bool {
+        let Some(login) = &self.login else { return true };
+        let Some((scheme, rest)) = given.trim().split_once(char::is_whitespace) else { return false };
+        let f = fields(rest);
+        let get = |n: &str| f.iter().find(|(k, _)| k == n).map_or("", |(_, v)| v.as_str());
+        // (some name the session, not the stream in it)
+        let uri = get("uri");
+        if !scheme.eq_ignore_ascii_case("digest") || uri.is_empty() || !r.uri.starts_with(uri.trim_end_matches('/')) {
+            return false;
+        }
+        let right = self.challenge.answer(login, &r.method, uri, 0, "");
+        let right = fields(right.split_once(' ').map_or("", |(_, f)| f));
+        let right = right.iter().find(|(k, _)| k == "response").map_or("", |(_, v)| v.as_str());
+        let response = get("response").to_ascii_lowercase();
+        // (in a time that does not say how much of it was right)
+        let same =
+            right.len() == response.len() && right.bytes().zip(response.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+        same && get("username") == login.0 && get("nonce") == self.nonce
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Answer {
     pub status: u32,
@@ -414,20 +479,44 @@ impl Client {
 
     /// `headers`: whole lines.
     pub fn reply(&mut self, r: &Request, status: &str, headers: &str) -> io::Result<()> {
+        self.reply_with(r, status, headers, "")
+    }
+
+    pub fn reply_with(&mut self, r: &Request, status: &str, headers: &str, body: &str) -> io::Result<()> {
         verbose!("rtsp: {} from the other side: {status}", r.method);
         let cseq = r.with.header("CSeq").unwrap_or("0");
         let session = self.session.as_ref().map(|s| format!("Session: {s}\r\n")).unwrap_or_default();
-        self.put(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{session}{headers}\r\n").as_bytes())
+        let length = if body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+        self.put(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{session}{headers}{length}\r\n{body}").as_bytes())
     }
 
     /// The next request, for the serving side.
     pub fn asked(&mut self) -> io::Result<Request> {
         let limit = self.link.timeout().unwrap_or(ANSWER);
+        self.request_within(Some(limit))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a request"))
+    }
+
+    /// The same with a limit, or only what there is already. Data that comes in between
+    /// (reports of a receiver) says no more than that the other side is there.
+    pub fn request_within(&mut self, wait: Option<Duration>) -> io::Result<Option<Request>> {
+        let start = Instant::now();
         loop {
             match self.parse()? {
-                Some(Message::Request(r)) => return Ok(r),
+                Some(Message::Request(r)) => return Ok(Some(r)),
                 Some(_) => {}
-                None => self.fill(Some(limit)).map(|_| ())?,
+                None => {
+                    let left = wait.map(|w| w.saturating_sub(start.elapsed()));
+                    if left.is_some_and(|l| l.is_zero()) {
+                        return Ok(None);
+                    }
+                    match self.fill(left) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(None),
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
     }
@@ -646,5 +735,28 @@ mod tests {
         );
         assert!(a.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\""), "{a}");
         assert_eq!(Challenge::Basic.answer(&("a".into(), "b".into()), "", "", 0, ""), "Basic YTpi");
+    }
+
+    #[test]
+    fn guard() {
+        let login = ("me".to_string(), "dummypassword".to_string());
+        let g = Guard::new(Some(login.clone())).unwrap();
+        let request =
+            |method: &str, uri: &str| Request { method: method.into(), uri: uri.into(), with: Answer::default() };
+        let r = request("SETUP", "rtsp://h/live/streamid=0");
+        let answer = |login: &(String, String), method: &str, uri: &str| g.challenge.answer(login, method, uri, 1, "x");
+        assert!(g.is_right(&answer(&login, "SETUP", "rtsp://h/live/streamid=0"), &r));
+        assert!(g.is_right(&answer(&login, "SETUP", "rtsp://h/live/"), &r));
+        assert!(!g.is_right(&answer(&login, "PLAY", "rtsp://h/live/streamid=0"), &r));
+        assert!(!g.is_right(&answer(&login, "SETUP", "rtsp://h/other"), &r));
+        assert!(!g.is_right(&answer(&("me".into(), "".into()), "SETUP", "rtsp://h/live"), &r));
+        assert!(!g.is_right(&answer(&("you".into(), login.1.clone()), "SETUP", "rtsp://h/live"), &r));
+        // the answer to another question
+        let other = Guard::new(Some(login.clone())).unwrap();
+        assert!(!other.is_right(&answer(&login, "SETUP", "rtsp://h/live"), &r));
+        for bad in ["", "Digest", "Digest ", "Basic bWU6ZHVtbXlwYXNzd29yZA==", "Digest username=\"me\", uri=\"/\""] {
+            assert!(!g.is_right(bad, &r), "{bad}");
+        }
+        assert!(Guard::new(None).unwrap().passed && !g.passed);
     }
 }

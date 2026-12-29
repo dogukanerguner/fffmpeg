@@ -1,5 +1,6 @@
 //! From the packets of a codec to RTP payloads, the other way round of `payload.rs`: H.264
-//! (RFC 6184), H.265 (RFC 7798), AAC (RFC 3640), Opus (RFC 7587) and G.711 (RFC 3551).
+//! (RFC 6184), H.265 (RFC 7798), AAC (RFC 3640, or RFC 6416 as LATM), Opus (RFC 7587) and G.711 (RFC 3551).
+use super::send::Flags;
 use fffmpeg_core::{h26x, CodecId, CodecParameters, Error, MediaType, Packet, Result};
 
 const HEADER: usize = 12;
@@ -8,6 +9,7 @@ enum Kind {
     H264 { single: bool },
     Hevc,
     Aac,
+    Latm,
     Opus,
     Bytes { channels: usize },
 }
@@ -61,8 +63,10 @@ fn raw_aac(b: &[u8]) -> &[u8] {
 
 impl Packer {
     /// `number`: the payload type for formats that have no fixed one, or for all if `forced`.
-    /// `packet`: largest RTP packet. `single`: no NAL units in pieces or together (mode 0).
-    pub fn new(p: &CodecParameters, number: u8, forced: bool, packet: usize, single: bool) -> Result<Packer> {
+    /// `packet`: largest RTP packet. Of the flags `mode0` (no NAL units in pieces or together)
+    /// and `latm` (for AAC) count.
+    pub fn new(p: &CodecParameters, number: u8, forced: bool, packet: usize, flags: Flags) -> Result<Packer> {
+        let single = flags.mode0;
         let mut o = Packer {
             kind: Kind::Opus,
             prefix: 0,
@@ -124,13 +128,28 @@ impl Packer {
                     false => p.extradata.clone(),
                 };
                 h26x::aac_parse_asc(&config)?;
-                o.kind = Kind::Aac;
+                o.kind = if flags.latm { Kind::Latm } else { Kind::Aac };
                 o.clock = p.sample_rate;
-                map = format!("MPEG4-GENERIC/{}/{}", p.sample_rate, p.channels);
-                format = format!(
-                    "profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config={}",
-                    hex(&config)
-                );
+                if flags.latm {
+                    // (the levels of the AAC profile, ISO/IEC 14496-3, 1.5.2.4)
+                    let level = match (p.channels, p.sample_rate) {
+                        (0..=2, 0..=24_000) => 40,
+                        (0..=2, 0..=48_000) => 41,
+                        (_, 0..=48_000) => 42,
+                        _ => 43,
+                    };
+                    let config = hex(&super::latm::Config::write(&config)?);
+                    (map, format) = (
+                        format!("MP4A-LATM/{}/{}", p.sample_rate, p.channels),
+                        format!("profile-level-id={level};object=2;cpresent=0;config={config}"),
+                    );
+                } else {
+                    map = format!("MPEG4-GENERIC/{}/{}", p.sample_rate, p.channels);
+                    format = format!(
+                        "profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3; config={}",
+                        hex(&config)
+                    );
+                }
             }
             CodecId::Opus => {
                 if p.channels > 2 {
@@ -220,6 +239,15 @@ impl Packer {
                 let mut chunks = data.chunks(size - 4).peekable();
                 while let Some(c) = chunks.next() {
                     send((&[&head, c].concat(), chunks.peek().is_none(), 0))?;
+                }
+                Ok(())
+            }
+            Kind::Latm => {
+                let data = raw_aac(&p.data);
+                let whole = [&super::latm::length(data.len()), data].concat();
+                let mut chunks = whole.chunks(size).peekable();
+                while let Some(c) = chunks.next() {
+                    send((c, chunks.peek().is_none(), 0))?;
                 }
                 Ok(())
             }
@@ -333,7 +361,16 @@ mod tests {
         packets: &[(Vec<u8>, bool)],
         size: usize,
     ) -> (Vec<Unit>, CodecParameters, Vec<usize>) {
-        let packer = Packer::new(p, 96, false, size, false).unwrap();
+        round_as(p, packets, size, Flags::default())
+    }
+
+    fn round_as(
+        p: &CodecParameters,
+        packets: &[(Vec<u8>, bool)],
+        size: usize,
+        flags: Flags,
+    ) -> (Vec<Unit>, CodecParameters, Vec<usize>) {
+        let packer = Packer::new(p, 96, false, size, flags).unwrap();
         let s = sdp::parse(&packer.describe(0, ""));
         let (mut back, params) = Payload::new(&s.media[0]).unwrap();
         let (mut out, mut sizes) = (Vec::new(), Vec::new());
@@ -405,17 +442,22 @@ mod tests {
             [(200, 0), (3000, 3000), (100, 6000)]
         );
         assert_eq!(sizes.len(), 5);
+        let latm = Flags { latm: true, ..Default::default() };
+        let (got, params, sizes) = round_as(&c, &[(vec![1; 255], true), (vec![2; 3000], true)], 1472, latm);
+        assert_eq!((&params.extradata[..], params.sample_rate, params.channels), (&[0x12, 0x10][..], 44_100, 2));
+        let got: Vec<_> = got.iter().map(|u| (u.data.len(), u.data[0], u.time)).collect();
+        assert_eq!((got, &sizes[..2]), (vec![(255, 1, 0), (3000, 2, 3000)], &[257, 1460][..]));
 
         let mut c = CodecParameters::new(CodecId::Opus);
         c.channels = 1;
         let (got, params, _) = round(&c, &[(vec![0xfc, 1], true)], 1472);
         assert_eq!((got[0].data.len(), params.channels), (2, 1));
         c.channels = 6;
-        assert!(Packer::new(&c, 96, false, 1472, false).is_err());
+        assert!(Packer::new(&c, 96, false, 1472, Flags::default()).is_err());
 
         let mut c = CodecParameters::new(CodecId::PcmAlaw);
         (c.sample_rate, c.channels) = (8000, 1);
-        let p = Packer::new(&c, 96, false, 1472, false).unwrap();
+        let p = Packer::new(&c, 96, false, 1472, Flags::default()).unwrap();
         assert_eq!(p.describe(5, ""), "m=audio 5 RTP/AVP 8\r\n");
         (c.sample_rate, c.channels) = (16_000, 2);
         let (got, params, _) = round(&c, &[(vec![5; 4000], true)], 1472);
@@ -424,6 +466,6 @@ mod tests {
             got.iter().map(|u| (u.data.len(), u.time)).collect::<Vec<_>>(),
             [(1460, 0), (1460, 730), (1080, 1460)]
         );
-        assert!(Packer::new(&CodecParameters::new(CodecId::Vp8), 96, false, 1472, false).is_err());
+        assert!(Packer::new(&CodecParameters::new(CodecId::Vp8), 96, false, 1472, Flags::default()).is_err());
     }
 }

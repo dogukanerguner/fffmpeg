@@ -81,12 +81,12 @@ jobs:
           for i in 1 2 3; do sudo pip3 install --break-system-packages --ignore-installed aiortc aiohttp && break; sleep 30; done
       - if: matrix.protocol == 'rtp'
         timeout-minutes: 15
-        run: for i in 1 2 3; do sudo DEBIAN_FRONTEND=noninteractive apt-get install -y icecast2 gstreamer1.0-tools gstreamer1.0-rtsp && break; sleep 30; done; (sudo systemctl stop icecast2 || true)
+        run: for i in 1 2 3; do sudo DEBIAN_FRONTEND=noninteractive apt-get install -y icecast2 socat gstreamer1.0-tools gstreamer1.0-rtsp && break; sleep 30; done; (sudo systemctl stop icecast2 || true)
       - run: cargo build --release -p fffmpeg --bin fffmpeg
       - name: Servers
         run: |
           set -o pipefail
-          timeout -k 10 2000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
+          timeout -k 10 3000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true
