@@ -29,7 +29,7 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 |---|---:|---:|---:|---:|---:|---|
 | WAV → FLAC (5 min stereo) | 0.418 s | 0.130 s | **3.21×** | 0.51 / 0.54 s | 25.3 MiB / 24.8 MiB | bit-exact ✓ |
 | FLAC → WAV decode | 0.079 s | 0.055 s | **1.42×** | 0.44 / 0.28 s | 54.9 MiB / 54.9 MiB | bit-exact ✓ |
-| WAV 44.1k → 48k resample | 0.121 s | 0.054 s | **2.24×** | 0.15 / 0.08 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| WAV 48k → 48k, `-ar 48000` with nothing to resample ¹ | 0.121 s | 0.054 s | **2.24×** | 0.15 / 0.08 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
 | MP3 → WAV decode | 0.365 s | 0.114 s | **3.20×** | 0.60 / 0.42 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
 | WAV → AAC (m4a, 128k) | 2.306 s | 0.286 s | **8.07×** | 2.52 / 0.33 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.01 s, ffmpeg 300.00 s) |
 | WAV → AAC, Apple AudioToolbox both sides | 1.312 s | 1.173 s | **1.12×** | 1.45 / 1.22 s | 4.6 MiB / 4.3 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
@@ -76,3 +76,5 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | 720p → GIF (fps=10, 480 wide, 3 s) | 0.045 s | 0.025 s | **1.81×** | 0.10 / 0.10 s | 240.6 KiB / 356.5 KiB | – |
 | hstack + crop + hflip (complex graph, 720p) | 0.043 s | 0.037 s | **1.16×** | 0.13 / 0.19 s | 118.7 MiB / 118.7 MiB | PSNR vs ffmpeg output: inf dB |
 | thumbnail: seek 30 s → 1 JPEG | 0.042 s | 0.021 s | **2.00×** | 0.08 / 0.05 s | 76.2 KiB / 98.4 KiB | – |
+
+¹ This row was called "WAV 44.1k → 48k resample" up to 0.7.0, but its input already had 48 kHz, so that it measured a copy. `scripts/bench.py` now resamples a file of 44.1 kHz.
