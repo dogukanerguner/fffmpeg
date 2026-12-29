@@ -2424,8 +2424,10 @@ impl<T: SwrSample> SwrResampler<T> {
         out.iter_mut().for_each(|o| o.reserve(room));
         // With much to do the blocks are only divided into runs here, and then the channels
         // among the threads, each for all runs. (While compensating the step changes on
-        // the way.)
-        let share = ch > SHARE
+        // the way. On x86-64 it does not pay: with two cores of two threads each, AC-3 to
+        // 16 kHz took 6 to 7 % longer, on four cores of a Neoverse-N2 12 % less.)
+        let share = (cfg!(target_arch = "aarch64") || cfg!(test))
+            && ch > SHARE
             && self.comp.is_none()
             && room * self.k.taps * SHARE >= WORTH
             && rayon::current_num_threads() > 1;
