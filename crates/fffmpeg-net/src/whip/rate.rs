@@ -178,10 +178,10 @@ impl Rate {
         self.queue < f64::MAX || self.limit.is_some() && self.random.is_none() && self.trial.is_none()
     }
 
-    /// The way is too narrow for certain: packets have waited. (Losses alone say that only if fewer
-    /// bits have been tried, which needs an encoder.)
+    /// The way is too narrow for certain, since packets have waited, and it stays so until the limit
+    /// is gone. (Losses alone say that only if fewer bits have been tried, which needs an encoder.)
     pub fn is_narrow(&self) -> bool {
-        self.waited && self.is_tight()
+        self.waited && self.limit.is_some()
     }
 
     /// A packet goes out: its number.
