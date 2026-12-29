@@ -21,6 +21,7 @@
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
   Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
   Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
+- FFV1 encoding with the range coder takes 2 to 4 % less time on a Neoverse-N2: 1.21 times as fast as ffmpeg 8.0.1 (1.17 before).
 - `equalizer`, `highpass` and the other biquad filters work on both channels of a stereo stream at once: a chain of two of them
   and a compressor needs 7 to 14 % less CPU time.
 - AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
