@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two
-  camera clips in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times as fast with 8 bits and one
-  thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie with 8 bits (1.03–1.06) and
-  1.07–1.16 times with 10 bits.
+- **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
+  in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
+  with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. Not measured on Intel.
 - **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. All 35 streams of
   the range extension conformance suite with up to 12 bits are bit-exact; those with 14 and 16 bits, and screen content, are
   refused with a message that says so.
