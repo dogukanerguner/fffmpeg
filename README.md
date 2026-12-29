@@ -1056,8 +1056,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   With MPEG-2 the longest group of pictures in the descriptor is the real one (ffmpeg writes one more with `-g 1`). No `mxf_d10`.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
-  **On x86-64 our pictures differ from those of ffmpeg 8.0.1 by default** in all five MPEG-2 decoding jobs of the benchmark; the cause is not
-  established yet. On AArch64 (Linux, macOS) they are identical.
+  ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
+  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
 * **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
   ffmpeg: on x86-64 (EPYC 9V45, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.28–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
   decoding 0.41–0.87, encoding 0.37–0.71.

@@ -5,8 +5,7 @@
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
   **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.28–0.41 times
-  ffmpeg's speed, on AArch64 (against ffmpeg 6.1.1) at 0.41–0.87 and 0.37–0.71. On x86-64 decoded MPEG-2 pictures differ from those of ffmpeg by
-  default, for a reason not established yet; on AArch64 they are identical.
+  ffmpeg's speed, on AArch64 (against ffmpeg 6.1.1) at 0.41–0.87 and 0.37–0.71.
 - **MPEG program streams** are read and written: `.mpg`, `.vob`, `-f mpeg` / `vob` / `dvd` / `svcd` / `vcd`, and
   `-target [pal-|ntsc-|film-]dvd` / `svcd` / `vcd`.
 - MXF takes MPEG-2 video, and `.mxf`, `.mpg` and `.vob` get ffmpeg's default codecs.
