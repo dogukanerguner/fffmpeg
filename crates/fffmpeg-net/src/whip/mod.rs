@@ -442,7 +442,7 @@ impl Connection {
             // `passive` is what waits. (An answer must not be `actpass`; who says so waits, too.)
             client: a.setup != "active",
         };
-        let mut session = Session::new(ends, certificate, o.limit, o.history, wishes.key, Instant::now())
+        let mut session = Session::new(ends, certificate, o.history, wishes.key, Instant::now())
             .map_err(|e| trouble(io::ErrorKind::Other, format!("DTLS: {e}")))?;
         session.follow(wishes.rate);
         let shared = Arc::new(Shared {

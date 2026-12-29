@@ -77,7 +77,7 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
             fingerprints: theirs.fingerprints,
             client: active,
         };
-        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, Arc::default(), Instant::now()).unwrap();
+        let mut session = Session::new(ends, c, 64, Arc::default(), Instant::now()).unwrap();
         // (the caller names the way)
         session.obey();
         http.set_nonblocking(true).unwrap();
@@ -284,8 +284,7 @@ fn handshake_with_openssl() {
             client,
         };
         let begun = Instant::now();
-        let mut s =
-            Session::new(ends, cert::generate().unwrap(), Duration::from_secs(30), 64, Arc::default(), begun).unwrap();
+        let mut s = Session::new(ends, cert::generate().unwrap(), 64, Arc::default(), begun).unwrap();
         s.assume(client.then_some(free));
         let mut buf = [0; 2048];
         while !s.is_ready() && s.failure().is_none() && begun.elapsed() < Duration::from_secs(20) {
@@ -349,7 +348,7 @@ fn watching() {
             client: false,
         };
         let wanted = Arc::new(AtomicBool::new(false));
-        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, wanted.clone(), Instant::now()).unwrap();
+        let mut session = Session::new(ends, c, 64, wanted.clone(), Instant::now()).unwrap();
         session.obey();
         session.agree(vec![Extras { ssrc: 7, again: Some((97, 8)), numbers: None, time: Some(2) }]);
         http.set_nonblocking(true).unwrap();

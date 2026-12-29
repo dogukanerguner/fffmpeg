@@ -23,8 +23,9 @@ const CONTROLLED: u16 = 0x8029;
 const CONTROLLING: u16 = 0x802a;
 
 /// A check that got no answer is sent again after this, and then after twice as long, up to
-/// a second.
+/// `RARELY`.
 const AGAIN: Duration = Duration::from_millis(100);
+const RARELY: Duration = Duration::from_millis(400);
 /// Between the questions once there is a way.
 const CONSENT: Duration = Duration::from_secs(5);
 /// Without an answer for so long the server is gone (RFC 7675, 5.1).
@@ -260,7 +261,7 @@ impl Ice {
                 Some(_) => w.next = now + CONSENT,
                 None => {
                     w.next = now + w.wait;
-                    w.wait = (w.wait * 2).min(Duration::from_secs(1));
+                    w.wait = (w.wait * 2).min(RARELY);
                 }
             }
         }

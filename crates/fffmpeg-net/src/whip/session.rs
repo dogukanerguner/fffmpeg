@@ -114,6 +114,19 @@ impl Traffic {
     }
 }
 
+/// The longest pause between two tries of the handshake at its beginning.
+const RETRY: Duration = Duration::from_millis(400);
+/// The last message of the handshake goes out again after these.
+const LAST_WORDS: [u64; 4] = [40, 100, 200, 400];
+/// For the clock of DTLS: the longest that it takes, and longer than anything that we wait for.
+const FOREVER: Duration = Duration::from_secs(3650 * 86_400);
+
+/// Something to send at `due`: they are in the order of their time.
+fn later(all: &mut VecDeque<(Instant, SocketAddr, Vec<u8>)>, due: Instant, to: SocketAddr, data: Vec<u8>) {
+    let at = all.partition_point(|(d, ..)| *d <= due);
+    all.insert(at, (due, to, data));
+}
+
 pub struct Session {
     traffic: Traffic,
     /// Copies of lost packets that go out in a moment.
@@ -123,6 +136,9 @@ pub struct Session {
     client: bool,
     started: bool,
     due: Option<Instant>,
+    /// How far the clock of DTLS is ahead, and when it did something the last time.
+    ahead: Duration,
+    tried: Instant,
     /// Where the last message of DTLS came from.
     caller: Option<SocketAddr>,
     fingerprints: Vec<(String, String)>,
@@ -215,7 +231,6 @@ impl Session {
     pub fn new(
         ends: Ends,
         certificate: DtlsCertificate,
-        limit: Duration,
         keep: usize,
         wanted: Arc<AtomicBool>,
         now: Instant,
@@ -227,11 +242,11 @@ impl Session {
             // (ICE has shown already that the address is the peer's)
             .use_server_cookie(false)
             .mtu(HANDSHAKE_SIZE)
-            // The pauses double. How often it is tried is up to `limit` alone: with the four times
-            // that are usual, bad networks and slow servers were given up on early.
+            // The pauses double without an end, which `retry` does not wait for. When it is over is
+            // up to whoever waits for it.
             .flight_start_rto(Duration::from_millis(100))
             .flight_retries(1000)
-            .handshake_timeout(limit)
+            .handshake_timeout(FOREVER)
             .build()?;
         let mut dtls = Dtls::new_12(Arc::new(config), certificate, now);
         dtls.set_active(ends.client);
@@ -243,6 +258,8 @@ impl Session {
             client: ends.client,
             started: false,
             due: None,
+            ahead: Duration::ZERO,
+            tried: now,
             caller: None,
             fingerprints: ends.fingerprints,
             trusted: false,
@@ -308,7 +325,7 @@ impl Session {
                 if let Err(e) = self.dtls.handle_packet(data) {
                     self.fail(format!("DTLS: {e}"));
                 }
-                self.dtls_output(out);
+                self.dtls_output(now, out);
             }
             // reports: their types, which are not the marker and a payload type (RFC 5761)
             Some(128..=191) if data.get(1).is_some_and(|t| (192..=223).contains(t)) => {
@@ -338,7 +355,7 @@ impl Session {
     fn start(&mut self, now: Instant) {
         if !self.started {
             self.started = true;
-            if let Err(e) = self.dtls.handle_timeout(now) {
+            if let Err(e) = self.dtls.handle_timeout(now + self.ahead) {
                 self.fail(format!("DTLS: {e}"));
             }
         }
@@ -369,17 +386,48 @@ impl Session {
         }
         if self.ice.chosen().is_some() && self.client && !self.started {
             self.start(now);
-            self.dtls_output(out);
+            self.dtls_output(now, out);
         }
-        if self.started && self.due.is_some_and(|d| d <= now) {
-            if let Err(e) = self.dtls.handle_timeout(now) {
-                self.fail(format!("DTLS: {e}"));
+        self.retry(now, out);
+    }
+
+    /// Time for DTLS to do something? With losses its doubling pauses cost seconds (3.4 and 7.4 in
+    /// 2 of 80 sessions with 10 % lost). It knows no clock but ours: that one is put forward.
+    fn retry(&mut self, now: Instant, out: &mut Out) {
+        let Some(due) = self.due.filter(|_| self.started) else { return };
+        let left = due.saturating_duration_since(now + self.ahead);
+        // (longer when nobody has answered for long)
+        let most = RETRY.max(now.saturating_duration_since(self.begun) / 8);
+        let is_late = !self.is_ready() && now.saturating_duration_since(self.tried) >= most && left < FOREVER / 10;
+        if !left.is_zero() && !is_late {
+            return;
+        }
+        self.ahead += left;
+        self.tried = now;
+        if let Err(e) = self.dtls.handle_timeout(now + self.ahead) {
+            self.fail(format!("DTLS: {e}"));
+        }
+        self.dtls_output(now, out);
+    }
+
+    fn dtls_output(&mut self, now: Instant, out: &mut Out) {
+        let (first, was_ready) = (out.len(), self.keys.is_some());
+        self.dtls_messages(out);
+        if out.len() > first {
+            self.tried = now;
+        }
+        // Who has the last word does not hear whether it arrived, and until the other side asks,
+        // a second or more is over. Copies of what did arrive are ignored there (as a replay).
+        if !was_ready && self.keys.is_some() && !self.client {
+            for (to, data) in &out[first..] {
+                for ms in LAST_WORDS {
+                    later(&mut self.later, now + Duration::from_millis(ms), *to, data.clone());
+                }
             }
-            self.dtls_output(out);
         }
     }
 
-    fn dtls_output(&mut self, out: &mut Out) {
+    fn dtls_messages(&mut self, out: &mut Out) {
         let to = self.ice.chosen().or(self.caller);
         loop {
             let mut trouble = None;
@@ -565,7 +613,7 @@ impl Session {
             self.rate.sent_again(p.data.len() * copies as usize);
             out.push((to, p.data.clone()));
             for i in 1..copies {
-                self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));
+                later(&mut self.later, now + COPY_PAUSE * i, to, p.data.clone());
             }
             return;
         };
@@ -583,7 +631,7 @@ impl Session {
             ours.protect(&mut data, &mut t.again);
             match i {
                 0 => out.push((to, data)),
-                _ => self.later.push_back((due, to, data)),
+                _ => later(&mut self.later, due, to, data),
             }
         }
     }
@@ -624,7 +672,7 @@ impl Session {
     /// Say goodbye.
     pub fn close(&mut self, out: &mut Out) {
         if self.started && self.failed.is_none() && self.dtls.close().is_ok() {
-            self.dtls_output(out);
+            self.dtls_output(Instant::now(), out);
         }
         self.fail("closed");
     }
@@ -661,7 +709,6 @@ mod tests {
             s: Session::new(
                 Ends { own: own.clone(), peer: peer.clone(), candidates, fingerprints, client },
                 c,
-                Duration::from_secs(60),
                 70,
                 Arc::default(),
                 now,
@@ -720,7 +767,7 @@ mod tests {
     fn with_loss() {
         for client in [true, false] {
             for k in [10, 5, 3] {
-                let mut late = 0;
+                let (mut late, mut all) = (0, Vec::new());
                 for seed in 1..21u32 {
                     let (mut a, mut b, mut now) = two(client, false);
                     let mut x = seed.wrapping_mul(0x9e37_79b9);
@@ -731,13 +778,16 @@ mod tests {
                         x % k == 0
                     };
                     let mut took = 0;
-                    while !a.s.is_ready() && took < 50_000 {
+                    while !a.s.is_ready() && took < 10_000 {
                         run(&mut a, &mut b, &mut now, 100, &mut lost);
                         took += 100;
                     }
                     late += u32::from(!a.s.is_ready());
+                    all.push(took);
                 }
                 assert!(late <= 2, "client {client}, 1 of {k} lost: {late} of 20 did not finish");
+                all.sort();
+                eprintln!("client {client}, 1 of {k} lost: {all:?}");
             }
         }
     }
