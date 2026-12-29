@@ -68,11 +68,8 @@ const INPUT_KNOWN: &[&str] = &[
 /// not exist in this program or cannot change the result: queue sizes and thread counts
 /// of ffmpeg's own scheduler, CPU feature overrides, the gate for experimental codecs
 /// (nothing here is behind it), hardware device selection. `-copytb` and `-qphist` change
-/// nothing in ffmpeg 8 either (the muxers choose their time bases themselves), and
-/// `-muxpreload` is only read by its MPEG program stream muxer. `-force_fps` keeps ffmpeg
-/// from choosing a frame rate that the encoder supports: no encoder here has such a list.
+/// nothing in ffmpeg 8 either (the muxers choose their time bases themselves).
 const NO_OPS: &[&str] = &[
-    "force_fps",
     "thread_queue_size",
     "filter_threads",
     "filter_complex_threads",
@@ -88,7 +85,6 @@ const NO_OPS: &[&str] = &[
     "hide_banner",
     "copytb",
     "qphist",
-    "muxpreload",
 ];
 
 /// Options of ffmpeg that are accepted but not implemented: each use is answered with a
@@ -160,7 +156,6 @@ const OUTPUT_KNOWN: &[&str] = &[
     "output_ts_offset",
     "strict",
     "copytb",
-    "muxpreload",
     "bsf",
     "q",
     "copyinkf",
@@ -172,6 +167,7 @@ const OUTPUT_KNOWN: &[&str] = &[
     "frame_drop_threshold",
     "autoscale",
     "force_fps",
+    "target",
     "reinit_filter",
     "filter_threads",
     "sws_flags",
@@ -3491,6 +3487,7 @@ struct EncJob {
     options: Options,
     bit_rate: u64,
     forced_rate: Option<Rational>,
+    force_fps: bool,
     /// `-fpsmax`: an upper bound for the frame rate when `-r` is not given.
     max_rate: Option<Rational>,
     /// `-fps_mode` / `-vsync`, already resolved for the muxer.
@@ -3799,10 +3796,27 @@ fn create_encoder(
                     Rational::new(25, 1)
                 }));
             }
+            // (the first of those that are equally near)
+            let near = |r: Rational| {
+                let distance = |x: &&Rational| (x.as_f64() - r.as_f64()).abs();
+                let list = job.desc.frame_rates.iter().filter(|_| !job.force_fps);
+                list.min_by(|a, b| distance(a).total_cmp(&distance(b))).copied().unwrap_or(r)
+            };
+            let (known, rate) = (known.map(near), near(rate));
             p.frame_rate = known.unwrap_or(rate);
             p.sar = v.sar;
             p.color = v.color;
             p.bit_rate = job.bit_rate;
+            // what a frame says of its fields, or an encoder that is told to code them
+            let flags = job.options.get("flags").unwrap_or_default();
+            let coded = p.codec_id == CodecId::Mpeg2Video && (flags.contains("+ildct") || flags.contains("+ilme"));
+            p.field_order = match (p.codec_id, v.field) {
+                (_, 0) if !coded => 0,
+                (CodecId::Mjpeg, 2) => 6,
+                (CodecId::Mjpeg, _) => 1,
+                (_, 2) => 14,
+                _ => 9,
+            };
             let tb = match (job.enc_tb, known) {
                 (Some(EncTimeBase::Is(tb)), _) => tb,
                 (Some(EncTimeBase::Filter), _) if v.time_base.is_valid() => v.time_base,
@@ -3860,6 +3874,7 @@ fn create_encoder(
         _ => make(&cfg).map_err(open_err)?,
     };
     let mut stream = job.output_stream(enc.params(), tb);
+    stream.params.field_order = cfg.params.field_order;
     if let Frame::Audio(a) = frame {
         // the speakers, when the filters say which (`channelsplit`)
         let p = &mut stream.params;
@@ -5314,6 +5329,14 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         shared.give_up(Failure { code: 1, text: e.to_string().trim_start_matches("invalid argument: ").to_string() });
         return Err(e);
     }
+    let rates: Vec<Rational> =
+        inputs.iter().flat_map(|i| &i.streams).filter(|s| s.params.is_video()).map(|s| s.params.frame_rate).collect();
+    let expanded = crate::target::expand_targets(cl, &rates).map_err(|f| {
+        let e = Error::arg(f.text.lines().next().unwrap_or("").to_string());
+        shared.give_up(f);
+        e
+    })?;
+    let cl = expanded.as_ref().unwrap_or(cl);
     let note = std::cell::RefCell::new(PlanNote::default());
     let plan = match build_plan(reg, cl, &inputs, &note) {
         Ok(p) => p,
@@ -6123,15 +6146,6 @@ fn run_plan(
                             options.set("bf", "0");
                         }
                     }
-                    if o.format.name == "mxf"
-                        && st.media == MediaType::Video
-                        && o.fo.get_for("c", st.ident).is_none()
-                        && !options.contains("g")
-                    {
-                        // In place of MPEG-2 (see `find_encoder`), with its distance of key frames:
-                        // the index cannot express more than 128.
-                        options.set("g", "12");
-                    }
                     let bit_rate =
                         o.fo.get_for_default("b", st.ident, MediaType::Video)
                             .map(|v| parse_size(v).ok_or_else(|| Error::arg(format!("invalid bitrate '{v}'"))))
@@ -6202,6 +6216,7 @@ fn run_plan(
                         options,
                         bit_rate,
                         forced_rate,
+                        force_fps: o.fo.get_for("force_fps", st.ident).is_some_and(|v| v != "0"),
                         max_rate: o.fo.get_for("fpsmax", st.ident).and_then(Rational::parse).filter(|r| r.is_valid()),
                         vsync: video_sync_mode(o, st.ident, forced_rate.is_some(), graph_src[graph], &inputs, cl)
                             .map_err(|e| match e {

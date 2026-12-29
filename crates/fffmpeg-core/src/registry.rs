@@ -6,6 +6,7 @@ use crate::io::{Input, Output};
 use crate::options::Options;
 use crate::packet::CodecParameters;
 use crate::pixfmt::PixelFormat;
+use crate::rational::Rational;
 use crate::sample::SampleFormat;
 use crate::traits::{Decoder, Demuxer, Encoder, EncoderConfig, Filter, Muxer};
 
@@ -118,6 +119,9 @@ pub struct CodecDesc {
     pub sample_fmts: &'static [SampleFormat],
     /// Sample rates the encoder accepts. Empty = any.
     pub sample_rates: &'static [u32],
+    /// Frame rates the encoder accepts; the nearest is taken unless `-force_fps` is given.
+    /// Empty = any.
+    pub frame_rates: &'static [Rational],
     /// Maximum channel count the encoder accepts (0 = unlimited).
     pub max_channels: u16,
     /// Higher wins when several implementations exist for one codec id.
@@ -135,6 +139,7 @@ impl CodecDesc {
             pix_fmts: &[],
             sample_fmts: &[],
             sample_rates: &[],
+            frame_rates: &[],
             max_channels: 0,
             priority: 0,
         }
