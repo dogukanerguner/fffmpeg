@@ -369,29 +369,56 @@ impl Decider {
         plan.push_back(Planned { slice_type, cost: costs[a] });
         plan.extend(costs.iter().take(a).map(|&cost| Planned { slice_type: SLICE_B, cost }));
         let last_key = if idr { self.queue[a].display } else { self.last_idr_display };
-        let mut to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
-        let mut from = a;
+        let to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
         let run = if a > 0 { a } else { self.last_run };
-        for k in a + 1..self.queue.len() {
-            let f = &self.queue[k];
-            if to_key == 0 || self.key_due(k) || self.scenecut(k) {
-                if to_key == 0 || f.force_key || self.scenecut(k) {
-                    to_key = self.p.keyint as i64;
-                }
-                plan.push_back(Planned { slice_type: SLICE_I, cost: f.low.as_ref().map_or(0, |l| l.intra_sum) });
-                from = k;
-            } else {
-                let cost = f.adj.as_ref().map_or(0, |e| e.cost);
-                let slice_type = if k == from + run + 1 {
-                    from = k;
-                    SLICE_P
-                } else {
-                    SLICE_B
-                };
-                plan.push_back(Planned { slice_type, cost });
-            }
-            to_key -= 1;
-        }
-        (plan, to_key.max(0) as usize)
+        let cuts = (a + 1..self.queue.len()).map(|k| self.queue[k].force_key || self.scenecut(k));
+        let (types, to_key) = planned_types(to_key, self.p.keyint as i64, run, cuts);
+        plan.extend(types.into_iter().zip(self.queue.iter().skip(a + 1)).map(|(slice_type, f)| {
+            let cost = match slice_type {
+                SLICE_I => f.low.as_ref().map_or(0, |l| l.intra_sum),
+                _ => f.adj.as_ref().map_or(0, |e| e.cost),
+            };
+            Planned { slice_type, cost }
+        }));
+        (plan, to_key)
+    }
+}
+
+/// The types of the pictures after an anchor, as far as they can be told: `to_key` pictures
+/// before the next key picture is due, one every `keyint`, and `run` B pictures between two
+/// anchors. `cuts` tells which begin something new. Also returns how far the next key picture
+/// is from the last of them.
+fn planned_types(mut to_key: i64, keyint: i64, run: usize, cuts: impl Iterator<Item = bool>) -> (Vec<u8>, usize) {
+    let (mut types, mut since) = (Vec::new(), 0);
+    for cut in cuts {
+        since += 1;
+        types.push(if cut || to_key <= 0 {
+            (to_key, since) = (keyint, 0);
+            SLICE_I
+        } else if since > run {
+            since = 0;
+            SLICE_P
+        } else {
+            SLICE_B
+        });
+        to_key -= 1;
+    }
+    (types, to_key.max(0) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only one key picture is expected where one is due, not one after the other.
+    #[test]
+    fn one_key_picture_at_a_time_is_planned() {
+        let text = |t: Vec<u8>| t.iter().map(|&t| ['P', 'B', 'I'][t as usize]).collect::<String>();
+        let (t, to_key) = planned_types(2, 8, 2, std::iter::repeat_n(false, 14));
+        assert_eq!((text(t).as_str(), to_key), ("BBIBBPBBPBIBBP", 4));
+        let (t, to_key) = planned_types(5, 100, 1, [false, false, true, false, false].into_iter());
+        assert_eq!((text(t).as_str(), to_key), ("BPIBP", 97));
+        let (t, to_key) = planned_types(0, 1, 0, std::iter::repeat_n(false, 3));
+        assert_eq!((text(t).as_str(), to_key), ("III", 0));
     }
 }
