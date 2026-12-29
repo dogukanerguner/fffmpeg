@@ -23,6 +23,18 @@
   and with 8 bits 1.09–1.10 times on all cores and no faster with one thread (0.99–1.00). Not measured on Intel.
 - AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
   ffmpeg's time stamps (some were lost or came at the wrong time).
+- **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
+  filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
+  the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual
+  rather than be late. At equal PSNR and the same buffer `veryfast` needs 12 % fewer bits than libx264 at a constant rate, 4 % fewer
+  with `-tune zerolatency` and a buffer of half a second.
+- **`libfffh264` from `fast` on needs fewer bits**: better choice of levels, modes and motion (chroma counts in the search from `medium`
+  on; `chroma-me`). At equal PSNR `medium` now needs 9 % fewer bits than libx264's (4 % before), `slow` 12 % (6 %), `slower` 13 % and
+  `veryslow` 13 % (10 and 9 %), `fast` 4 % (3 %). With `-tune psnr` on both sides `medium` is level (7 % behind before), with `-tune ssim`
+  2 % ahead (6 % behind before); these two search longer than the default. **It takes more time** than before, `medium` and `slow` about 13 to
+  20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
+  thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
+- `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
 
 ## 0.6.1 — 2026-12-29
 
