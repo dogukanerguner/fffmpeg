@@ -394,6 +394,11 @@ trait Px: Copy + Default + Sync {
     const OPAQUE: u32;
 }
 
+/// Are all samples `v`? (Whole blocks at a time, which compiles to vector instructions.)
+fn all_are<T: Px>(row: &[T], v: u32) -> bool {
+    row.chunks(256).all(|c| c.iter().fold(0, |d, s| d | (s.get() ^ v)) == 0)
+}
+
 impl Px for u8 {
     fn of(b: &[u8]) -> &[u8] {
         b
@@ -469,6 +474,16 @@ struct ChromaAlpha<'a> {
 }
 
 impl ChromaAlpha<'_> {
+    /// The one opacity, none or full, that the chroma samples of row `y` all have.
+    fn even<T: Px>(&self, y: usize) -> Option<u32> {
+        let (w, h) = self.size;
+        let y = (y << self.sub.1).min(h - 1);
+        let row = |y: usize| self.data.get(y * self.stride..).and_then(|l| T::of(l).get(..w));
+        let v = row(y)?.first()?.get();
+        let rows = y..(y + (1 << self.sub.1)).min(h);
+        ((v == 0 || v == T::OPAQUE) && rows.into_iter().all(|y| row(y).is_some_and(|r| all_are(r, v)))).then_some(v)
+    }
+
     /// Opacity of the chroma samples from `(x, y)` on, as ffmpeg averages it: the four pixels
     /// of a 2x2 block; elsewhere the mean of the horizontal and the vertical average, where
     /// a direction without a neighbour counts with the pixel itself. `last` is the number of
@@ -546,6 +561,18 @@ fn overlay_planes<T: Px>(
         let row = |(r, drow): (usize, &mut [u8])| {
             let Some(d) = T::of_mut(drow).get_mut(px0..px0 + pw) else { return };
             let Some(s) = src.data.get((soy + r) * src.stride..).and_then(|s| T::of(s).get(sox..)) else { return };
+            // Most rows of most pictures are opaque or empty from end to end.
+            let even = if sub {
+                of_ov.even::<T>(soy + r)
+            } else {
+                let a = alpha.data.get((soy + r) * alpha.stride..).and_then(|a| T::of(a).get(sox..sox + pw));
+                a.and_then(|a| [0, T::OPAQUE].into_iter().find(|&v| a[0].get() == v && all_are(a, v)))
+            };
+            match even {
+                Some(0) => return,
+                Some(_) if s.len() >= pw => return d.copy_from_slice(&s[..pw]),
+                _ => {}
+            }
             let mut own = Vec::new();
             let a: &[T] = if sub {
                 own.resize(pw, T::default());
@@ -796,7 +823,7 @@ impl Filter for Overlay {
             let ok = f.format == want
                 || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).map_or(false, |l| l.3.is_some()));
             if !ok {
-                f = pixconv::convert(&f, want)?;
+                f = pixconv::convert_owned(f, want)?;
             }
             f = util::tight(f);
         } else if !self.enabled {
