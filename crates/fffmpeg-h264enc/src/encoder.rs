@@ -23,7 +23,7 @@ use fffmpeg_core::{
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// The formats of the pictures the encoder takes. Its streams have the first one.
@@ -89,6 +89,9 @@ struct Job {
     /// Intra macroblocks, skipped macroblocks, cost.
     stats: [u64; 3],
     avg_qp: f64,
+    /// The sum of the resolved QPs, once the picture went through the in-loop filter and is a
+    /// reference picture with all that belongs to it.
+    finished: Option<u64>,
 }
 
 /// A picture whose packet is not out yet.
@@ -127,6 +130,11 @@ pub struct H264Encoder {
     /// when rate control can do without the size of the picture).
     stage: Option<par::Stage<Coded>>,
     pending: VecDeque<Pending>,
+    /// B pictures that nothing refers to, ready for the analysis: it runs together with that
+    /// of the next anchor, which does not need them either.
+    held: Vec<Job>,
+    /// Position in coding order of the last two reference pictures.
+    last_refs: [u64; 2],
     /// Context states of coded pictures (coding position, slice type) that are not
     /// in `ctx_est` yet.
     ctx_staged: Vec<(u64, u8, Box<crate::cabac::States>)>,
@@ -161,6 +169,8 @@ pub struct H264Encoder {
     dump: Option<std::fs::File>,
     verifier: Option<Verifier>,
     threads: Option<Arc<par::Pool>>,
+    /// Threads for the look-ahead and for the decision stage.
+    side: [Option<Arc<par::Pool>>; 2],
     rc: RateCtl,
     /// The network may want fewer bits.
     wish: RateWish,
@@ -211,6 +221,18 @@ fn implicit_weight(cur: i32, poc0: i32, poc1: i32) -> i32 {
         scale
     } else {
         32
+    }
+}
+
+fn deblock<'a>(p: &Params, dsp: Dsp, st: &'a MbState, rec: &'a Recon, ref_ids: &[Vec<i32>; 2]) -> Deblock<'a> {
+    Deblock {
+        st,
+        rec,
+        dsp,
+        alpha_off: p.deblock_alpha * 2,
+        beta_off: p.deblock_beta * 2,
+        chroma_qp_offset: p.chroma_qp_offset,
+        ref_ids: ref_ids.clone(),
     }
 }
 
@@ -295,6 +317,15 @@ impl H264Encoder {
         } else {
             None
         };
+        // While the first pictures wait for their look-ahead there is nothing else to do.
+        let side = match nthreads / 4 {
+            n if n > 1 && look_stage.is_some() => {
+                let pool =
+                    || par::Pool::new(n).map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")));
+                [Some(Arc::new(pool()?)), Some(Arc::new(pool()?))]
+            }
+            _ => [None, None],
+        };
         let decider = Decider::new(p.clone(), use_est, rc.needs_plan());
         let decide_stage = match look_stage {
             Some(_) if use_est => Some(
@@ -305,6 +336,7 @@ impl H264Encoder {
         };
         Ok(H264Encoder {
             threads,
+            side,
             stats_out,
             forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
@@ -316,6 +348,8 @@ impl H264Encoder {
             decider: Arc::new(std::sync::Mutex::new(decider)),
             decide_stage,
             deciding: 0,
+            held: Vec::new(),
+            last_refs: [0; 2],
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
@@ -446,8 +480,9 @@ impl H264Encoder {
                         force_key,
                     },
                 );
+                let side = self.side[0].clone();
                 stage.submit(move || {
-                    let (low, adj) = look(None, &pic);
+                    let (low, adj) = look(side.as_deref(), &pic);
                     (pic, low, adj)
                 });
                 self.arriving.push_back(frame);
@@ -481,10 +516,11 @@ impl H264Encoder {
     fn decide(&mut self, frame: InFrame) -> Result<()> {
         if let Some(stage) = &self.decide_stage {
             let decider = self.decider.clone();
+            let side = self.side[1].clone();
             stage.submit(move || {
                 let mut d = decider.lock().unwrap_or_else(|e| e.into_inner());
                 d.push(frame);
-                std::iter::from_fn(|| d.next(None, false)).collect()
+                std::iter::from_fn(|| d.next(side.as_deref(), false)).collect()
             });
             self.deciding += 1;
             // As with the look-ahead: they are made while a group of pictures is coded.
@@ -547,11 +583,18 @@ impl H264Encoder {
         is_ref: bool,
     ) -> Result<()> {
         let mut job = self.prepare(inp, slice_type, idr, tree, cost, is_ref)?;
+        if self.threads.is_some() && !self.rc.vbv {
+            // There will be no second attempt.
+            self.set_qp(&mut job);
+            let mut jobs = vec![job];
+            jobs.append(&mut self.held);
+            return self.encode_together(jobs, is_ref);
+        }
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
             job.rows = if job.bare > 0 { None } else { self.rc.rows(slice_type, &job.row_costs, job.base_qp) };
-            self.analyse(std::slice::from_mut(&mut job));
+            self.analyse(std::slice::from_mut(&mut job), false);
             match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
@@ -573,7 +616,8 @@ impl H264Encoder {
     /// Encode pictures that do not depend on each other (the B pictures between two
     /// anchors), all at once when rate control lets them.
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
-        if self.rc.needs_bits() || frames.len() < 2 {
+        let hold = self.look_stage.is_some();
+        if self.rc.needs_bits() || !hold && frames.len() < 2 {
             for (inp, cost) in frames {
                 self.encode(inp, SLICE_B, false, None, cost, false)?;
             }
@@ -585,9 +629,23 @@ impl H264Encoder {
             self.set_qp(&mut job);
             jobs.push(job);
         }
-        self.analyse(&mut jobs);
+        if hold {
+            self.held = jobs;
+            return Ok(());
+        }
+        self.encode_together(jobs, false)
+    }
+
+    /// Analyse pictures that do not depend on each other and code them. With `anchor` the first
+    /// one is a reference picture that comes last in coding order.
+    fn encode_together(&mut self, mut jobs: Vec<Job>, anchor: bool) -> Result<()> {
+        self.analyse(&mut jobs, anchor);
+        if anchor {
+            jobs.rotate_left(1);
+        }
         for mut job in jobs {
             let Ok(slice) = self.write(&mut job, false) else { unreachable!("no second attempt was offered") };
+            job.base_qp = job.base_qp.min(self.p.qmax as f64);
             self.complete(job, slice)?;
         }
         Ok(())
@@ -614,12 +672,15 @@ impl H264Encoder {
             // The rate estimates of this picture and of the B pictures coded after it
             // start from the contexts of the pictures at least two before it; so those
             // must be through the entropy stage.
-            while self.pending.len() > 1 {
+            while self.pending.front().is_some_and(|f| f.coded + 2 <= coded) {
                 self.finish_one()?;
             }
+            // The B pictures after the last reference picture may be coded together with this one.
+            let before = self.last_refs[1];
+            self.last_refs = [before, coded];
             let mut i = 0;
             while i < self.ctx_staged.len() {
-                if self.ctx_staged[i].0 + 2 <= coded {
+                if self.ctx_staged[i].0 <= before && self.ctx_staged[i].0 + 2 <= coded {
                     let (_, t, states) = self.ctx_staged.remove(i);
                     self.ctx_est[t as usize] = Some(states);
                 } else {
@@ -824,6 +885,7 @@ impl H264Encoder {
             hdr,
             stats: [0; 3],
             avg_qp: 26.0,
+            finished: None,
         })
     }
 
@@ -869,8 +931,9 @@ impl H264Encoder {
     }
 
     /// Mode decision, prediction, transform and reconstruction of all macroblocks of
-    /// the pictures, which must not refer to each other.
-    fn analyse(&mut self, jobs: &mut [Job]) {
+    /// the pictures, which must not refer to each other. With `finish` the first one goes
+    /// through the in-loop filter, some rows behind, and becomes a reference picture.
+    fn analyse(&mut self, jobs: &mut [Job], finish: bool) {
         let t0 = std::time::Instant::now();
         let rows = if self.p.adapt { self.p.mb_h } else { 0 };
         let contexts: Vec<Contexts> = jobs
@@ -887,6 +950,8 @@ impl H264Encoder {
             })
             .collect();
         let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
+        // QP at the end of the rows that are resolved, and the sum of the QPs.
+        let (last_qp, qp_sum) = (AtomicU8::new((jobs[0].hdr.qp + QP_BD) as u8), AtomicU64::new(0));
         {
             let fes: Vec<FrameEnc> = jobs
                 .iter()
@@ -928,16 +993,39 @@ impl H264Encoder {
                     }
                 })
                 .collect();
-            let h = self.p.mb_h;
+            let (w, h) = (self.p.mb_w, self.p.mb_h);
+            let j = &jobs[0];
+            let filter = finish.then(|| deblock(&self.p, self.dsp, &j.st, &j.rec, &j.ref_ids));
+            let behind = |x: usize, y: usize| {
+                let Some(filter) = &filter else { return };
+                if x == 0 {
+                    // (the rows begin one after the other)
+                    let mut prev = last_qp.load(Ordering::Acquire);
+                    qp_sum.fetch_add(slice::resolve_row(&j.st, y, &mut prev), Ordering::Relaxed);
+                    last_qp.store(prev, Ordering::Release);
+                }
+                if self.p.deblock {
+                    filter.filter_mb(x, y);
+                }
+                if x + 1 == w {
+                    // (and end in order)
+                    j.rec.finish_row(y, self.p.subme > 0);
+                }
+            };
             let window = jobs.iter().filter_map(|j| j.rows.as_ref()).map(|r| r.window).min();
             par::wavefront(
                 self.threads.as_deref(),
-                self.p.mb_w,
+                w,
                 h,
-                fes.len(),
+                fes.len() + finish as usize,
+                finish,
                 window.unwrap_or(usize::MAX),
                 || fes.iter().map(MbEnc::new).collect::<Vec<_>>(),
-                |mbs, x, y| mbs[y / h].encode_mb(x, y % h),
+                |mbs, x, y| match (y / h, finish) {
+                    (0, _) => mbs[0].encode_mb(x, y),
+                    (1, true) => behind(x, y - h),
+                    (k, _) => mbs[k - finish as usize].encode_mb(x, y % h),
+                },
                 |mbs| {
                     for (mb, s) in mbs.iter().zip(&stats) {
                         s[0].fetch_add(mb.n_intra as u64, Ordering::Relaxed);
@@ -950,6 +1038,9 @@ impl H264Encoder {
         for (j, s) in jobs.iter_mut().zip(&stats) {
             j.stats = [s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed), s[2].load(Ordering::Relaxed)];
         }
+        if finish {
+            jobs[0].finished = Some(qp_sum.into_inner());
+        }
         if let Some(t) = &mut self.times {
             t[2] += t0.elapsed();
         }
@@ -961,7 +1052,8 @@ impl H264Encoder {
     fn write(&mut self, job: &mut Job, retry: bool) -> std::result::Result<Option<Coded>, f64> {
         let t0 = std::time::Instant::now();
         let nmb = self.p.mb_w * self.p.mb_h;
-        job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp + QP_BD) as f64 / nmb as f64 - QP_BD as f64;
+        let sum = job.finished.unwrap_or_else(|| slice::resolve_qp(&job.st, job.hdr.qp + QP_BD));
+        job.avg_qp = sum as f64 / nmb as f64 - QP_BD as f64;
         // In the terms of anchor pictures: the pictures between follow these.
         let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
         job.rec.avg_qp = (job.avg_qp - off) as f32;
@@ -972,22 +1064,19 @@ impl H264Encoder {
         // A picture nothing refers to is only filtered when somebody looks at it.
         let filter = self.p.deblock && (is_ref || self.dump.is_some() || self.verifier.is_some());
         let ref_ids = &job.ref_ids;
+        let finished = job.finished.is_some();
         let post = |threads: Option<&par::Pool>| {
+            if finished {
+                return;
+            }
             if filter {
-                let db = Deblock {
-                    st,
-                    rec,
-                    dsp: self.dsp,
-                    alpha_off: self.p.deblock_alpha * 2,
-                    beta_off: self.p.deblock_beta * 2,
-                    chroma_qp_offset: self.p.chroma_qp_offset,
-                    ref_ids: ref_ids.clone(),
-                };
+                let db = deblock(&self.p, self.dsp, st, rec, ref_ids);
                 par::wavefront(
                     threads,
                     self.p.mb_w,
                     self.p.mb_h,
                     1,
+                    false,
                     usize::MAX,
                     || (),
                     |_, x, y| db.filter_mb(x, y),
@@ -1408,6 +1497,10 @@ impl Encoder for H264Encoder {
                 self.decided()?;
             }
             self.encode_ready(true)?;
+            if !self.held.is_empty() {
+                let held = std::mem::take(&mut self.held);
+                self.encode_together(held, false)?;
+            }
             while !self.pending.is_empty() {
                 self.finish_one()?;
             }

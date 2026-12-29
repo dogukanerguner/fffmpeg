@@ -11,18 +11,22 @@ use crate::syntax::{write_mb_cabac, write_mb_cavlc, CabacMbState, SliceEnv};
 /// `mb_qp_delta` inherits the QP of the one before it. Returns the sum of the
 /// effective QPs. All of them count from 0, `slice_qp` too.
 pub fn resolve_qp(st: &MbState, slice_qp: i32) -> u64 {
-    let g = st.g;
     let mut prev = slice_qp as u8;
+    (0..st.g.mb_h).map(|mby| resolve_row(st, mby, &mut prev)).sum()
+}
+
+/// [`resolve_qp`] for one row. `prev` is the QP of the macroblock before the row, and after the
+/// call that of its last one.
+pub fn resolve_row(st: &MbState, mby: usize, prev: &mut u8) -> u64 {
+    let g = st.g;
     let mut sum = 0u64;
-    for mby in 0..g.mb_h {
-        for mbx in 0..g.mb_w {
-            let md = st.mb.at(mby * g.mb_w + mbx);
-            if md.has_qp_delta() {
-                prev = md.qp;
-            }
-            st.qp.set(g.mb(mbx, mby), prev);
-            sum += prev as u64;
+    for mbx in 0..g.mb_w {
+        let md = st.mb.at(mby * g.mb_w + mbx);
+        if md.has_qp_delta() {
+            *prev = md.qp;
         }
+        st.qp.set(g.mb(mbx, mby), *prev);
+        sum += *prev as u64;
     }
     sum
 }

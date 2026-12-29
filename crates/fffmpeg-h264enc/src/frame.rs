@@ -324,6 +324,30 @@ impl Recon {
         self.v.extend_rows(0, self.v.h);
     }
 
+    /// What makes a reference picture of the samples that are final once macroblock row `mby`
+    /// went through the deblocking filter (its lowest samples are only when the next row did):
+    /// the borders and, with `hpel`, the half-sample planes. For all rows in order.
+    pub fn finish_row(&self, mby: usize, hpel: bool) {
+        let rows = self.luma[0].h / 16;
+        let last = mby + 1 == rows;
+        // The filter changes three rows of luma samples above an edge, one of chroma.
+        let of = |p: &Plane, n: usize, back: usize| {
+            let end = if last { p.h } else { (mby + 1) * n - back };
+            (if mby == 0 { 0 } else { mby * n - back }, end)
+        };
+        let (y0, y1) = of(&self.luma[0], 16, 3);
+        self.luma[0].extend_rows(y0, y1);
+        for p in [&self.u, &self.v] {
+            let (y0, y1) = of(p, 8, 1);
+            p.extend_rows(y0, y1);
+        }
+        if hpel {
+            // The half-sample filter reads three rows further.
+            let (a, b) = self.hpel_range();
+            self.hpel_rows(if mby == 0 { a } else { y0 as isize - 3 }, if last { b } else { y1 as isize - 3 });
+        }
+    }
+
     /// First and one-past-last row of the half-sample planes.
     pub fn hpel_range(&self) -> (isize, isize) {
         (-(PAD as isize - 3), self.luma[0].h as isize + PAD as isize - 3)
