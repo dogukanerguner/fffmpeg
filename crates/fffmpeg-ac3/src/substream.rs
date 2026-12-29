@@ -55,7 +55,7 @@ impl Noise {
 
     /// Dither for a run of zero-bit mantissas, scaled by their exponents: the same
     /// values as one [`Noise::next`] per mantissa.
-    #[inline]
+    #[inline(always)]
     fn dither(&mut self, fixed: &mut [i32], exps: &[u8]) {
         let base = self.0;
         for (i, (f, &e)) in fixed.iter_mut().zip(exps).enumerate() {
@@ -629,6 +629,48 @@ impl Substream {
         dither: bool,
         t: &Tabs,
     ) -> Res {
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::avx() {
+            // SAFETY: the tier has these features.
+            return unsafe { self.decode_block_avx2(r, h, blk, out, imdct, noise, dither, t) };
+        }
+        self.decode_block_with::<false>(r, h, blk, out, imdct, noise, dither, t)
+    }
+
+    /// The same code compiled for newer CPUs: shifts by a variable amount without flags,
+    /// 256-bit vectors for the dither, the bit allocation and the conversion to `f32`. (No
+    /// operation is fused, the samples are the same.)
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_avx2(
+        &mut self,
+        r: &mut Bits,
+        h: &Header,
+        blk: usize,
+        out: &mut [Vec<f32>],
+        imdct: &mut Imdct,
+        noise: &mut Noise,
+        dither: bool,
+        t: &Tabs,
+    ) -> Res {
+        self.decode_block_with::<true>(r, h, blk, out, imdct, noise, dither, t)
+    }
+
+    /// `WIDE`: inside a function compiled for AVX2 and BMI.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_with<const WIDE: bool>(
+        &mut self,
+        r: &mut Bits,
+        h: &Header,
+        blk: usize,
+        out: &mut [Vec<f32>],
+        imdct: &mut Imdct,
+        noise: &mut Noise,
+        dither: bool,
+        t: &Tabs,
+    ) -> Res {
         let fbw = h.fbw;
         let lfe_ch = fbw + 1;
         let channels = h.channels;
@@ -1052,11 +1094,11 @@ impl Substream {
         let mut groups = Groups::default();
         let mut got_cpl = !cpl_in_use;
         for ch in 1..=channels {
-            self.read_channel(r, ch, blk, ch <= fbw && self.dither_flag[ch] && dither, &mut groups, noise, t);
+            self.read_channel::<WIDE>(r, ch, blk, ch <= fbw && self.dither_flag[ch] && dither, &mut groups, noise, t);
             let mut end = self.end_freq[ch];
             if ch <= fbw && self.channel_in_cpl[ch] {
                 if !got_cpl {
-                    self.read_channel(r, CPL, blk, dither, &mut groups, noise, t);
+                    self.read_channel::<WIDE>(r, CPL, blk, dither, &mut groups, noise, t);
                     got_cpl = true;
                 }
                 end = self.end_freq[CPL];
@@ -1229,8 +1271,60 @@ impl Substream {
     }
 
     /// Mantissas of one channel for block `blk` into `fixed[ch]`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn read_channel(
+    fn read_channel<const WIDE: bool>(
+        &mut self,
+        r: &mut Bits,
+        ch: usize,
+        blk: usize,
+        dither: bool,
+        groups: &mut Groups,
+        noise: &mut Noise,
+        t: &Tabs,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            // SAFETY: `WIDE` says that the CPU has these features.
+            return unsafe { self.read_channel_avx2(r, ch, blk, dither, groups, noise, t) };
+        }
+        self.read_channel_any(r, ch, blk, dither, groups, noise, t);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    fn read_channel_avx2(
+        &mut self,
+        r: &mut Bits,
+        ch: usize,
+        blk: usize,
+        dither: bool,
+        groups: &mut Groups,
+        noise: &mut Noise,
+        t: &Tabs,
+    ) {
+        self.read_channel_with(r, ch, blk, dither, groups, noise, t);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_channel_any(
+        &mut self,
+        r: &mut Bits,
+        ch: usize,
+        blk: usize,
+        dither: bool,
+        groups: &mut Groups,
+        noise: &mut Noise,
+        t: &Tabs,
+    ) {
+        self.read_channel_with(r, ch, blk, dither, groups, noise, t);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_channel_with(
         &mut self,
         r: &mut Bits,
         ch: usize,

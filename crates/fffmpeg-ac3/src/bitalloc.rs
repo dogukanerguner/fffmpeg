@@ -26,6 +26,7 @@ pub struct Dba {
 }
 
 /// Power spectral density per bin and integrated per band (clauses 6.2.2.2, 6.2.2.3).
+#[inline(always)]
 pub fn calc_psd(exps: &[u8; 256], start: usize, end: usize, psd: &mut [i16; 256], band_psd: &mut [i16; BANDS]) {
     for bin in start..end {
         psd[bin] = 3072 - ((exps[bin] as i16) << 7);
@@ -166,6 +167,7 @@ pub fn calc_mask(
 /// Bit allocation pointers from the masking curve (clause 6.2.2.7); `tab` is `baptab`
 /// or `hebaptab`. `snr_offset` is `(((csnroffst - 15) << 4) + fsnroffst) << 2`.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn calc_bap(
     mask: &[i16; BANDS],
     psd: &[i16; 256],
