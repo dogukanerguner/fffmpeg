@@ -266,6 +266,19 @@ pub struct Stream {
     /// Samples at the edges of every picture that the container says not to show: top,
     /// bottom, left, right.
     pub crop: [usize; 4],
+    pub attached: Attached,
+    /// The frame rate that the pictures themselves name, for streams without a container.
+    pub told_rate: Option<Rational>,
+}
+
+/// What a still picture (HEIC, AVIF) brings along.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Attached {
+    /// Bytes of the ICC profile and of the EXIF metadata, 0 for none.
+    pub icc: usize,
+    pub exif: usize,
+    /// The brightest sample, and the average of the brightest picture (cd/m²).
+    pub light: Option<(u16, u16)>,
 }
 
 /// Streams whose pictures are the tiles of one (HEIC and AVIF).
@@ -284,6 +297,7 @@ pub struct TileGrid {
     pub orientation: crate::Orientation,
     /// As [`Stream::crop`], of the whole picture.
     pub crop: [usize; 4],
+    pub attached: Attached,
 }
 
 impl Stream {
@@ -300,6 +314,8 @@ impl Stream {
             metadata: Metadata::new(),
             disposition: Disposition::default(),
             crop: [0; 4],
+            attached: Attached::default(),
+            told_rate: None,
         }
     }
     pub fn media_type(&self) -> MediaType {

@@ -12,6 +12,11 @@ use std::sync::Arc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// The system's keeps more memory than decoders with many threads use; see the module.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static GLOBAL: fffmpeg::blocks::Blocks = fffmpeg::blocks::Blocks::new();
+
 fn banner() -> String {
     format!(
         "{}\n  {} formats, {} codecs, {} filters · {} CPU threads\n",
@@ -488,6 +493,15 @@ fn resources() -> Option<(f64, f64, u64)> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    GLOBAL.start();
+    let code = transcode();
+    #[cfg(target_os = "macos")]
+    GLOBAL.report();
+    code
+}
+
+fn transcode() -> ExitCode {
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cl = match CommandLine::parse(&args) {

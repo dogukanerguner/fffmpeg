@@ -164,27 +164,39 @@ impl Filter<'_> {
         for uy in (first..end).step_by(2) {
             let line = &edges[uy * w..][..w];
             let other = if vertical { &edges[(uy + 1) * w..][..w] } else { &line[1..] };
-            let mut next = 0;
-            while next < w {
-                let ux = next;
-                // most blocks have no edge: look at eight units at a time
-                if let (Some(Ok(a)), Some(Ok(b))) =
-                    (line.get(ux..ux + 8).map(<[u8; 8]>::try_from), other.get(ux..ux + 8).map(<[u8; 8]>::try_from))
-                {
-                    if u64::from_ne_bytes(a) | u64::from_ne_bytes(b) == 0 {
-                        next += 8;
-                        continue;
+            // most blocks have no edge: eight units at a time, a byte of `some` for each
+            let mut some = 0;
+            let mut group = 0;
+            loop {
+                if some == 0 {
+                    if group >= w {
+                        break;
                     }
-                }
-                next += 2;
-                let kinds = [line[ux], other[ux]];
-                if kinds == [0, 0] {
+                    let eight = |from: &[u8]| {
+                        let mut b = [0; 8];
+                        match from.get(group..group + 8) {
+                            Some(from) => b.copy_from_slice(from),
+                            None => {
+                                let from = from.get(group..).unwrap_or(&[]);
+                                b[..from.len()].copy_from_slice(from);
+                            }
+                        }
+                        u64::from_le_bytes(b)
+                    };
+                    // (edges lie at every second unit, and kinds are not above 2)
+                    some = (eight(line) | eight(other)) & 0x0003_0003_0003_0003;
+                    group += 8;
                     continue;
                 }
+                let place = some.trailing_zeros() / 16;
+                some &= !(3 << (place * 16));
+                let ux = group - 8 + 2 * place as usize;
+                let kinds = [line[ux], other[ux]];
                 let q = uy * w + ux;
                 let cq = to_cb(ux, uy);
                 let cp = if vertical { to_cb(ux - 1, uy) } else { to_cb(ux, uy - 1) };
-                let intra = info.mode[cp] == MODE_INTRA || info.mode[cq] == MODE_INTRA;
+                let (bp, bq) = (info.cbs[cp], info.cbs[cq]);
+                let intra = bp.mode == MODE_INTRA || bq.mode == MODE_INTRA;
                 let on = [0, 1].map(|i| {
                     let q = q + i * along;
                     let p = q - back;
@@ -195,7 +207,7 @@ impl Filter<'_> {
                 }
                 let (x, y) = (ux * 4, uy * 4);
                 let header = &info.headers[info.header[row * s.ctb_w + (x >> s.log2_ctb)] as usize];
-                let qp = (info.qp[cp] as i32 + info.qp[cq] as i32 + 1) >> 1;
+                let qp = (bp.qp as i32 + bq.qp as i32 + 1) >> 1;
                 let keep = (info.untouched[cp], info.untouched[cq]);
                 let tc = |qp: i32, depth: u8| {
                     let q = (qp + 2 * intra as i32 + header.tc_offset).clamp(0, 53);
@@ -531,6 +543,10 @@ pub fn edge_offset<P: Pixel>(d: &mut [P], v: &[P], a: &[P], b: &[P], offset: &[i
     let (v, a, b) = (&v[..n], &a[..n], &b[..n]);
     #[cfg(target_arch = "aarch64")]
     if crate::arm::sao::edge(d, v, a, b, offset, bit_depth) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::x86::sao::edge(d, v, a, b, offset, bit_depth) {
         return;
     }
     for i in 0..n {

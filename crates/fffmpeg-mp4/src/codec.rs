@@ -478,6 +478,9 @@ pub struct Av1Seq {
     pub ss_x: bool,
     pub ss_y: bool,
     pub chroma_pos: u8,
+    pub full_range: bool,
+    /// Primaries, transfer and matrix, where the header has them.
+    pub color: Option<[u8; 3]>,
     pub width: usize,
     pub height: usize,
 }
@@ -570,15 +573,17 @@ pub fn parse_av1_sequence_header(p: &[u8]) -> Result<Av1Seq> {
         cp = r.read(8)?;
         tc = r.read(8)?;
         mc = r.read(8)?;
+        s.color = Some([cp as u8, tc as u8, mc as u8]);
     }
     if s.monochrome {
-        r.read_bit()?;
+        s.full_range = r.read_bit()?;
         s.ss_x = true;
         s.ss_y = true;
     } else if cp == 1 && tc == 13 && mc == 0 {
         // sRGB: 4:4:4
+        s.full_range = true;
     } else {
-        r.read_bit()?; // color_range
+        s.full_range = r.read_bit()?;
         match s.profile {
             0 => {
                 s.ss_x = true;
