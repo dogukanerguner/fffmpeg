@@ -276,7 +276,8 @@ impl Mpeg12Decoder {
 
     /// Room for a picture, with anything in it.
     fn planes(&mut self, across: usize, down: usize, chroma: u8) -> Arc<Planes> {
-        let free = self.used.iter_mut().position(|p| Arc::get_mut(p).is_some());
+        // (the last one that came is most likely still in the cache)
+        let free = self.used.iter_mut().rposition(|p| Arc::get_mut(p).is_some());
         if let Some(p) = free.map(|i| self.used.remove(i)) {
             if p.fits(across, down, chroma) {
                 return p;
