@@ -30,6 +30,7 @@ use crate::ffi::*;
 use crate::pixels;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::options::parse_size;
+use fffmpeg_core::rate_wish::{RateWish, WISHES};
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational,
     Result, VideoFrame,
@@ -230,7 +231,12 @@ impl Settings {
         if bit_rate == 0 {
             bit_rate = size_opt("b")?;
         }
-        let max_rate = size_opt("maxrate")?;
+        let mut max_rate = size_opt("maxrate")?;
+        if o.contains(WISHES) && bit_rate > 0 {
+            // Once lowered, macOS does not let the limit rise again, and beside a limit it does not
+            // obey a new average. The average alone is kept well enough.
+            max_rate = 0;
+        }
         let mut quality = None;
         for key in ["constant_quality", "q", "qscale", "global_quality"] {
             if let Some(v) = o.get_parsed::<f64>(key)? {
@@ -587,6 +593,13 @@ impl Session {
         Cf::from_owned(out).ok_or_else(|| Error::invalid("no pixel buffer"))
     }
 
+    /// Go on with this part of the bitrate.
+    fn set_rate(&self, s: &Settings, part: f64) {
+        // SAFETY: a constant of the framework.
+        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        set_prop(&self.session, key, cf::number_i64((s.bit_rate as f64 * part) as i64).as_ptr());
+    }
+
     fn encode(&self, image: &Cf, pts: CMTime, duration: CMTime, seq: usize, key: bool) -> OSStatus {
         let mut info = 0u32;
         let forced = key.then(|| {
@@ -734,6 +747,8 @@ pub(crate) struct VtEncoder {
     inband_fallback: bool,
     next_seq: usize,
     /// `-force_key_frames`, and what viewers ask for.
+    /// The network may want fewer bits.
+    wish: RateWish,
     forced: ForcedKeys,
     /// pts of submitted frames, ascending, not yet used as a dts.
     dts_queue: VecDeque<i64>,
@@ -802,6 +817,7 @@ impl VtEncoder {
             (1_000_000, 1, false)
         };
         let delay_known = !settings.reorder;
+        let wish = RateWish::new(&cfg.options, settings.bit_rate);
         Ok(Box::new(VtEncoder {
             settings,
             session,
@@ -813,6 +829,7 @@ impl VtEncoder {
             sets: ParamSets::default(),
             inband_fallback: false,
             next_seq: 1,
+            wish,
             forced: ForcedKeys::parse(&cfg.options, kind.name())?,
             dts_queue: VecDeque::new(),
             first_pts: None,
@@ -1000,6 +1017,9 @@ impl Encoder for VtEncoder {
         } else {
             CMTime::INVALID
         };
+        if let Some(part) = self.wish.changed() {
+            self.session.set_rate(&self.settings, part);
+        }
         let key = self.forced.wants_key(pts, self.time_base);
         let st = self.session.encode(&image, self.cm_time(pts), cm_dur, seq, key);
         if st != 0 {

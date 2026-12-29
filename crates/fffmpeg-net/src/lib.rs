@@ -220,6 +220,7 @@ pub const OPTION_NAMES: &[&str] = &[
     "rtpflags",
     "payload_type",
     "ssrc",
+    "rtp_timestamp",
     "seq",
     "cname",
     "rtcp_port",

@@ -23,6 +23,7 @@ pub mod pixconv;
 pub mod pixfmt;
 pub mod planepool;
 pub mod rate;
+pub mod rate_wish;
 pub mod rational;
 pub mod redact;
 pub mod registry;
