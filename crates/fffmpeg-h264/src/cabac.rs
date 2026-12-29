@@ -101,6 +101,18 @@ static NEXT: Next = {
     Next(t)
 };
 
+/// 2^40 / range, rounded up, for the ranges 256..=511: a dividend of 25 bits times this is
+/// too large by less than 2^-15, and a quotient lies at least 1/511 below the next number.
+static INVERSE: [u64; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (1u64 << 40).div_ceil(256 + i as u64);
+        i += 1;
+    }
+    t
+};
+
 /// Where each context variable is stored. The significance and last flags of the
 /// residual blocks whose contexts go by position (context indices 105..227 for frame
 /// and 277..399 for field macroblocks) are interleaved: the 61 pairs of a group lie
@@ -376,6 +388,150 @@ impl Cabac {
         self.avail = avail;
         self.pos = pos;
         end as usize - index as usize
+    }
+
+    /// Decisions with the contexts `set[table[k]]` for `k` from `from` down to 1. Writes
+    /// every `k` whose bin is 1 to `found`, in this order, and returns how many there are.
+    /// (The significance flags of a sub-block in H.265. A loop with every variable in a
+    /// register, as in `sig_map_bmi`.)
+    ///
+    /// # Safety
+    /// The CPU must have BMI2 and LZCNT. `from` is not zero, `table` is valid for `from + 1`
+    /// bytes, `set` for a state at each of them, and `found` for `from` bytes.
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+    #[inline(always)]
+    pub unsafe fn sig_run_bmi(&mut self, set: *mut State, table: *const u8, from: usize, found: *mut u8) -> usize {
+        debug_assert!(from > 0);
+        let (mut v, mut r, mut avail, mut pos) = (self.value, self.range, self.avail, self.pos);
+        let end: *mut u8;
+        // Registers inside the loop:
+        //   r8 value, r9 range, ebp avail, r10 state, r11 its address, r12 `k`, r13 `table`,
+        //   r14 where the next position is written, rbx `set`, r15 the successor table;
+        //   rax, rcx, rdx, rsi, rdi scratch.
+        // Stack: [rsp] pos, +8 max_pos, +16 ptr, then the saved rbp and rbx.
+        //
+        // SAFETY: the code reads the stream bytes that `refill` reads, reads and writes
+        // the states and writes the positions the caller vouches for. It pushes 40 bytes
+        // and pops them again (the block is not `nostack`), restores rbx and rbp, and
+        // changes no other register than the ones named.
+        unsafe {
+            std::arch::asm!(
+                "push rbx",
+                "push rbp",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "mov rbx, r12",
+                "mov ebp, r10d",
+                "mov r12, rsi",
+                ".p2align 4",
+                "2:",
+                "movzx r11d, byte ptr [r13 + r12]",
+                "lea r11, [rbx + r11*8]",
+                "mov r10, qword ptr [r11]",
+                // rangeTabLPS for the quarter of the range, at the scale of the range.
+                "rorx rcx, r9, 58",
+                "and ecx, 0x18",
+                "shlx rax, r10, rcx",
+                "and rax, qword ptr [rip + {mask}]",
+                // The shift after an LPS.
+                "lzcnt rdx, rax",
+                // MPS: the new range needs one shift when it is below 256.
+                "xor esi, esi",
+                "mov rdi, r9",
+                "sub rdi, rax",
+                "lea r9, [rdi + rdi]",
+                "cmovs r9, rdi",
+                "setns sil",
+                // LPS when the value is not below the MPS range.
+                "mov rcx, r8",
+                "shlx rax, rax, rdx",
+                "sub rcx, rdi",
+                // The state number, for its successors.
+                "movzx edi, r10b",
+                "cmovae r8, rcx",
+                "cmovae r9, rax",
+                "cmovae esi, edx",
+                "mov rax, qword ptr [r15 + rdi*8]",
+                "cmovae rax, qword ptr [r15 + rdi*8 + 1024]",
+                "mov ecx, 0",
+                "setae cl",
+                "shlx r8, r8, rsi",
+                // bin = valMPS ^ LPS
+                "xor ecx, edi",
+                "and ecx, 1",
+                "mov qword ptr [r11], rax",
+                "sub ebp, esi",
+                "cmp ebp, 24",
+                "jl 8f",
+                "3:",
+                "mov byte ptr [r14], r12b",
+                "add r14, rcx",
+                "dec r12",
+                "jnz 2b",
+                "jmp 7f",
+                // Refill: 32 more bits below the ones still there.
+                "8:",
+                "mov rax, qword ptr [rsp]",
+                "mov rdi, qword ptr [rsp + 8]",
+                "cmp rdi, rax",
+                "cmova rdi, rax",
+                "add rax, 4",
+                "mov qword ptr [rsp], rax",
+                "mov rax, qword ptr [rsp + 16]",
+                "mov edi, dword ptr [rax + rdi]",
+                "bswap edi",
+                "mov edx, 23",
+                "sub edx, ebp",
+                "shlx rdi, rdi, rdx",
+                "or r8, rdi",
+                "add ebp, 32",
+                "jmp 3b",
+                "7:",
+                "mov r10d, ebp",
+                "mov rdx, qword ptr [rsp]",
+                "add rsp, 24",
+                "pop rbp",
+                "pop rbx",
+                mask = sym RLPS_MASK_MEM,
+                inout("rax") self.ptr => _,
+                inout("rcx") self.max_pos => _,
+                inout("rdx") pos,
+                inout("rsi") from => _,
+                out("rdi") _,
+                inout("r8") v,
+                inout("r9") r,
+                inout("r10") avail,
+                out("r11") _,
+                inout("r12") set => _,
+                in("r13") table,
+                inout("r14") found => end,
+                in("r15") NEXT.0.as_ptr(),
+            );
+        }
+        self.value = v;
+        self.range = r;
+        self.avail = avail;
+        self.pos = pos;
+        end as usize - found as usize
+    }
+
+    /// The next `n` bypass bins (up to 16), the first one on top, without taking them: they
+    /// are the digits of the quotient of value and range, which takes one multiplication.
+    #[inline(always)]
+    pub fn peek_bypass(&self, n: u32) -> u32 {
+        debug_assert!(n <= 16);
+        // (below `range` the value has nothing but the bits that follow; at least 24 are there)
+        let inverse = INVERSE[(self.range >> 55) as usize & 255];
+        (((self.value >> (55 - n)) * inverse) >> 40) as u32
+    }
+
+    /// Take `n` bypass bins that are `bins`.
+    #[inline(always)]
+    pub fn take_bypass(&mut self, bins: u32, n: u32) {
+        self.value = self.value.wrapping_sub(bins as u64 * (self.range >> n)) << n;
+        self.avail -= n as i32;
+        self.refill();
     }
 
     /// The arithmetic part of a decision: updates range, value and `state` and returns
@@ -676,5 +832,79 @@ pub fn init_states(states: &mut [State; NUM_CTX], variant: usize, slice_qp: i32)
     for (ctx, mn) in tab.iter().enumerate() {
         let pre = (((mn[0] as i32 * qp) >> 4) + mn[1] as i32).clamp(1, 126);
         states[slot(ctx)] = EXPANDED[if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes without a pattern.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut byte = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        };
+        // (the first nine bits are an offset below 510)
+        let mut v: Vec<u8> = std::iter::once(0x5a).chain((1..n).map(|_| byte())).collect();
+        v.resize(n + crate::bits::PADDING, 0);
+        v
+    }
+
+    fn engine(data: &[u8]) -> Cabac {
+        let mut e = Cabac::empty();
+        // SAFETY: `noise` puts the padding behind the data.
+        unsafe { e.init(data.as_ptr(), data.len() - crate::bits::PADDING) };
+        e
+    }
+
+    fn same(a: &Cabac, b: &Cabac) {
+        assert_eq!((a.value, a.range, a.avail, a.pos), (b.value, b.range, b.avail, b.pos));
+    }
+
+    #[test]
+    fn bypass_bins_by_division() {
+        let data = noise(60_000);
+        let (mut a, mut b) = (engine(&data), engine(&data));
+        let mut states = [context(20), context(20)];
+        for i in 0..20_000u32 {
+            // (a decision in between, for another range)
+            assert_eq!(a.decode_x::<false>(&mut states[0]), b.decode_x::<false>(&mut states[1]));
+            let n = i % 17;
+            let bins = a.peek_bypass(n);
+            assert_eq!(bins, b.bypass_bits(n), "{n} bins, range {}", b.range >> 55);
+            a.take_bypass(bins, n);
+            same(&a, &b);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+    fn runs_of_flags() {
+        if !(is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("lzcnt")) {
+            return;
+        }
+        let data = noise(20_000);
+        let (mut a, mut b) = (engine(&data), engine(&data));
+        let table: [u8; 16] = std::array::from_fn(|k| (k * 7 % 11) as u8);
+        let mut x: [State; 16] = std::array::from_fn(|k| context(k as u8 * 5));
+        let mut y = x;
+        for i in 0..8_000 {
+            let from = i % 15 + 1;
+            let (mut found, mut expected) = ([0u8; 16], Vec::new());
+            // SAFETY: the instructions are there, and the arrays have 16 entries.
+            let n = unsafe { a.sig_run_bmi(x.as_mut_ptr(), table.as_ptr(), from, found.as_mut_ptr()) };
+            for k in (1..=from).rev() {
+                if b.decode_x::<false>(&mut y[table[k] as usize]) != 0 {
+                    expected.push(k as u8);
+                }
+            }
+            assert_eq!(found[..n], expected[..]);
+            assert!(x == y);
+            same(&a, &b);
+        }
     }
 }

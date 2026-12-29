@@ -1278,7 +1278,9 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 greater != 0 && e.decode_x::<BMI>(&mut ctx[GREATER2 + set + 4 * chroma as usize]) as u32 != 0;
             let hidden = self.pps.sign_data_hiding && !cu.lossless && found[0] - found[count - 1] > 3;
             let signs = count - hidden as usize;
-            let mut sign_bits = e.bypass_bits(signs as u32) << (16 - signs);
+            let mut sign_bits = e.peek_bypass(signs as u32);
+            e.take_bypass(sign_bits, signs as u32);
+            sign_bits <<= 16 - signs;
             let corner = (by * n + bx) * 4;
             // which of the 16 there are, by rows of four
             let mut used = 0u32;
@@ -1353,6 +1355,17 @@ pub fn chroma_qp(i: i32) -> i32 {
 /// `coeff_abs_level_remaining`
 #[inline(always)]
 fn remaining(e: &mut Engine, rice: u32) -> i32 {
+    // mostly all of it is among the next 16 bins
+    let next = e.peek_bypass(16);
+    let prefix = (!(next << 16)).leading_zeros();
+    let bits = rice + prefix.saturating_sub(3);
+    let all = prefix + 1 + bits;
+    if all <= 16 {
+        let bins = next >> (16 - all);
+        e.take_bypass(bins, all);
+        let base = if prefix <= 3 { prefix } else { (1 << (prefix - 3)) + 2 };
+        return ((base << rice) + (bins & ((1 << bits) - 1))) as i32;
+    }
     let mut prefix = 0;
     while prefix < 32 && e.bypass() != 0 {
         prefix += 1;
