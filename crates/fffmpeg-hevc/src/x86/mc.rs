@@ -6,26 +6,28 @@ use crate::inter::{Shape, Target, ROW, ROWS};
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
-/// A vector of `L` lanes of 16 bits.
+/// A vector of 16-bit lanes: `L` neighbours of a row, of one row or of `ROWS` below each other,
+/// which are `step` elements apart in memory.
 ///
 /// # Safety
 /// All methods need a processor with the instructions, and pointers valid for `L` elements.
 pub trait Lanes: Copy {
     const L: usize;
-    unsafe fn load(p: *const i16) -> Self;
-    unsafe fn store(self, p: *mut i16);
-    unsafe fn widen(p: *const u8) -> Self;
+    const ROWS: usize = 1;
+    unsafe fn load(p: *const i16, step: usize) -> Self;
+    unsafe fn store(self, p: *mut i16, step: usize);
+    unsafe fn widen(p: *const u8, step: usize) -> Self;
     /// Store lanes as bytes, saturated.
-    unsafe fn narrow(self, p: *mut u8);
+    unsafe fn narrow(self, p: *mut u8, step: usize);
     /// The first two, four or six lanes only, as bytes and as they are.
-    unsafe fn narrow_some(self, p: *mut u8, n: usize);
-    unsafe fn store_some(self, p: *mut i16, n: usize);
+    unsafe fn narrow_some(self, p: *mut u8, step: usize, n: usize);
+    unsafe fn store_some(self, p: *mut i16, step: usize, n: usize);
     unsafe fn all16(v: i16) -> Self;
     unsafe fn all32(v: i32) -> Self;
-    /// The bytes at `a` and `b` in turns.
-    unsafe fn pairs(a: *const u8, b: *const u8) -> Self;
+    /// The bytes of a row and of the one below in turns.
+    unsafe fn pairs(p: *const u8, step: usize) -> Self;
     /// For every eight lanes the 16 bytes that begin at the first of them.
-    unsafe fn around(p: *const u8) -> Self;
+    unsafe fn around(p: *const u8, step: usize) -> Self;
     unsafe fn shuffle(self, by: __m128i) -> Self;
     unsafe fn low(self, b: Self) -> Self;
     unsafe fn high(self, b: Self) -> Self;
@@ -58,9 +60,9 @@ macro_rules! lanes {
         impl Lanes for $t {
             const L: usize = $n;
             #[inline(always)]
-            unsafe fn load(p: *const i16) -> Self { unsafe { $load(p.cast()) } }
+            unsafe fn load(p: *const i16, _: usize) -> Self { unsafe { $load(p.cast()) } }
             #[inline(always)]
-            unsafe fn store(self, p: *mut i16) { unsafe { $store(p.cast(), self) } }
+            unsafe fn store(self, p: *mut i16, _: usize) { unsafe { $store(p.cast(), self) } }
             #[inline(always)]
             unsafe fn all16(v: i16) -> Self { unsafe { $set16(v) } }
             #[inline(always)]
@@ -105,15 +107,15 @@ lanes!(__m128i, 8, _mm_loadu_si128 _mm_storeu_si128 _mm_set1_epi16 _mm_set1_epi3
     _mm_sra_epi16 _mm_sll_epi16 _mm_sra_epi32 _mm_sll_epi32 _mm_packs_epi32 (|a, b| _mm_blend_epi16::<0xaa>(a, b)), _mm_min_epi16 _mm_max_epi16,
     (|v| v), {
     #[inline(always)]
-    unsafe fn widen(p: *const u8) -> Self {
+    unsafe fn widen(p: *const u8, _: usize) -> Self {
         unsafe { _mm_cvtepu8_epi16(_mm_loadl_epi64(p.cast())) }
     }
     #[inline(always)]
-    unsafe fn narrow(self, p: *mut u8) {
+    unsafe fn narrow(self, p: *mut u8, _: usize) {
         unsafe { _mm_storel_epi64(p.cast(), _mm_packus_epi16(self, self)) }
     }
     #[inline(always)]
-    unsafe fn narrow_some(self, p: *mut u8, n: usize) {
+    unsafe fn narrow_some(self, p: *mut u8, _: usize, n: usize) {
         unsafe {
             let v = _mm_packus_epi16(self, self);
             if n >= 4 {
@@ -126,7 +128,7 @@ lanes!(__m128i, 8, _mm_loadu_si128 _mm_storeu_si128 _mm_set1_epi16 _mm_set1_epi3
         }
     }
     #[inline(always)]
-    unsafe fn store_some(self, p: *mut i16, n: usize) {
+    unsafe fn store_some(self, p: *mut i16, _: usize, n: usize) {
         unsafe {
             if n >= 4 {
                 _mm_storel_epi64(p.cast(), self);
@@ -138,11 +140,11 @@ lanes!(__m128i, 8, _mm_loadu_si128 _mm_storeu_si128 _mm_set1_epi16 _mm_set1_epi3
         }
     }
     #[inline(always)]
-    unsafe fn pairs(a: *const u8, b: *const u8) -> Self {
-        unsafe { _mm_unpacklo_epi8(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast())) }
+    unsafe fn pairs(p: *const u8, step: usize) -> Self {
+        unsafe { _mm_unpacklo_epi8(_mm_loadl_epi64(p.cast()), _mm_loadl_epi64(p.add(step).cast())) }
     }
     #[inline(always)]
-    unsafe fn around(p: *const u8) -> Self {
+    unsafe fn around(p: *const u8, _: usize) -> Self {
         unsafe { _mm_loadu_si128(p.cast()) }
     }
 });
@@ -153,33 +155,33 @@ lanes!(__m256i, 16, _mm256_loadu_si256 _mm256_storeu_si256 _mm256_set1_epi16 _mm
     (|a, b| _mm256_blend_epi16::<0xaa>(a, b)), _mm256_min_epi16 _mm256_max_epi16,
     (|v| _mm256_broadcastsi128_si256(v)), {
     #[inline(always)]
-    unsafe fn widen(p: *const u8) -> Self {
+    unsafe fn widen(p: *const u8, _: usize) -> Self {
         unsafe { _mm256_cvtepu8_epi16(_mm_loadu_si128(p.cast())) }
     }
     #[inline(always)]
-    unsafe fn narrow(self, p: *mut u8) {
+    unsafe fn narrow(self, p: *mut u8, _: usize) {
         unsafe {
             let v = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi16(self, self));
             _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(v))
         }
     }
     #[inline(always)]
-    unsafe fn narrow_some(self, p: *mut u8, n: usize) {
-        unsafe { _mm256_castsi256_si128(self).narrow_some(p, n) }
+    unsafe fn narrow_some(self, p: *mut u8, step: usize, n: usize) {
+        unsafe { _mm256_castsi256_si128(self).narrow_some(p, step, n) }
     }
     #[inline(always)]
-    unsafe fn store_some(self, p: *mut i16, n: usize) {
-        unsafe { _mm256_castsi256_si128(self).store_some(p, n) }
+    unsafe fn store_some(self, p: *mut i16, step: usize, n: usize) {
+        unsafe { _mm256_castsi256_si128(self).store_some(p, step, n) }
     }
     #[inline(always)]
-    unsafe fn pairs(a: *const u8, b: *const u8) -> Self {
+    unsafe fn pairs(p: *const u8, step: usize) -> Self {
         unsafe {
-            let (a, b) = (_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            let (a, b) = (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(step).cast()));
             _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(_mm_unpacklo_epi8(a, b)), _mm_unpackhi_epi8(a, b))
         }
     }
     #[inline(always)]
-    unsafe fn around(p: *const u8) -> Self {
+    unsafe fn around(p: *const u8, _: usize) -> Self {
         unsafe {
             let v = _mm256_castsi128_si256(_mm_loadu_si128(p.cast()));
             _mm256_inserti128_si256::<1>(v, _mm_loadu_si128(p.add(8).cast()))
@@ -193,35 +195,35 @@ lanes!(__m512i, 32, _mm512_loadu_si512 _mm512_storeu_si512 _mm512_set1_epi16 _mm
     (|a, b| _mm512_mask_blend_epi16(0xaaaa_aaaa, a, b)), _mm512_min_epi16 _mm512_max_epi16,
     (|v| _mm512_broadcast_i32x4(v)), {
     #[inline(always)]
-    unsafe fn widen(p: *const u8) -> Self {
+    unsafe fn widen(p: *const u8, _: usize) -> Self {
         unsafe { _mm512_cvtepu8_epi16(_mm256_loadu_si256(p.cast())) }
     }
     #[inline(always)]
-    unsafe fn narrow(self, p: *mut u8) {
+    unsafe fn narrow(self, p: *mut u8, _: usize) {
         unsafe {
             let v = _mm512_max_epi16(self, _mm512_setzero_si512());
             _mm256_storeu_si256(p.cast(), _mm512_cvtusepi16_epi8(v))
         }
     }
     #[inline(always)]
-    unsafe fn narrow_some(self, p: *mut u8, n: usize) {
-        unsafe { _mm512_castsi512_si128(self).narrow_some(p, n) }
+    unsafe fn narrow_some(self, p: *mut u8, step: usize, n: usize) {
+        unsafe { _mm512_castsi512_si128(self).narrow_some(p, step, n) }
     }
     #[inline(always)]
-    unsafe fn store_some(self, p: *mut i16, n: usize) {
-        unsafe { _mm512_castsi512_si128(self).store_some(p, n) }
+    unsafe fn store_some(self, p: *mut i16, step: usize, n: usize) {
+        unsafe { _mm512_castsi512_si128(self).store_some(p, step, n) }
     }
     #[inline(always)]
-    unsafe fn pairs(a: *const u8, b: *const u8) -> Self {
+    unsafe fn pairs(p: *const u8, step: usize) -> Self {
         unsafe {
-            let (low, high) = (__m256i::pairs(a, b), __m256i::pairs(a.add(16), b.add(16)));
+            let (low, high) = (__m256i::pairs(p, step), __m256i::pairs(p.add(16), step));
             _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high)
         }
     }
     #[inline(always)]
-    unsafe fn around(p: *const u8) -> Self {
+    unsafe fn around(p: *const u8, _: usize) -> Self {
         unsafe {
-            let (low, high) = (__m256i::around(p), __m256i::around(p.add(16)));
+            let (low, high) = (__m256i::around(p, 0), __m256i::around(p.add(16), 0));
             _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high)
         }
     }
@@ -238,8 +240,8 @@ struct Vnni<T>(T);
 macro_rules! vnni {
     ($t:ty, $dot:ident) => {
         vnni! { @ $t, $dot,
-            { all16(v: i16) all32(v: i32) load(p: *const i16) widen(p: *const u8) pairs(a: *const u8, b: *const u8)
-              around(p: *const u8) }
+            { all16(v: i16) all32(v: i32) load(p: *const i16, step: usize) widen(p: *const u8, step: usize)
+              pairs(p: *const u8, step: usize) around(p: *const u8, step: usize) }
             { add16 adds16 add32 maddubs madd low high packs weave limit }
             { shuffle sra16 sll16 sra32 sll32 }
         }
@@ -254,13 +256,13 @@ macro_rules! vnni {
             $(#[inline(always)]
             unsafe fn $by(self, n: __m128i) -> Self { unsafe { Vnni(self.0.$by(n)) } })*
             #[inline(always)]
-            unsafe fn store(self, p: *mut i16) { unsafe { self.0.store(p) } }
+            unsafe fn store(self, p: *mut i16, step: usize) { unsafe { self.0.store(p, step) } }
             #[inline(always)]
-            unsafe fn narrow(self, p: *mut u8) { unsafe { self.0.narrow(p) } }
+            unsafe fn narrow(self, p: *mut u8, step: usize) { unsafe { self.0.narrow(p, step) } }
             #[inline(always)]
-            unsafe fn narrow_some(self, p: *mut u8, n: usize) { unsafe { self.0.narrow_some(p, n) } }
+            unsafe fn narrow_some(self, p: *mut u8, step: usize, n: usize) { unsafe { self.0.narrow_some(p, step, n) } }
             #[inline(always)]
-            unsafe fn store_some(self, p: *mut i16, n: usize) { unsafe { self.0.store_some(p, n) } }
+            unsafe fn store_some(self, p: *mut i16, step: usize, n: usize) { unsafe { self.0.store_some(p, step, n) } }
             #[inline(always)]
             unsafe fn madd_to(self, v: Self, f: Self) -> Self { unsafe { Vnni($dot(self.0, v.0, f.0)) } }
         }
@@ -269,59 +271,203 @@ macro_rules! vnni {
 vnni!(__m128i, _mm_dpwssd_epi32);
 vnni!(__m256i, _mm256_dpwssd_epi32);
 
+/// Two rows in the halves of a vector: for blocks that are not as wide as it is.
+#[derive(Clone, Copy)]
+struct Twin<T>(T);
+
+/// A vector of two halves.
+trait Halves: Lanes {
+    type Half: Lanes;
+    unsafe fn join(a: Self::Half, b: Self::Half) -> Self;
+    unsafe fn split(self) -> (Self::Half, Self::Half);
+    /// Each half as bytes, saturated.
+    #[inline(always)]
+    unsafe fn narrow_halves(self, p: *mut u8, step: usize) {
+        unsafe {
+            let (a, b) = self.split();
+            a.narrow(p, 0);
+            b.narrow(p.add(step), 0);
+        }
+    }
+}
+
+impl Halves for __m256i {
+    type Half = __m128i;
+    #[inline(always)]
+    unsafe fn join(a: __m128i, b: __m128i) -> Self {
+        unsafe { _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b) }
+    }
+    #[inline(always)]
+    unsafe fn split(self) -> (__m128i, __m128i) {
+        unsafe { (_mm256_castsi256_si128(self), _mm256_extracti128_si256::<1>(self)) }
+    }
+    #[inline(always)]
+    unsafe fn narrow_halves(self, p: *mut u8, step: usize) {
+        unsafe {
+            let (a, b) = _mm256_packus_epi16(self, self).split();
+            _mm_storel_epi64(p.cast(), a);
+            _mm_storel_epi64(p.add(step).cast(), b);
+        }
+    }
+}
+
+impl Halves for Vnni<__m256i> {
+    type Half = Vnni<__m128i>;
+    #[inline(always)]
+    unsafe fn join(a: Self::Half, b: Self::Half) -> Self {
+        unsafe { Vnni(__m256i::join(a.0, b.0)) }
+    }
+    #[inline(always)]
+    unsafe fn split(self) -> (Self::Half, Self::Half) {
+        unsafe {
+            let (a, b) = self.0.split();
+            (Vnni(a), Vnni(b))
+        }
+    }
+    #[inline(always)]
+    unsafe fn narrow_halves(self, p: *mut u8, step: usize) {
+        unsafe { self.0.narrow_halves(p, step) }
+    }
+}
+
+impl Halves for __m512i {
+    type Half = __m256i;
+    #[inline(always)]
+    unsafe fn join(a: __m256i, b: __m256i) -> Self {
+        unsafe { _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b) }
+    }
+    #[inline(always)]
+    unsafe fn split(self) -> (__m256i, __m256i) {
+        unsafe { (_mm512_castsi512_si256(self), _mm512_extracti64x4_epi64::<1>(self)) }
+    }
+    #[inline(always)]
+    unsafe fn narrow_halves(self, p: *mut u8, step: usize) {
+        unsafe {
+            let v = _mm512_cvtusepi16_epi8(_mm512_max_epi16(self, _mm512_setzero_si512()));
+            _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(v));
+            _mm_storeu_si128(p.add(step).cast(), _mm256_extracti128_si256::<1>(v));
+        }
+    }
+}
+
+macro_rules! twin {
+    ({ $($two:ident)* } { $($by:ident)* }) => {
+        impl<T: Halves> Lanes for Twin<T> {
+            const L: usize = T::Half::L;
+            const ROWS: usize = 2;
+            #[inline(always)]
+            unsafe fn all16(v: i16) -> Self { unsafe { Twin(T::all16(v)) } }
+            #[inline(always)]
+            unsafe fn all32(v: i32) -> Self { unsafe { Twin(T::all32(v)) } }
+            #[inline(always)]
+            unsafe fn load(p: *const i16, step: usize) -> Self {
+                unsafe { Twin(T::join(T::Half::load(p, 0), T::Half::load(p.add(step), 0))) }
+            }
+            #[inline(always)]
+            unsafe fn widen(p: *const u8, step: usize) -> Self {
+                unsafe { Twin(T::join(T::Half::widen(p, 0), T::Half::widen(p.add(step), 0))) }
+            }
+            #[inline(always)]
+            unsafe fn pairs(p: *const u8, step: usize) -> Self {
+                unsafe { Twin(T::join(T::Half::pairs(p, step), T::Half::pairs(p.add(step), step))) }
+            }
+            #[inline(always)]
+            unsafe fn around(p: *const u8, step: usize) -> Self {
+                unsafe { Twin(T::join(T::Half::around(p, 0), T::Half::around(p.add(step), 0))) }
+            }
+            #[inline(always)]
+            unsafe fn store(self, p: *mut i16, step: usize) {
+                unsafe {
+                    let (a, b) = self.0.split();
+                    a.store(p, 0);
+                    b.store(p.add(step), 0);
+                }
+            }
+            #[inline(always)]
+            unsafe fn narrow(self, p: *mut u8, step: usize) { unsafe { self.0.narrow_halves(p, step) } }
+            #[inline(always)]
+            unsafe fn narrow_some(self, p: *mut u8, step: usize, n: usize) {
+                unsafe {
+                    let (a, b) = self.0.split();
+                    a.narrow_some(p, 0, n);
+                    b.narrow_some(p.add(step), 0, n);
+                }
+            }
+            #[inline(always)]
+            unsafe fn store_some(self, p: *mut i16, step: usize, n: usize) {
+                unsafe {
+                    let (a, b) = self.0.split();
+                    a.store_some(p, 0, n);
+                    b.store_some(p.add(step), 0, n);
+                }
+            }
+            #[inline(always)]
+            unsafe fn madd_to(self, v: Self, f: Self) -> Self { unsafe { Twin(self.0.madd_to(v.0, f.0)) } }
+            $(#[inline(always)]
+            unsafe fn $two(self, b: Self) -> Self { unsafe { Twin(self.0.$two(b.0)) } })*
+            $(#[inline(always)]
+            unsafe fn $by(self, n: __m128i) -> Self { unsafe { Twin(self.0.$by(n)) } })*
+        }
+    };
+}
+twin! {
+    { add16 adds16 add32 maddubs madd low high packs weave limit }
+    { shuffle sra16 sll16 sra32 sll32 }
+}
+
 /// Samples of a picture.
 pub trait Px: Copy + Default {
     const BYTES: bool;
     /// # Safety
     /// See [`Lanes`].
-    unsafe fn get<T: Lanes>(p: *const Self) -> T;
+    unsafe fn get<T: Lanes>(p: *const Self, step: usize) -> T;
     /// Store lanes, limited to 0..=max.
     ///
     /// # Safety
     /// See [`Lanes`].
-    unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut Self);
+    unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut Self, step: usize);
     /// The first two, four or six of them.
     ///
     /// # Safety
     /// See [`Lanes`].
-    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut Self, n: usize);
+    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut Self, step: usize, n: usize);
 }
 
 impl Px for u8 {
     const BYTES: bool = true;
     #[inline(always)]
-    unsafe fn get<T: Lanes>(p: *const u8) -> T {
-        unsafe { T::widen(p) }
+    unsafe fn get<T: Lanes>(p: *const u8, step: usize) -> T {
+        unsafe { T::widen(p, step) }
     }
     #[inline(always)]
-    unsafe fn put<T: Lanes>(v: T, _max: i16, p: *mut u8) {
-        unsafe { v.narrow(p) }
+    unsafe fn put<T: Lanes>(v: T, _max: i16, p: *mut u8, step: usize) {
+        unsafe { v.narrow(p, step) }
     }
     #[inline(always)]
-    unsafe fn put_some<T: Lanes>(v: T, _max: i16, p: *mut u8, n: usize) {
-        unsafe { v.narrow_some(p, n) }
+    unsafe fn put_some<T: Lanes>(v: T, _max: i16, p: *mut u8, step: usize, n: usize) {
+        unsafe { v.narrow_some(p, step, n) }
     }
 }
 
 impl Px for u16 {
     const BYTES: bool = false;
     #[inline(always)]
-    unsafe fn get<T: Lanes>(p: *const u16) -> T {
-        unsafe { T::load(p.cast()) }
+    unsafe fn get<T: Lanes>(p: *const u16, step: usize) -> T {
+        unsafe { T::load(p.cast(), step) }
     }
     #[inline(always)]
-    unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut u16) {
-        unsafe { v.limit(T::all16(max)).store(p.cast()) }
+    unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut u16, step: usize) {
+        unsafe { v.limit(T::all16(max)).store(p.cast(), step) }
     }
     #[inline(always)]
-    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut u16, n: usize) {
-        unsafe { v.limit(T::all16(max)).store_some(p.cast(), n) }
+    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut u16, step: usize, n: usize) {
+        unsafe { v.limit(T::all16(max)).store_some(p.cast(), step, n) }
     }
 }
 
 /// Where the results of a filter go.
 trait Sink: Copy {
-    /// Take the lanes for `n` samples from (x, y) on: all of them, or the first few of 8.
+    /// Take the lanes for `n` samples of a row from (x, y) on: all of them, or the first few of 8.
     unsafe fn take<T: Lanes>(self, v: T, x: usize, y: usize, n: usize);
 }
 
@@ -332,7 +478,7 @@ impl Sink for ToBlock {
     #[inline(always)]
     unsafe fn take<T: Lanes>(self, v: T, x: usize, y: usize, _n: usize) {
         // (rows have room for whole vectors)
-        unsafe { v.store(self.0.add(y * ROW + x)) }
+        unsafe { v.store(self.0.add(y * ROW + x), ROW) }
     }
 }
 
@@ -355,9 +501,9 @@ unsafe fn put<P: Px, T: Lanes>(s: ToPicture<P>, v: T, x: usize, y: usize, n: usi
     unsafe {
         let p = s.dst.add(y * s.stride + x);
         if n == T::L {
-            P::put(v, s.max, p);
+            P::put(v, s.max, p, s.stride);
         } else {
-            P::put_some(v, s.max, p, n);
+            P::put_some(v, s.max, p, s.stride, n);
         }
     }
 }
@@ -375,7 +521,7 @@ impl<P: Px> Sink for Both<P> {
         let s = self.0;
         unsafe {
             // (a sum that saturates is beyond the largest sample anyway)
-            let sum = v.adds16(T::load(s.other.add(y * ROW + x))).adds16(T::all16(s.round));
+            let sum = v.adds16(T::load(s.other.add(y * ROW + x), ROW)).adds16(T::all16(s.round));
             put(s, sum.sra16(s.shift), x, y, n)
         }
     }
@@ -383,7 +529,22 @@ impl<P: Px> Sink for Both<P> {
 
 /// Work on a strip of a block as wide as a vector.
 trait Strip {
-    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize);
+    /// The rows of the whole block.
+    fn rows(&self) -> usize;
+    /// `n` columns from `x` on, of `h` rows from `y` on: whole vectors.
+    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize, y: usize, h: usize);
+}
+
+/// A strip in vectors of two rows, and the last row alone if their number is odd.
+#[inline(always)]
+unsafe fn by_two<T: Halves>(s: &impl Strip, x: usize, n: usize) {
+    let h = s.rows();
+    unsafe {
+        s.strip::<Twin<T>>(x, n, 0, h & !1);
+        if h & 1 != 0 {
+            s.strip::<T::Half>(x, n, h - 1, 1);
+        }
+    }
 }
 
 /// What the processor has.
@@ -394,25 +555,26 @@ const AVX512: u8 = 3;
 
 #[inline(always)]
 unsafe fn strips<const TIER: u8>(w: usize, s: impl Strip) {
-    let mut x = 0;
+    let (mut x, h) = (0, s.rows());
     unsafe {
         while TIER == AVX512 && w - x >= 32 {
-            s.strip::<__m512i>(x, 32);
+            s.strip::<__m512i>(x, 32, 0, h);
             x += 32;
         }
         while TIER >= AVX2 && w - x >= 16 {
             if TIER == AVX512 {
-                s.strip::<Vnni<__m256i>>(x, 16);
+                by_two::<__m512i>(&s, x, 16);
             } else {
-                s.strip::<__m256i>(x, 16);
+                s.strip::<__m256i>(x, 16, 0, h);
             }
             x += 16;
         }
         while x < w {
-            if TIER == AVX512 {
-                s.strip::<Vnni<__m128i>>(x, (w - x).min(8));
-            } else {
-                s.strip::<__m128i>(x, (w - x).min(8));
+            let n = (w - x).min(8);
+            match TIER {
+                AVX512 => by_two::<Vnni<__m256i>>(&s, x, n),
+                AVX2 => by_two::<__m256i>(&s, x, n),
+                _ => s.strip::<__m128i>(x, n, 0, h),
             }
             x += 8;
         }
@@ -430,9 +592,14 @@ struct Copy14<P, S> {
 
 impl<P: Px, S: Sink> Strip for Copy14<P, S> {
     #[inline(always)]
-    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize) {
-        for y in 0..self.h {
-            unsafe { self.sink.take(P::get::<T>(self.src.add(y * self.stride + x)).sll16(self.up), x, y, n) }
+    fn rows(&self) -> usize {
+        self.h
+    }
+    #[inline(always)]
+    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize, y: usize, h: usize) {
+        for y in (y..y + h).step_by(T::ROWS) {
+            let v = unsafe { P::get::<T>(self.src.add(y * self.stride + x), self.stride) };
+            unsafe { self.sink.take(v.sll16(self.up), x, y, n) }
         }
     }
 }
@@ -449,7 +616,11 @@ struct Rows<'a, P, S, const N: usize> {
 
 impl<P: Px, S: Sink, const N: usize> Strip for Rows<'_, P, S, N> {
     #[inline(always)]
-    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize) {
+    fn rows(&self) -> usize {
+        self.h
+    }
+    #[inline(always)]
+    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize, y: usize, h: usize) {
         unsafe {
             if P::BYTES {
                 let f: [T; 4] = std::array::from_fn(|i| T::all16(pair8(self.f, i)));
@@ -457,8 +628,8 @@ impl<P: Px, S: Sink, const N: usize> Strip for Rows<'_, P, S, N> {
                     let first = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
                     _mm_add_epi8(first, _mm_set1_epi8(2 * i as i8))
                 });
-                for y in 0..self.h {
-                    let v = T::around(self.src.add(y * self.stride + x).cast());
+                for y in (y..y + h).step_by(T::ROWS) {
+                    let v = T::around(self.src.add(y * self.stride + x).cast(), self.stride);
                     let mut sum = v.shuffle(by[0]).maddubs(f[0]);
                     for i in 1..N / 2 {
                         sum = sum.add16(v.shuffle(by[i]).maddubs(f[i]));
@@ -468,13 +639,14 @@ impl<P: Px, S: Sink, const N: usize> Strip for Rows<'_, P, S, N> {
             } else {
                 let f: [T; 4] = std::array::from_fn(|i| T::all32(pair16(self.f, i)));
                 let (down, up) = (count(self.shift), count(16 - self.shift));
-                for y in 0..self.h {
+                for y in (y..y + h).step_by(T::ROWS) {
                     let p: *const i16 = self.src.add(y * self.stride + x).cast();
+                    let load = |i: usize| T::load(p.add(i), self.stride);
                     // pairs from even samples on give every other result, those from odd ones the rest
-                    let (mut even, mut odd) = (T::load(p).madd(f[0]), T::load(p.add(1)).madd(f[0]));
+                    let (mut even, mut odd) = (load(0).madd(f[0]), load(1).madd(f[0]));
                     for i in 1..N / 2 {
-                        even = even.madd_to(T::load(p.add(2 * i)), f[i]);
-                        odd = odd.madd_to(T::load(p.add(2 * i + 1)), f[i]);
+                        even = even.madd_to(load(2 * i), f[i]);
+                        odd = odd.madd_to(load(2 * i + 1), f[i]);
                     }
                     self.sink.take(even.sra32(down).weave(odd.sll32(up)), x, y, n);
                 }
@@ -495,47 +667,52 @@ struct Columns<'a, P, S, const N: usize> {
 
 impl<P: Px, S: Sink, const N: usize> Strip for Columns<'_, P, S, N> {
     #[inline(always)]
-    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize) {
+    fn rows(&self) -> usize {
+        self.h
+    }
+    #[inline(always)]
+    unsafe fn strip<T: Lanes>(&self, x: usize, n: usize, y: usize, h: usize) {
         unsafe {
-            let src = self.src.add(x);
-            // every pair of rows is put together once, and used by up to N / 2 results
-            let count_of = self.h + N - 2;
+            let src = self.src.add(y * self.stride + x);
+            // Every pair of rows is put together once, and used by up to N / 2 results. With
+            // two rows to a vector the next pair is in it, too.
+            let count_of = (h + N - 2).div_ceil(T::ROWS);
             if P::BYTES {
                 let f: [T; 4] = std::array::from_fn(|i| T::all16(pair8(self.f, i)));
                 let mut pairs = [MaybeUninit::<T>::uninit(); ROWS + 8];
                 let mut row: *const u8 = src.cast();
                 for p in pairs[..count_of].iter_mut() {
-                    p.write(T::pairs(row, row.add(self.stride)));
-                    row = row.add(self.stride);
+                    p.write(T::pairs(row, self.stride));
+                    row = row.add(T::ROWS * self.stride);
                 }
-                for y in 0..self.h {
-                    let p = |i: usize| pairs.get_unchecked(y + 2 * i).assume_init();
+                for k in 0..h / T::ROWS {
+                    let p = |i: usize| pairs.get_unchecked(k + 2 * i / T::ROWS).assume_init();
                     let mut sum = p(0).maddubs(f[0]);
                     for i in 1..N / 2 {
                         sum = sum.add16(p(i).maddubs(f[i]));
                     }
-                    self.sink.take(sum, x, y, n);
+                    self.sink.take(sum, x, y + k * T::ROWS, n);
                 }
             } else {
                 let f: [T; 4] = std::array::from_fn(|i| T::all32(pair16(self.f, i)));
                 let shift = count(self.shift);
                 let mut pairs = [MaybeUninit::<(T, T)>::uninit(); ROWS + 8];
                 let mut row: *const i16 = src.cast();
-                let mut a = T::load(row);
+                let mut a = T::load(row, self.stride);
                 for p in pairs[..count_of].iter_mut() {
-                    row = row.add(self.stride);
-                    let b = T::load(row);
+                    let b = T::load(row.add(self.stride), self.stride);
                     p.write((a.low(b), a.high(b)));
-                    a = b;
+                    row = row.add(T::ROWS * self.stride);
+                    a = if T::ROWS == 1 { b } else { T::load(row, self.stride) };
                 }
-                for y in 0..self.h {
-                    let p = |i: usize| pairs.get_unchecked(y + 2 * i).assume_init();
+                for k in 0..h / T::ROWS {
+                    let p = |i: usize| pairs.get_unchecked(k + 2 * i / T::ROWS).assume_init();
                     let (mut low, mut high) = (p(0).0.madd(f[0]), p(0).1.madd(f[0]));
                     for i in 1..N / 2 {
                         low = low.madd_to(p(i).0, f[i]);
                         high = high.madd_to(p(i).1, f[i]);
                     }
-                    self.sink.take(low.sra32(shift).packs(high.sra32(shift)), x, y, n);
+                    self.sink.take(low.sra32(shift).packs(high.sra32(shift)), x, y + k * T::ROWS, n);
                 }
             }
         }
