@@ -245,6 +245,12 @@ fn dump_side_data(out: &mut String, all: &[info::SideData]) {
                 info::SideData::DisplayMatrix(m) => {
                     let _ = writeln!(out, "      Display Matrix: rotation of {:.2} degrees", info::display_rotation(m));
                 }
+                info::SideData::BitRates(most, buffer) => {
+                    let _ = writeln!(
+                        out,
+                        "      CPB properties: bitrate max/min/avg: {most}/0/0 buffer size: {buffer} vbv_delay: N/A"
+                    );
+                }
                 info::SideData::Other(name) => {
                     let _ = writeln!(out, "      {name}");
                 }

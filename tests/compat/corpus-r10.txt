@@ -1,0 +1,127 @@
+# MPEG-1 and MPEG-2 video, program streams, -target
+
+@r10-mpg-default [mpeg2] lossy:o.mpg
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -b:v 3M o.mpg
+
+@r10-vob-default [mpeg2] lossy:o.vob
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -b:v 3M o.vob
+
+@r10-m2v-quality [mpeg2] lossy:o.m2v:32 +nodur
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -c:v mpeg2video -q:v 3 -bf 2 o.m2v
+
+@r10-m1v-quality [mpeg2] lossy:o.m1v:32 +nodur
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -c:v mpeg1video -q:v 3 -bf 2 o.m1v
+
+@r10-ts-mpeg2 [mpeg2] lossy:o.ts:32
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -f lavfi -i sine=r=48000:d=2 -c:v mpeg2video -q:v 4 -c:a mp2 o.ts
+
+@r10-mkv-422-interlaced [mpeg2] lossy:o.mkv:32
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -vf setfield=tff -c:v mpeg2video -pix_fmt yuv422p -flags +ildct+ilme -q:v 4 o.mkv
+
+@r10-mpeg2-rate [mpeg2] lossy:o.ts:20 +bitrate
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg2video -b:v 1M o.ts
+
+@r10-mpeg2-default-rate [mpeg2] lossy:o.ts:15 +bitrate
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg2video o.ts
+
+@r10-mpeg2-cbr [mpeg2] lossy:o.mpg:20 +bitrate
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -c:v mpeg2video -b:v 2M -minrate 2M -maxrate 2M -bufsize 1M o.mpg
+
+@r10-mpeg2-frame-rate [mpeg2] probe:o.m2v +nodur
+ffmpeg -y -v error -f lavfi -i testsrc2=s=320x240:r=17:d=1 -c:v mpeg2video -q:v 5 o.m2v
+
+@r10-mpeg1-no-rate [mpeg2] probe:o.m1v
+ffmpeg -y -v error -f lavfi -i testsrc2=s=320x240:r=15:d=1 -c:v mpeg1video -q:v 5 o.m1v
+
+@r10-mpeg2-bad-yuv444 [mpeg2] probe:o.m2v +nodur
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -pix_fmt yuv444p -c:v mpeg2video -q:v 5 o.m2v
+
+@r10-gop-timecode [mpeg2] probe:o.mpg
+ffmpeg -y -v error -f lavfi -i testsrc2=s=320x240:r=30000/1001:d=1 -c:v mpeg2video -q:v 5 -gop_timecode '00:00:59;20' o.mpg
+
+@r10-target-dvd [mpeg2] lossy:o.mpg
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -f lavfi -i sine=r=48000:d=2 -target pal-dvd o.mpg
+
+@r10-target-vcd [mpeg2] lossy:o.mpg:26
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -f lavfi -i sine=r=48000:d=2 -target vcd o.mpg
+
+@r10-target-svcd [mpeg2] lossy:o.mpg
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -f lavfi -i sine=r=48000:d=2 -target ntsc-svcd o.mpg
+
+@r10-target-no-norm [mpeg2] probe:o.mpg
+ffmpeg -y -v error -f lavfi -i testsrc2=s=320x240:r=30:d=1 -target dvd o.mpg
+
+@r10-target-unknown [mpeg2] probe:o.mpg
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -target laserdisc o.mpg
+
+@r10-mxf-default [mxf] lossy:o.mxf:32 +notags
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=2 -f lavfi -i sine=r=48000:d=2 -q:v 3 o.mxf
+
+@r10-mxf-mpeg2-copy [mxf] exact:o.mxf +notags
+ffmpeg -y -v error -i $IN/m2.mxf -map 0 -c copy o.mxf
+
+@r10-mxf-mpeg2-probe [mxf] stdout
+ffprobe -v error -show_streams -show_packets $IN/m2.mxf
+
+@r10-ps-copy [mpeg2] exact:o.vob
+ffmpeg -y -v error -i $IN/m2.vob -map 0:v -map 0:a -c copy o.vob
+
+@r10-ps-to-ts [mpeg2] exact:o.ts
+ffmpeg -y -v error -i $IN/m2.mpg -c copy o.ts
+
+@r10-ps-to-mkv [mpeg2] exact:o.mkv
+ffmpeg -y -v error -i $IN/m2.mpg -c copy o.mkv
+
+@r10-ps-packets [mpeg2] stdout
+ffprobe -v error -show_entries packet=stream_index,pts,dts,size,flags -of csv $IN/m2.mpg
+
+@r10-ps-mpeg1-packets [mpeg2] stdout
+ffprobe -v error -show_entries packet=stream_index,pts,dts,size,flags -of csv $IN/m1.mpg
+
+@r10-ps-streams [mpeg2] stdout
+ffprobe -v error -show_entries stream=codec_name,id,width,height,pix_fmt,start_pts,duration,has_b_frames,sample_rate:format=format_name,duration,start_time -of json $IN/m2.vob
+
+@r10-ps-h264 [mpeg2] exact:o.mpg
+ffmpeg -y -v error -i $IN/src.mp4 -an -t 2 -c copy o.mpg
+
+@r10-ps-seek [mpeg2] stdout
+ffmpeg -v error -ss 3 -i $IN/m2.mpg -an -f framemd5 - | grep -v '^#software'
+
+@r10-ps-decode [mpeg2] stdout
+ffmpeg -v error -i $IN/m2.vob -an -f framemd5 - | grep -v '^#software'
+
+@r10-mpeg1-decode [mpeg2] stdout
+ffmpeg -v error -i $IN/m1.mpg -an -f framemd5 - | grep -v '^#software'
+
+@r10-mpeg2-interlaced-decode [mpeg2] stdout
+ffmpeg -v error -i $IN/m2i.ts -an -f framemd5 - | grep -v '^#software'
+
+@r10-mpeg2-transcode [mpeg2] lossy:o.mp4
+ffmpeg -y -v error -i $IN/m2.vob -map 0:v -map 0:a -c:v libx264 -crf 20 -c:a aac o.mp4
+
+@r10-ps-aac-refused [mpeg2] probe:o.mpg
+ffmpeg -y -v error -f lavfi -i sine=r=48000:d=2 -c:a aac o.mpg
+
+@r10-ps-seek-output [mpeg2] stdout
+ffmpeg -v error -i $IN/m2.mpg -ss 3 -an -f framemd5 - | grep -v '^#software'
+
+@r10-field-order-mov [mpeg2] probe:o.mov
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -vf setfield=bff -c:v mpeg2video -flags +ildct+ilme -q:v 4 o.mov
+
+@r10-field-order-copy [mpeg2] probe:o.mkv
+ffmpeg -y -v error -i $IN/m2i.ts -c copy o.mkv
+
+@r10-field-order-ffv1 [mpeg2] probe:o.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -vf setfield=tff -c:v ffv1 o.mkv
+
+@r10-scene-cuts [mpeg2] stdout
+ffmpeg -y -v error -filter_complex "testsrc2=s=352x288:r=25:d=1[a];smptebars=s=352x288:r=25:d=1[b];[a][b]concat=n=2" -c:v mpeg2video -q:v 4 -bf 2 -g 100 o.mkv && ffprobe -v error -show_entries packet=pts,flags -of csv o.mkv
+
+@r10-mxf-copy-cut [mxf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -c:v copy -c:a pcm_s16le -ar 48000 o.mxf && ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets -of csv o.mxf
+
+@r10-mov-xdcam-tag [mpeg2] probe:o.mov
+ffmpeg -y -v error -f lavfi -i testsrc2=s=1920x1080:r=25:d=0.4 -pix_fmt yuv422p -c:v mpeg2video -b:v 50M o.mov
+
+@r10-mov-mpeg1 [mpeg2] probe:o.mov
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=0.4 -c:v mpeg1video -q:v 5 o.mov

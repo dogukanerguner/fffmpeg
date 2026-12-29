@@ -258,13 +258,17 @@ pub fn apply(
                 let clock = Rational::new(1_200_000, 1);
                 s.avg_frame_rate = options.get("framerate").and_then(Rational::parse).unwrap_or(Rational::new(25, 1));
                 s.r_frame_rate = match (stream.told_rate, s.codec_id) {
-                    (Some(rate), CodecId::H264) => Rational::new(rate.num * 2, rate.den).reduced(),
+                    (Some(rate), CodecId::H264 | CodecId::Mpeg1Video) => {
+                        Rational::new(rate.num * 2, rate.den).reduced()
+                    }
                     (rate, _) => rate.unwrap_or(clock),
                 };
                 s.time_base = Rational::new(1, 1_200_000);
                 s.start_pts = None;
                 s.duration_ts = None;
-                s.bit_rate = None;
+                if s.codec_id != CodecId::Mpeg1Video {
+                    s.bit_rate = None;
+                }
             }
             media.format.duration = None;
             media.format.start_time = None;
@@ -290,6 +294,19 @@ pub fn apply(
             }
         }
         _ => {}
+    }
+    if matches!(format.name, "mpeg" | "mpegts") {
+        for s in &mut media.streams {
+            match s.codec_id {
+                // (counted in fields)
+                CodecId::Mpeg1Video => {
+                    let r = s.r_frame_rate;
+                    s.r_frame_rate = Rational::new(r.num * 2, r.den).reduced();
+                }
+                CodecId::Mpeg2Video => s.bit_rate = None,
+                _ => {}
+            }
+        }
     }
     // Cover pictures have the frame rate of their clock, and last as long as the file.
     let length = media.format.duration;
@@ -636,7 +653,9 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
             continue;
         };
         let quicktime = movie.as_ref().is_some_and(|m| m.quicktime);
-        if let (None, MediaType::Video, Some(f)) = (s.field_order, s.media, t.fields) {
+        if let (true, MediaType::Video, Some(f)) =
+            (s.field_order.is_none() || t.fields.is_some_and(|f| f.0 == 2), s.media, t.fields)
+        {
             s.field_order = match f {
                 (1, _) => Some("progressive"),
                 (2, 1) => Some("tt"),

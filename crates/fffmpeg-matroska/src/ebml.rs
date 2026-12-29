@@ -70,6 +70,7 @@ pub mod id {
     pub const SEEK_PRE_ROLL: u32 = 0x56BB;
     pub const VIDEO: u32 = 0xE0;
     pub const FLAG_INTERLACED: u32 = 0x9A;
+    pub const FIELD_ORDER: u32 = 0x9D;
     pub const PIXEL_WIDTH: u32 = 0xB0;
     pub const PIXEL_HEIGHT: u32 = 0xBA;
     pub const DISPLAY_WIDTH: u32 = 0x54B0;

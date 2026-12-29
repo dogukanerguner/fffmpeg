@@ -633,6 +633,16 @@ fn show_side_data(w: &mut Writer, sec: Sec, sd: &SideData, frame: bool) {
             w.int("max_average", *average as i64);
             w.footer();
         }
+        SideData::BitRates(most, buffer) => {
+            w.header_typed(sec, "CPB properties");
+            w.str("side_data_type", "CPB properties");
+            w.int("max_bitrate", *most);
+            w.int("min_bitrate", 0);
+            w.int("avg_bitrate", 0);
+            w.int("buffer_size", *buffer);
+            w.int("vbv_delay", -1);
+            w.footer();
+        }
         SideData::Other(name) => {
             w.header_typed(sec, name);
             w.str("side_data_type", name);

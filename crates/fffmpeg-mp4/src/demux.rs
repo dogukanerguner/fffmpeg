@@ -1764,8 +1764,18 @@ fn video_codec(fourcc: &[u8; 4]) -> CodecId {
         b"raw " | b"2vuy" | b"yuv2" | b"yuvs" | b"UYVY" | b"YUY2" => CodecId::RawVideo,
         b"s263" | b"h263" | b"H263" => CodecId::H263,
         b"mp1v" | b"m1v " | b"m1v1" | b"mpeg" => CodecId::Mpeg1Video,
-        b"mp2v" | b"m2v1" | b"hdv1" | b"hdv2" | b"hdv3" | b"xdv2" | b"xd5b" | b"mx5p" | b"mx5n" | b"mx3p" | b"mx3n"
-        | b"mx4p" | b"mx4n" => CodecId::Mpeg2Video,
+        b"mp2v"
+        | b"m2v1"
+        | b"hdv1"
+        | b"hdv2"
+        | b"hdv3"
+        | [b'x', b'd', b'v' | b'5', _]
+        | b"mx5p"
+        | b"mx5n"
+        | b"mx3p"
+        | b"mx3n"
+        | b"mx4p"
+        | b"mx4n" => CodecId::Mpeg2Video,
         b"dvc " | b"dvcp" | b"dvpp" | b"dv5n" | b"dv5p" | b"dvh2" | b"dvh3" | b"dvh5" | b"dvh6" | b"dvhp" | b"dvhq" => {
             CodecId::DvVideo
         }

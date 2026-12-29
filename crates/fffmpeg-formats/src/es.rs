@@ -949,7 +949,8 @@ impl EsParser for Mpeg12Parser {
                 _ => (1, 1),
             }
         } else {
-            (1, 1)
+            let r = fffmpeg_core::mpeg::pel_shape(s.aspect);
+            (r.num as u32, r.den as u32)
         };
         Some(StreamInfo {
             codec: if s.mpeg2 { CodecId::Mpeg2Video } else { CodecId::Mpeg1Video },

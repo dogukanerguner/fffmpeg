@@ -1,0 +1,144 @@
+//! Reading and writing bits, the most significant one first.
+
+/// Reads past the end give zeros; [`Bits::overrun`] tells.
+pub(crate) struct Bits<'a> {
+    data: &'a [u8],
+    next: usize,
+    /// The bits ahead, the next one on top.
+    cache: u64,
+    have: u32,
+}
+
+impl<'a> Bits<'a> {
+    pub fn new(data: &'a [u8]) -> Bits<'a> {
+        let mut b = Bits { data, next: 0, cache: 0, have: 0 };
+        b.refill();
+        b
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if let Some(Ok(eight)) = self.data.get(self.next..self.next + 8).map(<[u8; 8]>::try_from) {
+            self.cache |= u64::from_be_bytes(eight) >> self.have;
+            let bytes = (63 - self.have) >> 3;
+            self.next += bytes as usize;
+            self.have += bytes * 8;
+        } else {
+            while self.have <= 56 {
+                let b = self.data.get(self.next).copied().unwrap_or(0);
+                self.cache |= u64::from(b) << (56 - self.have);
+                self.next += 1;
+                self.have += 8;
+            }
+        }
+    }
+
+    /// The next `n` bits (1 to 32), which stay.
+    #[inline(always)]
+    pub fn peek(&self, n: u32) -> u32 {
+        (self.cache >> (64 - n)) as u32
+    }
+
+    /// Drop `n` bits (up to 32).
+    #[inline(always)]
+    pub fn skip(&mut self, n: u32) {
+        self.cache <<= n;
+        self.have -= n;
+        if self.have < 32 {
+            self.refill();
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&mut self, n: u32) -> u32 {
+        let v = self.peek(n);
+        self.skip(n);
+        v
+    }
+
+    #[inline(always)]
+    pub fn flag(&mut self) -> bool {
+        self.get(1) != 0
+    }
+
+    /// More was read than there is.
+    pub fn overrun(&self) -> bool {
+        self.next * 8 > self.data.len() * 8 + self.have as usize
+    }
+
+    /// Nothing but zeros is left (the stuffing in front of a start code).
+    pub fn at_end(&self) -> bool {
+        self.peek(23) == 0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Writer {
+    out: Vec<u8>,
+    cache: u64,
+    have: u32,
+}
+
+impl Writer {
+    /// Append the low `n` bits (0 to 32) of `v`.
+    #[inline(always)]
+    pub fn put(&mut self, v: u32, n: u32) {
+        debug_assert!(n == 32 || v >> n == 0, "{v:#x} in {n} bits");
+        self.cache = (self.cache << n) | u64::from(v);
+        self.have += n;
+        if self.have >= 32 {
+            self.have -= 32;
+            self.out.extend_from_slice(&((self.cache >> self.have) as u32).to_be_bytes());
+        }
+    }
+
+    /// Fill the last byte with zeros.
+    pub fn align(&mut self) {
+        let fill = (8 - self.have % 8) % 8;
+        self.put(0, fill);
+        while self.have > 0 {
+            self.have -= 8;
+            self.out.push((self.cache >> self.have) as u8);
+        }
+    }
+
+    pub fn start_code(&mut self, code: u8) {
+        self.align();
+        self.out.extend_from_slice(&[0, 0, 1, code]);
+    }
+
+    /// Append whole bytes, after filling the last one.
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.align();
+        self.out.extend_from_slice(b);
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.align();
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_is_read() {
+        let mut w = Writer::default();
+        let items: Vec<(u32, u32)> =
+            (0..500u32).map(|i| (i % 32 + 1, i.wrapping_mul(2654435761) >> (31 - i % 32))).collect();
+        for &(n, v) in &items {
+            w.put(v, n);
+        }
+        let data = w.finish();
+        assert_eq!(data.len(), items.iter().map(|i| i.0 as usize).sum::<usize>().div_ceil(8));
+        let mut r = Bits::new(&data);
+        for &(n, v) in &items {
+            assert_eq!(r.get(n), v, "{n} bits");
+        }
+        assert!(!r.overrun() && r.at_end());
+        r.get(32);
+        assert!(r.overrun());
+    }
+}

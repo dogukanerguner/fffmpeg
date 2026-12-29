@@ -1,0 +1,584 @@
+//! Slices: the macroblock layer and the reconstruction (6.2.4 to 6.2.6, clause 7).
+use crate::bits::Bits;
+use crate::dct;
+use crate::header::{Picture, Scan, Sequence, FRAME};
+use crate::mc::{predict, Source};
+use crate::tables::{BACKWARD, COARSE_SCALE, FORWARD, INTRA, PATTERN, QUANT};
+use crate::vlc::{RUN_END, RUN_ESCAPE, TABLES};
+
+/// A reconstructed frame. The planes have whole macroblocks.
+#[derive(Clone, Default)]
+pub(crate) struct Planes {
+    pub data: [Vec<u8>; 3],
+    pub stride: [usize; 3],
+    pub lines: [usize; 3],
+}
+
+impl Planes {
+    /// `across * down` macroblocks; chroma as in [`Sequence::chroma`].
+    pub fn new(across: usize, down: usize, chroma: u8) -> Planes {
+        let (sx, sy) = shifts(chroma);
+        let stride = [across * 16, across * 16 >> sx, across * 16 >> sx];
+        let lines = [down * 16, down * 16 >> sy, down * 16 >> sy];
+        let data = std::array::from_fn(|p| {
+            let mut v = fffmpeg_core::planepool::take(stride[p] * lines[p]);
+            v.resize(stride[p] * lines[p], 128);
+            v
+        });
+        Planes { data, stride, lines }
+    }
+
+    pub fn source(&self, p: usize) -> Source<'_> {
+        Source { data: &self.data[p], stride: self.stride[p], width: self.stride[p], height: self.lines[p] }
+    }
+}
+
+/// Log2 of the horizontal and the vertical subsampling of the chroma.
+pub(crate) fn shifts(chroma: u8) -> (usize, usize) {
+    (usize::from(chroma < 3), usize::from(chroma < 2))
+}
+
+/// What the slices of a picture have in common.
+pub(crate) struct Job<'a> {
+    pub seq: &'a Sequence,
+    pub pic: &'a Picture,
+    pub scan: &'a Scan,
+    /// Forward and backward reference.
+    pub refs: [Option<&'a Planes>; 2],
+    /// The second field of a P frame: the frame it is in, with the first field.
+    pub partner: Option<&'a Planes>,
+    pub across: usize,
+    /// Macroblocks down (of a field in a field picture).
+    pub down: usize,
+}
+
+/// Some rows of macroblocks of the picture in work.
+pub(crate) struct Band<'a> {
+    pub planes: [&'a mut [u8]; 3],
+    pub stride: [usize; 3],
+    pub first: usize,
+    pub rows: usize,
+    /// The macroblocks that were decoded.
+    pub done: &'a mut [bool],
+}
+
+pub(crate) enum Stop {
+    Damaged,
+    /// An MPEG-1 slice goes on in rows that are not in the band.
+    Outside,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Mode {
+    /// One vector for the whole macroblock (of the frame or of the field).
+    #[default]
+    Whole,
+    /// Two field vectors: one for each field of a frame picture, or the 16x8 halves.
+    Two,
+    DualPrime,
+}
+
+struct State {
+    /// `[first or second][forward or backward][x or y]`
+    pmv: [[[i32; 2]; 2]; 2],
+    dc: [i32; 3],
+    scale: i32,
+    /// The directions of the last macroblock, for skipped ones in B pictures.
+    dirs: u8,
+}
+
+/// The place of a prediction in the frame: lines of a field or a frame.
+#[derive(Clone, Copy)]
+struct Target {
+    /// Column in macroblocks; the first line and their number.
+    x: usize,
+    y: usize,
+    h: usize,
+    /// Where in the picture in work: every line, or those of one parity.
+    step: usize,
+    parity: usize,
+}
+
+pub(crate) type Halt<T> = Result<T, Stop>;
+
+impl Job<'_> {
+    /// Decode a slice; `row` is the macroblock row its start code gives.
+    pub fn slice(&self, band: &mut Band, row: usize, data: &[u8]) -> Halt<()> {
+        let mut b = Bits::new(data);
+        let b = &mut b;
+        let mut st = State { pmv: Default::default(), dc: [0; 3], scale: 0, dirs: 0 };
+        self.reset_dc(&mut st);
+        if self.seq.tall() {
+            b.skip(3);
+        }
+        st.scale = self.scale(b.get(5));
+        while b.flag() {
+            // slice extension and extra information
+            b.skip(8);
+            if b.overrun() {
+                return Err(Stop::Damaged);
+            }
+        }
+        let bad = Stop::Damaged;
+        let mut at = row * self.across + TABLES.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
+        loop {
+            self.within(band, at)?;
+            self.macroblock(b, &mut st, band, at)?;
+            if b.overrun() {
+                return Err(Stop::Damaged);
+            }
+            band.done[at - band.first * self.across] = true;
+            if b.at_end() {
+                return Ok(());
+            }
+            let n = TABLES.increment(b, self.seq.mpeg2).ok_or(Stop::Damaged)?;
+            if n > 1 {
+                if self.pic.kind == 1 {
+                    return Err(Stop::Damaged);
+                }
+                self.reset_dc(&mut st);
+                if self.pic.kind == 2 {
+                    st.pmv = Default::default();
+                    st.dirs = FORWARD;
+                }
+                for skipped in at + 1..at + n {
+                    self.within(band, skipped)?;
+                    self.skipped(&st, band, skipped)?;
+                    band.done[skipped - band.first * self.across] = true;
+                }
+            }
+            at += n;
+        }
+    }
+
+    fn within(&self, band: &Band, at: usize) -> Halt<()> {
+        let row = at / self.across;
+        if row >= self.down || row < band.first {
+            Err(Stop::Damaged)
+        } else if row >= band.first + band.rows {
+            Err(if self.seq.mpeg2 { Stop::Damaged } else { Stop::Outside })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reset_dc(&self, st: &mut State) {
+        st.dc = [128 << self.pic.dc_precision; 3];
+    }
+
+    fn scale(&self, code: u32) -> i32 {
+        if self.pic.coarse {
+            i32::from(COARSE_SCALE[code as usize & 31])
+        } else {
+            code as i32 * 2
+        }
+    }
+
+    #[inline(always)]
+    fn macroblock(&self, b: &mut Bits, st: &mut State, band: &mut Band, at: usize) -> Halt<()> {
+        let frame = self.pic.structure == FRAME;
+        let kind = TABLES.kind(b, self.pic.kind).ok_or(Stop::Damaged)?;
+        let has = |flag: u8| kind & flag != 0;
+        let moves = has(FORWARD | BACKWARD);
+        let mut mode = Mode::Whole;
+        if moves && !(frame && self.pic.plain) {
+            mode = match (b.get(2), frame) {
+                (1, true) | (2, false) => Mode::Two,
+                (2, true) | (1, false) => Mode::Whole,
+                (3, _) if self.pic.kind == 2 => Mode::DualPrime,
+                _ => return Err(Stop::Damaged),
+            };
+        }
+        let fields = frame && !self.pic.plain && has(INTRA | PATTERN) && b.flag();
+        if has(QUANT) {
+            st.scale = self.scale(b.get(5));
+        }
+        let mut select = [[self.parity(); 2]; 2];
+        let mut mv = [[[0i32; 2]; 2]; 2];
+        let mut dmv = [0i32; 2];
+        if has(INTRA) {
+            if self.pic.concealment {
+                if !frame {
+                    b.skip(1);
+                }
+                self.vector(b, st, 0, 0, false, &mut dmv, false)?;
+                st.pmv[1][0] = st.pmv[0][0];
+                b.skip(1);
+            } else {
+                st.pmv = Default::default();
+            }
+        } else {
+            self.reset_dc(st);
+            if moves {
+                for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+                    if !has(flag) {
+                        continue;
+                    }
+                    let halves = frame && mode != Mode::Whole;
+                    for r in 0..1 + usize::from(mode == Mode::Two) {
+                        if mode == Mode::Two || (!frame && mode == Mode::Whole) {
+                            select[r][s] = usize::from(b.flag());
+                        }
+                        mv[r][s] = self.vector(b, st, r, s, halves, &mut dmv, mode == Mode::DualPrime)?;
+                    }
+                    if mode != Mode::Two {
+                        st.pmv[1][s] = st.pmv[0][s];
+                    }
+                }
+            } else {
+                st.pmv = Default::default();
+            }
+            st.dirs = if moves { kind & (FORWARD | BACKWARD) } else { FORWARD };
+            self.predict(band, at, st.dirs, mode, &mv, &select, dmv)?;
+        }
+        let blocks = [6, 8, 12][usize::from(self.seq.chroma) - 1];
+        let pattern = if has(INTRA) {
+            0xfff
+        } else if has(PATTERN) {
+            let low = TABLES.pattern(b).ok_or(Stop::Damaged)? << 6;
+            match blocks {
+                8 => low | b.get(2) << 4,
+                12 => low | b.get(6),
+                _ => low,
+            }
+        } else {
+            0
+        };
+        if pattern == 0 {
+            return Ok(());
+        }
+        let step = if frame { 1 } else { 2 };
+        for i in 0..blocks {
+            if pattern & (0x800 >> i) == 0 {
+                continue;
+            }
+            let mut block = [0i16; 64];
+            if has(INTRA) {
+                self.intra(b, st, i, &mut block)?;
+            } else {
+                self.other(b, st, i, &mut block)?;
+            }
+            // the plane, the column, and whether the block is in the lower half
+            let (p, x, lower) = match i {
+                0..=3 => (0, (i & 1) * 8, i >> 1),
+                _ => (1 + (i & 1), ((i - 4) >> 2) * 8, ((i - 4) >> 1) & 1),
+            };
+            let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.seq.chroma) };
+            let pitch = band.stride[p];
+            let first = ((at / self.across - band.first) * 16 >> sy) * step + if frame { 0 } else { self.parity() };
+            // field DCT: the blocks above and below hold the lines of the fields
+            let split = fields && (p == 0 || sy == 0);
+            let line = first + if split { lower } else { lower * 8 * step };
+            let from = line * pitch + (at % self.across * 16 >> sx) + x;
+            let out = &mut band.planes[p][from..];
+            let pitch = pitch * if split { 2 } else { step };
+            let residual = dct::idct(&block);
+            if has(INTRA) {
+                dct::put(&residual, out, pitch);
+            } else {
+                dct::add(&residual, out, pitch);
+            }
+        }
+        Ok(())
+    }
+
+    /// The parity of the field in work (0 in a frame picture).
+    fn parity(&self) -> usize {
+        usize::from(self.pic.structure == crate::header::BOTTOM)
+    }
+
+    fn skipped(&self, st: &State, band: &mut Band, at: usize) -> Halt<()> {
+        let select = [[self.parity(); 2]; 2];
+        self.predict(band, at, st.dirs, Mode::Whole, &st.pmv, &select, [0; 2])
+    }
+
+    /// Decode vector `r`, `s` (7.6.3.1).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn vector(
+        &self,
+        b: &mut Bits,
+        st: &mut State,
+        r: usize,
+        s: usize,
+        halves: bool,
+        dmv: &mut [i32; 2],
+        dual: bool,
+    ) -> Halt<[i32; 2]> {
+        let mut v = [0; 2];
+        for t in 0..2 {
+            let size = u32::from(self.pic.f_code[s][t]) - 1;
+            let code = TABLES.motion(b).ok_or(Stop::Damaged)?;
+            let mut delta = code;
+            if size > 0 && code != 0 {
+                delta = ((code.abs() - 1) << size) + b.get(size) as i32 + 1;
+                if code < 0 {
+                    delta = -delta;
+                }
+            }
+            if dual {
+                dmv[t] = match b.peek(2) {
+                    0b10 => 1,
+                    0b11 => -1,
+                    _ => 0,
+                };
+                b.skip(if dmv[t] == 0 { 1 } else { 2 });
+            }
+            let halve = halves && t == 1;
+            let before = if halve { st.pmv[r][s][t] >> 1 } else { st.pmv[r][s][t] };
+            // into the range of the code, which is a power of two
+            let unused = 32 - (5 + size);
+            v[t] = (before + delta) << unused >> unused;
+            st.pmv[r][s][t] = if halve { v[t] * 2 } else { v[t] };
+        }
+        Ok(v)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict(
+        &self,
+        band: &mut Band,
+        at: usize,
+        dirs: u8,
+        mode: Mode,
+        mv: &[[[i32; 2]; 2]; 2],
+        select: &[[usize; 2]; 2],
+        dmv: [i32; 2],
+    ) -> Halt<()> {
+        let (x, row) = (at % self.across, at / self.across);
+        let frame = self.pic.structure == FRAME;
+        let mine = self.parity();
+        let mut average = false;
+        for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+            if dirs & flag == 0 {
+                continue;
+            }
+            let full = i32::from(self.pic.full_pel[s]);
+            let mv = [mv[0][s], mv[1][s]].map(|v| v.map(|v| v << full));
+            match (frame, mode) {
+                (true, Mode::Whole) => {
+                    let t = Target { x, y: row * 16, h: 16, step: 1, parity: 0 };
+                    self.block(band, self.refs[s], None, mv[0], t, average)?;
+                }
+                (true, Mode::Two) => {
+                    for parity in 0..2 {
+                        let t = Target { x, y: row * 8, h: 8, step: 2, parity };
+                        self.block(band, self.refs[s], Some(select[parity][s]), mv[parity], t, average)?;
+                    }
+                }
+                (true, Mode::DualPrime) => {
+                    for parity in 0..2 {
+                        let t = Target { x, y: row * 8, h: 8, step: 2, parity };
+                        // the distance of the other field (table 7-11)
+                        let far = if (parity == 0) == self.pic.top_first { 1 } else { 3 };
+                        self.block(band, self.refs[s], Some(parity), mv[0], t, false)?;
+                        self.block(band, self.refs[s], Some(1 - parity), dual(mv[0], far, parity, dmv), t, true)?;
+                    }
+                }
+                (false, Mode::Whole) => {
+                    let t = Target { x, y: row * 16, h: 16, step: 2, parity: mine };
+                    self.block(band, self.field(s, select[0][s]), Some(select[0][s]), mv[0], t, average)?;
+                }
+                (false, Mode::Two) => {
+                    for r in 0..2 {
+                        let t = Target { x, y: row * 16 + r * 8, h: 8, step: 2, parity: mine };
+                        self.block(band, self.field(s, select[r][s]), Some(select[r][s]), mv[r], t, average)?;
+                    }
+                }
+                (false, Mode::DualPrime) => {
+                    let t = Target { x, y: row * 16, h: 16, step: 2, parity: mine };
+                    self.block(band, self.field(s, mine), Some(mine), mv[0], t, false)?;
+                    let other = dual(mv[0], 1, mine, dmv);
+                    self.block(band, self.field(s, 1 - mine), Some(1 - mine), other, t, true)?;
+                }
+            }
+            average = true;
+        }
+        Ok(())
+    }
+
+    /// The frame that holds the reference field of a field picture (7.6.2.1).
+    fn field(&self, s: usize, parity: usize) -> Option<&Planes> {
+        match self.partner {
+            Some(p) if s == 0 && parity != self.parity() => Some(p),
+            _ => self.refs[s],
+        }
+    }
+
+    #[inline(always)]
+    fn block(
+        &self,
+        band: &mut Band,
+        from: Option<&Planes>,
+        parity: Option<usize>,
+        mv: [i32; 2],
+        t: Target,
+        average: bool,
+    ) -> Halt<()> {
+        let from = from.ok_or(Stop::Damaged)?;
+        for p in 0..3 {
+            let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.seq.chroma) };
+            let v = [if sx > 0 { mv[0] / 2 } else { mv[0] }, if sy > 0 { mv[1] / 2 } else { mv[1] }];
+            let mut src = from.source(p);
+            if let Some(parity) = parity {
+                src = src.field(parity);
+            }
+            let y = t.y >> sy;
+            let base = (band.first * 16 >> sy) * if self.pic.structure == FRAME { 1 } else { 2 };
+            let pitch = band.stride[p];
+            let line = y * t.step + t.parity - base;
+            let out = &mut band.planes[p][line * pitch + (t.x * 16 >> sx)..];
+            predict(
+                src,
+                (t.x * 32 >> sx) as i32 + v[0],
+                y as i32 * 2 + v[1],
+                16 >> sx,
+                t.h >> sy,
+                out,
+                pitch * t.step,
+                average,
+            );
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
+        let plane = if i < 4 { 0 } else { 1 + (i & 1) };
+        st.dc[plane] += TABLES.dc(b, plane > 0).ok_or(Stop::Damaged)?;
+        let dc = st.dc[plane] << (3 - self.pic.dc_precision);
+        block[0] = dc.clamp(-2048, 2047) as i16;
+        let weight = &self.scan.weight[if plane > 0 && self.seq.chroma > 1 { 2 } else { 0 }];
+        let table = &TABLES.coefficients[usize::from(self.pic.intra_vlc)];
+        self.coefficients::<false>(b, table, weight, st.scale, 1, i32::from(block[0]), block)
+    }
+
+    #[inline(always)]
+    fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
+        let weight = &self.scan.weight[if i >= 4 && self.seq.chroma > 1 { 3 } else { 1 }];
+        let table = &TABLES.coefficients[0];
+        let (mut n, mut sum) = (0, 0);
+        if b.peek(1) == 1 {
+            // the first coefficient has a shorter code for 1, as the block cannot end here
+            let v = (3 * i32::from(weight[0]) * st.scale) >> 5;
+            let v = self.finish(v, b.peek(2) & 1 != 0);
+            b.skip(2);
+            block[0] = v as i16;
+            sum = v;
+            n = 1;
+        }
+        self.coefficients::<true>(b, table, weight, st.scale, n, sum, block)
+    }
+
+    /// Saturation, the sign, and the mismatch control of MPEG-1.
+    #[inline(always)]
+    fn finish(&self, v: i32, negative: bool) -> i32 {
+        saturate(self.seq.mpeg2, v, negative)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn coefficients<const OTHER: bool>(
+        &self,
+        b: &mut Bits,
+        table: &crate::vlc::Coefficients,
+        weight: &[u16; 64],
+        scale: i32,
+        mut n: usize,
+        mut sum: i32,
+        block: &mut [i16; 64],
+    ) -> Halt<()> {
+        loop {
+            let e = table.peek(b);
+            let (level, negative);
+            if e.run < RUN_END && e.len > 0 {
+                let bits = b.get(u32::from(e.len));
+                n += usize::from(e.run);
+                (level, negative) = (i32::from(e.level), bits & 1 != 0);
+            } else if e.run == RUN_END {
+                b.skip(u32::from(e.len));
+                break;
+            } else if e.run == RUN_ESCAPE {
+                b.skip(u32::from(e.len));
+                n += b.get(6) as usize;
+                let v = if self.seq.mpeg2 {
+                    (b.get(12) as i32) << 20 >> 20
+                } else {
+                    match b.get(8) as i8 {
+                        0 => b.get(8) as i32,
+                        -128 => b.get(8) as i32 - 256,
+                        v => i32::from(v),
+                    }
+                };
+                (level, negative) = (v.abs(), v < 0);
+            } else {
+                return Err(Stop::Damaged);
+            }
+            if n > 63 {
+                return Err(Stop::Damaged);
+            }
+            let twice = level * 2 + i32::from(OTHER);
+            let v = self.finish((twice * i32::from(weight[n]) * scale) >> 5, negative);
+            block[usize::from(self.scan.place[n])] = v as i16;
+            sum ^= v;
+            n += 1;
+        }
+        if self.seq.mpeg2 && sum & 1 == 0 {
+            block[63] ^= 1;
+        }
+        Ok(())
+    }
+}
+
+/// Saturation, the sign, and the mismatch control of MPEG-1.
+#[inline(always)]
+pub(crate) fn saturate(mpeg2: bool, mut v: i32, negative: bool) -> i32 {
+    if !mpeg2 && v > 0 {
+        v = (v - 1) | 1;
+    }
+    if negative {
+        -v.min(2048)
+    } else {
+        v.min(2047)
+    }
+}
+
+/// Cut planes into bands of `rows` rows of macroblocks, `across` in each.
+pub(crate) fn bands<'a>(
+    planes: &'a mut Planes,
+    done: &'a mut [bool],
+    across: usize,
+    rows: usize,
+    chroma: u8,
+    structure: u8,
+) -> Vec<Band<'a>> {
+    let (_, sy) = shifts(chroma);
+    let fields = if structure == FRAME { 1 } else { 2 };
+    let stride = planes.stride;
+    let [a, b, c] = &mut planes.data;
+    let size = |p: usize| stride[p] * (rows * fields * 16 >> if p == 0 { 0 } else { sy });
+    a.chunks_mut(size(0))
+        .zip(b.chunks_mut(size(1)))
+        .zip(c.chunks_mut(size(2)))
+        .zip(done.chunks_mut(rows * across))
+        .enumerate()
+        .map(|(i, (((a, b), c), done))| Band {
+            planes: [a, b, c],
+            stride,
+            first: i * rows,
+            rows: done.len() / across,
+            done,
+        })
+        .collect()
+}
+
+/// The vector to the field of the other parity (7.6.3.6).
+fn dual(mv: [i32; 2], distance: i32, parity: usize, dmv: [i32; 2]) -> [i32; 2] {
+    // divided by two, halves away from zero
+    let scaled = |v: i32| {
+        let v = v * distance;
+        (v + i32::from(v > 0)) >> 1
+    };
+    let shift = if parity == 0 { -1 } else { 1 };
+    [scaled(mv[0]) + dmv[0], scaled(mv[1]) + shift + dmv[1]]
+}

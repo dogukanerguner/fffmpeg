@@ -1,0 +1,11 @@
+[package]
+name = "fffmpeg-mpeg12"
+description = "FFFmpeg: MPEG-1 and MPEG-2 video decoder and encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+rayon.workspace = true

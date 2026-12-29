@@ -2,11 +2,23 @@
 
 ## Unreleased
 
+- **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
+  interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
+  **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times
+  ffmpeg's speed, on AArch64 (against ffmpeg 6.1.1) at 0.39–0.87 and 0.35–0.71.
+- **MPEG program streams** are read and written: `.mpg`, `.vob`, `-f mpeg` / `vob` / `dvd` / `svcd` / `vcd`, and
+  `-target [pal-|ntsc-|film-]dvd` / `svcd` / `vcd`.
+- MXF takes MPEG-2 video, and `.mxf`, `.mpg` and `.vob` get ffmpeg's default codecs.
+- `ffprobe` shows profile, level, sample aspect ratio, field order and buffer size of MPEG-1 and MPEG-2 video.
+- MPEG-TS files that begin in the last minute before the time stamps start over have negative times at first, as in ffmpeg.
+- `yadif` and `bwdif` with `parity=auto` follow the field order of the picture.
+- MP4, MOV and Matroska say in which order the fields of interlaced pictures come, and `ffprobe` shows it.
 - **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
-  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
-  with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. The decoder alone on an Intel Xeon 6973P-C: 1.03–1.11 times
-  with one thread, 1.09–1.13 times on all cores, for the same CPU time as ffmpeg.
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
+  8.0.1, with one thread and 8 bits 1.17–1.22 times on an EPYC 7763, 1.21–1.24 on an EPYC 9V45, 1.20–1.22 on a Xeon 6975P-C and
+  1.10–1.11 on a Xeon 8573C, with 10 bits 1.18–1.27, 1.18–1.32, 1.19–1.21 and 1.06–1.13 times. On all cores with 8 bits: 1.13–1.21
+  times on the EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
 - **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. 35 of
   the 49 streams of the range extension conformance suite are bit-exact; the others (14 and 16 bits, extended precision) are
   refused with a message that says so, as is screen content.
@@ -19,8 +31,6 @@
   and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
-  Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
-  Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
   112, 63 and 109 MB; 129, 75 and 133 MB before).
 - `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
@@ -51,6 +61,9 @@
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
+- `xfade=fade` takes about 40 % less processor time on x86-64 with AVX2; `blend` has AVX2 rows, too.
+- The benchmark deletes the output of a run before the next one. Three jobs with raw video wrote over each other's file, and `blend`
+  and `xfade` waited most of the time for the disk, for ffmpeg and FFFmpeg alike.
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual
