@@ -84,7 +84,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/fffmpeg-bench
-          key: bench-clips-1-${{ matrix.arch }}
+          key: bench-clips-2-${{ matrix.arch }}
       - name: Benchmark
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
