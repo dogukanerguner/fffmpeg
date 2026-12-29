@@ -4,10 +4,11 @@
 //! last lines are kept for the intra prediction of the next one, which works with samples
 //! that are not filtered yet. Then its edges are deblocked, the upper one included. The last
 //! three lines may still change with the edge below, and sample adaptive offset looks at one
-//! more: it runs `PENDING` lines behind (half of that for chroma).
+//! more: it runs `PENDING` lines behind (half of that for chroma with half the lines).
 use crate::ctu::{chroma_qp, Info, Sao, MODE_INTRA};
 use crate::pic::{Motion, Picture, Pixel, Shared, DONE, PENDING};
 use crate::ps::{Layout, Pps, Sps};
+use crate::v8::{turn, V8};
 
 #[rustfmt::skip]
 const BETA: [u8; 52] = [
@@ -41,7 +42,7 @@ impl<P: Pixel> Lines<P> {
     pub fn restart(&mut self, s: &Sps) {
         self.rows = 0;
         for (c, (u, a)) in self.unfiltered.iter_mut().zip(&mut self.above).enumerate() {
-            let w = s.width >> (c > 0) as u32;
+            let w = if c < s.planes() { s.width >> s.sub(c).0 } else { 0 };
             u.resize(w * s.ctb_h, P::default());
             a.resize(w, P::default());
         }
@@ -67,11 +68,10 @@ impl Filter<'_> {
     pub fn row_done<P: Pixel>(&self, planes: &[Shared<P>; 3], row: usize, lines: &mut Lines<P>) {
         let s = self.sps;
         let last = row + 1 == s.ctb_h;
-        for c in 0..3 {
+        for c in 0..s.planes() {
             let (w, h) = self.pic.size[c];
-            let sub = (c > 0) as u32;
             if !last {
-                let end = ((row + 1) << (s.log2_ctb - sub)).min(h);
+                let end = ((row + 1) << (s.log2_ctb - s.sub(c).1)).min(h);
                 // SAFETY: rows of this picture that are not published (see `Picture`).
                 let line = unsafe { planes[c].get((end - 1) * w..end * w) };
                 lines.unfiltered[c][row * w..(row + 1) * w].copy_from_slice(line);
@@ -82,11 +82,12 @@ impl Filter<'_> {
             self.deblock(planes, vertical, row);
         }
         if s.sao {
-            for c in 0..3 {
+            for c in 0..s.planes() {
                 self.offset_band(&planes[c], c, row, lines);
             }
         }
-        self.pic.publish(if last { DONE } else { self.pic.rows_after(row) });
+        let rows = if last { DONE } else { self.pic.rows_after(row) };
+        self.pic.publish(rows);
     }
 
     /// Is motion on both sides of an edge different enough to filter it?
@@ -94,18 +95,30 @@ impl Filter<'_> {
         // SAFETY: decoded blocks of this picture, which nobody writes to any more.
         let (a, b) = unsafe { (self.pic.motion.at(p), self.pic.motion.at(q)) };
         let (a, b) = (&a, &b);
-        if a == b && self.pic.slices.len() == 1 {
-            return false;
-        }
-        let refs = |m: &Motion, unit: usize| {
-            let (x, y) = (unit % self.info.unit_w * 4, unit / self.info.unit_w * 4);
-            let l = self.sps.log2_ctb;
-            let s = &self.pic.slices[self.info.header[(y >> l) * self.sps.ctb_w + (x >> l)] as usize].0;
-            [0, 1].map(|l| (m.ref_idx[l] >= 0).then(|| s[l][m.ref_idx[l] as usize].0))
-        };
         let far = |i: usize, j: usize| {
             let (u, v) = (a.mv[i], b.mv[j]);
-            (u.x as i32 - v.x as i32).abs() >= 4 || (u.y as i32 - v.y as i32).abs() >= 4
+            ((u.x as i32 - v.x as i32).abs() >= 4) | ((u.y as i32 - v.y as i32).abs() >= 4)
+        };
+        if self.pic.slices.len() == 1 && a.ref_idx == b.ref_idx {
+            // the usual cases: nothing changes, or a vector to the same picture does
+            match a.ref_idx {
+                [_, -1] => return far(0, 0),
+                [-1, _] => return far(1, 1),
+                _ if a == b => return false,
+                _ => {}
+            }
+        }
+        let refs = |m: &Motion, unit: usize| {
+            // (most pictures are one slice, and divisions are slow)
+            let slice = if self.pic.slices.len() == 1 {
+                0
+            } else {
+                let (x, y) = (unit % self.info.unit_w * 4, unit / self.info.unit_w * 4);
+                let l = self.sps.log2_ctb;
+                self.info.header[(y >> l) * self.sps.ctb_w + (x >> l)] as usize
+            };
+            let s = &self.pic.slices[slice].0;
+            [0, 1].map(|l| (m.ref_idx[l] >= 0).then(|| s[l][m.ref_idx[l] as usize].0))
         };
         let (ra, rb) = (refs(a, p), refs(b, q));
         match (ra, rb) {
@@ -133,80 +146,93 @@ impl Filter<'_> {
     /// Deblock the edges of one direction in a row of coding tree blocks.
     fn deblock<P: Pixel>(&self, planes: &[Shared<P>; 3], vertical: bool, row: usize) {
         let (s, info) = (self.sps, self.info);
-        // from 4x4 to coding blocks
-        let min = s.log2_min_cb - 2;
         let edges = if vertical { &info.edge_v } else { &info.edge_h };
-        let back = if vertical { 1 } else { info.unit_w };
-        let units_h = s.height / 4;
-        let (first, end) = (row << (s.log2_ctb - 2), ((row + 1) << (s.log2_ctb - 2)).min(units_h));
-        // horizontal edges are 8 lines apart
-        for uy in (first..end).step_by(if vertical { 1 } else { 2 }) {
-            let line = &edges[uy * info.unit_w..][..info.unit_w];
-            // vertical ones 8 columns
-            let step = if vertical { 2 } else { 1 };
+        let w = info.unit_w;
+        // units of 4x4: to the other side of an edge, and along it
+        let (back, along) = if vertical { (1, w) } else { (w, 1) };
+        let (first, end) = (row << (s.log2_ctb - 2), ((row + 1) << (s.log2_ctb - 2)).min(s.height / 4));
+        // Edges lie on a grid of 8x8 samples, and no coding block is smaller: the two halves
+        // of 8 samples of an edge share the coding blocks at its sides.
+        let to_cb = |ux: usize, uy: usize| (uy >> (s.log2_min_cb - 2)) * info.cb_w + (ux >> (s.log2_min_cb - 2));
+        // chroma edges lie on such a grid of chroma samples
+        let (sub_x, sub_y) = s.sub(1);
+        let (chroma, sub_along) = match (s.planes(), vertical) {
+            (1, _) => (0, 0),
+            (_, true) => (8 << sub_x, sub_y),
+            (_, false) => (8 << sub_y, sub_x),
+        };
+        for uy in (first..end).step_by(2) {
+            let line = &edges[uy * w..][..w];
+            let other = if vertical { &edges[(uy + 1) * w..][..w] } else { &line[1..] };
             let mut next = 0;
-            while next < line.len() {
+            while next < w {
                 let ux = next;
-                // most blocks have no edge: look at eight at a time
-                if let Some(Ok(eight)) = line.get(ux..ux + 8).map(<[u8; 8]>::try_from) {
-                    if u64::from_ne_bytes(eight) == 0 {
+                // most blocks have no edge: look at eight units at a time
+                if let (Some(Ok(a)), Some(Ok(b))) =
+                    (line.get(ux..ux + 8).map(<[u8; 8]>::try_from), other.get(ux..ux + 8).map(<[u8; 8]>::try_from))
+                {
+                    if u64::from_ne_bytes(a) | u64::from_ne_bytes(b) == 0 {
                         next += 8;
                         continue;
                     }
                 }
-                next += step;
-                let kind = line[ux];
-                if kind == 0 {
+                next += 2;
+                let kinds = [line[ux], other[ux]];
+                if kinds == [0, 0] {
                     continue;
                 }
-                let q = uy * info.unit_w + ux;
-                let p = q - back;
-                let cb = |x: usize, y: usize| (y >> min) * info.cb_w + (x >> min);
-                let cq = cb(ux, uy);
-                let cp = if vertical { cb(ux - 1, uy) } else { cb(ux, uy - 1) };
-                let strength = if info.mode[cp] == MODE_INTRA || info.mode[cq] == MODE_INTRA {
-                    2
-                } else if kind == 2 && (info.coded[p] || info.coded[q]) || self.differs(p, q) {
-                    1
-                } else {
+                let q = uy * w + ux;
+                let cq = to_cb(ux, uy);
+                let cp = if vertical { to_cb(ux - 1, uy) } else { to_cb(ux, uy - 1) };
+                let intra = info.mode[cp] == MODE_INTRA || info.mode[cq] == MODE_INTRA;
+                let on = [0, 1].map(|i| {
+                    let q = q + i * along;
+                    let p = q - back;
+                    kinds[i] != 0 && (intra || kinds[i] == 2 && (info.coded[p] || info.coded[q]) || self.differs(p, q))
+                });
+                if on == [false, false] {
                     continue;
-                };
+                }
                 let (x, y) = (ux * 4, uy * 4);
                 let header = &info.headers[info.header[row * s.ctb_w + (x >> s.log2_ctb)] as usize];
                 let qp = (info.qp[cp] as i32 + info.qp[cq] as i32 + 1) >> 1;
                 let keep = (info.untouched[cp], info.untouched[cq]);
                 let tc = |qp: i32, depth: u8| {
-                    let q = (qp + 2 * (strength - 1) + header.tc_offset).clamp(0, 53);
+                    let q = (qp + 2 * intra as i32 + header.tc_offset).clamp(0, 53);
                     (TC[q as usize] as i32) << (depth - 8)
                 };
                 let beta = (BETA[(qp + header.beta_offset).clamp(0, 51) as usize] as i32) << (s.bit_depth_luma - 8);
-                // the lines around the edge, and the first sample behind it among them
-                let window = |plane: usize, x: usize, y: usize, reach: usize, n: usize| {
-                    let w = self.pic.size[plane].0;
-                    if vertical {
-                        (y * w..(y + n) * w, x)
-                    } else {
-                        ((y - reach) * w..(y + reach) * w, reach * w + x)
-                    }
-                };
-                let tc_luma = tc(qp, s.bit_depth_luma);
                 if beta > 0 {
-                    let (range, at) = window(0, x, y, 4, 4);
+                    // the lines around the edge, and the first sample behind it among them
+                    let (range, at) = if vertical {
+                        (y * s.width..(y + 8) * s.width, x)
+                    } else {
+                        ((y - 4) * s.width..(y + 4) * s.width, 4 * s.width + x)
+                    };
                     // SAFETY: rows that are not published yet.
                     let d = unsafe { planes[0].get_mut(range) };
-                    P::luma_edge(d, at, s.width, vertical, (beta, tc_luma), keep, s.bit_depth_luma as u32);
+                    let limits = (beta, tc(qp, s.bit_depth_luma));
+                    P::luma_edge(d, at, s.width, vertical, limits, (on[0], on[1]), keep, s.bit_depth_luma as u32);
                 }
-                if strength == 2 && (if vertical { x } else { y }) % 16 == 0 {
-                    let w = s.width / 2;
+                if intra && chroma > 0 && (if vertical { x } else { y }) % chroma == 0 {
+                    let (w, x, y) = (s.width >> sub_x, x >> sub_x, y >> sub_y);
+                    // samples for four of luma
+                    let n = 4usize >> sub_along;
                     let (across, along) = if vertical { (1, w) } else { (w, 1) };
                     let max = (1 << s.bit_depth_chroma) - 1;
                     for (c, offset) in [(1, self.pps.cb_qp_offset), (2, self.pps.cr_qp_offset)] {
-                        let tc = tc(chroma_qp(qp + offset), s.bit_depth_chroma);
-                        if tc > 0 {
-                            let (range, at) = window(c, x / 2, y / 2, 2, 2);
-                            // SAFETY: rows that are not published yet.
-                            let d = unsafe { planes[c].get_mut(range) };
-                            chroma_edge(d, at, across, along, tc, keep, max);
+                        let tc = tc(chroma_qp(s.chroma_format_idc, qp + offset), s.bit_depth_chroma);
+                        if tc == 0 {
+                            continue;
+                        }
+                        let (range, at) = match vertical {
+                            true => (y * w..(y + 2 * n) * w, x),
+                            false => ((y - 2) * w..(y + 2) * w, 2 * w + x),
+                        };
+                        // SAFETY: rows that are not published yet.
+                        let d = unsafe { planes[c].get_mut(range) };
+                        for (i, _) in on.iter().enumerate().filter(|(_, on)| **on) {
+                            chroma_edge(d, at + n * i * along, (across, along), n, tc, keep, max);
                         }
                     }
                 }
@@ -219,10 +245,10 @@ impl Filter<'_> {
     /// Sample adaptive offset of the lines that became final with coding tree block row `row`.
     fn offset_band<P: Pixel>(&self, plane: &Shared<P>, c: usize, row: usize, lines: &mut Lines<P>) {
         let (s, info) = (self.sps, self.info);
-        let sub = (c > 0) as u32;
+        let (sub_x, sub_y) = s.sub(c);
         let (w, h) = self.pic.size[c];
-        let log2 = s.log2_ctb - sub;
-        let behind = PENDING >> sub;
+        let (log2_x, log2) = (s.log2_ctb - sub_x, s.log2_ctb - sub_y);
+        let behind = PENDING >> sub_y;
         let start = if row == 0 { 0 } else { (row << log2) - behind };
         let end = if row + 1 == s.ctb_h { h } else { ((row + 1) << log2) - behind };
         // SAFETY (all accesses here): the rows from `start` on are not published yet.
@@ -248,7 +274,7 @@ impl Filter<'_> {
                 if sao.kind == 0 || y0 >= y1 {
                     continue;
                 }
-                let (x0, x1) = (cx << log2, ((cx + 1) << log2).min(w));
+                let (x0, x1) = (cx << log2_x, ((cx + 1) << log2_x).min(w));
                 let at = |y: usize| (y - start + 1) * w;
                 if sao.kind == 1 {
                     for y in y0..y1 {
@@ -259,10 +285,10 @@ impl Filter<'_> {
                     self.edge_offset(out, band, (ctb, c), sao, (x0, x1), (y0, y1), start);
                 }
                 if info.any_untouched {
-                    let m = s.log2_min_cb - sub;
+                    let (mx, my) = (s.log2_min_cb - sub_x, s.log2_min_cb - sub_y);
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            if info.untouched[(y >> m) * info.cb_w + (x >> m)] {
+                            if info.untouched[(y >> my) * info.cb_w + (x >> mx)] {
                                 out[(y - start) * w + x] = band[at(y) + x];
                             }
                         }
@@ -292,7 +318,7 @@ impl Filter<'_> {
         start: usize,
     ) {
         let (w, h) = self.pic.size[c];
-        let log2 = self.sps.log2_ctb - (c > 0) as u32;
+        let log2 = self.sps.log2_ctb - self.sps.sub(c).1;
         let top = y0 >> log2 << log2;
         let bottom = (top + (1 << log2)).min(h);
         let (dx, dy) = [(1usize, 0usize), (0, 1), (1, 1), (1, 1)][sao.class as usize];
@@ -376,126 +402,85 @@ impl Filter<'_> {
     }
 }
 
-/// Four rows of eight samples as eight columns.
+/// Eight samples along a luma edge, in two halves that are filtered (`on`) and judged on
+/// their own; `at`: the first sample behind the edge.
 #[inline(always)]
-fn columns_of(rows: &[[i16; 8]; 4]) -> [[i16; 4]; 8] {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is part of x86-64; the arrays have the size of the vectors.
-    unsafe {
-        use std::arch::x86_64::*;
-        let r: [__m128i; 4] = std::mem::transmute(*rows);
-        let (a, b) = (_mm_unpacklo_epi16(r[0], r[1]), _mm_unpacklo_epi16(r[2], r[3]));
-        let (c, d) = (_mm_unpackhi_epi16(r[0], r[1]), _mm_unpackhi_epi16(r[2], r[3]));
-        std::mem::transmute([
-            _mm_unpacklo_epi32(a, b),
-            _mm_unpackhi_epi32(a, b),
-            _mm_unpacklo_epi32(c, d),
-            _mm_unpackhi_epi32(c, d),
-        ])
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    std::array::from_fn(|i| std::array::from_fn(|k| rows[k][i]))
-}
-
-/// The reverse of [`columns_of`].
-#[inline(always)]
-fn rows_of(v: &[[i16; 4]; 8]) -> [[i16; 8]; 4] {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: as above.
-    unsafe {
-        use std::arch::x86_64::*;
-        // two columns each
-        let c: [__m128i; 4] = std::mem::transmute(*v);
-        let pairs = c.map(|c| _mm_unpacklo_epi16(c, _mm_unpackhi_epi64(c, c)));
-        let (a, b) = (_mm_unpacklo_epi32(pairs[0], pairs[1]), _mm_unpackhi_epi32(pairs[0], pairs[1]));
-        let (c, d) = (_mm_unpacklo_epi32(pairs[2], pairs[3]), _mm_unpackhi_epi32(pairs[2], pairs[3]));
-        std::mem::transmute([
-            _mm_unpacklo_epi64(a, c),
-            _mm_unpackhi_epi64(a, c),
-            _mm_unpacklo_epi64(b, d),
-            _mm_unpackhi_epi64(b, d),
-        ])
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    std::array::from_fn(|k| std::array::from_fn(|i| v[i][k]))
-}
-
-/// Four samples along a luma edge; `at`: the first sample behind it.
-#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub fn luma_edge<P: Pixel>(
     d: &mut [P],
     at: usize,
     stride: usize,
     vertical: bool,
     (beta, tc): (i32, i32),
+    on: (bool, bool),
     keep: (bool, bool),
     bit_depth: u32,
 ) {
-    let max = ((1 << bit_depth) - 1) as i16;
-    let (beta, tc) = (beta as i16, tc as i16);
-    // the samples by their distance: v[3], v[2].. before the edge, v[4], v[5].. behind it
-    let mut v = [[0i16; 4]; 8];
+    // the samples by their distance: p3, p2.. before the edge, q0, q1.. behind it
     let from = at - if vertical { 4 } else { 4 * stride };
+    // (one check for all rows)
+    let d = &mut d[from..from + 7 * stride + 8];
+    let mut v: [V8; 8] = std::array::from_fn(|i| P::load(d[i * stride..].first_chunk().unwrap()));
     if vertical {
-        let mut rows = [[0i16; 8]; 4];
-        for k in 0..4 {
-            let line = &d[from + k * stride..][..8];
-            for i in 0..8 {
-                rows[k][i] = line[i].wide();
-            }
-        }
-        v = columns_of(&rows);
-    } else {
-        for i in 0..8 {
-            let line = &d[from + i * stride..][..4];
-            for k in 0..4 {
-                v[i][k] = line[k].wide();
-            }
-        }
+        v = turn(v);
     }
     let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
-    let bend = |a: &[i16; 4], b: &[i16; 4], c: &[i16; 4], k: usize| (a[k] - 2 * b[k] + c[k]).abs();
-    let (dp0, dp3) = (bend(&p2, &p1, &p0, 0), bend(&p2, &p1, &p0, 3));
-    let (dq0, dq3) = (bend(&q2, &q1, &q0, 0), bend(&q2, &q1, &q0, 3));
-    if dp0 + dq0 + dp3 + dq3 >= beta {
+    let all = |v: i32| V8::all(v as i16);
+    let zero = all(0);
+    // how far each side is from a straight line, at the ends of the halves
+    let bent_p = p2.add(p0).sub(p1.twice()).abs();
+    let bent_q = q2.add(q0).sub(q1.twice()).abs();
+    let bent = bent_p.add(bent_q);
+    let halves = V8::from_words(&std::array::from_fn(|i| if if i < 4 { on.0 } else { on.1 } { 0xffff } else { 0 }));
+    let active = bent.first().add(bent.last()).below(all(beta)).and(halves);
+    if !active.any() {
         return;
     }
-    let flat = |k: usize, bent: i16| {
-        2 * bent < beta >> 2
-            && (p3[k] - p0[k]).abs() + (q0[k] - q3[k]).abs() < beta >> 3
-            && (p0[k] - q0[k]).abs() < (5 * tc + 1) >> 1
-    };
-    if flat(0, dp0 + dq0) && flat(3, dp3 + dq3) {
-        let limit = |x: i16, old: i16| x.max(old - 2 * tc).min(old + 2 * tc);
-        for k in 0..4 {
-            let (p3, p2, p1, p0) = (p3[k], p2[k], p1[k], p0[k]);
-            let (q0, q1, q2, q3) = (q0[k], q1[k], q2[k], q3[k]);
-            v[3][k] = limit((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0);
-            v[2][k] = limit((p2 + p1 + p0 + q0 + 2) >> 2, p1);
-            v[1][k] = limit((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2);
-            v[4][k] = limit((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0);
-            v[5][k] = limit((p0 + q0 + q1 + q2 + 2) >> 2, q1);
-            v[6][k] = limit((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2);
-        }
-    } else {
-        let few = (beta + (beta >> 1)) >> 3;
+    let flat = bent
+        .twice()
+        .below(all(beta >> 2))
+        .and(p3.sub(p0).abs().add(q0.sub(q3).abs()).below(all(beta >> 3)))
+        .and(p0.sub(q0).abs().below(all((5 * tc + 1) >> 1)));
+    let strong = flat.first().and(flat.last()).and(active);
+    let weak = zero.or_else(strong, active);
+    if strong.any() {
+        let (two, four) = (all(2), all(4));
+        let reach = all(2 * tc);
+        let limit = |x: V8, old: V8| x.limit(old.sub(reach), old.add(reach)).or_else(strong, old);
+        let middle = p0.add(q0);
+        // p1 + p0 + q0, and the same from the other side
+        let (a, b) = (p1.add(middle), q1.add(middle));
+        v[3] = limit(p2.add(a.twice()).add(q1).add(four).shr::<3>(), p0);
+        v[2] = limit(p2.add(a).add(two).shr::<2>(), p1);
+        v[1] = limit(p3.add(p2).twice().add(p2).add(a).add(four).shr::<3>(), p2);
+        v[4] = limit(q2.add(b.twice()).add(p1).add(four).shr::<3>(), q0);
+        v[5] = limit(q2.add(b).add(two).shr::<2>(), q1);
+        v[6] = limit(q3.add(q2).twice().add(q2).add(b).add(four).shr::<3>(), q2);
+    }
+    if weak.any() {
+        let max = all((1 << bit_depth) - 1);
+        let (one, limit, half) = (all(1), all(tc), all(tc >> 1));
+        let (low, half_low) = (zero.sub(limit), zero.sub(half));
+        let (a, b) = (q0.sub(p0), q1.sub(p1));
+        // (9 a - 3 b + 8) >> 4, where 9 a may not fit 16 bits
+        let rest = a.sub(b.twice().add(b)).add(all(8));
+        let delta = a.add(rest.shr::<3>()).shr::<1>();
+        let moved = delta.abs().below(all(10 * tc)).and(weak);
+        let delta = delta.limit(low, limit);
         // the second sample of a side moves only where the side is smooth
-        let half = tc >> 1;
-        let half_p = if dp0 + dp3 < few { half } else { 0 };
-        let half_q = if dq0 + dq3 < few { half } else { 0 };
-        for k in 0..4 {
-            let (p2, p1, p0) = (p2[k], p1[k], p0[k]);
-            let (q0, q1, q2) = (q0[k], q1[k], q2[k]);
-            let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
-            let on = if delta.abs() < tc * 10 { -1i16 } else { 0 };
-            let delta = delta.max(-tc).min(tc);
-            let more_p = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).max(-half_p).min(half_p);
-            let more_q = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).max(-half_q).min(half_q);
-            v[3][k] = (p0 + (delta & on)).max(0).min(max);
-            v[4][k] = (q0 - (delta & on)).max(0).min(max);
-            v[2][k] = (p1 + (more_p & on)).max(0).min(max);
-            v[5][k] = (q1 + (more_q & on)).max(0).min(max);
-        }
+        let few = all((beta + (beta >> 1)) >> 3);
+        let smooth = |bent: V8| bent.first().add(bent.last()).below(few).and(moved);
+        let more = |far: V8, x: V8, near: V8, delta: V8| {
+            far.add(near).add(one).shr::<1>().sub(x).add(delta).shr::<1>().limit(half_low, half)
+        };
+        let more_p = more(p2, p1, p0, delta).and(smooth(bent_p));
+        let more_q = more(q2, q1, q0, zero.sub(delta)).and(smooth(bent_q));
+        let delta = delta.and(moved);
+        // (what the other filter changed has no change here)
+        v[3] = v[3].add(delta).limit(zero, max);
+        v[4] = v[4].sub(delta).limit(zero, max);
+        v[2] = v[2].add(more_p).limit(zero, max);
+        v[5] = v[5].add(more_q).limit(zero, max);
     }
     if keep.0 {
         (v[1], v[2], v[3]) = (p2, p1, p0);
@@ -503,28 +488,29 @@ pub fn luma_edge<P: Pixel>(
     if keep.1 {
         (v[4], v[5], v[6]) = (q0, q1, q2);
     }
+    // (the outer two are what they were)
     if vertical {
-        let rows = rows_of(&v);
-        for k in 0..4 {
-            let line = &mut d[from + k * stride..][..8];
-            // (the outer two are what they were)
-            for i in 0..8 {
-                line[i] = P::narrow(rows[k][i]);
-            }
+        for (i, v) in turn(v).into_iter().enumerate() {
+            P::store(v, d[i * stride..].first_chunk_mut().unwrap());
         }
     } else {
-        for i in 1..7 {
-            let line = &mut d[from + i * stride..][..4];
-            for k in 0..4 {
-                line[k] = P::narrow(v[i][k]);
-            }
+        for (i, v) in v.into_iter().enumerate().take(7).skip(1) {
+            P::store(v, d[i * stride..].first_chunk_mut().unwrap());
         }
     }
 }
 
-/// Two samples along a chroma edge.
-fn chroma_edge<P: Pixel>(d: &mut [P], at: usize, across: usize, along: usize, tc: i32, keep: (bool, bool), max: i32) {
-    for k in 0..2 {
+/// `n` samples along a chroma edge.
+fn chroma_edge<P: Pixel>(
+    d: &mut [P],
+    at: usize,
+    (across, along): (usize, usize),
+    n: usize,
+    tc: i32,
+    keep: (bool, bool),
+    max: i32,
+) {
+    for k in 0..n {
         let o = at + k * along;
         let [p1, p0, q0, q1] = [o - 2 * across, o - across, o, o + across].map(|i| d[i].get());
         let delta = ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
@@ -543,6 +529,10 @@ pub fn edge_offset<P: Pixel>(d: &mut [P], v: &[P], a: &[P], b: &[P], offset: &[i
     let max = ((1 << bit_depth) - 1) as i16;
     let n = d.len();
     let (v, a, b) = (&v[..n], &a[..n], &b[..n]);
+    #[cfg(target_arch = "aarch64")]
+    if crate::arm::sao::edge(d, v, a, b, offset, bit_depth) {
+        return;
+    }
     for i in 0..n {
         let (x, a, b) = (v[i].wide(), a[i].wide(), b[i].wide());
         let k = (x > a) as i16 - (x < a) as i16 + (x > b) as i16 - (x < b) as i16;
@@ -560,6 +550,10 @@ pub fn band_offset<P: Pixel>(d: &mut [P], v: &[P], first: u8, offset: &[i16; 4],
     let max = ((1 << bit_depth) - 1) as i16;
     let n = d.len();
     let v = &v[..n];
+    #[cfg(target_arch = "aarch64")]
+    if crate::arm::sao::band(d, v, first, offset, bit_depth) {
+        return;
+    }
     for i in 0..n {
         let x = v[i].wide();
         let k = ((x >> (bit_depth - 5)) - first as i16) & 31;
@@ -575,11 +569,152 @@ pub fn band_offset<P: Pixel>(d: &mut [P], v: &[P], first: u8, offset: &[i16; 4],
 mod tests {
     use super::*;
 
+    /// Four lines across an edge as the text of the standard has it (8.7.2.5.3, .6, .7).
+    fn plain(d: &mut [i32], at: usize, across: usize, along: usize, beta: i32, tc: i32, keep: (bool, bool), max: i32) {
+        let old = d.to_vec();
+        let p = |k: usize, i: usize| old[at + k * along - (i + 1) * across];
+        let q = |k: usize, i: usize| old[at + k * along + i * across];
+        let dp = |k| (p(k, 2) - 2 * p(k, 1) + p(k, 0)).abs();
+        let dq = |k| (q(k, 2) - 2 * q(k, 1) + q(k, 0)).abs();
+        if dp(0) + dq(0) + dp(3) + dq(3) >= beta {
+            return;
+        }
+        let flat = |k| {
+            2 * (dp(k) + dq(k)) < beta >> 2
+                && (p(k, 3) - p(k, 0)).abs() + (q(k, 0) - q(k, 3)).abs() < beta >> 3
+                && (p(k, 0) - q(k, 0)).abs() < (5 * tc + 1) >> 1
+        };
+        let strong = flat(0) && flat(3);
+        let few = (beta + (beta >> 1)) >> 3;
+        for k in 0..4 {
+            let ([p0, p1, p2, p3], [q0, q1, q2, q3]) = ([0, 1, 2, 3].map(|i| p(k, i)), [0, 1, 2, 3].map(|i| q(k, i)));
+            let (mut np, mut nq) = ([p0, p1, p2], [q0, q1, q2]);
+            if strong {
+                let by = |x: i32, old: i32| x.clamp(old - 2 * tc, old + 2 * tc);
+                np = [
+                    by((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0),
+                    by((p2 + p1 + p0 + q0 + 2) >> 2, p1),
+                    by((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2),
+                ];
+                nq = [
+                    by((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0),
+                    by((p0 + q0 + q1 + q2 + 2) >> 2, q1),
+                    by((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2),
+                ];
+            } else {
+                let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+                if delta.abs() < tc * 10 {
+                    let delta = delta.clamp(-tc, tc);
+                    (np[0], nq[0]) = ((p0 + delta).clamp(0, max), (q0 - delta).clamp(0, max));
+                    let half = tc >> 1;
+                    if dp(0) + dp(3) < few {
+                        let more = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-half, half);
+                        np[1] = (p1 + more).clamp(0, max);
+                    }
+                    if dq(0) + dq(3) < few {
+                        let more = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-half, half);
+                        nq[1] = (q1 + more).clamp(0, max);
+                    }
+                }
+            }
+            for i in 0..3 {
+                if !keep.0 {
+                    d[at + k * along - (i + 1) * across] = np[i];
+                }
+                if !keep.1 {
+                    d[at + k * along + i * across] = nq[i];
+                }
+            }
+        }
+    }
+
+    fn offsets<P: Pixel>(depth: u32) {
+        let mut seed = 3u32;
+        let mut any = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let max = (1 << depth) - 1;
+        let largest = (1 << (depth.min(10) - 5)) - 1;
+        for round in 0..4000 {
+            let n = 1 + any(64) as usize;
+            // (some rows of samples near each other, at the ends of the range too)
+            let base = [0, max as u32 - 3, any(max as u32 - 3)][any(3) as usize];
+            let mut row = || -> Vec<P> { (0..n).map(|_| P::new((base + any(4)) as i32)).collect() };
+            let (v, a, b) = (row(), row(), row());
+            let offset: [i16; 4] =
+                std::array::from_fn(|_| (any(2 * largest + 1) as i16 - largest as i16) << (depth - depth.min(10)));
+            let first = any(32) as u8;
+            let (mut e, mut d) = (vec![P::default(); n], vec![P::default(); n]);
+            P::edge_offset(&mut e, &v, &a, &b, &offset, depth);
+            P::band_offset(&mut d, &v, first, &offset, depth);
+            for i in 0..n {
+                let (x, a, b) = (v[i].get(), a[i].get(), b[i].get());
+                let by = match (x - a).signum() + (x - b).signum() {
+                    -2 => offset[0],
+                    -1 => offset[1],
+                    1 => offset[2],
+                    2 => offset[3],
+                    _ => 0,
+                };
+                assert_eq!(e[i].get(), (x + by as i32).clamp(0, max), "round {round}: edge, {i} of {n}");
+                let band = (x >> (depth - 5)) - first as i32;
+                let by = offset.get((band & 31) as usize).copied().unwrap_or(0);
+                assert_eq!(d[i].get(), (x + by as i32).clamp(0, max), "round {round}: band, {i} of {n}");
+            }
+        }
+    }
+
     #[test]
-    fn rows_and_columns() {
-        let rows = std::array::from_fn(|k| std::array::from_fn(|i| (k * 8 + i) as i16));
-        let columns = columns_of(&rows);
-        assert_eq!(columns, std::array::from_fn(|i| std::array::from_fn(|k| (k * 8 + i) as i16)));
-        assert_eq!(rows_of(&columns), rows);
+    fn sample_adaptive_offsets_follow_the_formula() {
+        offsets::<u8>(8);
+        offsets::<u16>(8);
+        offsets::<u16>(10);
+        offsets::<u16>(12);
+    }
+
+    fn compare<P: Pixel>(depth: u32) {
+        let mut seed = 7u32;
+        let mut any = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let (stride, max) = (24, (1 << depth) - 1);
+        let mut changed = [0; 2];
+        for round in 0..20_000 {
+            let vertical = any(2) == 0;
+            // two levels with some noise, so that all filters are met
+            let (noise, step) = ([1, 2, 4, 9, 40][any(5) as usize] << (depth - 8), any(30) << (depth - 8));
+            let base = any(max as u32 + 1);
+            let samples: Vec<i32> = (0..stride * 8)
+                .map(|i| {
+                    let behind = if vertical { i % stride >= 8 } else { i / stride >= 4 };
+                    ((base + any(noise) + if behind { step } else { 0 }) as i32).min(max)
+                })
+                .collect();
+            let (at, across, along) = if vertical { (8, 1, stride) } else { (4 * stride + 8, stride, 1) };
+            let scale = |v: u8| (v as i32) << (depth - 8);
+            let limits = (scale(BETA[16 + any(36) as usize]), scale(TC[any(54) as usize]));
+            let (on, keep) = ((any(4) > 0, any(4) > 0), (any(8) == 0, any(8) == 0));
+            let mut expected = samples.clone();
+            for (i, on) in [on.0, on.1].into_iter().enumerate() {
+                if on {
+                    plain(&mut expected, at + 4 * i * along, across, along, limits.0, limits.1, keep, max);
+                }
+            }
+            let mut d: Vec<P> = samples.iter().map(|v| P::new(*v)).collect();
+            P::luma_edge(&mut d, at, stride, vertical, limits, on, keep, depth);
+            assert_eq!(d.iter().map(|v| v.get()).collect::<Vec<_>>(), expected, "round {round}");
+            changed[(expected != samples) as usize] += 1;
+        }
+        assert!(changed[0] > 1000 && changed[1] > 1000, "{changed:?}");
+    }
+
+    #[test]
+    fn luma_edges_follow_the_formula() {
+        compare::<u8>(8);
+        compare::<u16>(8);
+        compare::<u16>(10);
+        compare::<u16>(12);
     }
 }

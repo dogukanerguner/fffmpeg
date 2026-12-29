@@ -174,7 +174,7 @@ impl DualSync {
         let Some(m) = self.main.front() else {
             return if self.eof[0] { self.pop_tail() } else { None };
         };
-        while self.sec.front().map_or(false, |s| cmp_frames(s, m) != Ordering::Greater) {
+        while self.sec.front().is_some_and(|s| cmp_frames(s, m) != Ordering::Greater) {
             self.cur = self.sec.pop_front();
         }
         let sec_over = self.eof[1] && self.sec.is_empty();
@@ -183,7 +183,7 @@ impl DualSync {
                 return None; // the next secondary frame decides
             }
             // The secondary stream is over: is the main frame past its last frame?
-            let past = self.cur.as_ref().map_or(true, |c| cmp_frames(c, m) == Ordering::Less);
+            let past = self.cur.as_ref().is_none_or(|c| cmp_frames(c, m) == Ordering::Less);
             if past {
                 if self.shortest || self.action == EofAction::EndAll {
                     self.done = true;
@@ -394,6 +394,11 @@ trait Px: Copy + Default + Sync {
     const OPAQUE: u32;
 }
 
+/// Are all samples `v`? (Whole blocks at a time, which compiles to vector instructions.)
+fn all_are<T: Px>(row: &[T], v: u32) -> bool {
+    row.chunks(256).all(|c| c.iter().fold(0, |d, s| d | (s.get() ^ v)) == 0)
+}
+
 impl Px for u8 {
     fn of(b: &[u8]) -> &[u8] {
         b
@@ -469,6 +474,16 @@ struct ChromaAlpha<'a> {
 }
 
 impl ChromaAlpha<'_> {
+    /// The one opacity, none or full, that the chroma samples of row `y` all have.
+    fn even<T: Px>(&self, y: usize) -> Option<u32> {
+        let (w, h) = self.size;
+        let y = (y << self.sub.1).min(h - 1);
+        let row = |y: usize| self.data.get(y * self.stride..).and_then(|l| T::of(l).get(..w));
+        let v = row(y)?.first()?.get();
+        let rows = y..(y + (1 << self.sub.1)).min(h);
+        ((v == 0 || v == T::OPAQUE) && rows.into_iter().all(|y| row(y).is_some_and(|r| all_are(r, v)))).then_some(v)
+    }
+
     /// Opacity of the chroma samples from `(x, y)` on, as ffmpeg averages it: the four pixels
     /// of a 2x2 block; elsewhere the mean of the horizontal and the vertical average, where
     /// a direction without a neighbour counts with the pixel itself. `last` is the number of
@@ -546,6 +561,18 @@ fn overlay_planes<T: Px>(
         let row = |(r, drow): (usize, &mut [u8])| {
             let Some(d) = T::of_mut(drow).get_mut(px0..px0 + pw) else { return };
             let Some(s) = src.data.get((soy + r) * src.stride..).and_then(|s| T::of(s).get(sox..)) else { return };
+            // Most rows of most pictures are opaque or empty from end to end.
+            let even = if sub {
+                of_ov.even::<T>(soy + r)
+            } else {
+                let a = alpha.data.get((soy + r) * alpha.stride..).and_then(|a| T::of(a).get(sox..sox + pw));
+                a.and_then(|a| [0, T::OPAQUE].into_iter().find(|&v| a[0].get() == v && all_are(a, v)))
+            };
+            match even {
+                Some(0) => return,
+                Some(_) if s.len() >= pw => return d.copy_from_slice(&s[..pw]),
+                _ => {}
+            }
             let mut own = Vec::new();
             let a: &[T] = if sub {
                 own.resize(pw, T::default());
@@ -794,9 +821,9 @@ impl Filter for Overlay {
             // Whatever arrives, bring it to the alpha format matching the main picture.
             let want = overlay_format_for(self.main_fmt);
             let ok = f.format == want
-                || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).map_or(false, |l| l.3.is_some()));
+                || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).is_some_and(|l| l.3.is_some()));
             if !ok {
-                f = pixconv::convert(&f, want)?;
+                f = pixconv::convert_owned(f, want)?;
             }
             f = util::tight(f);
         } else if !self.enabled {
@@ -1446,6 +1473,8 @@ struct BlendParams {
     /// `cN_expr` / `all_expr`: replaces mode and opacity of its component.
     exprs: [Option<Expr>; 4],
     luts: Vec<Option<Vec<u8>>>,
+    /// Per plane: the same without a table.
+    fast: Vec<Option<BlendRow>>,
 }
 
 impl BlendParams {
@@ -1467,6 +1496,9 @@ impl BlendParams {
         }
         // Packed formats have one plane holding every component: one mode for all.
         // (more than eight bits: computed as needed)
+        self.fast = (0..if fmt.desc().depth > 8 { 0 } else { planes })
+            .map(|p| fast_blend(&self.modes[p.min(3)]).filter(|_| self.opacity[p.min(3)] >= 1.0))
+            .collect();
         self.luts = (0..if fmt.desc().depth > 8 { 0 } else { planes })
             .map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)]))
             .collect();
@@ -1507,20 +1539,114 @@ impl BlendParams {
                 tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
                 continue;
             }
-            let Some(lut) = self.luts.get(p).and_then(|l| l.as_ref()) else { continue };
-            let row = |(y, trow): (usize, &mut [u8])| {
-                let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
-                for (t, &b) in trow[..rb].iter_mut().zip(brow) {
-                    *t = lut[((*t as usize) << 8) | b as usize];
-                }
+            // (the rest is done below, all planes in one go)
+        }
+        // A thread pool that has to be woken for every plane costs more than small planes take.
+        let mut bands = Vec::new();
+        let mut cost = 0;
+        for (p, tp) in top.planes.iter_mut().enumerate().take(planes) {
+            let Some(bp) = bottom.planes.get(p) else { break };
+            let how = match (self.fast.get(p), self.luts.get(p)) {
+                _ if self.exprs[p.min(3)].is_some() => continue,
+                (Some(Some(f)), _) => Blender::Fast(*f),
+                (_, Some(Some(lut))) => Blender::Table(lut),
+                _ => continue,
             };
-            if rb * rows >= PAR_PIXELS {
-                tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
-            } else {
-                tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
+            let (rb, rows, stride) =
+                (top.format.plane_row_bytes(p, top.width), top.format.plane_height(p, top.height), tp.stride);
+            cost += rb * rows * if matches!(how, Blender::Fast(_)) { 1 } else { 8 };
+            let n = (BLEND_BAND / rb.max(1)).max(1);
+            let parts = tp.data.chunks_mut(stride * n).take(rows.div_ceil(n)).enumerate();
+            bands.extend(parts.map(|(i, part)| (part, i * n, rows, rb, stride, bp, how)));
+        }
+        let band = |(part, y0, rows, rb, stride, bp, how): (
+            &mut [u8],
+            usize,
+            usize,
+            usize,
+            usize,
+            &fffmpeg_core::frame::Plane,
+            Blender,
+        )| {
+            for (y, trow) in (y0..rows).zip(part.chunks_mut(stride)) {
+                let Some(brow) = bp.data.get(y * bp.stride..y * bp.stride + rb) else { return };
+                match how {
+                    Blender::Fast(f) => f(&mut trow[..rb], brow),
+                    Blender::Table(lut) => {
+                        for (t, &b) in trow[..rb].iter_mut().zip(brow) {
+                            *t = lut[((*t as usize) << 8) | b as usize];
+                        }
+                    }
+                }
             }
+        };
+        if cost >= 1 << 20 {
+            bands.into_par_iter().for_each(band);
+        } else {
+            bands.into_iter().for_each(band);
         }
     }
+}
+
+/// Blends the second row into the first.
+type BlendRow = fn(&mut [u8], &[u8]);
+
+/// How one plane is blended.
+#[derive(Clone, Copy)]
+enum Blender<'a> {
+    Fast(BlendRow),
+    Table(&'a [u8]),
+}
+
+/// Bytes that one task blends.
+const BLEND_BAND: usize = 16 << 10;
+
+/// The modes that need no division but by 255, at full opacity, as loops that compile to
+/// vector instructions. The others go through a table.
+fn fast_blend(mode: &str) -> Option<BlendRow> {
+    /// `v / 255`, up to 255 * 255
+    #[inline(always)]
+    fn per(v: i32) -> i32 {
+        ((v as u32 * 32897) >> 23) as i32
+    }
+    macro_rules! row {
+        (|$a:ident, $b:ident| $f:expr) => {{
+            fn row(top: &mut [u8], bottom: &[u8]) {
+                for (t, &b) in top.iter_mut().zip(bottom) {
+                    let ($a, $b) = (*t as i32, b as i32);
+                    let v: i32 = $f;
+                    *t = v.clamp(0, 255) as u8;
+                }
+            }
+            row
+        }};
+    }
+    Some(match mode {
+        "addition" => row!(|a, b| a + b),
+        "grainmerge" => row!(|a, b| a + b - 128),
+        "grainextract" => row!(|a, b| 128 + a - b),
+        "and" => row!(|a, b| a & b),
+        "or" => row!(|a, b| a | b),
+        "xor" => row!(|a, b| a ^ b),
+        "average" => row!(|a, b| (a + b) >> 1),
+        "darken" => row!(|a, b| a.min(b)),
+        "lighten" => row!(|a, b| a.max(b)),
+        "difference" => row!(|a, b| (a - b).abs()),
+        "subtract" => row!(|a, b| a - b),
+        "negation" => row!(|a, b| 255 - (255 - a - b).abs()),
+        "extremity" => row!(|a, b| (255 - a - b).abs()),
+        "phoenix" => row!(|a, b| a.min(b) - a.max(b) + 255),
+        "multiply" => row!(|a, b| per(a * b)),
+        "screen" => row!(|a, b| 255 - per((255 - a) * (255 - b))),
+        "exclusion" => row!(|a, b| {
+            let q = per(a * b);
+            let rest = a * b - 255 * q;
+            a + b - 2 * q - (2 * rest >= 255) as i32
+        }),
+        "hardlight" => row!(|a, b| if b < 128 { 2 * per(a * b) } else { 255 - 2 * per((255 - a) * (255 - b)) }),
+        "overlay" => row!(|a, b| if a < 128 { 2 * per(a * b) } else { 255 - 2 * per((255 - a) * (255 - b)) }),
+        _ => return None,
+    })
 }
 
 impl BlendParams {
@@ -1589,7 +1715,7 @@ fn parse_blend_modes(o: &Options, name: &str) -> Result<BlendParams> {
             exprs[i] = Some(Expr::parse(e, BLEND_VARS)?);
         }
     }
-    Ok(BlendParams { modes, opacity, exprs, luts: Vec::new() })
+    Ok(BlendParams { modes, opacity, exprs, luts: Vec::new(), fast: Vec::new() })
 }
 
 /// `tblend`: every frame blended with its predecessor (the first frame is dropped).
@@ -1970,7 +2096,7 @@ impl Interleave {
             let mut best: Option<usize> = None;
             for i in 0..self.n {
                 let Some(f) = self.queues[i].front() else { continue };
-                if best.map_or(true, |b| cmp_frames(f, self.queues[b].front().unwrap()) == Ordering::Less) {
+                if best.is_none_or(|b| cmp_frames(f, self.queues[b].front().unwrap()) == Ordering::Less) {
                     best = Some(i);
                 }
             }
@@ -2162,7 +2288,7 @@ impl Filter for Tile {
         if !util::byte_formats().contains(&f.format) || self.out.0 == 0 {
             return Err(Error::unsupported(format!("tile: unsupported pixel format {}", f.format)));
         }
-        if self.canvas.as_ref().map_or(false, |c| c.format != f.format) {
+        if self.canvas.as_ref().is_some_and(|c| c.format != f.format) {
             self.finish(out);
         }
         if self.count == 0 && self.overlap > 0 {
@@ -2532,6 +2658,23 @@ mod tests {
         assert_eq!(f.outputs().len(), 5);
         let (links, out) = run_n("split", "outputs=3", &[frames]);
         assert_eq!((links.len(), out.len()), (3, 6));
+    }
+
+    #[test]
+    fn blending_without_a_table() {
+        let mut n = 0;
+        for mode in BLEND_MODES {
+            let Some(f) = fast_blend(mode) else { continue };
+            n += 1;
+            let lut = blend_lut(mode, 1.0).unwrap();
+            let bottom: Vec<u8> = (0..=255).collect();
+            for a in 0..=255usize {
+                let mut top = vec![a as u8; 256];
+                f(&mut top, &bottom);
+                assert!(top == lut[a << 8..(a + 1) << 8], "{mode} {a}");
+            }
+        }
+        assert_eq!(n, 19);
     }
 
     #[test]

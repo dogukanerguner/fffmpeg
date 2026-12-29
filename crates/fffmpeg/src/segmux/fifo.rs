@@ -264,8 +264,7 @@ impl Target {
                 None => Output::create_with(&self.url, &self.options)?,
             };
             let meter = out.meter();
-            let create = self.desc.muxer.ok_or_else(|| Error::arg("fifo: not an output format"))?;
-            (create(out, &self.options)?, Some(meter))
+            (super::create_on(self.desc, out, &self.options)?, Some(meter))
         };
         if !self.chapters.is_empty() {
             m.set_chapters(&self.chapters);
@@ -439,6 +438,14 @@ impl Worker {
                 Some(i) => Some(i),
                 None => {
                     let mut q = shared.lock();
+                    if q.items.is_empty() && !q.closed {
+                        drop(q);
+                        if let Some(Err(e)) = self.out.as_mut().map(|(m, _)| m.idle()) {
+                            self.failed(e)?;
+                            continue;
+                        }
+                        q = shared.lock();
+                    }
                     while q.items.is_empty() && !q.closed {
                         q = shared.wait(q, SLICE);
                     }

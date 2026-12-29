@@ -6,7 +6,8 @@ have to be there in their order, with times without holes. Prints how far sound 
 are apart, compared with the source; "sync=MS": how far they may be, give or take 60 ms.
 "anysync": any distance will do. "hole":
 one is allowed, or several among the first three steps (ffmpeg as the receiver puts packets
-from before its time 0 there, whoever sends). "lossy": some may be missing."""
+from before its time 0 there, whoever sends). "times": they are the receiver's own guess and are only
+shown. "lossy": some may be missing."""
 import subprocess, sys
 
 src, got, secs, lossy = sys.argv[1], sys.argv[2], float(sys.argv[3]), "lossy" in sys.argv
@@ -15,7 +16,7 @@ should = next((float(a[5:]) for a in sys.argv if a.startswith("sync=")), 0)
 
 
 def units(path, kind):
-    copy = ["-c", "copy"] if kind == "a" else ["-fps_mode", "passthrough", "-enc_time_base", "1/90000"]
+    copy = ["-c", "copy", "-copyinkf"] if kind == "a" else ["-fps_mode", "passthrough", "-enc_time_base", "1/90000"]
     cmd = ["ffmpeg", "-v", "quiet", "-i", path, "-map", f"0:{kind}:0", *copy, "-f", "framemd5", "-"]
     base, out = 1.0, []
     for l in subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines():
@@ -46,7 +47,7 @@ for kind in "va":
     known = sum(1 for _, h in run if h in at)
     where = [f"{i + 1}: {(b[0] - a[0]) * 1000:.0f} ms" for i, (a, b) in enumerate(zip(run, run[1:])) if not 0.4 * step < b[0] - a[0] < 1.6 * step]
     holes = len(where)
-    fine = holes == 0 or "hole" in sys.argv and (holes == 1 or all(int(w.split(":")[0]) <= 3 for w in where))
+    fine = holes == 0 or "times" in sys.argv or "hole" in sys.argv and (holes == 1 or all(int(w.split(":")[0]) <= 3 for w in where))
     # (at the end: ffmpeg starts without the clock of the sender and jumps later)
     delay[kind] = next((t - s[at[h]][0] for t, h in reversed(run) if h in at), 0)
     say.append(f"{kind} {len(g)} ({known if lossy else same} right, from {start}, {holes} holes{' at ' * (holes > 0)}{', '.join(where[:5])})")

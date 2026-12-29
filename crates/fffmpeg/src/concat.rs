@@ -277,7 +277,7 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
     let base = Path::new(dir_of).parent().map(Path::to_path_buf).unwrap_or_default();
     // `-safe 1` (ffmpeg's default): a list may only name files below its own directory,
     // spelled with letters, digits, `_`, `-`, and `.` inside a component.
-    if options.get("safe").map_or(true, |v| v.trim() != "0") {
+    if options.get("safe").is_none_or(|v| v.trim() != "0") {
         for name in listed_names(&text) {
             if !safe_file_name(&name) {
                 crate::log::emit(

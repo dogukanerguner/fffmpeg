@@ -818,7 +818,7 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
             }
         }
         tags += 1;
-        let ready = d.video.as_ref().map_or(true, Track::ready) && d.audio.as_ref().map_or(true, Track::ready);
+        let ready = d.video.as_ref().is_none_or(Track::ready) && d.audio.as_ref().is_none_or(Track::ready);
         let all_present = (!want_video || d.video.is_some()) && (!want_audio || d.audio.is_some());
         let any = d.video.is_some() || d.audio.is_some();
         // (and until each has a frame, whose time is where the stream starts; not for long,

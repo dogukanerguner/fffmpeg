@@ -246,7 +246,7 @@ impl VideoFilter for DrawBox {
 
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (fw, fh) = (frame.width, frame.height);
-        if self.geom.as_ref().map_or(true, |g| g.fw != fw || g.fh != fh) {
+        if self.geom.as_ref().is_none_or(|g| g.fw != fw || g.fh != fh) {
             self.geom = Some(self.build_geom(fw, fh));
         }
         let g = self.geom.as_ref().unwrap();

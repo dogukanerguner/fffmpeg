@@ -1,7 +1,7 @@
 //! MP4 / MOV / M4A (ISO base media file format, QuickTime) demuxer and muxer.
 //!
 //! * Demuxer: progressive and fragmented files, edit lists, iTunes / QuickTime
-//!   metadata, chapters, cover art, seeking.
+//!   metadata, chapters, cover art, seeking; still pictures (HEIC, AVIF).
 //! * Muxer: progressive (`moov` at the end), `movflags=+faststart`, and fragmented
 //!   output (`movflags=frag_keyframe+empty_moov...`, `frag_duration`) that also works
 //!   on pipes.
@@ -10,6 +10,7 @@ use fffmpeg_core::{CodecId, FormatDesc, Registry};
 pub mod boxes;
 pub mod codec;
 pub mod demux;
+mod heif;
 pub mod mux;
 pub mod remux;
 
@@ -91,7 +92,9 @@ pub fn register(reg: &mut Registry) {
     reg.add_format(FormatDesc {
         // (`-f m4v` is ffmpeg's raw MPEG-4 video format, not this one)
         aliases: &["mov", "m4a", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
-        extensions: &["mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v", "qt", "ismv", "isma", "mj2"],
+        extensions: &[
+            "mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v", "qt", "ismv", "isma", "mj2", "heic", "heif", "avif",
+        ],
         probe: Some(demux::probe),
         demuxer: Some(demux::open),
         muxer: Some(mux::create),

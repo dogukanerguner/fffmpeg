@@ -334,6 +334,15 @@ impl Muxer for TeeMuxer {
         Ok(())
     }
 
+    fn idle(&mut self) -> Result<()> {
+        for i in 0..self.slaves.len() {
+            if let Some(Err(e)) = self.slaves[i].muxer.as_mut().map(|m| m.idle()) {
+                self.failed(i, "writing", e)?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_trailer(&mut self) -> Result<()> {
         for i in 0..self.slaves.len() {
             if self.slaves[i].failed {

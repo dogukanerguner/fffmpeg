@@ -74,7 +74,6 @@ const INPUT_KNOWN: &[&str] = &[
 const NO_OPS: &[&str] = &[
     "force_fps",
     "thread_queue_size",
-    "max_muxing_queue_size",
     "filter_threads",
     "filter_complex_threads",
     "hwaccel_output_format",
@@ -154,7 +153,9 @@ const OUTPUT_KNOWN: &[&str] = &[
     "start_at_zero",
     "bitexact",
     "vol",
+    "max_interleave_delta",
     "max_muxing_queue_size",
+    "muxing_queue_data_threshold",
     "avoid_negative_ts",
     "output_ts_offset",
     "strict",
@@ -303,6 +304,8 @@ pub struct InputFile {
     pub format: &'static FormatDesc,
     pub demuxer: Box<dyn Demuxer>,
     pub streams: Vec<Stream>,
+    /// Pictures whose tiles are streams (HEIC, AVIF).
+    grids: Vec<fffmpeg_core::TileGrid>,
     pub opts: FileOpts,
     /// Added to every timestamp (microseconds).
     ts_offset_us: i64,
@@ -622,6 +625,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         index,
         url: fo.url.clone(),
         format,
+        grids: demuxer.tile_grids().to_vec(),
         demuxer,
         streams,
         opts: fo.clone(),
@@ -703,6 +707,8 @@ struct GraphPlan {
     graph: Graph,
     /// From `-filter_complex` (as opposed to the chain of one output stream).
     complex: bool,
+    /// Puts the tiles of a picture together: filters may follow, as behind one stream.
+    tiles: bool,
     desc: String,
     /// Input stream feeding each graph input.
     inputs: Vec<(usize, usize)>,
@@ -1021,11 +1027,18 @@ fn build_plan(
         }
         let nout = graph.outputs.len();
         for (i, &(f, s)) in ins.iter().enumerate() {
-            if let Some(turn) = autorotate_filters(&inputs[f], s) {
+            if let Some(turn) = shown_filters(&inputs[f], s) {
                 graph.extend_input(i, &turn, reg)?;
             }
         }
-        graphs.push(GraphPlan { graph, complex: true, desc: desc.to_string(), inputs: ins, outputs: vec![None; nout] });
+        graphs.push(GraphPlan {
+            graph,
+            complex: true,
+            tiles: false,
+            desc: desc.to_string(),
+            inputs: ins,
+            outputs: vec![None; nout],
+        });
     }
 
     // ---- outputs ----
@@ -1231,7 +1244,17 @@ fn build_plan(
                     continue;
                 }
                 let mut best: Option<((usize, usize), u64)> = None;
+                // a picture in tiles counts as a whole, its tiles not at all
+                let mut grid: Option<((usize, usize), u64)> = None;
                 for (f, inp) in inputs.iter().enumerate() {
+                    let grids =
+                        if media == MediaType::Video && !covers && !inp.ignores(media) { &inp.grids[..] } else { &[] };
+                    for (g, picture) in grids.iter().enumerate() {
+                        let sc = (picture.width * picture.height) as u64 + if picture.default { 1 << 40 } else { 0 };
+                        if grid.map_or(true, |(_, b)| sc > b) {
+                            grid = Some(((f, g), sc));
+                        }
+                    }
                     for (s, st) in inp.streams.iter().enumerate() {
                         if st.media_type() != media || inp.ignores(media) {
                             continue;
@@ -1239,13 +1262,21 @@ fn build_plan(
                         if covers && !st.disposition.attached_pic {
                             continue;
                         }
+                        if inp.grids.iter().any(|g| g.tiles.iter().any(|t| t.0 == s)) {
+                            continue;
+                        }
                         let sc = stream_score(st);
-                        if best.map_or(true, |(_, b)| sc > b) {
+                        if best.is_none_or(|(_, b)| sc > b) {
                             best = Some(((f, s), sc));
                         }
                     }
                 }
-                if let Some(((f, s), _)) = best {
+                if let Some(((f, g), _)) = grid.filter(|g| best.map_or(true, |b| g.1 > b.1)) {
+                    if !disabled(media) {
+                        graphs.push(tile_graph(reg, &inputs[f], g)?);
+                        picks.push((Source::Graph { graph: graphs.len() - 1, pad: 0 }, media, false));
+                    }
+                } else if let Some(((f, s), _)) = best {
                     picks.push((Source::Stream { file: f, stream: s }, media, false));
                 }
             }
@@ -1537,7 +1568,8 @@ fn build_plan(
             if let Source::Graph { graph, pad } = st.source {
                 // Options that filter apply behind a `-filter_complex` as well.
                 note.borrow_mut().out = Some(out.index);
-                if let Some(f) = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty()) {
+                let own = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty() && !graphs[graph].tiles);
+                if let Some(f) = own {
                     return Err(Error::arg(format!(
                         "{} Filtergraph '{f}' was specified for a stream fed from a complex filtergraph. Simple and \
                          complex filtering cannot be used together for the same stream.",
@@ -1563,7 +1595,7 @@ fn build_plan(
             let mut desc = simple_filter_desc(reg, &out.fo, st.ident, None)?;
             // ffmpeg turns pictures upright before anything else when the stream carries a
             // rotation (phones), unless `-noautorotate` is given for the input.
-            if let Some(turn) = autorotate_filters(&inputs[file], stream) {
+            if let Some(turn) = shown_filters(&inputs[file], stream) {
                 desc = if desc == "null" { turn } else { format!("{turn},{desc}") };
             }
             let graph = Graph::parse(&desc, reg)?;
@@ -1589,6 +1621,7 @@ fn build_plan(
             graphs.push(GraphPlan {
                 graph,
                 complex: false,
+                tiles: false,
                 desc,
                 inputs: vec![(file, stream)],
                 outputs: vec![Some((out.index, si))],
@@ -1733,7 +1766,11 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
 
 /// An output whose viewers can ask for key pictures.
 fn takes_requests(o: &OutputPlan) -> bool {
-    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
+    let serves = || {
+        let flags = o.fo.get("rtsp_flags").is_some_and(|f| f.contains("listen"));
+        o.format.name == "rtsp" && (flags || o.fo.get("listen_timeout").is_some())
+    };
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip") || serves()
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -1747,16 +1784,67 @@ fn big_endian(name: &str) -> &str {
     }
 }
 
+/// The filters that show a stream's pictures the way it says: cropped, then upright.
+fn shown_filters(inp: &InputFile, stream: usize) -> Option<String> {
+    let st = &inp.streams[stream];
+    if st.media_type() != MediaType::Video {
+        return None;
+    }
+    let turn = Orientation::of(&st.metadata);
+    picture_filters(inp, st.crop, (st.params.width, st.params.height), &turn)
+}
+
+fn picture_filters(inp: &InputFile, crop: [usize; 4], size: (usize, usize), turn: &Orientation) -> Option<String> {
+    let [top, bottom, left, right] = crop;
+    let crop = (crop != [0; 4] && size.0 > left + right && size.1 > top + bottom)
+        .then(|| format!("crop={}:{}:{left}:{top}", size.0 - left - right, size.1 - top - bottom));
+    let turn = if inp.opts.get("autorotate") == Some("0") { None } else { autorotate_filters(turn) };
+    match (crop, turn) {
+        (Some(c), Some(t)) => Some(format!("{c},{t}")),
+        (c, t) => c.or(t),
+    }
+}
+
+/// The graph that makes one picture of its tiles.
+fn tile_graph(reg: &Registry, inp: &InputFile, grid: usize) -> Result<GraphPlan> {
+    let g = &inp.grids[grid];
+    let mut desc = match &g.tiles[..] {
+        [_] => String::new(),
+        tiles => {
+            let layout: Vec<String> = tiles.iter().map(|(_, x, y)| format!("{x}_{y}")).collect();
+            format!("xstack=inputs={}:layout={}:fill=black", tiles.len(), layout.join("|"))
+        }
+    };
+    let mut then = |f: String| {
+        if !desc.is_empty() {
+            desc.push(',');
+        }
+        desc.push_str(&f);
+    };
+    if (g.width, g.height) != (g.coded_width, g.coded_height) {
+        then(format!("crop={}:{}:0:0", g.width, g.height));
+    }
+    if let Some(f) = picture_filters(inp, g.crop, (g.width, g.height), &g.orientation) {
+        then(f);
+    }
+    if desc.is_empty() {
+        desc.push_str("null");
+    }
+    Ok(GraphPlan {
+        graph: Graph::parse(&desc, reg)?,
+        complex: true,
+        tiles: true,
+        desc,
+        inputs: g.tiles.iter().map(|t| (inp.index, t.0)).collect(),
+        outputs: vec![None],
+    })
+}
+
 /// The filters that show a stream's pictures the way it says, when automatic rotation
 /// applies to it. As in ffmpeg, angles count in whole degrees, and of a picture that is
 /// both mirrored and turned by anything but quarter turns only the angle of its first
 /// matrix row is looked at.
-fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<String> {
-    let st = &inp.streams[stream];
-    if st.media_type() != MediaType::Video || inp.opts.get("autorotate") == Some("0") {
-        return None;
-    }
-    let o = Orientation::of(&st.metadata);
+fn autorotate_filters(o: &Orientation) -> Option<String> {
     let degrees = crate::probe::display_rotation(&o.matrix()).round() as i64;
     let f = match (o.degrees.round() as i64, o.mirrored) {
         (0 | 360, false) => return None,
@@ -2096,8 +2184,59 @@ const AUDIO_BLOCK: usize = 16384;
 /// What such a queue may grow to in a live stream.
 const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
-struct CopyRoute {
+/// Copied packets on their way from one input to one muxer. A muxer that is woken for every
+/// single one takes longer for that than for writing it, so they go in groups, as long as
+/// reading on is a matter of moments.
+struct Outbox {
     tx: Sender<Batch<MuxMsg>>,
+    held: Vec<MuxMsg>,
+    bytes: usize,
+    /// The time of the first packet held (microseconds).
+    since: i64,
+    /// Packets go one by one: the next one may take a while.
+    single: bool,
+}
+
+/// What a group may hold: packets, bytes, and time, so that no stream gets far ahead of others.
+const GROUP: (usize, usize, i64) = (64, 512 << 10, 200_000);
+
+impl Outbox {
+    fn new(tx: Sender<Batch<MuxMsg>>, single: bool) -> Outbox {
+        Outbox { tx, held: Vec::new(), bytes: 0, since: 0, single }
+    }
+
+    /// Returns false when the muxer is gone.
+    fn packet(&mut self, p: Packet, at: i64) -> bool {
+        if self.single {
+            return self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok();
+        }
+        if self.held.is_empty() {
+            self.since = at;
+        }
+        self.bytes += p.size();
+        self.held.push(MuxMsg::Packet(p));
+        let full = self.held.len() >= GROUP.0 || self.bytes >= GROUP.1 || (at - self.since).abs() >= GROUP.2;
+        !full || self.flush()
+    }
+
+    fn flush(&mut self) -> bool {
+        self.bytes = 0;
+        match self.held.len() {
+            0 => true,
+            1 => self.tx.send(Batch::One(self.held.pop().unwrap())).is_ok(),
+            _ => self.tx.send(Batch::Many(std::mem::replace(&mut self.held, Vec::with_capacity(GROUP.0)))).is_ok(),
+        }
+    }
+}
+
+type SharedOutbox = Arc<Mutex<Outbox>>;
+
+fn outbox(o: &SharedOutbox) -> std::sync::MutexGuard<'_, Outbox> {
+    o.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CopyRoute {
+    tx: SharedOutbox,
     out_index: usize,
     ss_us: i64,
     end_us: Option<i64>,
@@ -2223,7 +2362,7 @@ impl CopyRoute {
         }
         p.stream_index = self.out_index;
         self.count += 1;
-        Ok(self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok())
+        Ok(outbox(&self.tx).packet(p, ts))
     }
 }
 
@@ -2233,13 +2372,20 @@ impl Drop for CopyRoute {
     fn drop(&mut self) {
         if let Some(mut cue) = self.held.take() {
             cue.stream_index = self.out_index;
-            let _ = self.tx.send(Batch::One(MuxMsg::Packet(cue)));
+            outbox(&self.tx).held.push(MuxMsg::Packet(cue));
         }
-        let _ = self.tx.send(Batch::One(MuxMsg::End(self.out_index, None)));
+        let mut tx = outbox(&self.tx);
+        tx.held.push(MuxMsg::End(self.out_index, None));
+        tx.flush();
     }
 }
 
-fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared) -> Result<()> {
+fn run_demuxer(
+    mut inp: InputFile,
+    mut routes: Vec<Vec<Route>>,
+    balance: &crate::balance::Balance,
+    shared: &Shared,
+) -> Result<()> {
     let n = inp.streams.len();
     let only_decoded = |(s, r): (&Stream, &Vec<Route>)| {
         s.params.codec_id == CodecId::RawVideo && r.iter().all(|r| matches!(r, Route::Decode(_)))
@@ -2268,7 +2414,25 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let has_video = inp.streams.iter().enumerate().any(|(i, s)| s.media_type() == MediaType::Video && !done[i]);
     let mut replay: VecDeque<Packet> = VecDeque::new();
     let mut first_ts: Option<i64> = None;
+    let mut spare = 0;
+    // (one per output that takes copies)
+    let mut boxes: Vec<SharedOutbox> = Vec::new();
+    for r in routes.iter().flatten() {
+        let Route::Copy(c) = r else { continue };
+        if !boxes.iter().any(|b| Arc::ptr_eq(b, &c.tx)) && !outbox(&c.tx).single {
+            boxes.push(c.tx.clone());
+        }
+    }
+    let mut turns = 0usize;
     loop {
+        // Nothing is kept while this waits, or while other streams are being read.
+        turns += 1;
+        if !boxes.is_empty() && (balance.must_wait(inp.index) || turns.is_multiple_of(GROUP.0)) {
+            for b in &boxes {
+                outbox(b).flush();
+            }
+        }
+        balance.wait(inp.index, &mut spare);
         if shared.stop.load(Ordering::Relaxed) || done.iter().all(|d| *d) {
             break;
         }
@@ -2617,7 +2781,7 @@ fn run_decoder(
                 }
                 // the duration runs from the first picture kept, as in ffmpeg's `trim`
                 let from = *video_first.get_or_insert(t_us);
-                if job.end_us.map_or(false, |e| t_us - from >= e) {
+                if job.end_us.is_some_and(|e| t_us - from >= e) {
                     return true;
                 }
             }
@@ -2992,6 +3156,8 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
 
 struct GraphJob {
     graph: Graph,
+    /// Its place in the [`crate::balance::Balance`], for the frames it makes itself.
+    source: usize,
     complex: bool,
     desc: String,
     in_streams: Vec<Stream>,
@@ -3076,8 +3242,8 @@ fn rebuild_graph(old: &Graph, infos: &[LinkInfo], autoscale: &[bool], reg: &Regi
     Ok(g)
 }
 
-fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
-    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, reinit, autoscale, reg, .. } = job;
+fn run_graph(job: GraphJob, balance: &crate::balance::Balance, shared: &Shared) -> Result<()> {
+    let GraphJob { mut graph, source, desc, in_streams, in_rx, out_tx, out_fmts, reinit, autoscale, reg, .. } = job;
     let n_in = in_rx.len();
     let mut rx: Vec<Option<BatchRx<Frame>>> = in_rx.into_iter().map(Some).collect();
     let mut out_tx: Vec<Option<BatchTx<EncMsg>>> = out_tx.into_iter().map(Some).collect();
@@ -3165,7 +3331,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     // Before waiting for input: hand on whatever the outputs still hold.
     let flush = |graph: &mut Graph, out_tx: &mut Vec<Option<BatchTx<EncMsg>>>| {
         for (o, slot) in out_tx.iter_mut().enumerate() {
-            if slot.as_mut().map_or(false, |tx| !tx.flush()) {
+            if slot.as_mut().is_some_and(|tx| !tx.flush()) {
                 *slot = None;
                 graph.outputs[o].closed = true;
             }
@@ -3173,8 +3339,10 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     };
 
     // ---- graphs made only of sources ----
+    let mut spare = 0;
     if n_in == 0 {
         loop {
+            balance.wait(source, &mut spare);
             let active = graph.pull_sources(None)?;
             dispatch(&mut graph, &mut out_tx);
             if !active || graph.all_outputs_done() || shared.stop.load(Ordering::Relaxed) {
@@ -3295,6 +3463,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     }
     // filters that go on after their inputs (an endless `apad`): until the consumers stop
     while graph.has_tails() && !graph.all_outputs_done() && !shared.stop.load(Ordering::Relaxed) {
+        balance.wait(source, &mut spare);
         graph.pull_sources(None)?;
         dispatch(&mut graph, &mut out_tx);
     }
@@ -3737,7 +3906,7 @@ fn send_video(
 ) -> Result<bool> {
     let mut frame = Some(frame);
     for k in 0..count {
-        if job.max_frames.map_or(false, |m| st.frames >= m) {
+        if job.max_frames.is_some_and(|m| st.frames >= m) {
             break;
         }
         if let Some(end) = job.end_us {
@@ -4111,7 +4280,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                     break 'recv;
                 }
             }
-            if last || st.done || (job.media == MediaType::Video && job.max_frames.map_or(false, |m| st.frames >= m)) {
+            if last || st.done || (job.media == MediaType::Video && job.max_frames.is_some_and(|m| st.frames >= m)) {
                 break 'recv;
             }
         }
@@ -4119,7 +4288,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     drop(rx);
     if alive {
         if let Some(g) = &mut tail {
-            if !job.max_frames.map_or(false, |m| st.frames >= m) {
+            if !job.max_frames.is_some_and(|m| st.frames >= m) {
                 g.input_eof(0)?;
                 for (_, f) in g.take_outputs() {
                     if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared)? {
@@ -4265,7 +4434,7 @@ fn video_sync_mode(
     let mut mode = if has_rate { Mode::Cfr } else { Mode::for_format(muxer) };
     if mode == Mode::Cfr {
         // a file with nothing but this stream may start late without the gap being filled
-        let alone = src.map_or(false, |(f, _)| inputs[f].streams.len() == 1 && inputs[f].ts_offset_us == 0);
+        let alone = src.is_some_and(|(f, _)| inputs[f].streams.len() == 1 && inputs[f].ts_offset_us == 0);
         if alone || cl.global("copyts").is_some() {
             mode = Mode::Vscfr;
         }
@@ -4287,6 +4456,46 @@ enum TsShift {
     /// Shift only when the first timestamp is below zero.
     NonNegative,
     Disabled,
+}
+
+/// A whole number that an option of an output gives.
+fn number(o: &FileOpts, name: &str, stream: Option<crate::cli::StreamIdent>) -> Result<Option<i64>> {
+    let v = match stream {
+        Some(s) => o.get_for(name, s),
+        None => o.get(name),
+    };
+    v.map(|v| {
+        let n = parse_size(v).map(|n| n as i64).filter(|n| *n >= 0);
+        n.ok_or_else(|| Error::arg(format!("invalid value '{v}' for -{name}")))
+    })
+    .transpose()
+}
+
+/// Whether an input can wait.
+fn source_kind(i: &InputFile) -> crate::balance::Kind {
+    use crate::balance::Kind;
+    let scheme = i.url.split_once(':').map_or("", |(s, _)| s);
+    let fifo = || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let t = std::fs::metadata(i.url.strip_prefix("file:").unwrap_or(&i.url)).map(|m| m.file_type());
+            t.is_ok_and(|t| t.is_fifo() || t.is_char_device() || t.is_socket())
+        }
+        #[cfg(not(unix))]
+        false
+    };
+    if ["udp", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "tcp", "unix"].contains(&scheme)
+        || i.format.name == "sdp"
+    {
+        Kind::Live
+    } else if fffmpeg_core::io::is_pipe_url(&i.url) || scheme == "pipe" || scheme == "fd" || fifo() {
+        Kind::Pipe
+    } else if i.readrate > 0.0 {
+        Kind::Paced
+    } else {
+        Kind::File
+    }
 }
 
 /// The current time as ISO 8601 in UTC, as ffmpeg writes `creation_time`.
@@ -4353,6 +4562,12 @@ impl Sdp {
 }
 
 struct MuxJob {
+    balance: Arc<crate::balance::Balance>,
+    /// `-max_interleave_delta` in microseconds, 0 = no limit.
+    max_delta: i64,
+    /// Per stream: `-max_muxing_queue_size` and `-muxing_queue_data_threshold`. Without the
+    /// first there is no limit (ffmpeg's is 128 packets, once they have 50 MB).
+    queue_limits: Vec<Option<(usize, usize)>>,
     sdp: Option<Arc<Sdp>>,
     url: String,
     index: usize,
@@ -4425,6 +4640,17 @@ struct MuxState {
 }
 
 impl MuxState {
+    /// While streams are missing that the header needs: whether too much waits for them.
+    fn check_queue(&self, i: usize) -> Result<()> {
+        let Some((packets, bytes)) = self.job.queue_limits[i].filter(|_| !self.header_written) else { return Ok(()) };
+        let q = &self.queues[i];
+        if q.len() <= packets || q.iter().map(|p| p.size()).sum::<usize>() <= bytes {
+            return Ok(());
+        }
+        let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+        Err(Error::arg(format!("{c} Too many packets buffered for output stream.")))
+    }
+
     fn try_header(&mut self, force: bool, shared: &Shared) -> Result<()> {
         let n = self.job.nstreams;
         if self.header_written || (!force && !(0..n).all(|i| self.streams[i].is_some() || self.ended[i])) {
@@ -4533,6 +4759,24 @@ impl MuxState {
         }
     }
 
+    /// Whether to write what there is, `total` packets from `lo` on, although the streams
+    /// `missing` have not got there. As in ffmpeg after `-max_interleave_delta`, but only where such a stream may
+    /// really have nothing to say: what comes from the same source is that far ahead of it, or
+    /// it is live. One with an input of its own is waited for: the others do not run away from
+    /// it (see [`crate::balance`]).
+    fn gives_up_waiting(&self, missing: &[usize], total: usize, lo: i64, hi: i64) -> bool {
+        let max = if self.job.max_delta > 0 { self.job.max_delta } else { i64::MAX };
+        if hi.saturating_sub(lo) <= max && total <= 8192 {
+            return false;
+        }
+        let have = |i: &usize| !self.job.sparse[*i] && !self.queues[*i].is_empty() && !missing.contains(i);
+        let have: Vec<usize> = (0..self.job.nstreams).filter(have).collect();
+        let have = self.job.balance.no_reason_to_wait(self.job.index, missing, &have);
+        let last = have.iter().filter_map(|i| self.queues[*i].back().and_then(pkt_us)).max();
+        let waiting: usize = have.iter().map(|i| self.queues[*i].len()).sum();
+        waiting > 8192 || lo != i64::MIN && last.is_some_and(|l| l.saturating_sub(lo) > max)
+    }
+
     fn write_ready(&mut self, force: bool, shared: &Shared) -> Result<()> {
         let n = self.job.nstreams;
         if !self.header_written {
@@ -4541,7 +4785,7 @@ impl MuxState {
         loop {
             // (stream, time in microseconds, the same in nanoseconds: a tick can be shorter)
             let mut best: Option<(usize, i64, i128)> = None;
-            let mut waiting = false;
+            let mut missing = Vec::new();
             let mut total = 0usize;
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             for i in 0..n {
@@ -4563,30 +4807,31 @@ impl MuxState {
                     }
                     None => {
                         if self.final_idx[i].is_some() && !self.ended[i] && !self.job.sparse[i] {
-                            waiting = true;
+                            missing.push(i);
                         }
                     }
                 }
             }
             let Some((i, t, _)) = best else { return Ok(()) };
-            let overflow = total > 8192 || (hi > lo && lo != i64::MIN && hi - lo > 10_000_000);
-            if waiting && !force && !overflow {
+            if !missing.is_empty() && !force && !self.gives_up_waiting(&missing, total, lo, hi) {
                 return Ok(());
             }
-            if self.job.shortest && !force && !overflow {
+            if self.job.shortest && !force {
                 // A packet may only go out once it is known that no other stream ends
                 // before it: every stream still running must have been fed past it.
                 let start = self.queues[i].front().and_then(|p| {
                     p.pts_or_dts().map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS))
                 });
-                let behind = (0..n).any(|j| {
+                let behind = |j: &usize| {
+                    let j = *j;
                     j != i
                         && self.final_idx[j].is_some()
                         && !self.ended[j]
                         && !self.job.sparse[j]
                         && start.is_some_and(|s| self.fed[j].is_none_or(|f| f < s))
-                });
-                if behind {
+                };
+                let behind: Vec<usize> = (0..n).filter(behind).collect();
+                if !behind.is_empty() && !self.gives_up_waiting(&behind, total, lo, hi) {
                     return Ok(());
                 }
             }
@@ -4708,7 +4953,7 @@ impl MuxState {
                 let least = prev + i64::from(!equal);
                 if d < least {
                     p.dts = Some(least);
-                    if p.pts.map_or(false, |pp| pp < least) {
+                    if p.pts.is_some_and(|pp| pp < least) {
                         p.pts = Some(least);
                     }
                 }
@@ -4752,6 +4997,15 @@ impl MuxState {
     }
 }
 
+/// Lets the inputs go that wait for an output, however its muxer ends.
+struct Leaves(Arc<crate::balance::Balance>, usize);
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        self.0.closed(self.1);
+    }
+}
+
 /// A packet that a filter cannot take is left out (as in ffmpeg).
 fn bsf_failed(label: &str, e: &Error) -> Vec<Packet> {
     let why = crate::fail::describe(e).0;
@@ -4761,6 +5015,7 @@ fn bsf_failed(label: &str, e: &Error) -> Vec<Packet> {
 
 fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()> {
     let n = job.nstreams;
+    let _leaves = Leaves(job.balance.clone(), job.index);
     let mut m = MuxState {
         job,
         streams: vec![None; n],
@@ -4788,7 +5043,11 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
     // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
     // last packets in decoding order are not the last pictures
     let mut stream_end: Vec<Option<i64>> = vec![None; n];
-    while let Ok(msg) = rx.recv() {
+    loop {
+        if rx.is_empty() {
+            m.job.muxer.idle().map_err(|e| annotate(&m.job.url, e))?;
+        }
+        let Ok(msg) = rx.recv() else { break };
         match msg {
             MuxMsg::Ready(i, mut s) => {
                 if !m.header_written {
@@ -4810,6 +5069,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                     m.fed[i] = m.fed[i].max(end);
                 }
                 if i < n {
+                    m.job.balance.arrived(m.job.index, i, pkt_us(&p));
                     if let Some(t) = p.pts_or_dts() {
                         let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
                         stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
@@ -4820,6 +5080,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                         }
                         None => m.queues[i].push_back(p),
                     }
+                    m.check_queue(i)?;
                 }
             }
             MuxMsg::End(i, fed_end) => {
@@ -4827,6 +5088,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                     m.queues[i].extend(bsf.run(None).unwrap_or_else(|e| bsf_failed(&m.job.labels[i], &e)));
                 }
                 m.ended[i] = true;
+                m.job.balance.ended(m.job.index, i);
                 if m.job.limiting[i] && !m.job.sparse[i] && !m.cut[i] {
                     // where the stream ends: the end of its last pictures / samples
                     let end_of = |p: &Packet| {
@@ -4947,7 +5209,7 @@ fn confirm_overwrite(url: &str, cl: &CommandLine) -> std::result::Result<(), cra
         return Ok(());
     }
     let path = url.strip_prefix("file:").unwrap_or(url);
-    let exists = std::fs::symlink_metadata(path).map_or(false, |m| {
+    let exists = std::fs::symlink_metadata(path).is_ok_and(|m| {
         // devices (/dev/null) and pipes are written to, not replaced
         m.file_type().is_file() || m.file_type().is_symlink() || m.file_type().is_dir()
     }) && std::fs::metadata(path).map_or(true, |m| m.file_type().is_file() || m.file_type().is_dir());
@@ -5205,6 +5467,27 @@ fn run_plan(
     let mut handles = Vec::new();
     let mut mux_handles = Vec::new();
 
+    // who has to wait for whom
+    let mut balance = crate::balance::Plan::new(inputs.iter().map(source_kind).collect(), outputs.len());
+    let graph_sources: Vec<usize> = graphs.iter().map(|_| balance.source()).collect();
+    for g in &graphs {
+        balance.join(g.inputs.iter().map(|(f, _)| *f));
+    }
+    for o in &outputs {
+        for st in &o.streams {
+            let of = match st.source {
+                Source::Stream { file, .. } => vec![file],
+                Source::Graph { graph, .. } => {
+                    graphs[graph].inputs.iter().map(|(f, _)| *f).chain([graph_sources[graph]]).collect()
+                }
+                Source::File(_) => Vec::new(),
+            };
+            balance.stream(o.index, !matches!(st.media, MediaType::Video | MediaType::Audio), of);
+        }
+    }
+    let sh = shared.clone();
+    let balance = balance.finish(move || sh.stop.load(Ordering::Relaxed));
+
     // muxers
     let mut mux_tx: Vec<Sender<Batch<MuxMsg>>> = Vec::new();
     let mut out_stops: Vec<Arc<AtomicI64>> = Vec::new();
@@ -5243,9 +5526,13 @@ fn run_plan(
         // the output takes nothing past this time (`-shortest`, `-fs`); i64::MAX = no limit
         let out_stop = Arc::new(AtomicI64::new(i64::MAX));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
+        let prompt = mopts.get("fflags").is_some_and(|f| fffmpeg_core::options::flag_enabled(f, "flush_packets"));
         if take_fflags(&mut mopts, false) || o.fo.flag("bitexact") {
             // the muxers know the flag under its own name
             mopts.set("bitexact", "1");
+        }
+        if prompt && !mopts.contains("flush_packets") {
+            mopts.set("flush_packets", "1");
         }
         if let (Some(us), false) =
             (mopts.get("max_delay").and_then(|v| v.parse::<f64>().ok()), mopts.contains("muxdelay"))
@@ -5298,7 +5585,7 @@ fn run_plan(
             let mut output =
                 if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
             let meter = output.meter();
-            ((o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
+            (crate::segmux::create_on(o.format, output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
         };
         // metadata
         let mut metadata = Metadata::new();
@@ -5323,7 +5610,7 @@ fn run_plan(
                     inp.streams
                         .iter()
                         .filter(|st| {
-                            media.map_or(true, |m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
+                            media.is_none_or(|m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
                         })
                         .nth(nth)
                         .map(|st| st.metadata.clone())
@@ -5380,6 +5667,17 @@ fn run_plan(
             o.streams.iter().map(|s| !matches!(s.media, MediaType::Video | MediaType::Audio)).collect();
         mux_jobs.push((
             MuxJob {
+                balance: balance.clone(),
+                max_delta: number(&o.fo, "max_interleave_delta", None)?.unwrap_or(10_000_000),
+                queue_limits: o
+                    .streams
+                    .iter()
+                    .map(|s| {
+                        let of = |name| number(&o.fo, name, Some(s.ident)).map(|v| v.map(|v| v as usize));
+                        let bytes = of("muxing_queue_data_threshold")?.unwrap_or(50 << 20);
+                        Ok(of("max_muxing_queue_size")?.map(|n| (n, bytes)))
+                    })
+                    .collect::<Result<_>>()?,
                 sdp: describes(&o).then(|| sdp.clone()),
                 url: o.url.clone(),
                 index: o.index,
@@ -5477,7 +5775,7 @@ fn run_plan(
                 Source::Graph { graph, .. } if graph_origin[graph].is_none() => Default::default(),
                 _ => src.map(|s| s.disposition).unwrap_or_default(),
             };
-            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-'))
+            if o.fo.get("map_metadata").is_some_and(|v| v.starts_with('-'))
                 || matches!(st.source, Source::Graph { graph, .. } if graph_origin[graph].is_none())
             {
                 md = Metadata::new();
@@ -5587,7 +5885,7 @@ fn run_plan(
     // remember which input stream is the (single) source of each graph for metadata
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
     for gp in graphs {
-        let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs } = gp;
+        let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs, .. } = gp;
         // pixel format constraints of the consumers
         for (pad, target) in g_outputs.iter().enumerate() {
             let Some((oi, si)) = *target else { continue };
@@ -5682,6 +5980,7 @@ fn run_plan(
             })
             .collect();
         graph_jobs.push(GraphJob {
+            source: graph_sources[graph_jobs.len()],
             reinit,
             autoscale,
             reg,
@@ -5700,6 +5999,7 @@ fn run_plan(
     // `(input file, stream)` of the decoders whose pictures nobody reads.
     let mut drop_pictures: Vec<(usize, usize)> = Vec::new();
     let mut primary_video_assigned = false;
+    let mut outboxes: Vec<Vec<Option<SharedOutbox>>> = inputs.iter().map(|_| vec![None; outputs.len()]).collect();
     for o in &outputs {
         for (si, st) in o.streams.iter().enumerate() {
             let tx = mux_tx[o.index].clone();
@@ -5743,6 +6043,13 @@ fn run_plan(
                     out_st.duration = src.duration;
                     out_st.nb_frames = src.nb_frames;
                     let _ = tx.send(Batch::One(MuxMsg::Ready(si, Box::new(out_st))));
+                    let tx = outboxes[file][o.index]
+                        .get_or_insert_with(|| {
+                            let quick = source_kind(&inputs[file]) == crate::balance::Kind::File
+                                && !fffmpeg_core::io::is_network_url(&inputs[file].url);
+                            Arc::new(Mutex::new(Outbox::new(tx, !quick)))
+                        })
+                        .clone();
                     routes[file][stream].push(Route::Copy(Box::new(CopyRoute {
                         tx,
                         out_index: si,
@@ -5811,6 +6118,15 @@ fn run_plan(
                         if o.format.name == "whip" && !said {
                             options.set("bf", "0");
                         }
+                    }
+                    if o.format.name == "mxf"
+                        && st.media == MediaType::Video
+                        && o.fo.get_for("c", st.ident).is_none()
+                        && !options.contains("g")
+                    {
+                        // In place of MPEG-2 (see `find_encoder`), with its distance of key frames:
+                        // the index cannot express more than 128.
+                        options.set("g", "12");
                     }
                     let bit_rate =
                         o.fo.get_for_default("b", st.ident, MediaType::Video)
@@ -5934,6 +6250,7 @@ fn run_plan(
         }
     }
     drop(mux_tx);
+    drop(outboxes);
 
     setup.set(usize::MAX);
     if let Some(o) = outputs.first() {
@@ -5971,13 +6288,14 @@ fn run_plan(
     }
     for job in graph_jobs {
         let name = format!("filter:{}", job.desc);
-        handles.push(spawn(name, &shared, move |sh| run_graph(job, sh)));
+        let b = balance.clone();
+        handles.push(spawn(name, &shared, move |sh| run_graph(job, &b, sh)));
     }
     // True when every output asks for at most a few frames (`-frames:v 1` and friends).
     let few_frames = !cl.outputs.is_empty()
         && cl.outputs.iter().all(|o| {
             let limits = o.all("frames");
-            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().map_or(false, |n| n <= 8))
+            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().is_ok_and(|n| n <= 8))
         });
     for (f, inp) in inputs.iter().enumerate() {
         for (s, sinks) in dec_sinks[f].iter_mut().enumerate() {
@@ -5998,7 +6316,11 @@ fn run_plan(
             }
             // `-threads N` before `-i` applies to this input's decoders.
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
+            let few_frames = few_frames || stream.nb_frames == Some(1);
+            // (the tiles of a picture are decoded next to each other)
+            let tile = inp.grids.iter().any(|g| g.tiles.len() > 1 && g.tiles.iter().any(|t| t.0 == s));
             let dec_threads = match dec_threads {
+                _ if tile => 1,
                 0 if half_threads[f][s] => {
                     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
                     if cores > 2 {
@@ -6153,7 +6475,8 @@ fn run_plan(
     for inp in inputs {
         let r = routes_iter.next().unwrap();
         let name = format!("demux:{}", inp.url);
-        handles.push(spawn(name, &shared, move |sh| run_demuxer(inp, r, sh)));
+        let b = balance.clone();
+        handles.push(spawn(name, &shared, move |sh| run_demuxer(inp, r, &b, sh)));
     }
 
     crate::keys::watch(cl, &shared);

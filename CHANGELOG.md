@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
+  in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
+  with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. The decoder alone on an Intel Xeon 6973P-C: 1.03–1.11 times
+  with one thread, 1.09–1.13 times on all cores, for the same CPU time as ffmpeg.
+- **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. 35 of
+  the 49 streams of the range extension conformance suite are bit-exact; the others (14 and 16 bits, extended precision) are
+  refused with a message that says so, as is screen content.
+- **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
+  says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
+  turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
+- `fffprobe`: `avg_frame_rate` of raw H.264, H.265 and MPEG video is 25/1 or what `-framerate` says, `field_order` of H.265 in
+  FLV and AVI is unknown, and the average rate of AVI streams is that of the stream header, all as in ffprobe.
+- The benchmark table for AArch64 is measured against ffmpeg 8.0.1; so far it was 6.1.1. The geometric mean over all jobs is
+  2.17× (it was 2.92×).
+- **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
+  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
+  flushes files, too.
+- **RTSP output can serve players itself**: `-rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live`. Several at once, over
+  UDP and TCP, with or without a password.
+- RTSP: a listening input asks for the user and password of its URL. AAC as MP4A-LATM is received, and sent with `-rtpflags latm`.
+- `udp://`, `srt://`, `icecast://` and `-f rtp_mpegts` outputs send every packet at once, as ffmpeg does, instead of waiting for a full
+  datagram: slow streams arrive 20 to 50 ms earlier.
+- RTSP publishing: with B pictures the sound was late at servers that go by the arrival of packets (MediaMTX); pictures now leave with
+  the sound of their time.
+- WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
+- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
+- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
+  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual
@@ -14,6 +45,31 @@
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
+- **MXF** (`.mxf`, operational pattern 1a) is read and written: H.264 by stream copy with `pcm_s16le` or `pcm_s24le`, frame
+  wrapped, with an index table, timecode and metadata as in ffmpeg's files.
+- GIF: `-global_palette 0` and `-gifimage 1`.
+- `palettegen` chooses ffmpeg's colours (OkLab, the same boxes) and `paletteuse` its dither: pixels without dither and with `bayer` are
+  ffmpeg's but for a few ties. `stats_mode=diff` counts the pixels ffmpeg counts.
+- Conversion and scaling to `yuv420p16le`, `yuv422p16le`, `yuv444p16le` and `gray16le` give swscale's samples (chroma made from RGB was
+  up to a few thousand of 65535 off).
+- `scale,split[a][b];[a]palettegen[p];[b][p]paletteuse`, the usual way to a good GIF: the scaler makes RGB at once, as in ffmpeg,
+  instead of 4:2:0 on the way (37.7 dB instead of 30.1 on a test clip).
+- `noise`, `gblur` and `cas` work with 16 bits on deep pictures. `vibrance` rounds as ffmpeg's does (up to 38 % of the samples
+  were off by one), and `gblur` and `cas` have its last bit too.
+- `gradients`: the types `circular`, `spiral` and `square` have ffmpeg's shape. `rgbtestsrc=complement=1`. `mandelbrot` colours
+  and scales like ffmpeg's. Sources refuse options they do not know.
+
+## 0.6.1 — 2026-12-29
+
+- **H.265 decoding no longer panics when a stream changes its picture size** while several threads decode: a
+  picture of the old size, let go by a thread at the wrong moment, could be taken for the new size.
+- **Packets of several inputs lie in the right order in the file.** With picture and sound from two files (`-i video -i audio`),
+  encoded or copied, the sound could be written up to 30 s and more ahead of the picture in every format (MP4, Matroska,
+  MPEG-TS, FLV, ...), which makes players that cannot jump about in the file stall or stay silent. Inputs that are ahead now
+  wait. All versions up to 0.6.0 do this with inputs of more than about ten seconds; files made from one input are not
+  affected. `-map 0 -c copy -max_interleave_delta 0` puts such a file right (MP4, Matroska and FLV; not MPEG-TS, which has
+  to be made again).
+- `-max_interleave_delta`, `-max_muxing_queue_size` and `-muxing_queue_data_threshold` work.
 - **Change of default: JPEG and MJPEG come out at ffmpeg's size when no quality is given** (0.97 to 1.03 times on the test clips;
   before, 1.5 times for a picture and 3.4 times for a video, at higher quality). As in ffmpeg the encoder then aims at 200 kbit/s
   or `-b:v`, between `-qmin` and `-qmax`; most videos end at the coarsest quantiser. **Give `-q:v 2` to `-q:v 5` for good

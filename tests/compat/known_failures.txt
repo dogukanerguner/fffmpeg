@@ -30,12 +30,7 @@ r3-f2-interleave  # the file states the frame rate of the first frame, ffmpeg st
 r3-f2-xfade-slide  # in the first frame of the transition ffmpeg takes one line from outside the picture
 r3-fx-acrusher-4  # computed in 32-bit floats: single samples off by one 16-bit step
 r3-gif-pal-bayer1  # another palette than ffmpeg's
-r3-gif-pal-c16-bayer  # another palette than ffmpeg's
 r3-gif-pal-c32  # another palette than ffmpeg's
-r3-gif-pal-diff  # another palette than ffmpeg's
-r3-gif-pal-floyd  # another palette than ffmpeg's
-r3-gif-pal-heck  # another palette than ffmpeg's
-r3-gif-pal-none  # another palette than ffmpeg's
 r3-gif-pal-sierra  # another palette than ffmpeg's
 r3-ms-bitplane  # ffmpeg takes the neighbours of the first column from outside the picture
 r3-ms-siti  # ffmpeg prints another summary, of no frames, before it starts
@@ -43,7 +38,6 @@ r3-sum-framecrc-aac  # the copy of ADTS AAC is listed without its headers, in ti
 r3-sum-framecrc-gif  # ffmpeg prints the aspect ratio 1:1 as 64/64
 r3-sum-framecrc-h264  # raw H.264 has a time base of 1/25 and times here; ffmpeg has 1/1200000 and none
 r3-sum-framemd5-copy-ts  # the copy of AAC from MPEG-TS is listed without its ADTS headers
-r3-vc-cas  # single samples differ by 1
 r3-vc-chromakey  # ffmpeg's result depends on frames it has filtered before
 r3-vc-elbg  # `elbg` is not implemented: it starts from random numbers of its own
 r3-vc-histeq  # ffmpeg leaves arbitrary values in the alpha channel, ours has none

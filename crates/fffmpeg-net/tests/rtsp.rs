@@ -396,6 +396,103 @@ fn publish_and_listen() {
     }
 }
 
+/// A listening input with a password: only who knows it gets in, and the others do not end it.
+#[test]
+fn listen_with_a_password() {
+    let port = free_port();
+    let there = format!("rtsp://me:dummypassword@127.0.0.1:{port}/live");
+    let t = std::thread::spawn({
+        let url = there.clone();
+        move || all(&mut *open(&url, &[("listen_timeout", "30"), ("timeout", "20000000")]).unwrap())
+    });
+    let o = options(&[("rtsp_transport", "tcp")]);
+    let start = Instant::now();
+    let begin = |login: &str| loop {
+        let mut m = rtsp_muxer(Output::null(&format!("rtsp://{login}127.0.0.1:{port}/live")), &o).unwrap();
+        match m.write_header(&sources(), &Metadata::new()) {
+            Ok(()) => return Ok(m),
+            Err(e) if e.to_string().contains("password") => return Err(e.to_string()),
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(begin("").err().unwrap().contains("asks for"));
+    let e = begin("me:guessedpassword@").err().unwrap();
+    assert!(e.contains("refuses") && !e.contains("guessedpassword"), "{e}");
+    let mut m = begin("me:dummypassword@").unwrap();
+    for p in packets(3) {
+        m.write_packet(&p).unwrap();
+    }
+    m.write_trailer().unwrap();
+    check(&t.join().unwrap(), 3);
+}
+
+/// An output that serves players: several at once, one that comes later, with a password.
+#[test]
+fn serve_players() {
+    let port = free_port();
+    let o = options(&[("rtsp_flags", "listen"), ("listen_timeout", "30")]);
+    let url = format!("rtsp://me:dummypassword@127.0.0.1:{port}/live");
+    let mut m = rtsp_muxer(Output::null(&url), &o).unwrap();
+    let play = |transport: &'static str, url: String| {
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                match open(&url, &[("rtsp_transport", transport), ("timeout", "20000000")]) {
+                    Ok(mut d) => {
+                        let title = d.metadata().get("title").map(str::to_string);
+                        return Ok((title, all(&mut *d)));
+                    }
+                    Err(e) if !e.to_string().contains("onnection") => return Err(e.to_string()),
+                    Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let first = play("tcp", url.clone());
+    let mut meta = Metadata::new();
+    meta.set("title", "Test");
+    m.write_header(&sources(), &meta).unwrap();
+    // nobody else gets in, and nothing else is there
+    let e = play("tcp", format!("rtsp://127.0.0.1:{port}/live")).join().unwrap().unwrap_err();
+    assert!(e.contains("asks for"), "{e}");
+    let e = play("tcp", format!("rtsp://me:dummypassword@127.0.0.1:{port}/other")).join().unwrap().unwrap_err();
+    assert!(e.contains("404"), "{e}");
+    let more = [play("udp", url.clone()), play("udp+tcp", url.clone())];
+    std::thread::sleep(Duration::from_millis(700));
+    // (each group of pictures begins with a key picture)
+    let mut group = |from: i64| {
+        for p in packets(from) {
+            m.write_packet(&p).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    group(3);
+    let late = play("tcp", url.clone());
+    std::thread::sleep(Duration::from_millis(700));
+    group(9);
+    m.write_trailer().unwrap();
+    drop(m);
+    let (title, got) = first.join().unwrap().unwrap();
+    assert_eq!(title.as_deref(), Some("Test"));
+    let split = |got: Vec<Packet>| -> (Vec<Packet>, Vec<Packet>) {
+        let mut seen = [0; 2];
+        got.into_iter().partition(|p| {
+            seen[p.stream_index] += 1;
+            seen[p.stream_index] <= 6
+        })
+    };
+    for got in [got].into_iter().chain(more.into_iter().map(|t| t.join().unwrap().unwrap().1)) {
+        let (a, b) = split(got);
+        check(&a, 3);
+        check(&b, 9);
+    }
+    check(&late.join().unwrap().unwrap().1, 9);
+    // the port is free again
+    TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
 /// A server that wants no UDP and a password, and what it is told.
 #[test]
 fn publish_to_a_server() {

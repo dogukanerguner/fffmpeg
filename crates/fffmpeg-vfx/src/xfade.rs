@@ -8,7 +8,7 @@
 //! Like ffmpeg the filter works on 4:4:4 planar formats only (the graph converts), and
 //! the arithmetic is done in single precision with truncation, which is what makes the
 //! output identical to the reference for the plain transitions.
-use crate::common::{check_frame, check_known, normalize_planes, opt, opt_time};
+use crate::common::{check_frame, check_known, madd, normalize_planes, opt, opt_time};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{
     flog, rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Plane, Rational,
@@ -194,19 +194,6 @@ fn mix(a: f32, b: f32, m: f32) -> f32 {
     madd(a, m, b * (1.0 - m))
 }
 
-/// `a * b + c` the way the reference computes it on this target.
-#[inline(always)]
-fn madd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-    {
-        a * b + c
-    }
-}
-
 #[inline(always)]
 fn fract(a: f32) -> f32 {
     a - a.floor()
@@ -258,17 +245,32 @@ fn fill<T: Sample, F>(dst: &mut [Vec<T>], w: usize, f: F)
 where
     F: Fn(usize, usize, usize) -> T + Sync,
 {
-    for (p, plane) in dst.iter_mut().enumerate() {
-        let row = |(y, r): (usize, &mut [T])| {
-            for (x, o) in r.iter_mut().enumerate() {
-                *o = f(p, x, y);
-            }
-        };
-        if plane.len() >= 64 * 64 {
-            plane.par_chunks_mut(w).enumerate().for_each(row);
-        } else {
-            plane.chunks_mut(w).enumerate().for_each(row);
+    fill_rows(dst, w, |p, y, r| {
+        for (x, o) in r.iter_mut().enumerate() {
+            *o = f(p, x, y);
         }
+    });
+}
+
+/// Call `f(plane, y, row)` for every row of every output plane, on several threads: all planes
+/// in one go, since waking the others takes its time, too.
+fn fill_rows<T: Sample, F>(dst: &mut [Vec<T>], w: usize, f: F)
+where
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    let samples: usize = dst.iter().map(|p| p.len()).sum();
+    let n = ((8 << 10) / w.max(1)).max(1);
+    let band = |(p, i, rows): (usize, usize, &mut [T])| {
+        for (dy, r) in rows.chunks_mut(w).enumerate() {
+            f(p, i * n + dy, r);
+        }
+    };
+    let bands =
+        dst.iter_mut().enumerate().flat_map(|(p, d)| d.chunks_mut(w * n).enumerate().map(move |(i, r)| (p, i, r)));
+    if samples >= 64 * 64 {
+        bands.collect::<Vec<_>>().into_par_iter().for_each(band);
+    } else {
+        bands.for_each(band);
     }
 }
 
@@ -332,22 +334,29 @@ pub fn render<T: Sample>(tr: Transition, s: &Pair<'_, T>, dst: &mut [Vec<T>], pr
                 fill(dst, w, |p, x, y| s.b(p, x, y));
             }
         }
-        Fade => fill(dst, w, |p, x, y| T::from_f(mix(s.a(p, x, y).f(), s.b(p, x, y).f(), pr))),
-        WipeLeft => {
-            let z = (wf * pr) as i32;
-            fill(dst, w, |p, x, y| if x as i32 > z { s.b(p, x, y) } else { s.a(p, x, y) });
+        Fade => fill_rows(dst, w, |p, y, r| {
+            let (a, b) = (&s.a[p][y * s.astride..][..r.len()], &s.b[p][y * s.bstride..][..r.len()]);
+            for ((o, &a), &b) in r.iter_mut().zip(a).zip(b) {
+                *o = T::from_f(mix(a.f(), b.f(), pr));
+            }
+        }),
+        WipeLeft | WipeRight => {
+            // (up to and including column `z` one picture, then the other)
+            let z = (wf * if tr == WipeLeft { pr } else { 1.0 - pr }) as i32;
+            let n = (z + 1).clamp(0, w as i32) as usize;
+            fill_rows(dst, w, |p, y, r| {
+                let (a, b) = (&s.a[p][y * s.astride..][..w], &s.b[p][y * s.bstride..][..w]);
+                let (first, second) = if tr == WipeLeft { (a, b) } else { (b, a) };
+                r[..n].copy_from_slice(&first[..n]);
+                r[n..].copy_from_slice(&second[n..]);
+            });
         }
-        WipeRight => {
-            let z = (wf * (1.0 - pr)) as i32;
-            fill(dst, w, |p, x, y| if x as i32 > z { s.a(p, x, y) } else { s.b(p, x, y) });
-        }
-        WipeUp => {
-            let z = (hf * pr) as i32;
-            fill(dst, w, |p, x, y| if y as i32 > z { s.b(p, x, y) } else { s.a(p, x, y) });
-        }
-        WipeDown => {
-            let z = (hf * (1.0 - pr)) as i32;
-            fill(dst, w, |p, x, y| if y as i32 > z { s.a(p, x, y) } else { s.b(p, x, y) });
+        WipeUp | WipeDown => {
+            let z = (hf * if tr == WipeUp { pr } else { 1.0 - pr }) as i32;
+            fill_rows(dst, w, |p, y, r| {
+                let (a, b) = (&s.a[p][y * s.astride..][..w], &s.b[p][y * s.bstride..][..w]);
+                r.copy_from_slice(if (y as i32 > z) == (tr == WipeUp) { b } else { a });
+            });
         }
         SlideLeft | SlideRight => {
             let z = if tr == SlideLeft { (-pr * wf) as i32 } else { (pr * wf) as i32 };

@@ -46,6 +46,10 @@ pub trait Demuxer: Send {
     fn chapters(&self) -> &[Chapter] {
         &[]
     }
+    /// Pictures that are cut into tiles, each of them a stream.
+    fn tile_grids(&self) -> &[crate::TileGrid] {
+        &[]
+    }
     /// Tags of the programs of the container (MPEG-TS services: `service_name`,
     /// `service_provider`) as `(program number, tags)`. They are not container tags:
     /// like ffmpeg, a remux does not carry them into the output file's metadata.
@@ -72,6 +76,10 @@ pub trait Muxer: Send {
     fn write_packet(&mut self, packet: &Packet) -> Result<()>;
     /// Finish the file (indexes, sizes, ...). Called exactly once, last.
     fn write_trailer(&mut self) -> Result<()>;
+    /// No packet is there for now: readers at the other end should get what is buffered.
+    fn idle(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Optional chapters, set before `write_header`.
     fn set_chapters(&mut self, _chapters: &[Chapter]) {}
     /// For muxers that place the start of the file themselves (the caller does not shift

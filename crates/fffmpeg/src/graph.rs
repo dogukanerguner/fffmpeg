@@ -735,7 +735,7 @@ fn check_options(filter: &str, opts: &fffmpeg_core::Options, read: &[String]) ->
 /// before it looks whether there is such a filter.
 pub(crate) fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
     let first = pf.args.split(':').next().unwrap_or("");
-    if first.is_empty() || first.contains('=') || !positional.map_or(true, |p| p.is_empty()) {
+    if first.is_empty() || first.contains('=') || !positional.is_none_or(|p| p.is_empty()) {
         return None;
     }
     let rest = graph.split_once(&format!("{}={}", pf.name, pf.args)).map_or("", |(_, r)| r);
@@ -1345,6 +1345,10 @@ impl Graph {
                 }
             }
             match t {
+                Target::Node(n, _) if self.nodes[n].name == "split" => match self.wanted_by_all(n, have, 0) {
+                    Some(f) => break f,
+                    None => return,
+                },
                 Target::Node(n, pad) if self.nodes[n].out_links.len() == 1 && self.nodes[n].in_media.len() == 1 => {
                     if between.len() > 64 {
                         return;
@@ -1367,6 +1371,25 @@ impl Graph {
                 self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
             }
         }
+    }
+
+    /// The format that pictures in `have` are converted to right behind every output of the
+    /// `split` node `n`, when it is the same for all.
+    fn wanted_by_all(&self, n: usize, have: PixelFormat, depth: usize) -> Option<PixelFormat> {
+        let mut common = None;
+        for t in &self.nodes[n].out_links {
+            let Target::Node(n, pad) = *t else { return None };
+            let want = if self.nodes[n].name == "split" && depth < 8 {
+                self.wanted_by_all(n, have, depth + 1)?
+            } else {
+                choose_pix_fmt(have, &self.node_accepts(n, pad, have)?)
+            };
+            if want == have || common.is_some_and(|c| c != want) {
+                return None;
+            }
+            common = Some(want);
+        }
+        common
     }
 
     /// Pick the format of a source that can draw in any of `can`: the first one that every
@@ -1689,7 +1712,7 @@ impl Graph {
                         });
                         converters[i].1.convert(&v, exp.pix_fmt)?
                     } else {
-                        pixconv::convert(&v, exp.pix_fmt)?
+                        pixconv::convert_owned(v, exp.pix_fmt)?
                     }
                 } else {
                     v

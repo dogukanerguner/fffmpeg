@@ -180,7 +180,60 @@ pub(crate) fn is_mov_family(name: &str) -> bool {
 /// Create a muxer of `desc` writing to `path`.
 pub(crate) fn create_inner(desc: &FormatDesc, path: &str, opts: &Options) -> Result<Box<dyn Muxer>> {
     let out = if desc.no_file { Output::null(path) } else { Output::create_with(path, opts)? };
-    (desc.muxer.ok_or_else(|| Error::arg(format!("'{}' is not an output format", desc.name)))?)(out, opts)
+    create_on(desc, out, opts)
+}
+
+/// The muxer of a format on an output, heeding `-flush_packets`: 1 hands every packet on at
+/// once, 0 only full buffers. By default a pipe or a connection gets what there is whenever
+/// nothing more comes, so that a reader is not kept waiting, and a file full buffers.
+pub(crate) fn create_on(desc: &FormatDesc, mut out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    let how = opts.get("flush_packets").map(str::trim).unwrap_or("-1");
+    let how = how.parse::<i32>().map_err(|_| Error::arg(format!("invalid value '{how}' for -flush_packets")))?;
+    let flusher = if how == 0 { None } else { out.flusher(how > 0) };
+    let muxer = (desc.muxer.ok_or_else(|| Error::arg(format!("'{}' is not an output format", desc.name)))?)(out, opts)?;
+    Ok(match flusher {
+        Some(flusher) => Box::new(Prompt { muxer, flusher, always: how > 0 }),
+        None => muxer,
+    })
+}
+
+/// A muxer whose output does not keep what is written waiting.
+struct Prompt {
+    muxer: Box<dyn Muxer>,
+    flusher: fffmpeg_core::io::Flusher,
+    always: bool,
+}
+
+impl Muxer for Prompt {
+    fn write_header(&mut self, streams: &[Stream], metadata: &fffmpeg_core::Metadata) -> Result<()> {
+        self.muxer.write_header(streams, metadata)
+    }
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.muxer.write_packet(packet)?;
+        if self.always {
+            self.flusher.flush()?;
+        }
+        Ok(())
+    }
+    fn write_trailer(&mut self) -> Result<()> {
+        self.muxer.write_trailer()
+    }
+    fn idle(&mut self) -> Result<()> {
+        self.muxer.idle()?;
+        self.flusher.flush()
+    }
+    fn set_chapters(&mut self, chapters: &[fffmpeg_core::traits::Chapter]) {
+        self.muxer.set_chapters(chapters)
+    }
+    fn first_timestamps(&mut self, firsts: &[(usize, i64)]) {
+        self.muxer.first_timestamps(firsts)
+    }
+    fn time_base(&self, stream: usize) -> Option<Rational> {
+        self.muxer.time_base(stream)
+    }
+    fn description(&self) -> Option<String> {
+        self.muxer.description()
+    }
 }
 
 /// The time base an ffmpeg muxer of this name gives a stream: segment boundaries and the

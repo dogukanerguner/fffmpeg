@@ -1,23 +1,29 @@
 //! # fffmpeg-hevc
 //!
-//! A native H.265 / HEVC video decoder: Main and Main 10 profile (4:2:0, 8 to 10 bits),
-//! with all their intra and inter tools, tiles, wavefronts and the in-loop filters. Streams
-//! outside that scope (other chroma formats, range and screen content extensions, more
-//! than 10 bits) are refused with `Error::Unsupported`.
+//! A native H.265 / HEVC video decoder: the Main profiles and those of the range extensions
+//! up to 12 bits (4:0:0, 4:2:0, 4:2:2 and 4:4:4), with all their intra and inter tools, tiles,
+//! wavefronts and the in-loop filters. Streams outside that scope (more than 12 bits, extended
+//! precision, screen content coding) are refused with `Error::Unsupported`.
 #![allow(clippy::needless_range_loop)]
+#[cfg(target_arch = "aarch64")]
+mod arm;
 mod cabac;
 mod ctu;
 mod decoder;
 mod filter;
+// (the plain interpolation is for processors without kernels of their own)
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 mod inter;
 mod intra;
 mod mvpred;
 mod pic;
 pub mod ps;
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 mod simd;
 pub mod slice;
 mod thread;
 mod transform;
+mod v8;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

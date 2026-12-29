@@ -37,9 +37,11 @@ hundreds of people; this project covers the common paths and is honest about the
 | | Read | Write |
 |---|---|---|
 | MP4 / MOV / M4A / 3GP (progressive, faststart, fragmented) | ✓ | ✓ |
+| HEIC / HEIF and AVIF still pictures, also cut into tiles (iPhone photos), turned, mirrored or cropped | ✓ | – |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
 | HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
+| MXF (OP1a; write: H.264 stream copies with PCM; read also MPEG-2 and other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
@@ -50,6 +52,9 @@ hundreds of people; this project covers the common paths and is honest about the
 | SRT, WebVTT, ASS/SSA subtitles | ✓ | ✓ |
 | `concat` lists, `lavfi` virtual inputs | ✓ | – |
 | `segment`, `framemd5`, `framecrc`, `md5`, `hash`, `null` | – | ✓ |
+
+There are no encoders for MPEG-1 / MPEG-2 video, Theora, VP8 and WMV, so formats that need one (`.mpg`, `.vob`, `.wmv`, `.ogv`)
+cannot be written; `.mxf` takes `-c:v copy` of H.264. Encoders for Theora, VP8 and WMV are not planned.
 
 ### Codecs
 
@@ -88,7 +93,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
-| H.265 / HEVC (Main and Main 10) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
+| H.265 / HEVC (4:0:0 to 4:4:4, 8, 10 and 12 bits; HEIC pictures) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -293,11 +298,12 @@ in pure Rust, written from the RFCs:
 fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
 fffmpeg -re -i in.mp4 -c copy -f rtsp rtsp://server:8554/live           # publish (ANNOUNCE, RECORD)
 fffmpeg -listen_timeout 60 -i rtsp://0.0.0.0:8554/live -c copy out.mp4  # wait for a publisher
+fffmpeg -re -i in.mp4 -c copy -rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live  # serve players
 fffmpeg -re -i in.mp4 -map 0:v -c copy -f rtp rtp://host:5004 -map 0:a -c copy -f rtp rtp://host:5006 -sdp_file s.sdp
 fffmpeg -i s.sdp -c copy out.mp4
 ```
 
-* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
+* H.264, H.265, AAC (also as MP4A-LATM; `-rtpflags latm` sends it so), Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
   metadata, are left out with a warning; `-allowed_media_types video` leaves out the sound.
 * `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
   refuses UDP or, for inputs, nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. For inputs
@@ -308,7 +314,12 @@ fffmpeg -i s.sdp -c copy out.mp4
 * Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`), and what is sent has such
   reports, also when each stream is an output of its own.
 * Basic and Digest (MD5, SHA-256) authentication; passwords are not printed, and not sent on to another server after a
-  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). As a listener it asks for no password.
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). A listener whose URL has
+  a user and a password asks for them (Digest, MD5) and goes on waiting when they are wrong.
+* `-rtsp_flags listen` on an output (ffmpeg has no such thing) makes it a server for players: it waits for the first one
+  (`-listen_timeout` in seconds), then goes on whether somebody is there or not. Others can join and leave at any time and
+  begin with a key picture, which libx264 and libfffh264 make when somebody comes. Over UDP or TCP, `rtsps://` with `-cert_file` and
+  `-key_file`; up to 200 connections. A player that is too slow for the stream misses pictures, the others do not.
 * `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media; `stimeout`, the old
   name, works too), `buffer_size`, `min_port` / `max_port`, `user_agent`, `pkt_size`; `-reconnect 1` for outputs as with
   RTMP.
@@ -325,15 +336,19 @@ without gaps, and sound and picture as far apart as there.
 * Inputs (`scripts/rtsp-servers.sh`): MediaMTX, GStreamer's RTSP server, live555 and ffmpeg's packets.
 * `rtp://` with `.sdp` files (`scripts/rtp-servers.sh`), sending and receiving: ffmpeg and GStreamer. Publishing: to
   MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
-  Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
-  GStreamer's server and MediaMTX.
-* H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
-  leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
-  `-bf 0` avoids it.
-* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
+  Listening: to ffmpeg (also with a password) and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555.
+  Multicast: GStreamer's server and MediaMTX.
+* Serving: ffmpeg, GStreamer and MediaMTX as players, over UDP and TCP, several at once and one after the other. MP4A-LATM
+  with ffmpeg (which needs `-copyinkf` to copy it), GStreamer and MediaMTX. IPv6: ffmpeg and MediaMTX, multicast only between
+  two of ours.
+* H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
+  a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
+  time (a delay of a few pictures); after MediaMTX the sound is then within one picture of its place (before: 0.13 s late). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
+  with any sender that sends pictures when they are decoded; `-bf 0` avoids it.
+* Not checked against another implementation: redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
   SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
 
-**Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
+**Missing**: SRTP, serving players by multicast or through HTTP tunnels, seeking, and other payload formats. These
 are refused with an error or left out with a warning.
 
 #### WHIP (WebRTC) output
@@ -370,8 +385,9 @@ relies on `ring` for its cryptography, as TLS does here: that crate has parts in
 Checked in CI on Linux (`scripts/whip-servers.sh`) against MediaMTX 1.23 (also with TLS, passwords, a restart of the server
 and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pictures and packets of sound that are compared
 arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
-stream and about nine of ten packets of sound; at 4 Mbit/s it often gives up on a missing packet before it can be sent again,
-and pictures can break at 2 % already. On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+stream and about nine of ten packets of sound. At 4 Mbit/s it often gives up on a missing packet before it can be sent again;
+once losses are reported, packets are therefore sent again two or three times and key pictures are spread out. Of the pictures
+of 5 s, 98 % were right with 2 % lost, 76 % with 5 % and 60 % with 10 % (five runs each, 38 to 100 % in single runs at 5 %). On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
 both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
 been tried.
 
@@ -383,7 +399,7 @@ RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
 `content_type` (default: by the ending of the mountpoint, or `audio/mpeg`), `ice_name`, `ice_description`, `ice_genre`,
 `ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. Checked in CI against Icecast 2 with MP3, Opus
-and AAC; `tls` is not.
+and AAC, also with `tls`.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -723,11 +739,14 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 558 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 671 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 677 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
 | `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
+| `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
+| `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
+| `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -752,23 +771,24 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| Intel Xeon 6975P-C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 55 | 51 | 4 | 0 | 1.79× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 55 | 55 | 0 | 0 | 2.92× |
+| AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 66 | 58 | 8 | 0 | 1.89× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 66 | 65 | 1 | 0 | 2.17× |
 
-The Linux tables have more jobs than that of the M5, among them ten that decode H.264 clips of camera pictures.
-(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 7 runs.)
-Their two rows of the native H.264 encoder were measured before its latest speed-up, see
-[H.264 encoding without libx264](#h264-encoding-without-libx264-libfffh264).
+The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
+Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×.
+Against ffmpeg 8.0.1 nearly every row of audio, remuxing, FFV1 and MJPEG is closer (`EQ + compressor` 1.36×, it was 3.00×;
+resampling 3.95×, it was 20×). 2.17× is the number to go by.
 
 **The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.827 s | 1.974 s | 0.93× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.892 s | 3.863 s | 1.01× |
-| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (all cores) | 2.168 s | 2.075 s | 1.04× |
-| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (one thread) | 5.313 s | 4.977 s | 1.07× |
-| H.264 decode → null, camera: crowd run 1080p50, CRF 23 (all cores) | 2.149 s | 1.914 s | 1.12× |
+| AV1 1080p decode → null (rav1d vs dav1d; 0.97× on AArch64) | 1.113 s | 1.182 s | 0.94× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 9.050 s | 8.782 s | 1.03× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.295 s | 4.120 s | 1.04× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 7.667 s | 7.317 s | 1.05× |
+| H.264 decode → null, camera: ducks 720p50, CRF 23 (all cores) | 2.170 s | 1.948 s | 1.11× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -776,11 +796,19 @@ a video call; encoded by libx264 `medium`), every decoded frame identical to ffm
 
 | Machine | ffmpeg | Test pattern, one thread / all cores | Camera pictures, one thread / all cores (geometric mean) |
 |---|---|---|---|
-| Intel Xeon 6975P-C, 4 vCPU | 8.0.1 | 1.32× / 1.41× | 1.17× (1.07–1.23) / 1.16× (1.04–1.32) |
-| Neoverse-V3, 4 vCPU | 6.1.1 | 1.78× / 2.02× | 1.55× (1.39–1.70) / 1.72× (1.54–1.98) |
+| AMD EPYC 7763, 4 vCPU | 8.0.1 | 1.46× / 1.59× | 1.24× (1.16–1.48) / 1.20× (1.11–1.53) |
+| Intel Xeon 6975P-C, 4 vCPU (0.5) | 8.0.1 | 1.32× / 1.41× | 1.17× (1.07–1.23) / 1.16× (1.04–1.32) |
+| Neoverse-V3, 4 vCPU | 8.0.1 | 1.76× / 1.92× | 1.56× (1.40–1.69) / 1.65× (1.51–1.82) |
 
-On x86-64 the rush hour clip is the closest: 1.07× on one thread and 1.04× on all cores.
-CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time there; it is already
+H.265, two clips of camera pictures encoded by libx265 `medium`, every frame identical to ffmpeg's:
+
+| Machine | ffmpeg | 8 bits, one thread / all cores | 10 bits, one thread / all cores |
+|---|---|---|---|
+| Intel Xeon 6973P-C, 4 vCPU (the decoder alone) | 8.0.1 | 1.05–1.11× / 1.09–1.13× | 1.03–1.05× / 1.10–1.11× |
+| AMD EPYC 7763, 4 vCPU | 8.0.1 | 1.03–1.05× / 1.04–1.06× (a tie) | 1.07–1.09× / 1.09–1.16× |
+| Neoverse-V3, 4 vCPU | 8.0.1 | 1.22–1.32× / 1.41–1.46× | 1.77–1.93× / 1.82–1.96× |
+
+In H.264 on x86-64, CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time; it is already
 in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.2× ffmpeg's
 (131 MB against 112 MB at 1080p on the ten cores of the M5).
 
@@ -792,8 +820,7 @@ PCM-to-PCM copies of multichannel float audio (1.1–1.2×, bound by writing the
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
 and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))
-are in place and those jobs win. The AArch64 runner's ffmpeg is an older release, so that row
-is not comparable with the other two. There is no hardware codec path on Linux (no VAAPI /
+are in place and those jobs win. There is no hardware codec path on Linux (no VAAPI /
 NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
 **39 jobs: fffmpeg at least 10 % faster in 34, within ±10 % in 5, at least 10 % slower in none.**
@@ -850,8 +877,8 @@ This list is long on purpose.
   input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with
-  VideoToolbox; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
+* Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
+  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -878,7 +905,14 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
-* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
+* **`-shortest`** ends the others where the shortest stream ends. ffmpeg lets through what an encoder with a long lookahead
+  still holds at that moment: 10 to 74 pictures too many with libx264, another number in every run, and none with
+  `-tune zerolatency` or `-shortest_buf_duration 30`, where both write the same.
+* **Several inputs** are read in step: what is ahead of the slowest stream of an output waits, so that packets lie in the
+  order of their time in the file and little of them in memory. `-max_interleave_delta` (10 s) ends the wait for a stream only
+  where it may really have nothing to say: its input delivers other streams that are so far ahead, or it is live.
+  `-max_muxing_queue_size` and `-muxing_queue_data_threshold` count when the first is given; without it there is no limit.
+* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
@@ -956,7 +990,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to
-  16 bits per sample in and 12 out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
+  16 bits per sample in and out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
   2,393 conversions recorded from ffmpeg 8.1.2). Which ffmpeg that is:
   * On arm64, ffmpeg as it comes (compare with `-filter_threads 1`; its slice threads change some pictures).
   * On x86-64, ffmpeg with `-sws_flags +bitexact` or `+accurate_rnd`, or with `-cpuflags 0` (checked with 8.0.1 and
@@ -997,14 +1031,14 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,
   here as there, work `drawbox`, `drawgrid`, `eq`, `colormatrix`, `histeq`, `delogo`, `edgedetect`, `zoompan`, `vignette`,
   `minterpolate`, `perspective`, `smartblur`, `mpdecimate`, `blackframe` and `hqx`.
-  ffmpeg's `noise` works with 16 bits, ours with 8. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
+  `noise`, `gblur` and `cas` also take planar YUV and gray with 16 bits. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
   65535 off). No other filter takes 9, 14 or 16 bits unless it only moves pixels.
 * **FFV1** has gray, RGB and alpha with 10 bits, gray and RGB with 12 bits. Files with 9 or 14 bits, or with YUV and an alpha channel
   in 12 or 16 bits, are refused, and 16-bit RGB comes out as `rgb48le` instead of `gbrp16le`: the same samples, packed.
 * **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
   amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
-  loses an alpha channel (parts of the lines are black). `gblur`, `cas` and `vibrance` differ by 1 in some samples.
+  loses an alpha channel (parts of the lines are black).
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
 * **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
   and `deint=interlaced` behaves like `deint=all`.
@@ -1013,8 +1047,17 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
   prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
   third decimal can differ.
-* **GIF output**: the options `-global_palette` and `-gifimage` are not known, nor are the pixel formats `rgb4_byte` and `bgr4_byte`.
-* `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
+* **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
+  order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
+  than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+* **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
+  read both alike.
+* **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg
+  writes a file header before every picture, whose delays are then wrong; ours is one animation with the same pictures.
+* **`palettegen`** divides the colours as ffmpeg does. Of palettes with 256 entries 9 to 106 differed on six test clips (115 with
+  noise and `stats_mode=diff`), most by one or two steps of 255; of 64 entries, 2 to 14. The result is as close to the source. With the same palette, `paletteuse`
+  gives ffmpeg's pixels without dither and with `bayer` but for ties between two near colours (up to 0.6 % of the
+  pixels); with error diffusion one such tie changes the pixels after it (0.05 to 28 %).
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text
   (text verified against ffmpeg 8.1.2 on macOS arm64 only). At other input rates the input is brought to 192 kHz by the
@@ -1035,8 +1078,14 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `resampler=soxr` is an error; `resampler=fff` selects the previous 80-tap resampler (sharper, not ffmpeg's
   samples).
 * **Not sample-identical to ffmpeg by design**: `afftdn`, `dynaudnorm` (compress mode),
-  the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
+  the audio visualisers, `noise` and `anoisesrc` (statistically alike; the generator starts elsewhere) are
   independent implementations with the same options, not clones.
+* **Sources**: `color`, `testsrc`, `testsrc2`, `rgbtestsrc`, `yuvtestsrc`, `smptebars`, `smptehdbars`, `pal75bars`, `pal100bars`,
+  `nullsrc`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
+  samples in 100,000 off by one); chosen by `seed` they are others. `mandelbrot`: the first picture is ffmpeg's but for 0.3 % of
+  the pixels; every later one is computed exactly here and approximated by ffmpeg (21 to 22 dB apart), and `convergence` and the
+  `morph` options are refused. Not there: `allrgb`, `allyuv`, `cellauto`, `colorchart`, `colorspectrum`, `haldclutsrc`, `life`,
+  `mptestsrc`, `perlin`, `sierpinski`, `zoneplate`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
 * **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
   ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus

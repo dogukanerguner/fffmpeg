@@ -43,6 +43,8 @@ pub struct SliceHeader {
     pub qp: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// Coding units may choose an offset from the list of the PPS.
+    pub cu_chroma_qp_offset: bool,
     pub deblocking_disabled: bool,
     pub beta_offset: i32,
     pub tc_offset: i32,
@@ -178,6 +180,7 @@ impl SliceHeader {
             qp: 0,
             cb_qp_offset: 0,
             cr_qp_offset: 0,
+            cu_chroma_qp_offset: false,
             deblocking_disabled: pps.deblocking_disabled,
             beta_offset: pps.beta_offset,
             tc_offset: pps.tc_offset,
@@ -205,7 +208,7 @@ impl SliceHeader {
             }
         }
         if sps.sao {
-            h.sao = [r.read_bit()?, r.read_bit()?];
+            h.sao = [r.read_bit()?, sps.chroma_format_idc != 0 && r.read_bit()?];
         }
         if kind != SliceType::I {
             h.inter(r, sps, pps)?;
@@ -218,6 +221,7 @@ impl SliceHeader {
             h.cb_qp_offset = se(r, -12, 12, "chroma QP offset")?;
             h.cr_qp_offset = se(r, -12, 12, "chroma QP offset")?;
         }
+        h.cu_chroma_qp_offset = !pps.chroma_qp_offsets.is_empty() && r.read_bit()?;
         if pps.deblocking_override && r.read_bit()? {
             h.deblocking_disabled = r.read_bit()?;
             if !h.deblocking_disabled {
@@ -321,6 +325,12 @@ impl SliceHeader {
             return Err(invalid("weights"));
         }
         self.weight_shift = [luma, chroma as u32];
+        // the range of the offsets, and what brings them to the depth of the samples
+        let scale = |depth: u8| match sps.range.high_precision_offsets {
+            true => (1i32 << (depth - 1), 0),
+            false => (128, depth - 8),
+        };
+        let ((half_y, up_y), (half_c, up_c)) = (scale(sps.bit_depth_luma), scale(sps.bit_depth_chroma));
         let mut lists = [Vec::new(), Vec::new()];
         for (l, out) in lists.iter_mut().enumerate() {
             let n = self.num_refs[l];
@@ -331,14 +341,14 @@ impl SliceHeader {
                 let mut w: Weights = [(1 << luma, 0), (1 << chroma, 0), (1 << chroma, 0)];
                 if flags[i] {
                     w[0].0 += se(r, -128, 127, "weights")?;
-                    w[0].1 = se(r, -128, 127, "weights")? << (sps.bit_depth_luma - 8);
+                    w[0].1 = se(r, -half_y, half_y - 1, "weights")? << up_y;
                 }
                 if chroma_flags[i] {
                     for w in &mut w[1..] {
                         w.0 += se(r, -128, 127, "weights")?;
-                        let delta = se(r, -512, 511, "weights")?;
-                        let o = (128 + delta - ((128 * w.0) >> chroma)).clamp(-128, 127);
-                        w.1 = o << (sps.bit_depth_chroma - 8);
+                        let delta = se(r, -4 * half_c, 4 * half_c - 1, "weights")?;
+                        let o = (half_c + delta - ((half_c * w.0) >> chroma)).clamp(-half_c, half_c - 1);
+                        w.1 = o << up_c;
                     }
                 }
                 out.push(w);

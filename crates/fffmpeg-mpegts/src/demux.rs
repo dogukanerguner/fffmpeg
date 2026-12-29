@@ -40,7 +40,7 @@ fn detect_packet_size(buf: &[u8]) -> Option<(usize, usize, usize)> {
             }
             // Long runs, or shorter ones that reach the end of the buffer.
             let complete = hits >= ENOUGH || (hits >= 2 && p >= buf.len());
-            if complete && found.map_or(true, |(_, h)| hits > h) {
+            if complete && found.is_none_or(|(_, h)| hits > h) {
                 found = Some((off, hits));
                 if hits >= ENOUGH {
                     break;
@@ -51,7 +51,7 @@ fn detect_packet_size(buf: &[u8]) -> Option<(usize, usize, usize)> {
             }
         }
         if let Some((off, hits)) = found {
-            if best.map_or(true, |(_, _, h)| hits > h) {
+            if best.is_none_or(|(_, _, h)| hits > h) {
                 let start = if off >= prefix { off - prefix } else { off + size - prefix };
                 best = Some((size, start, hits));
             }
@@ -672,7 +672,7 @@ impl Es {
         }
         if let Some(t) = pkt.pts_or_dts() {
             let end = t + pkt.duration;
-            if self.end_ts.map_or(true, |e| end > e) {
+            if self.end_ts.is_none_or(|e| end > e) {
                 self.end_ts = Some(end);
             }
         }
@@ -1155,7 +1155,7 @@ impl Es {
                 pkt.duration = (samples as i64 * 90000) / rate as i64;
                 if let (true, Some(t)) = (from_pes, ts) {
                     let end = t + pkt.duration;
-                    if self.pes_end_ts.map_or(true, |e| end > e) {
+                    if self.pes_end_ts.is_none_or(|e| end > e) {
                         self.pes_end_ts = Some(end);
                     }
                 }
@@ -1805,7 +1805,7 @@ impl TsDemuxer {
             self.queue.clear();
             for (i, e) in self.es.iter().enumerate() {
                 if let Some(t) = end_of(e) {
-                    if ends[i].map_or(true, |x| t > x) {
+                    if ends[i].is_none_or(|x| t > x) {
                         ends[i] = Some(t);
                     }
                 }
@@ -1834,7 +1834,7 @@ impl TsDemuxer {
             if let (Some(start), Some(end)) = (e.first_pts, ends[i]) {
                 if end > start {
                     self.streams[e.stream].duration = Some(end - start);
-                    if max_end.map_or(true, |m| end > m) {
+                    if max_end.is_none_or(|m| end > m) {
                         max_end = Some(end);
                     }
                 }

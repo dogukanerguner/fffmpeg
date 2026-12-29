@@ -9,8 +9,8 @@ use crate::thread::{Checked, Job, Pool, Slice, Worker};
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::h26x::{annexb_nals, is_annexb, length_prefixed_nals, unescape_rbsp};
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
-    PixelFormat, Plane, Rational, Result, VideoFrame,
+    planepool, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet,
+    PictureType, PixelFormat, Plane, Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,13 +218,8 @@ impl HevcDecoder {
             0..=9 | 16..=21 => self.slice(kind, temporal_id, &unescape_rbsp(&nal[2..])),
             33 => {
                 let s = Sps::parse(&unescape_rbsp(&nal[2..]))?;
-                if s.chroma_format_idc != 1 {
-                    let name = ["4:0:0", "", "4:2:2", "4:4:4"][s.chroma_format_idc as usize & 3];
-                    return Err(Error::Unsupported(format!("H.265 with {name} chroma is not implemented")));
-                }
-                if s.bit_depth_luma > 10 || s.bit_depth_chroma > 10 {
-                    let depth = s.bit_depth_luma.max(s.bit_depth_chroma);
-                    return Err(Error::Unsupported(format!("H.265 with {depth} bits is not implemented")));
+                if let Some(what) = s.unsupported() {
+                    return Err(Error::Unsupported(format!("H.265 with {what} is not implemented")));
                 }
                 let id = s.id as usize;
                 self.sps[id] = Some(Arc::new(s));
@@ -408,9 +403,8 @@ impl HevcDecoder {
     }
 
     fn frame(&self, s: &Sps, key: bool) -> VideoFrame {
-        let high = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8;
         VideoFrame {
-            format: if high { PixelFormat::Yuv420p10le } else { PixelFormat::Yuv420p },
+            format: format_of(s),
             width: s.width - s.crop[0] - s.crop[1],
             height: s.height - s.crop[2] - s.crop[3],
             planes: Vec::new(),
@@ -420,7 +414,7 @@ impl HevcDecoder {
             key,
             pict_type: PictureType::Unknown,
             color: self.color,
-            chroma_loc: s.chroma_loc.map_or(1, |c| c + 1),
+            chroma_loc: s.chroma_loc.map_or((s.chroma_format_idc == 1) as u8, |c| c + 1),
             field: 0,
             hold_us: 0,
             sar: self.sar,
@@ -467,6 +461,7 @@ impl HevcDecoder {
             let fits = |p: &Stored| {
                 p.sps.width == sps.width
                     && p.sps.height == sps.height
+                    && p.sps.chroma_format_idc == sps.chroma_format_idc
                     && (p.sps.bit_depth_luma, p.sps.bit_depth_chroma) == (sps.bit_depth_luma, sps.bit_depth_chroma)
                     && p.sps.log2_ctb == sps.log2_ctb
             };
@@ -534,7 +529,8 @@ impl HevcDecoder {
     /// A picture nobody uses, for the slices given.
     fn picture(&mut self, sps: &Sps, slices: Vec<SliceRefs>) -> Arc<Picture> {
         self.pictures.retain(|p| Arc::strong_count(p) > 1 || p.fits(sps));
-        for p in &mut self.pictures {
+        // (one of another size may have been let go of by a thread since the line above)
+        for p in self.pictures.iter_mut().filter(|p| p.fits(sps)) {
             if let Some(free) = Arc::get_mut(p) {
                 free.restart(slices);
                 return p.clone();
@@ -602,6 +598,29 @@ impl HevcDecoder {
     }
 }
 
+/// Bits a sample has in frames.
+fn frame_depth(s: &Sps) -> u8 {
+    match s.bit_depth_luma.max(if s.planes() > 1 { s.bit_depth_chroma } else { 0 }) {
+        8 => 8,
+        9 | 10 => 10,
+        _ => 12,
+    }
+}
+
+fn format_of(s: &Sps) -> PixelFormat {
+    use PixelFormat::*;
+    let rgb = s.colour.is_some_and(|c| c.2 == 0);
+    let by_depth = match s.chroma_format_idc {
+        0 => [Gray8, Gray10le, Gray12le],
+        1 => [Yuv420p, Yuv420p10le, Yuv420p12le],
+        2 => [Yuv422p, Yuv422p10le, Yuv422p12le],
+        // (the planes are G, B, R in the stream as well)
+        _ if rgb => [Gbrp, Gbrp10le, Gbrp12le],
+        _ => [Yuv444p, Yuv444p10le, Yuv444p12le],
+    };
+    by_depth[(frame_depth(s) as usize - 8) / 2]
+}
+
 fn matrix_of(code: u8) -> ColorMatrix {
     match code {
         1 => ColorMatrix::Bt709,
@@ -615,33 +634,37 @@ fn matrix_of(code: u8) -> ColorMatrix {
 /// Copy the visible part of a picture into the planes of a frame, once it is finished.
 fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
     p.wait(DONE);
-    let area = |c: usize| {
-        let sub = (c > 0) as usize;
-        let (x, y) = (s.crop[0] >> sub, s.crop[2] >> sub);
-        let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> sub, (s.height - s.crop[2] - s.crop[3]) >> sub);
-        (x, y, w, h)
-    };
-    (0..3)
+    let depths = [s.bit_depth_luma, s.bit_depth_chroma, s.bit_depth_chroma];
+    (0..s.planes())
         .map(|c| {
-            let (x, y, w, h) = area(c);
+            let (across, down) = s.sub(c);
+            let (x, y) = (s.crop[0] >> across, s.crop[2] >> down);
+            let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> across, (s.height - s.crop[2] - s.crop[3]) >> down);
             let (stride, len) = (p.size[c].0, p.size[c].0 * p.size[c].1);
+            let rows = (y..y + h).map(|r| r * stride + x..r * stride + x + w);
             match &p.samples {
                 Samples::Eight(d) => {
                     // SAFETY (both kinds): finished, and not used again while it is held here.
                     let d = unsafe { d[c].get(0..len) };
-                    let mut data = Vec::with_capacity(w * h);
-                    for r in y..y + h {
-                        data.extend_from_slice(&d[r * stride + x..][..w]);
-                    }
+                    let mut data = planepool::take(w * h);
+                    rows.for_each(|r| data.extend_from_slice(&d[r]));
                     Plane { data, stride: w }
                 }
                 Samples::High(d) => {
                     let d = unsafe { d[c].get(0..len) };
                     // planes of fewer bits than the format are brought up to it
-                    let up = 10 - if c == 0 { s.bit_depth_luma } else { s.bit_depth_chroma } as u32;
-                    let mut data = Vec::with_capacity(w * h * 2);
-                    for r in y..y + h {
-                        data.extend(d[r * stride + x..][..w].iter().flat_map(|v| (v << up).to_le_bytes()));
+                    let up = (frame_depth(s) - depths[c]) as u32;
+                    let mut data = planepool::take(w * h * 2);
+                    for r in rows {
+                        let row = &d[r];
+                        if up == 0 && cfg!(target_endian = "little") {
+                            // SAFETY: samples without padding, as the bytes they are made of.
+                            data.extend_from_slice(unsafe {
+                                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), 2 * row.len())
+                            });
+                        } else {
+                            data.extend(row.iter().flat_map(|v| (v << up).to_le_bytes()));
+                        }
                     }
                     Plane { data, stride: w * 2 }
                 }
