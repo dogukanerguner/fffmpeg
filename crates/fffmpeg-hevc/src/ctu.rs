@@ -1413,10 +1413,30 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 if EXTENDED && alone { (&[0; 16], SIG_COEFF_SKIP + chroma as usize) } else { (table, base) };
             // (more than are used, so that no index needs a check)
             let set = <&mut [State; 16]>::try_from(&mut ctx[base..base + 16]).expect("16");
-            for k in (1..=from).rev() {
+            // Flags in a row often have the same context: then its state stays in a register, as
+            // each decision would have to wait for the one before to be stored and loaded again.
+            let runs: &[(i32, usize)] = match near {
+                _ if log2 == 2 || EXTENDED && alone => &[],
+                3 => &[(1, 2)],
+                0 if scan == 0 => &[(6, 0), (1, 1)],
+                _ => &[],
+            };
+            let mut k = from;
+            for &(last, context) in runs {
+                let mut state = set[context];
+                while k >= last {
+                    let bit = e.decode_reg_x::<BMI>(&mut state) as usize;
+                    found[count & 15] = k as u8;
+                    count += bit;
+                    k -= 1;
+                }
+                set[context] = state;
+            }
+            while k > 0 {
                 let bit = e.decode_x::<BMI>(&mut set[table[k as usize & 15] as usize & 15]) as usize;
                 found[count & 15] = k as u8;
                 count += bit;
+                k -= 1;
             }
             if from >= 0 {
                 // nothing else in a block that is coded: the first is there without a flag
@@ -1581,5 +1601,20 @@ fn remaining(e: &mut Engine, rice: u32) -> i32 {
         let bits = (prefix - 3 + rice).min(31);
         let base = (((1u64 << (prefix - 3)) + 2) << rice) as i64;
         (base + bypass_bits(e, bits) as i64).min(i32::MAX as i64 / 2) as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The runs of equal contexts that `residual_with` counts on.
+    #[test]
+    fn contexts_of_significance_in_runs() {
+        let s = scans();
+        for scan in 0..3 {
+            assert_eq!(s.significant[scan][3], [2; 16]);
+        }
+        assert_eq!(s.significant[0][0][1..], [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
