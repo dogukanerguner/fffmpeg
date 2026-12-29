@@ -29,8 +29,8 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
     cargo test --release -p fffmpeg-hevc 2>&1 | grep -E '^test |panicked|^error' | tail -n 40
     echo '```'
 } >>"$rep"
-cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
-bench=target/release/examples/decode_bench
+cargo build --release -p fffmpeg-hevc --example hevc_decode_bench 2>&1 | tail -n 20
+bench=target/release/examples/hevc_decode_bench
 
 # Camera clips as raw H.265 (the H.264 versions are those of scripts/bench.py).
 python3 - "$out" <<'PY'
