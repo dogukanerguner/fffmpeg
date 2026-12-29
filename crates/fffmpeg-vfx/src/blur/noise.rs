@@ -6,6 +6,9 @@
 //! the grain is static; with `t` they change on every frame. With `a` the last three
 //! offsets of a row are averaged and the grain is scaled by the sample brightness.
 //!
+//! Samples with 16 bits are treated as two bytes with noise of their own, each limited to
+//! 0..=255, which is what ffmpeg does.
+//!
 //! The statistics follow ffmpeg's filter; the exact grain differs because the random
 //! number generator is our own (the output is deterministic for a given seed).
 use crate::common::{self, VideoFilter};
@@ -175,14 +178,14 @@ impl Component {
 
 impl VideoFilter for Noise {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::fmts(&[&common::planar8(), common::DEEPEST]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
         self.comps.clear();
         for p in 0..super::nplanes(fmt) {
             let param = self.params[p];
-            let (w, h) = (fmt.plane_width(p, input.width), fmt.plane_height(p, input.height));
+            let (w, h) = (fmt.plane_row_bytes(p, input.width), fmt.plane_height(p, input.height));
             let seed = if param.seed < 0 { DEFAULT_SEED } else { param.seed as u64 };
             let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ ((p as u64 + 1) << 56));
             let table = if param.strength > 0 { build_table(param, &mut rng, w + MAX_SHIFT) } else { Vec::new() };
@@ -219,7 +222,7 @@ impl VideoFilter for Noise {
                 continue;
             }
             let c = &self.comps[p];
-            let (w, h) = (fmt.plane_width(p, fw), fmt.plane_height(p, fh));
+            let (w, h) = (fmt.plane_row_bytes(p, fw), fmt.plane_height(p, fh));
             if c.shifts.len() < h || c.table.len() < w + MAX_SHIFT {
                 continue; // frame larger than configured: leave the plane alone
             }
@@ -301,6 +304,19 @@ mod tests {
         assert_eq!(o.planes[0], y.planes[0]);
         assert_ne!(o.planes[1], y.planes[1]);
         assert_eq!(o.planes[2], y.planes[2]);
+    }
+
+    #[test]
+    fn both_bytes_of_a_sample() {
+        let mut f = VideoFrame::new(PixelFormat::Yuv444p16le, 256, 64);
+        f.planes.iter_mut().for_each(|p| p.data.fill(128));
+        let o = &run_ok("noise", "alls=30", vec![f])[0];
+        assert_eq!(o.format, PixelFormat::Yuv444p16le);
+        for first in 0..2 {
+            let d: Vec<f64> = o.planes[0].data.iter().skip(first).step_by(2).map(|v| *v as f64 - 128.0).collect();
+            let sd = (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt();
+            assert!((sd - 17.0).abs() < 1.0, "byte {first}: {sd}");
+        }
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
             let us = super::duration_us(part).ok_or_else(|| {
                 Error::arg(format!("segment: invalid time duration specification '{part}' for times list"))
             })?;
-            if v.last().map_or(false, |l| *l > us) {
+            if v.last().is_some_and(|l| *l > us) {
                 return Err(Error::arg(format!(
                     "segment: specified time {:.6} is smaller than the last time {:.6}",
                     us as f64 / 1e6,
@@ -120,7 +120,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
                 .trim()
                 .parse()
                 .map_err(|_| Error::arg(format!("segment: invalid argument '{part}', must be a positive integer")))?;
-            if v.last().map_or(false, |l| *l > n) {
+            if v.last().is_some_and(|l| *l > n) {
                 return Err(Error::arg(format!(
                     "segment: specified frame {n} is smaller than the last frame {}",
                     v.last().unwrap()

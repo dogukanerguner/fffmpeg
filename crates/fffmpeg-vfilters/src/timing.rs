@@ -405,7 +405,7 @@ impl Filter for Trim {
         let us = pts.map(|p| rescale(p, f.time_base, Rational::MICROS));
         if self.start_frame.is_some() || self.start_pts.is_some() || self.start_us.is_some() {
             let mut drop = true;
-            if self.start_frame.map_or(false, |s| n >= s) {
+            if self.start_frame.is_some_and(|s| n >= s) {
                 drop = false;
             }
             if let (Some(s), Some(p)) = (self.start_pts, pts) {
@@ -427,7 +427,7 @@ impl Filter for Trim {
         }
         if self.end_frame.is_some() || self.end_pts.is_some() || self.end_us.is_some() || self.duration_us.is_some() {
             let mut drop = true;
-            if self.end_frame.map_or(false, |e| n < e) {
+            if self.end_frame.is_some_and(|e| n < e) {
                 drop = false;
             }
             if let (Some(e), Some(p)) = (self.end_pts, pts) {
@@ -1224,7 +1224,7 @@ impl Filter for Thumbnail {
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let f = frame.into_video()?;
         let h = histogram(&f);
-        if self.batch.first().map_or(false, |(_, h0)| h0.len() != h.len()) {
+        if self.batch.first().is_some_and(|(_, h0)| h0.len() != h.len()) {
             self.pick(out);
         }
         self.batch.push((f, h));

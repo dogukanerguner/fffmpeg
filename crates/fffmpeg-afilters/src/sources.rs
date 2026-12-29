@@ -57,7 +57,7 @@ impl<G: Generator> Filter for Source<G> {
         Ok(())
     }
     fn is_done(&self) -> bool {
-        self.limit.map_or(false, |l| self.pos >= l)
+        self.limit.is_some_and(|l| self.pos >= l)
     }
     fn is_finite_source(&self) -> bool {
         self.limit.is_some()
@@ -190,7 +190,7 @@ impl Filter for Sine {
         Ok(())
     }
     fn is_done(&self) -> bool {
-        self.limit.map_or(false, |l| self.pos >= l)
+        self.limit.is_some_and(|l| self.pos >= l)
     }
     fn is_finite_source(&self) -> bool {
         self.limit.is_some()

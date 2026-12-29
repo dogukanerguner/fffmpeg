@@ -3,28 +3,13 @@
 //! tetrahedral (default), pyramid or prism interpolation. 8-bit RGB, values truncated as
 //! the reference does.
 use crate::common::{
-    check_frame, check_known, fmts, normalize_planes, opt, opt_enum, wrap, VideoFilter, GBR8, GBR_DEEP, RGB8,
+    check_frame, check_known, fmts, madd, normalize_planes, opt, opt_enum, wrap, VideoFilter, GBR8, GBR_DEEP, RGB8,
 };
 use fffmpeg_core::{
     Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Registry, Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
-
-/// `a * b + c` the way the reference build evaluates it: fused on Apple's AArch64 (Clang
-/// contracts the expression), separate operations elsewhere (also in the builds for AArch64
-/// Linux, which GCC makes).
-#[inline(always)]
-fn madd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    {
-        a.mul_add(b, c)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-    {
-        a * b + c
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Interp {

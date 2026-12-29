@@ -680,7 +680,7 @@ fn apply_force_style(script: &mut Script, spec: &str) {
             None => (None, key),
         };
         for st in script.styles.iter_mut() {
-            if target.map_or(true, |t| st.name.eq_ignore_ascii_case(t)) {
+            if target.is_none_or(|t| st.name.eq_ignore_ascii_case(t)) {
                 set_style_field(st, field, val);
             }
         }

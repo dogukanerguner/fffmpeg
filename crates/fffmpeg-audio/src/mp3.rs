@@ -788,7 +788,7 @@ fn build_xing_frame(first: &[u8], bit_rate: u64) -> Option<(Vec<u8>, usize)> {
             continue;
         }
         let dist = (x.bit_rate as u64).abs_diff(bit_rate);
-        if best.map_or(true, |(d, _, _)| dist < d) {
+        if best.is_none_or(|(d, _, _)| dist < d) {
             best = Some((dist, head, x.frame_size));
         }
     }

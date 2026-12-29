@@ -623,7 +623,7 @@ impl TsWriter {
     }
 
     fn push_tables(&mut self, dts: i64, key_video: bool) {
-        let due = |last: Option<i64>, period: i64| last.map_or(true, |l| dts - l >= period || dts < l - 10 * 90000);
+        let due = |last: Option<i64>, period: i64| last.is_none_or(|l| dts - l >= period || dts < l - 10 * 90000);
         let at_key = key_video && self.tables_at_keyframes && self.last_pat.is_some_and(|l| dts - l >= 2250);
         if due(self.last_sdt, self.sdt_period) {
             self.last_sdt = Some(dts);
@@ -691,7 +691,7 @@ impl TsWriter {
         }
         loop {
             let now = self.cbr_pcr();
-            if self.last_pcr.map_or(true, |l| now - l >= self.pcr_period) {
+            if self.last_pcr.is_none_or(|l| now - l >= self.pcr_period) {
                 self.push_pcr_only(now);
                 continue;
             }
@@ -848,7 +848,7 @@ impl TsWriter {
             if cbr && (idx != self.pcr_stream || !rest.is_empty()) {
                 // Keep the PCR interval inside long PES packets.
                 let now = self.cbr_pcr();
-                if self.last_pcr.map_or(true, |l| now - l >= self.pcr_period) {
+                if self.last_pcr.is_none_or(|l| now - l >= self.pcr_period) {
                     let next_cc = if idx == self.pcr_stream { cc } else { other_cc };
                     Self::pcr_only(&mut self.obuf, pcr_pid, next_cc, now);
                     self.last_pcr = Some(now);

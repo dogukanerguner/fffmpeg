@@ -303,7 +303,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         }
     }
     for unsupported in ["hls_segment_size", "cc_stream_map", "hls_subtitle_path", "hls_fmp4_init_resend"] {
-        if opts.get(unsupported).map_or(false, |v| v != "0" && !v.is_empty()) {
+        if opts.get(unsupported).is_some_and(|v| v != "0" && !v.is_empty()) {
             return Err(Error::unsupported(format!("hls: the option '{unsupported}' is not supported")));
         }
     }
@@ -1029,7 +1029,7 @@ impl Variant {
         if first_ref {
             self.end_pts = Some(p);
         }
-        can_split = can_split && self.end_pts.map_or(false, |e| p - e > 0);
+        can_split = can_split && self.end_pts.is_some_and(|e| p - e > 0);
         let mut cut = false;
         if self.packets_written > 0 && can_split {
             let rel = p - self.start_pts.unwrap_or(p);
@@ -1146,7 +1146,7 @@ impl HlsMuxer {
                 let mut best: Option<(f64, f64, &Variant)> = None;
                 for a in self.variants.iter().filter(|a| is_rendition(a) && a.agroup.as_ref() == Some(group)) {
                     let (b, avg) = rates(a);
-                    if best.as_ref().map_or(true, |x| b > x.0) {
+                    if best.as_ref().is_none_or(|x| b > x.0) {
                         best = Some((b, avg, a));
                     }
                 }

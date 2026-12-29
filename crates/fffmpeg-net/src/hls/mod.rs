@@ -379,7 +379,7 @@ impl Demuxer for HlsDemuxer {
             }
             if let Some(p) = &t.peeked {
                 let ts = p.dts_or_pts().map_or(i64::MIN, |v| rescale(v, p.time_base, Rational::MICROS));
-                if best.map_or(true, |(_, b)| ts < b) {
+                if best.is_none_or(|(_, b)| ts < b) {
                     best = Some((i, ts));
                 }
             }

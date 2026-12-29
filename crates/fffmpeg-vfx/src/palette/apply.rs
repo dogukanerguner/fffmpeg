@@ -48,15 +48,16 @@ fn kernel(d: Dither) -> (&'static [(i32, usize, i32)], u32) {
     }
 }
 
+/// (measured: the order in which the pixels of a grey area turn white in ffmpeg)
 const BAYER8: [[i32; 8]; 8] = [
-    [0, 32, 8, 40, 2, 34, 10, 42],
-    [48, 16, 56, 24, 50, 18, 58, 26],
-    [12, 44, 4, 36, 14, 46, 6, 38],
-    [60, 28, 52, 20, 62, 30, 54, 22],
-    [3, 35, 11, 43, 1, 33, 9, 41],
-    [51, 19, 59, 27, 49, 17, 57, 25],
-    [15, 47, 7, 39, 13, 45, 5, 37],
-    [63, 31, 55, 23, 61, 29, 53, 21],
+    [0, 48, 12, 60, 3, 51, 15, 63],
+    [32, 16, 44, 28, 35, 19, 47, 31],
+    [8, 56, 4, 52, 11, 59, 7, 55],
+    [40, 24, 36, 20, 43, 27, 39, 23],
+    [2, 50, 14, 62, 1, 49, 13, 61],
+    [34, 18, 46, 30, 33, 17, 45, 29],
+    [10, 58, 6, 54, 9, 57, 5, 53],
+    [42, 26, 38, 22, 41, 25, 37, 21],
 ];
 
 #[derive(Clone, Copy)]
@@ -264,8 +265,8 @@ fn map_ordered(
     Ok(())
 }
 
-/// Error diffusion (sequential by nature). Errors are accumulated as numerators and
-/// divided once when consumed, so nothing is lost to per-tap truncation.
+/// Error diffusion (sequential by nature), with ffmpeg's arithmetic: every share of an error
+/// is rounded towards zero and added to its pixel at once, which stays within 0..=255.
 fn diffuse(
     map: &PalMap,
     src: &VideoFrame,
@@ -276,46 +277,53 @@ fn diffuse(
 ) -> Result<()> {
     let (ro, go, bo, ao) = layout(src.format)?;
     let (taps, shift) = kernel(dither);
-    let half = (1i32 << shift) >> 1;
     let w = r.x1 - r.x0;
     let sstride = src.planes[0].stride;
     let dstride = dst.planes[0].stride;
-    // Three error rows with a 2 pixel margin on each side, 3 channels per pixel.
+    // Three lines of the picture with two pixels of margin on each side.
     let rowlen = (w + 4) * 3;
-    let mut err = vec![0i32; rowlen * 3];
+    let mut lines = vec![0i32; rowlen * 3];
+    let load = |line: &mut [i32], y: usize| {
+        if y < r.y1 {
+            let srow = &src.planes[0].data[y * sstride + r.x0 * 4..y * sstride + r.x1 * 4];
+            for (px, c) in srow.chunks_exact(4).zip(line[6..].chunks_exact_mut(3)) {
+                c.copy_from_slice(&[px[ro].into(), px[go].into(), px[bo].into()]);
+            }
+        }
+    };
+    for (n, line) in lines.chunks_exact_mut(rowlen).enumerate() {
+        load(line, r.y0 + n);
+    }
     let transparent = map.transparent;
     for y in r.y0..r.y1 {
         let srow = &src.planes[0].data[y * sstride + r.x0 * 4..y * sstride + r.x1 * 4];
         let drow = &mut dst.planes[0].data[y * dstride + r.x0..y * dstride + r.x1];
         for (x, (px, d)) in srow.chunks_exact(4).zip(drow.iter_mut()).enumerate() {
-            let e = (x + 2) * 3;
             if let Some(t) = transparent {
                 if (px[ao] as u32) < alpha_threshold {
                     *d = t;
                     continue;
                 }
             }
-            let cr = clip8(px[ro] as i32 + ((err[e] + half) >> shift));
-            let cg = clip8(px[go] as i32 + ((err[e + 1] + half) >> shift));
-            let cb = clip8(px[bo] as i32 + ((err[e + 2] + half) >> shift));
-            let idx = map.lookup(cr << 16 | cg << 8 | cb);
+            let e = (x + 2) * 3;
+            let c = [lines[e], lines[e + 1], lines[e + 2]];
+            let idx = map.lookup((c[0] << 16 | c[1] << 8 | c[2]) as u32);
             *d = idx;
             let p = map.argb[idx as usize];
-            let er = cr as i32 - ((p >> 16) & 255) as i32;
-            let eg = cg as i32 - ((p >> 8) & 255) as i32;
-            let eb = cb as i32 - (p & 255) as i32;
-            if er | eg | eb != 0 {
+            let err = [16, 8, 0].map(|s| ((p >> s) & 255) as i32);
+            let err = [c[0] - err[0], c[1] - err[1], c[2] - err[2]];
+            if err != [0; 3] {
                 for &(dx, dy, wt) in taps {
                     let o = dy * rowlen + ((x as i32 + 2 + dx) as usize) * 3;
-                    err[o] += er * wt;
-                    err[o + 1] += eg * wt;
-                    err[o + 2] += eb * wt;
+                    for (v, e) in lines[o..o + 3].iter_mut().zip(err) {
+                        *v = (*v + e * wt / (1 << shift)).clamp(0, 255);
+                    }
                 }
             }
         }
-        // Next line: shift the error rows up.
-        err.copy_within(rowlen.., 0);
-        err[rowlen * 2..].fill(0);
+        // Next line: shift the lines up.
+        lines.copy_within(rowlen.., 0);
+        load(&mut lines[rowlen * 2..], y + 3);
     }
     Ok(())
 }

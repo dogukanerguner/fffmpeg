@@ -99,6 +99,12 @@ pub fn describe(e: &Error) -> (String, u8) {
         {
             (String::from("Function not implemented"), 178)
         }
+        // (EPERM)
+        Error::InvalidArgument(m)
+            if m.contains("mxf: only 48khz") || m.contains("mxf: there must be exactly one video stream") =>
+        {
+            (String::from("Operation not permitted"), 255)
+        }
         Error::InvalidArgument(_) => (String::from("Invalid argument"), 234),
         Error::Eof => (String::from("End of file"), 187),
         Error::Again => (String::from("Resource temporarily unavailable"), 221),

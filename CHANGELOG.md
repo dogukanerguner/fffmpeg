@@ -45,6 +45,19 @@
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
+- **MXF** (`.mxf`, operational pattern 1a) is read and written: H.264 by stream copy with `pcm_s16le` or `pcm_s24le`, frame
+  wrapped, with an index table, timecode and metadata as in ffmpeg's files.
+- GIF: `-global_palette 0` and `-gifimage 1`.
+- `palettegen` chooses ffmpeg's colours (OkLab, the same boxes) and `paletteuse` its dither: pixels without dither and with `bayer` are
+  ffmpeg's but for a few ties. `stats_mode=diff` counts the pixels ffmpeg counts.
+- Conversion and scaling to `yuv420p16le`, `yuv422p16le`, `yuv444p16le` and `gray16le` give swscale's samples (chroma made from RGB was
+  up to a few thousand of 65535 off).
+- `scale,split[a][b];[a]palettegen[p];[b][p]paletteuse`, the usual way to a good GIF: the scaler makes RGB at once, as in ffmpeg,
+  instead of 4:2:0 on the way (37.7 dB instead of 30.1 on a test clip).
+- `noise`, `gblur` and `cas` work with 16 bits on deep pictures. `vibrance` rounds as ffmpeg's does (up to 38 % of the samples
+  were off by one), and `gblur` and `cas` have its last bit too.
+- `gradients`: the types `circular`, `spiral` and `square` have ffmpeg's shape. `rgbtestsrc=complement=1`. `mandelbrot` colours
+  and scales like ffmpeg's. Sources refuse options they do not know.
 
 ## 0.6.1 — 2026-12-29
 

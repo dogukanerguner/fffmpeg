@@ -58,6 +58,25 @@ pub fn planar8() -> Vec<PixelFormat> {
     fmts(&[YUV8, YUVA8, &[PixelFormat::Gray8], GBR8])
 }
 
+/// `a * b + c` the way the reference build evaluates it: fused on Apple's AArch64 (Clang
+/// contracts the expression), separate operations elsewhere (also in the builds for AArch64
+/// Linux, which GCC makes).
+#[inline(always)]
+pub(crate) fn madd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    {
+        a * b + c
+    }
+}
+
+/// Planar YUV and grey with 16 bits.
+pub const DEEPEST: &[PixelFormat] =
+    &[PixelFormat::Yuv420p16le, PixelFormat::Yuv422p16le, PixelFormat::Yuv444p16le, PixelFormat::Gray16le];
+
 /// [`planar8`] and the same with 10 and 12 bits.
 pub fn planar() -> Vec<PixelFormat> {
     fmts(&[&planar8(), YUV10, YUV12, YUVA10, GRAY_DEEP, GBR_DEEP])
