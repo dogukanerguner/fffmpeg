@@ -225,7 +225,7 @@ mod tests {
             let right = [(dx * 2.0) as i32, (dy * 2.0) as i32];
             let cost = |v: [i32; 2]| {
                 let mut patch: Block16 = [0; 256];
-                predict(s.from, s.x * 2 + v[0], s.y * 2 + v[1], 16, 16, &mut patch, 16, false);
+                predict::<false>(s.from, s.x * 2 + v[0], s.y * 2 + v[1], 16, 16, &mut patch, 16, false);
                 sad::<false, false>(s.block, s.pitch, &patch, 16, 16, u32::MAX) + s.rate(v)
             };
             let around = (-6..7).flat_map(|a| (-6..7).map(move |b| [right[0] + a, right[1] + b]));

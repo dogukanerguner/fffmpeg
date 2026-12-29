@@ -44,6 +44,27 @@ pub(crate) type Native = Sse2;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) type Native = Portable;
 
+/// Have the memory `ahead` of the beginning of `h` rows in the cache soon: the processors do
+/// not see by themselves that sixteen lines are read side by side. (Only a hint: what lies
+/// behind the end does no harm.)
+#[inline(always)]
+pub(crate) fn soon(rows: &[u8], stride: usize, h: usize, ahead: usize) {
+    for y in 0..h {
+        let p = rows.as_ptr().wrapping_add(y * stride + ahead);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a prefetch reads nothing the program sees and never faults.
+        unsafe {
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above; every x86-64 processor has the instruction.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast());
+        }
+        let _ = p;
+    }
+}
+
 /// Sum of absolute differences of `h` (8 or 16) rows of 16 samples from those at `b`, moved by
 /// half a sample to the right (`HX`) and down (`HY`). Any number from `limit` on may be given
 /// for one that is not below it.
