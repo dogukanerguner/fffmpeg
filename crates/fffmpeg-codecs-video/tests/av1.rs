@@ -356,7 +356,7 @@ fn odd_sizes_and_padded_strides() {
             for y in 0..ph {
                 data[y * stride..y * stride + pw].copy_from_slice(&p.data[y * pw..(y + 1) * pw]);
             }
-            p.data = data;
+            p.data = data.into();
             p.stride = stride;
         }
     }

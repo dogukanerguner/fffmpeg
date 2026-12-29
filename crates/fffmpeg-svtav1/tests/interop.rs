@@ -519,7 +519,7 @@ fn padded_and_tight_planes() {
                 if n % 2 == 1 {
                     data.truncate(stride * (rows - 1) + row);
                 }
-                plane.data = data;
+                plane.data = data.into();
                 plane.stride = stride;
             }
         }

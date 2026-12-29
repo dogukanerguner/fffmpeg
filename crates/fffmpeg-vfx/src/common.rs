@@ -418,7 +418,7 @@ pub fn normalize_planes(f: &mut VideoFrame) {
         let pl = &mut f.planes[p];
         let need = pl.stride * h;
         if pl.data.len() < need {
-            pl.data.resize(need, 0);
+            pl.data.to_mut().resize(need, 0);
         }
     }
 }
@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn rows() {
-        let mut p = Plane { data: vec![0; 4 * 300 * 200], stride: 4 * 300 };
+        let mut p = Plane { data: vec![0; 4 * 300 * 200].into(), stride: 4 * 300 };
         par_rows(&mut p, 200, |y, r| r[0] = (y % 251) as u8);
         assert_eq!(p.row(199)[0], 199);
         par_bands(&mut p, 200, 7, |y0, band| band[1] = (y0 % 251) as u8);

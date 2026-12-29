@@ -1709,7 +1709,7 @@ mod tests {
         f.planes[2].data.truncate(10);
         assert!(convert(&f, PixelFormat::Rgb24).is_err());
         let mut f = random(PixelFormat::Rgb24, 16, 16, 3);
-        f.planes[0].data.pop();
+        f.planes[0].data.to_mut().pop();
         assert!(convert(&f, PixelFormat::Yuv420p).is_err());
         assert!(convert(&f, PixelFormat::Bgra).is_err());
     }
@@ -1725,7 +1725,7 @@ mod tests {
             for y in 0..rows {
                 data[y * stride..y * stride + rb].copy_from_slice(&tight.planes[i].data[y * rb..(y + 1) * rb]);
             }
-            *p = Plane { data, stride };
+            *p = Plane { data: data.into(), stride };
         }
         for fmt in [PixelFormat::Rgb24, PixelFormat::Yuv444p, PixelFormat::Nv12, PixelFormat::Gray8] {
             let (a, b) = (convert(&tight, fmt).unwrap(), convert(&padded, fmt).unwrap());
@@ -1738,7 +1738,7 @@ mod tests {
         for y in 0..21 {
             data[y * stride..y * stride + 148].copy_from_slice(&rgb.planes[0].data[y * 148..(y + 1) * 148]);
         }
-        wide.planes[0] = Plane { data, stride };
+        wide.planes[0] = Plane { data: data.into(), stride };
         for fmt in [PixelFormat::Yuv420p, PixelFormat::Bgr24, PixelFormat::Gray8, PixelFormat::Nv21] {
             assert_eq!(plane_diff(&convert(&rgb, fmt).unwrap(), &convert(&wide, fmt).unwrap()), 0, "{fmt}");
         }
