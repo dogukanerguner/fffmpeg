@@ -69,9 +69,48 @@ impl Fft {
         }
         self.pass::<V>(re, im, 4);
         let mut half = 8;
-        while half < N {
+        while 2 * half < N {
+            self.two_passes::<W>(re, im, half);
+            half *= 4;
+        }
+        if half < N {
             self.pass::<W>(re, im, half);
-            half *= 2;
+        }
+    }
+
+    /// [`Fft::pass`] with `half` and then with `2 * half`: the same operations, without
+    /// storing and loading what is between them.
+    #[inline(always)]
+    fn two_passes<W: Lanes>(&self, re: &mut [f32], im: &mut [f32], half: usize) {
+        let (at, at2) = (half - 4, 2 * half - 4);
+        let table = |at: usize| (&self.tw_re[at..at + half], &self.tw_im[at..at + half]);
+        let (first, second, third) = (table(at), table(at2), table(at2 + half));
+        // (l, h) becomes (l + h w, l - h w)
+        let turn = |(lr, li): (W, W), (hr, hi): (W, W), (wr, wi): (W, W)| {
+            let tr = hr.mul(wr).sub(hi.mul(wi));
+            let ti = hr.mul(wi).add(hi.mul(wr));
+            ((lr.add(tr), li.add(ti)), (lr.sub(tr), li.sub(ti)))
+        };
+        for (r, i) in re.chunks_exact_mut(4 * half).zip(im.chunks_exact_mut(4 * half)) {
+            let ((r0, r1), (i0, i1)) = (r.split_at_mut(2 * half), i.split_at_mut(2 * half));
+            let ((ar, br), (ai, bi)) = (r0.split_at_mut(half), i0.split_at_mut(half));
+            let ((cr, dr), (ci, di)) = (r1.split_at_mut(half), i1.split_at_mut(half));
+            for k in (0..half).step_by(W::N) {
+                let w = |t: (&[f32], &[f32])| (W::at(t.0, k), W::at(t.1, k));
+                let w1 = w(first);
+                let (a, b) = turn((W::at(ar, k), W::at(ai, k)), (W::at(br, k), W::at(bi, k)), w1);
+                let (c, d) = turn((W::at(cr, k), W::at(ci, k)), (W::at(dr, k), W::at(di, k)), w1);
+                let (a, c) = turn(a, c, w(second));
+                let (b, d) = turn(b, d, w(third));
+                a.0.put(ar, k);
+                a.1.put(ai, k);
+                b.0.put(br, k);
+                b.1.put(bi, k);
+                c.0.put(cr, k);
+                c.1.put(ci, k);
+                d.0.put(dr, k);
+                d.1.put(di, k);
+            }
         }
     }
 
