@@ -195,6 +195,12 @@ impl Balance {
         have.iter().copied().filter(|h| same(*h)).collect()
     }
 
+    /// Is `source` ahead?
+    #[inline]
+    pub fn must_wait(&self, source: usize) -> bool {
+        self.held[source].load(Ordering::Relaxed)
+    }
+
     /// Wait as long as `source` is ahead. `spare` belongs to the caller: what it may read
     /// although it is.
     #[inline]
