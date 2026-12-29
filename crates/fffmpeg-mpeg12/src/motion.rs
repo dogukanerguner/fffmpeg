@@ -83,11 +83,14 @@ impl Search<'_> {
         }
         // (every other line will do here)
         let sums = sad4(self.block, self.pitch * 2, self.from.data, at, self.from.stride * 2, self.h / 2);
+        // the first one of the least, with its number below: one branch instead of four
+        let mut least = u32::MAX;
         for i in 0..4 {
-            let c = sums[i] * 2 + self.rate(v[i]);
-            if valid[i] && c < *cost {
-                (*best, *cost) = (v[i], c);
-            }
+            let c = (sums[i] * 2 + self.rate(v[i])) << 2 | i as u32;
+            least = least.min(if valid[i] { c } else { u32::MAX });
+        }
+        if least >> 2 < *cost {
+            (*best, *cost) = (v[least as usize & 3], least >> 2);
         }
     }
 
@@ -122,18 +125,20 @@ impl Search<'_> {
         };
         let mut best = [0, 0];
         let mut cost = u32::MAX;
-        let mut seen = [[0i32; 2]; 8];
+        // each of them once: two halves of 16 bits, and zero (which is the first one) where there
+        // is none yet; without branches, which would be hard to predict
+        let mut seen = [0u32; 8];
         let mut n = 1;
-        for &c in candidates {
+        for &c in candidates.iter().take(seen.len() - 1) {
             let v = fit(c);
-            if n < seen.len() && !seen[..n].contains(&v) {
-                seen[n] = v;
-                n += 1;
-            }
+            let key = v[0] as u32 & 0xffff | (v[1] as u32) << 16;
+            let known = seen.iter().fold(false, |known, k| known | (*k == key));
+            seen[n & 7] = key;
+            n += usize::from(!known);
         }
         let mut i = 0;
-        while i < n && (i == 0 || cost >= GOOD) {
-            let v = [0, 1, 2, 3].map(|k| seen[(i + k) & 7]);
+        while i < n.min(8) && (i == 0 || cost >= GOOD) {
+            let v = [0, 1, 2, 3].map(|k| seen[(i + k) & 7]).map(|k| [i32::from(k as i16), k as i32 >> 16]);
             self.four(v, [0, 1, 2, 3].map(|k| i + k < n), &mut best, &mut cost);
             i += 4;
         }
@@ -173,10 +178,9 @@ impl Search<'_> {
                 }
             }
         }
-        for i in 0..4 {
-            if costs[i] < cost {
-                (best, cost) = (v[i], costs[i]);
-            }
+        let least = (0..4).fold(u32::MAX, |least, i| least.min(costs[i].saturating_mul(4) | i as u32));
+        if costs[least as usize & 3] < cost {
+            (best, cost) = (v[least as usize & 3], costs[least as usize & 3]);
         }
         let side = if costs[1] < costs[0] { 1 } else { -1 };
         let line = if costs[3] < costs[2] { 1 } else { -1 };
