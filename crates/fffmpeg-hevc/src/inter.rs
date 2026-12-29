@@ -225,6 +225,43 @@ pub struct Spare<'a, P> {
 
 pub type Area<P> = [P; AREA * 72];
 
+/// Where in a plane of `w` samples to a row, `rows` of which are there, the filter of `TAPS`
+/// begins to read for a block; nothing if it would read beside them.
+#[inline(always)]
+pub fn locate<const TAPS: usize, const FRAC: u32>(
+    (x, y): (usize, usize),
+    size: (usize, usize),
+    mv: Vector,
+    (w, rows): (usize, usize),
+) -> Option<std::ops::Range<usize>> {
+    let lead = TAPS as i32 / 2 - 1;
+    // (what is before the first sample becomes a large number)
+    let x0 = (x as i32 + (mv.0 >> FRAC) - lead) as u32 as usize;
+    let y0 = (y as i32 + (mv.1 >> FRAC) - lead) as u32 as usize;
+    if x0 + size.0 + TAPS > w || y0 + size.1 + TAPS > rows {
+        return None;
+    }
+    let from = y0 * w + x0;
+    let end = from + (size.1 + TAPS - 1) * w + size.0.next_multiple_of(16) + 8;
+    (end <= rows * w).then_some(from..end)
+}
+
+/// [`fetch`] for a block that [`locate`] has found.
+#[inline(always)]
+pub fn fetch_inside<P: Pixel, const TAPS: usize, const FRAC: u32>(
+    src: &[P],
+    stride: usize,
+    size: (usize, usize),
+    mv: Vector,
+    bit_depth: u32,
+    spare: &mut Block,
+    target: Target<P>,
+) {
+    let mask = (1 << FRAC) - 1;
+    let part = ((mv.0 & mask) as usize, (mv.1 & mask) as usize);
+    predict(src, Shape { w: size.0, h: size.1, stride }, part, TAPS == 4, bit_depth, spare, target)
+}
+
 /// Predict a block of samples with `mv`. The vector has 2 fractional bits for luma, 3 for chroma.
 #[allow(clippy::too_many_arguments)]
 pub fn fetch<P: Pixel>(

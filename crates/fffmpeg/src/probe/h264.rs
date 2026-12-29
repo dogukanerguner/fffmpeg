@@ -25,6 +25,8 @@ pub struct Sps {
     pub transfer: u32,
     pub matrix: u32,
     /// chroma_sample_loc_type_top_field when present.
+    /// There is usability information.
+    pub vui: bool,
     pub chroma_loc: Option<u32>,
     /// (num_units_in_tick, time_scale)
     pub timing: Option<(u32, u32)>,
@@ -127,6 +129,7 @@ fn skip_hrd(r: &mut BitReader) -> Result<()> {
 }
 
 fn parse_vui(r: &mut BitReader, s: &mut Sps) -> Result<()> {
+    s.vui = true;
     if !r.read_bit()? {
         return Ok(());
     }

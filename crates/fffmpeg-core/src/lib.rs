@@ -39,7 +39,7 @@ pub use frame::{AudioFrame, Frame, PictureType, Plane, VideoFrame};
 pub use io::{Input, Output};
 pub use options::{Metadata, Options};
 pub use orientation::Orientation;
-pub use packet::{CodecParameters, Disposition, Packet, PaddingSource, Stream, TileGrid};
+pub use packet::{Attached, CodecParameters, Disposition, Packet, PaddingSource, Stream, TileGrid};
 pub use pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelDesc, PixelFormat, PixelKind};
 pub use rational::{rescale, Rational};
 pub use registry::{CodecDesc, FilterDesc, FormatDesc, ProbeData, Registry, PROBE_EXTENSION, PROBE_MAX};

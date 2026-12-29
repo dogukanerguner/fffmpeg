@@ -748,6 +748,10 @@ assertions are "every packet has the same timestamps, flags and payload hash as 
 reports", "ffmpeg decodes our file to bit-identical samples" and "ffmpeg reads our file
 without printing a single warning".
 
+On macOS, `tests/blocks.rs` runs the jobs that need the most memory with an allocator that looks for memory errors, and
+`scripts/check-blocks.sh` (nightly toolchain) runs that allocator's own tests with the address and the thread sanitizer and in Miri.
+`FFFMPEG_BLOCKS_CLIPS=<directory>` makes the former read real clips as well.
+
 ### Command-line compatibility corpus
 
 `tests/compat/corpus*.txt` holds command lines as they are found in the wild (shell recipes, and what
@@ -1015,6 +1019,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   file has no times; its Matroska and NUT files get one tick per frame, and MP4 and MPEG-TS fail.
 * **Frame rate guesses**: where no usual rate fits the times, `r_frame_rate` is the clock of the file, as in ffmpeg, but a
   constant-rate output takes the average rate; ffmpeg then writes up to 90000 frames a second.
+* **Cropping of HEIC and AVIF pictures in tiles**: when the file says that the whole picture is to be cropped (`clap`), it is, as
+  the standard (ISO/IEC 23008-12) has it. ffmpeg leaves such a picture uncropped, so ours is the smaller one.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
@@ -1053,6 +1059,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
   not bit-exact with ffmpeg on B-frames.
+* **macOS: blocks of 256 KB and more** (pictures, mostly) come from an allocator of our own, which makes decoding on all cores take
+  less memory. `FFFMPEG_BLOCKS=off` in the environment turns it off, to rule it out when something looks wrong;
+  `FFFMPEG_BLOCKS=check` looks for memory errors in such blocks and ends the program with a message when there is one (slower,
+  and with more memory).
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
