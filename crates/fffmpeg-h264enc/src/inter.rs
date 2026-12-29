@@ -1017,8 +1017,8 @@ impl<'a> MbEnc<'a> {
         // SAFETY: the macroblock is inside all planes.
         let d = unsafe {
             pixel::ssd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16)
-                + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
-                + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
+                + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, f.p.mb_ch)
+                + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, f.p.mb_ch)
         };
         if (d as u64) << 8 > self.enough {
             return (d as u64) << 8;
