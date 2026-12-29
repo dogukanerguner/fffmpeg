@@ -22,6 +22,8 @@ pub struct Flags {
     /// AAC as MP4A-LATM.
     pub latm: bool,
     pub send_bye: bool,
+    /// `-rtp_timestamp`: the RTP time of time 0, by which can be tried what happens when it runs over.
+    pub base: Option<u32>,
 }
 
 impl Flags {
@@ -35,6 +37,10 @@ impl Flags {
                 "send_bye" => f.send_bye = true,
                 other => return Err(Error::Unsupported(format!("rtp: the flag '{other}' of -rtpflags"))),
             }
+        }
+        if let Some(v) = options.get("rtp_timestamp") {
+            let e = || Error::arg(format!("rtp: invalid value '{v}' for option 'rtp_timestamp'"));
+            f.base = Some(v.trim().parse().map_err(|_| e())?);
         }
         Ok(f)
     }
@@ -84,7 +90,7 @@ impl Sending {
             packer,
             ssrc: super::random(),
             seq: super::random() as u16,
-            base: super::random(),
+            base: flags.base.unwrap_or_else(super::random),
             packets: 0,
             octets: 0,
             reported: None,
@@ -224,6 +230,10 @@ mod tests {
             let packer = Packer::new(&c, 97, false, 1472, Flags::default()).unwrap();
             assert!(Sending::new(packer, Flags::default(), "").numbered(&o).is_err());
         }
+        o.set("rtp_timestamp", "-1");
+        assert!(Flags::parse(&o).is_err());
+        o.set("rtp_timestamp", "4294967295");
+        assert_eq!(Flags::parse(&o).unwrap().base, Some(u32::MAX));
         o.set("rtpflags", "rfc2190");
         assert!(Flags::parse(&o).is_err());
     }

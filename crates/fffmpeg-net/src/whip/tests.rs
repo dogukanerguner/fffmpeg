@@ -41,6 +41,18 @@ fn request(s: &mut TcpStream) -> (String, String) {
 /// The heads of the requests, the offer, what came, and whether the end was announced.
 type Seen = (Vec<String>, String, Vec<Vec<u8>>, bool);
 
+/// The server's answer for these media sections.
+fn answer(to: &Login, port: u16, c: &dimpl::DtlsCertificate, setup: &str, media: [&str; 2]) -> String {
+    let print = cert::fingerprint("sha-256", &c.certificate).unwrap();
+    let text = format!(
+        "v=0\r\na=ice-lite\r\n{}a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:sha-256 {print}\r\na=setup:{setup}\r\n\
+         a=candidate:1 1 udp 1 127.0.0.1 {port} typ host\r\n{}",
+        media[0], to.name, to.password, media[1],
+    );
+    let head = "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /live/whip/77\r\nConnection: close";
+    format!("{head}\r\nContent-Length: {}\r\n\r\n{text}", text.len())
+}
+
 /// A server that is made of the same parts; `active`: it begins the handshake.
 fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -54,18 +66,9 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
         let (login, c) = (Login::new(), cert::generate().unwrap());
         let port = Port::open(65_536).unwrap();
         let number = port.socket.local_addr().unwrap().port();
-        let answer = format!(
-            "v=0\r\na=ice-lite\r\nm=video 9 UDP/TLS/RTP/SAVPF 106\r\na=ice-ufrag:{}\r\na=ice-pwd:{}\r\n\
-             a=fingerprint:sha-256 {}\r\na=setup:{}\r\na=candidate:1 1 udp 1 127.0.0.1 {number} typ host\r\n\
-             m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
-            login.name,
-            login.password,
-            cert::fingerprint("sha-256", &c.certificate).unwrap(),
-            if active { "active" } else { "passive" },
-        );
-        let head =
-            "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /live/whip/77\r\nConnection: close";
-        write!(s, "{head}\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
+        let setup = if active { "active" } else { "passive" };
+        let media = ["m=video 9 UDP/TLS/RTP/SAVPF 106\r\n", "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"];
+        s.write_all(answer(&login, number, &c, setup, media).as_bytes()).unwrap();
         drop(s);
         let ends = Ends {
             own: login,
@@ -92,7 +95,7 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
             }
             if !asked && got.len() > 4 {
                 asked = true;
-                session.send(true, &[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 7], &mut out);
+                session.send(true, &[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 7], Instant::now(), &mut out);
             }
             port.send(&out);
             out.clear();
@@ -317,4 +320,76 @@ fn handshake_with_openssl() {
         assert_eq!(exported.next_back().as_deref(), Some(&hex[..]), "client {client}, {profile}\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// We watch: a server sends pictures, and one packet gets lost.
+#[test]
+fn watching() {
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/live/whep", http.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = http.accept().unwrap();
+        let (_, offer) = request(&mut s);
+        assert!(offer.contains("a=recvonly") && !offer.contains("a=sendonly") && !offer.contains("a=ssrc"));
+        let theirs = offer::parse(&offer);
+        assert_eq!(theirs.sections[0].again(96), Some(97));
+        let (login, c) = (Login::new(), cert::generate().unwrap());
+        let port = Port::open(65_536).unwrap();
+        let number = port.socket.local_addr().unwrap().port();
+        let video = "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\n\
+            a=fmtp:96 packetization-mode=1\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
+        let text = answer(&login, number, &c, "passive", [video, "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n"]);
+        s.write_all(text.as_bytes()).unwrap();
+        drop(s);
+        let ends = Ends {
+            own: login,
+            peer: theirs.login,
+            candidates: vec![],
+            fingerprints: theirs.fingerprints,
+            client: false,
+        };
+        let wanted = Arc::new(AtomicBool::new(false));
+        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, wanted.clone(), Instant::now()).unwrap();
+        session.obey();
+        session.agree(vec![Extras { ssrc: 7, again: Some((97, 8)), numbers: None, time: Some(2) }]);
+        http.set_nonblocking(true).unwrap();
+        let (mut buf, mut out, mut n, mut asked) = ([0; 2048], Out::new(), 0u16, false);
+        let begun = Instant::now();
+        loop {
+            match port.receive(&mut buf) {
+                Some((len, from)) => session.input(from, &buf[..len], Instant::now(), &mut out),
+                None => session.poll(Instant::now(), &mut out),
+            }
+            if session.is_ready() && n < 200 {
+                // a picture of one packet in each turn
+                let head = [&[0x80, 0x80 | 96][..], &n.to_be_bytes(), &(n as u32 * 3000).to_be_bytes(), &[0, 0, 0, 7]];
+                let nal = [if n % 10 == 0 { 0x65 } else { 0x41 }, 0x88, n as u8, 1];
+                let before = out.len();
+                session.send(false, &[&head.concat()[..], &nal].concat(), Instant::now(), &mut out);
+                if n == 50 {
+                    out.truncate(before);
+                }
+                n += 1;
+            }
+            port.send(&out);
+            out.clear();
+            asked |= wanted.load(Ordering::Relaxed);
+            if let Ok((mut s, _)) = http.accept() {
+                s.set_nonblocking(false).unwrap();
+                let head = request(&mut s).0;
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                return (head, asked, session.resent);
+            }
+            assert!(begun.elapsed() < Duration::from_secs(30));
+        }
+    });
+    let mut d = demuxer(fffmpeg_core::Input::null(&url), &Options::new(), |p| (p.width, p.height) = (64, 64)).unwrap();
+    assert_eq!((d.streams().len(), d.streams()[0].params.codec_id), (1, CodecId::H264));
+    for n in 0..150 {
+        let p = d.read_packet().unwrap();
+        assert_eq!((p.pts, p.data[p.data.len() - 2]), (Some(n * 3000), n as u8), "in their order, without a hole");
+    }
+    drop(d);
+    let (head, asked, resent) = server.join().unwrap();
+    assert!(head.starts_with("DELETE /live/whip/77 ") && asked && resent >= 1);
 }

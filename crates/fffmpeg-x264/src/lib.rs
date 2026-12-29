@@ -58,6 +58,9 @@
 //! Not supported: `force_key_frames source`, closed-caption and user-data SEI
 //! pass-through, a chroma location that only the pictures carry.
 //!
+//! When a live output has less room (`fffmpeg_core::rate_wish`) the bitrate changes on the way;
+//! the library can do that with `maxrate` and `bufsize`, but not with `nal-hrd`.
+//!
 //! Accepted pixel formats: `yuv420p`, `yuv422p`, `yuv444p`, `nv12`, `gray`,
 //! `yuv420p10le`, `yuv422p10le`, `yuv444p10le`, `gray10le` (10-bit needs a library built with it).
 //!
