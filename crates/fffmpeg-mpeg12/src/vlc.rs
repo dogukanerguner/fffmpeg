@@ -97,8 +97,13 @@ impl Coefficients {
         if next >= 16 {
             self.short[next & 2047]
         } else {
-            self.long[b.peek(17) as usize & 1023]
+            self.rare(b.peek(17))
         }
+    }
+
+    #[cold]
+    fn rare(&self, next: u32) -> Entry {
+        self.long[next as usize & 1023]
     }
 }
 

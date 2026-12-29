@@ -21,9 +21,9 @@ impl<'a> Bits<'a> {
     fn refill(&mut self) {
         if let Some(Ok(eight)) = self.data.get(self.next..self.next + 8).map(<[u8; 8]>::try_from) {
             self.cache |= u64::from_be_bytes(eight) >> self.have;
-            let bytes = (63 - self.have) >> 3;
-            self.next += bytes as usize;
-            self.have += bytes * 8;
+            // (whole bytes up to 56 bits or more)
+            self.next += ((63 - self.have) >> 3) as usize;
+            self.have |= 56;
         } else {
             self.refill_at_end();
         }

@@ -4,7 +4,7 @@ use crate::dct;
 use crate::header::{Picture, Scan, Sequence, FRAME};
 use crate::mc::{predict, Source};
 use crate::tables::{BACKWARD, COARSE_SCALE, FORWARD, INTRA, PATTERN, QUANT};
-use crate::vlc::{RUN_END, RUN_ESCAPE, TABLES};
+use crate::vlc::{Tables, RUN_END, RUN_ESCAPE, TABLES};
 
 /// A reconstructed frame. The planes have whole macroblocks.
 #[derive(Clone, Default)]
@@ -86,6 +86,13 @@ pub(crate) enum Mode {
 }
 
 struct State {
+    tables: &'static Tables,
+    /// For each matrix, by the place in the scan: the place in the block, and over it (from
+    /// bit 8 on) the weight times the scale.
+    steps: [[u32; 64]; 4],
+    /// Where the blocks lie in a macroblock: the distance from its first sample and that of the
+    /// lines; the second list is for the field DCT.
+    places: [[(usize, usize); 12]; 2],
     /// `[first or second][forward or backward][x or y]`
     pmv: [[[i32; 2]; 2]; 2],
     dc: [i32; 3],
@@ -130,12 +137,20 @@ impl Job<'_> {
     fn slice_on<const WIDE: bool>(&self, band: &mut Band, row: usize, data: &[u8]) -> Halt<()> {
         let mut b = Bits::new(data);
         let b = &mut b;
-        let mut st = State { pmv: Default::default(), dc: [0; 3], scale: 0, dirs: 0 };
+        let mut st = State {
+            tables: &TABLES,
+            steps: [[0; 64]; 4],
+            places: self.places(band.stride),
+            pmv: Default::default(),
+            dc: [0; 3],
+            scale: 0,
+            dirs: 0,
+        };
         self.reset_dc(&mut st);
         if self.seq.tall() {
             b.skip(3);
         }
-        st.scale = self.scale(b.get(5));
+        self.set_scale(&mut st, b.get(5));
         while b.flag() {
             // slice extension and extra information
             b.skip(8);
@@ -144,10 +159,10 @@ impl Job<'_> {
             }
         }
         let bad = Stop::Damaged;
-        let mut at = row * self.across + TABLES.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
+        let mut at = row * self.across + st.tables.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
         loop {
-            self.within(band, at)?;
-            self.macroblock::<WIDE>(b, &mut st, band, at)?;
+            let place = self.within(band, at)?;
+            self.macroblock::<WIDE>(b, &mut st, band, place)?;
             if b.overrun() {
                 return Err(Stop::Damaged);
             }
@@ -155,7 +170,7 @@ impl Job<'_> {
             if b.at_end() {
                 return Ok(());
             }
-            let n = TABLES.increment(b, self.seq.mpeg2).ok_or(Stop::Damaged)?;
+            let n = st.tables.increment(b, self.seq.mpeg2).ok_or(Stop::Damaged)?;
             if n > 1 {
                 if self.pic.kind == 1 {
                     return Err(Stop::Damaged);
@@ -166,8 +181,8 @@ impl Job<'_> {
                     st.dirs = FORWARD;
                 }
                 for skipped in at + 1..at + n {
-                    self.within(band, skipped)?;
-                    self.skipped::<WIDE>(&st, band, skipped)?;
+                    let place = self.within(band, skipped)?;
+                    self.skipped::<WIDE>(&st, band, place)?;
                     band.done[skipped - band.first * self.across] = true;
                 }
             }
@@ -175,14 +190,49 @@ impl Job<'_> {
         }
     }
 
-    fn within(&self, band: &Band, at: usize) -> Halt<()> {
-        let row = at / self.across;
+    /// The column and the row of macroblock `at`, if it is in the band.
+    #[inline(always)]
+    fn within(&self, band: &Band, at: usize) -> Halt<(usize, usize)> {
+        // (in 32 bits, which some processors divide much faster)
+        let (at, across) = (at as u32, self.across as u32);
+        let row = (at / across) as usize;
         if row >= self.down || row < band.first {
             Err(Stop::Damaged)
         } else if row >= band.first + band.rows {
             Err(if self.seq.mpeg2 { Stop::Damaged } else { Stop::Outside })
         } else {
-            Ok(())
+            Ok(((at % across) as usize, row))
+        }
+    }
+
+    fn places(&self, stride: [usize; 3]) -> [[(usize, usize); 12]; 2] {
+        let step = if self.pic.structure == FRAME { 1 } else { 2 };
+        [false, true].map(|fields| {
+            std::array::from_fn(|i| {
+                // the plane, the column, and whether the block is in the lower half
+                let (p, x, lower) = match i {
+                    0..=3 => (0, (i & 1) * 8, i >> 1),
+                    _ => (1 + (i & 1), ((i - 4) >> 2) * 8, ((i - 4) >> 1) & 1),
+                };
+                // field DCT: the blocks above and below hold the lines of the fields
+                let split = fields && (p == 0 || shifts(self.seq.chroma).1 == 0);
+                let line = if split { lower } else { lower * 8 * step };
+                (line * stride[p] + x, stride[p] * if split { 2 } else { step })
+            })
+        })
+    }
+
+    fn set_scale(&self, st: &mut State, code: u32) {
+        let scale = self.scale(code);
+        if scale == st.scale {
+            return;
+        }
+        st.scale = scale;
+        let tables = if self.seq.chroma > 1 { 4 } else { 2 };
+        for (steps, weights) in st.steps.iter_mut().zip(&self.scan.weight).take(tables) {
+            for ((s, w), p) in steps.iter_mut().zip(weights).zip(&self.scan.place) {
+                *s = (u32::from(*w) * scale as u32) << 8 | u32::from(*p);
+            }
         }
     }
 
@@ -199,9 +249,15 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn macroblock<const WIDE: bool>(&self, b: &mut Bits, st: &mut State, band: &mut Band, at: usize) -> Halt<()> {
+    fn macroblock<const WIDE: bool>(
+        &self,
+        b: &mut Bits,
+        st: &mut State,
+        band: &mut Band,
+        (x, row): (usize, usize),
+    ) -> Halt<()> {
         let frame = self.pic.structure == FRAME;
-        let kind = TABLES.kind(b, self.pic.kind).ok_or(Stop::Damaged)?;
+        let kind = st.tables.kind(b, self.pic.kind).ok_or(Stop::Damaged)?;
         let has = |flag: u8| kind & flag != 0;
         let moves = has(FORWARD | BACKWARD);
         let mut mode = Mode::Whole;
@@ -215,7 +271,7 @@ impl Job<'_> {
         }
         let fields = frame && !self.pic.plain && has(INTRA | PATTERN) && b.flag();
         if has(QUANT) {
-            st.scale = self.scale(b.get(5));
+            self.set_scale(st, b.get(5));
         }
         let mut select = [[self.parity(); 2]; 2];
         let mut mv = [[[0i32; 2]; 2]; 2];
@@ -253,13 +309,13 @@ impl Job<'_> {
                 st.pmv = Default::default();
             }
             st.dirs = if moves { kind & (FORWARD | BACKWARD) } else { FORWARD };
-            self.predict::<WIDE>(band, at, st.dirs, mode, &mv, &select, dmv)?;
+            self.predict::<WIDE>(band, (x, row), st.dirs, mode, &mv, &select, dmv)?;
         }
         let blocks = [6, 8, 12][usize::from(self.seq.chroma) - 1];
         let pattern = if has(INTRA) {
             0xfff
         } else if has(PATTERN) {
-            let low = TABLES.pattern(b).ok_or(Stop::Damaged)? << 6;
+            let low = st.tables.pattern(b).ok_or(Stop::Damaged)? << 6;
             match blocks {
                 8 => low | b.get(2) << 4,
                 12 => low | b.get(6),
@@ -271,7 +327,15 @@ impl Job<'_> {
         if pattern == 0 {
             return Ok(());
         }
-        let step = if frame { 1 } else { 2 };
+        let (sx, sy) = shifts(self.seq.chroma);
+        let (step, parity) = if frame { (1, 0) } else { (2, self.parity()) };
+        // the first sample of the macroblock in luma and in chroma
+        let first = |sx: usize, sy: usize, pitch: usize| {
+            (((row - band.first) * 16 >> sy) * step + parity) * pitch + (x * 16 >> sx)
+        };
+        let first = [first(0, 0, band.stride[0]), first(sx, sy, band.stride[1])];
+        let places = &st.places[usize::from(fields)];
+        let places: [(usize, usize); 12] = *places;
         for i in 0..blocks {
             if pattern & (0x800 >> i) == 0 {
                 continue;
@@ -282,20 +346,9 @@ impl Job<'_> {
             } else {
                 self.other(b, st, i, &mut block)?;
             }
-            // the plane, the column, and whether the block is in the lower half
-            let (p, x, lower) = match i {
-                0..=3 => (0, (i & 1) * 8, i >> 1),
-                _ => (1 + (i & 1), ((i - 4) >> 2) * 8, ((i - 4) >> 1) & 1),
-            };
-            let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.seq.chroma) };
-            let pitch = band.stride[p];
-            let first = ((at / self.across - band.first) * 16 >> sy) * step + if frame { 0 } else { self.parity() };
-            // field DCT: the blocks above and below hold the lines of the fields
-            let split = fields && (p == 0 || sy == 0);
-            let line = first + if split { lower } else { lower * 8 * step };
-            let from = line * pitch + (at % self.across * 16 >> sx) + x;
-            let out = &mut band.planes[p][from..];
-            let pitch = pitch * if split { 2 } else { step };
+            let (p, first) = if i < 4 { (0, first[0]) } else { (1 + (i & 1), first[1]) };
+            let (place, pitch) = places[i];
+            let out = &mut band.planes[p][first + place..];
             if has(INTRA) {
                 dct::reconstruct::<WIDE, false>(&block, out, pitch);
             } else {
@@ -310,9 +363,9 @@ impl Job<'_> {
         usize::from(self.pic.structure == crate::header::BOTTOM)
     }
 
-    fn skipped<const WIDE: bool>(&self, st: &State, band: &mut Band, at: usize) -> Halt<()> {
+    fn skipped<const WIDE: bool>(&self, st: &State, band: &mut Band, place: (usize, usize)) -> Halt<()> {
         let select = [[self.parity(); 2]; 2];
-        self.predict::<WIDE>(band, at, st.dirs, Mode::Whole, &st.pmv, &select, [0; 2])
+        self.predict::<WIDE>(band, place, st.dirs, Mode::Whole, &st.pmv, &select, [0; 2])
     }
 
     /// Decode vector `r`, `s` (7.6.3.1).
@@ -331,7 +384,7 @@ impl Job<'_> {
         let mut v = [0; 2];
         for t in 0..2 {
             let size = u32::from(self.pic.f_code[s][t]) - 1;
-            let code = TABLES.motion(b).ok_or(Stop::Damaged)?;
+            let code = st.tables.motion(b).ok_or(Stop::Damaged)?;
             let mut delta = code;
             if size > 0 && code != 0 {
                 delta = ((code.abs() - 1) << size) + b.get(size) as i32 + 1;
@@ -362,14 +415,13 @@ impl Job<'_> {
     pub fn predict<const WIDE: bool>(
         &self,
         band: &mut Band,
-        at: usize,
+        (x, row): (usize, usize),
         dirs: u8,
         mode: Mode,
         mv: &[[[i32; 2]; 2]; 2],
         select: &[[usize; 2]; 2],
         dmv: [i32; 2],
     ) -> Halt<()> {
-        let (x, row) = (at % self.across, at / self.across);
         let frame = self.pic.structure == FRAME;
         let mine = self.parity();
         let mut average = false;
@@ -503,26 +555,26 @@ impl Job<'_> {
     #[inline(always)]
     fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
         let plane = if i < 4 { 0 } else { 1 + (i & 1) };
-        st.dc[plane] += TABLES.dc(b, plane > 0).ok_or(Stop::Damaged)?;
+        st.dc[plane] += st.tables.dc(b, plane > 0).ok_or(Stop::Damaged)?;
         let dc = st.dc[plane] << (3 - self.pic.dc_precision);
         block[0] = dc.clamp(-2048, 2047) as i16;
-        let weight = &self.scan.weight[if plane > 0 && self.seq.chroma > 1 { 2 } else { 0 }];
-        let table = &TABLES.coefficients[usize::from(self.pic.intra_vlc)];
+        let steps = &st.steps[if plane > 0 && self.seq.chroma > 1 { 2 } else { 0 }];
+        let table = &st.tables.coefficients[usize::from(self.pic.intra_vlc)];
         let sum = i32::from(block[0]);
         match self.seq.mpeg2 {
-            true => self.coefficients::<false, true>(b, table, weight, st.scale, 1, sum, block),
-            false => self.coefficients::<false, false>(b, table, weight, st.scale, 1, sum, block),
+            true => self.coefficients::<false, true>(b, table, steps, 1, sum, block),
+            false => self.coefficients::<false, false>(b, table, steps, 1, sum, block),
         }
     }
 
     #[inline(always)]
     fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
-        let weight = &self.scan.weight[if i >= 4 && self.seq.chroma > 1 { 3 } else { 1 }];
-        let table = &TABLES.coefficients[0];
+        let steps = &st.steps[if i >= 4 && self.seq.chroma > 1 { 3 } else { 1 }];
+        let table = &st.tables.coefficients[0];
         let (mut n, mut sum) = (0, 0);
         if b.peek(1) == 1 {
             // the first coefficient has a shorter code for 1, as the block cannot end here
-            let v = (3 * i32::from(weight[0]) * st.scale) >> 5;
+            let v = (3 * (steps[0] >> 8) as i32) >> 5;
             let v = saturate(self.seq.mpeg2, v, -(b.peek(2) as i32 & 1));
             b.skip(2);
             block[0] = v as i16;
@@ -530,8 +582,8 @@ impl Job<'_> {
             n = 1;
         }
         match self.seq.mpeg2 {
-            true => self.coefficients::<true, true>(b, table, weight, st.scale, n, sum, block),
-            false => self.coefficients::<true, false>(b, table, weight, st.scale, n, sum, block),
+            true => self.coefficients::<true, true>(b, table, steps, n, sum, block),
+            false => self.coefficients::<true, false>(b, table, steps, n, sum, block),
         }
     }
 
@@ -541,16 +593,16 @@ impl Job<'_> {
         &self,
         b: &mut Bits,
         table: &crate::vlc::Coefficients,
-        weight: &[u16; 64],
-        scale: i32,
+        steps: &[u32; 64],
         mut n: usize,
         mut sum: i32,
         block: &mut [i16; 64],
     ) -> Halt<()> {
         // (a copy stays in registers)
         let mut r = *b;
+        r.fill();
+        let mut fresh = true;
         loop {
-            r.fill();
             let e = table.peek(&r);
             n += e.run();
             let (level, sign);
@@ -576,14 +628,21 @@ impl Job<'_> {
                 if n > 63 {
                     return Err(Stop::Damaged);
                 }
+                fresh = false;
             } else {
                 return Err(Stop::Damaged);
             }
             let twice = level * 2 + i32::from(OTHER);
-            let v = saturate(MPEG2, (twice * i32::from(weight[n & 63]) * scale) >> 5, sign);
-            block[usize::from(self.scan.place[n & 63] & 63)] = v as i16;
+            let step = steps[n & 63];
+            let v = saturate(MPEG2, (twice * (step >> 8) as i32) >> 5, sign);
+            block[(step & 63) as usize] = v as i16;
             sum ^= v;
             n += 1;
+            // two codes (of 17 bits at most) are there after filling up
+            if !fresh {
+                r.fill();
+            }
+            fresh = !fresh;
         }
         r.fill();
         *b = r;

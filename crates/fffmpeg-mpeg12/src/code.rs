@@ -456,10 +456,9 @@ impl<'a> Coder<'a> {
         levels: &mut [Levels; 12],
     ) {
         let job = self.job;
-        let at = band.first * job.across + x;
         if !c.intra {
             // the prediction goes where the reconstruction will be
-            let _ = job.predict::<WIDE>(band, at, c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
+            let _ = job.predict::<WIDE>(band, (x, band.first), c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
         }
         let blocks = [6, 8, 12][usize::from(job.seq.chroma) - 1];
         let split = !job.pic.plain && self.field_lines(band, x, c.intra);
