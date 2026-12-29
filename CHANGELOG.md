@@ -2,10 +2,19 @@
 
 ## Unreleased
 
-- **H.265 decoding on x86-64 is faster.** Two camera clips in 1080p against ffmpeg 8.0.1 on GitHub's runners with four CPUs: with one
-  thread and 8 bits 1.17–1.22 times as fast on an EPYC 7763, 1.21–1.24 on an EPYC 9V45, 1.20–1.22 on a Xeon 6975P-C and 1.10–1.11
-  on a Xeon 8573C, with 10 bits 1.18–1.27, 1.18–1.32, 1.19–1.21 and 1.06–1.13 times. On all cores with 8 bits: 1.13–1.21 times on the
-  EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
+- **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
+  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all
+  cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
+  1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
+- JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
+- **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
+  in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
+  8.0.1, with one thread and 8 bits 1.17–1.22 times on an EPYC 7763, 1.21–1.24 on an EPYC 9V45, 1.20–1.22 on a Xeon 6975P-C and
+  1.10–1.11 on a Xeon 8573C, with 10 bits 1.18–1.27, 1.18–1.32, 1.19–1.21 and 1.06–1.13 times. On all cores with 8 bits: 1.13–1.21
+  times on the EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
+- Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
+  about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
 - **AC-3 and E-AC-3 on x86-64 are faster**: the transforms are written for SSE and AVX, the block decoder is compiled for AVX2 and BMI2
   as well. Five minutes of 5.1 against ffmpeg 8.0.1 on GitHub's runners with four CPUs (EPYC 7763, EPYC 9V74, Xeon 6973P-C, Xeon 8573C):
   AC-3 decodes 2.5 to 2.6 times as fast (2.0 to 2.2 before), with one thread 1.24 to 1.39 times (0.97 to 1.09 before). Encoding takes

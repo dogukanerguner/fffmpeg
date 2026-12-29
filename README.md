@@ -1100,10 +1100,12 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
-  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
-* **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
-  ffmpeg: on x86-64 (EPYC 9V45 and 7763, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.27–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
-  decoding 0.39–0.87, encoding 0.35–0.71.
+  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
+* **MPEG-1 / MPEG-2 speed**: MPEG-2 jobs of `scripts/bench.py` in 1080p on GitHub's runners with four CPUs, times as fast as ffmpeg 8.0.1.
+  AArch64 (Neoverse-N2): decoding 1.48–1.72 on all cores, 1.09–1.13 with one thread; encoding 1.52–1.89 on all cores, 1.19–1.34
+  with one thread. x86-64 (Intel Xeon 6975P-C and Platinum 8370C): decoding 1.14–1.32 on all cores, 1.03–1.17 with one thread;
+  encoding 1.05–1.39 on all cores, 1.00–1.09 with one thread. With `-q:v 4` our files are 2 to 4 % smaller with
+  0.10 to 0.11 dB less PSNR, at 8 Mbit/s 1 % larger with 0.04 to 0.10 dB less.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no

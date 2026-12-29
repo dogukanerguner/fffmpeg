@@ -24,6 +24,7 @@ impl<'a> Source<'a> {
 /// Predict `w * h` samples from the position `(x, y)` in half samples; `average` with what
 /// `out` holds already.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [u8], stride: usize, average: bool) {
     let (hx, hy) = ((x & 1) as usize, (y & 1) as usize);
     let (x, y) = (x >> 1, y >> 1);
@@ -36,7 +37,20 @@ pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [
         let from = &s.data[y as usize * s.stride + x as usize..];
         return blend(from, s.stride, hx, hy, w, h, out, stride, average);
     }
-    // Outside the picture (streams should not): its edge goes on.
+    outside(s, (x, y), (hx, hy), (w, h), out, stride, average);
+}
+
+/// Outside the picture (streams should not): its edge goes on.
+#[cold]
+fn outside(
+    s: Source,
+    (x, y): (i32, i32),
+    (hx, hy): (usize, usize),
+    (w, h): (usize, usize),
+    out: &mut [u8],
+    stride: usize,
+    average: bool,
+) {
     if s.width == 0 || s.height == 0 || s.data.len() < (s.height - 1) * s.stride + s.width {
         return;
     }
@@ -63,52 +77,67 @@ fn blend(
     stride: usize,
     average: bool,
 ) {
-    if w == 16 {
-        blend_n::<16>(from, pitch, hx, hy, h, out, stride, average);
-    } else {
-        blend_n::<8>(from, pitch, hx, hy, h, out, stride, average);
+    match (w == 16, average) {
+        (true, false) => blend_n::<16, false>(from, pitch, (hx, hy), h, out, stride),
+        (true, true) => blend_n::<16, true>(from, pitch, (hx, hy), h, out, stride),
+        (false, false) => blend_n::<8, false>(from, pitch, (hx, hy), h, out, stride),
+        (false, true) => blend_n::<8, true>(from, pitch, (hx, hy), h, out, stride),
     }
 }
 
+#[allow(unsafe_code)]
 #[inline(always)]
-fn row<const N: usize>(d: &[u8], at: usize) -> &[u8; N] {
-    d[at..at + N].try_into().expect("N samples")
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn blend_n<const N: usize>(
+fn blend_n<const N: usize, const AVERAGE: bool>(
     from: &[u8],
     pitch: usize,
-    hx: usize,
-    hy: usize,
+    half: (usize, usize),
     h: usize,
     out: &mut [u8],
     stride: usize,
-    average: bool,
 ) {
-    for j in 0..h {
-        let at = j * pitch;
-        let o: &mut [u8; N] = (&mut out[j * stride..j * stride + N]).try_into().expect("N samples");
-        let a = row::<N>(from, at);
-        let p: [u8; N] = match (hx, hy) {
-            (0, 0) => *a,
-            (1, 0) => mean(a, row(from, at + 1)),
-            (0, _) => mean(a, row(from, at + pitch)),
-            _ => {
-                let (b, c, d) = (row::<N>(from, at + 1), row::<N>(from, at + pitch), row::<N>(from, at + pitch + 1));
-                std::array::from_fn(|i| {
-                    ((u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i]) + 2) >> 2) as u8
-                })
-            }
-        };
-        *o = if average { mean(o, &p) } else { p };
+    use crate::simd::{load, mean, mean4, store, sums};
+    if h == 0 {
+        return;
     }
-}
-
-#[inline(always)]
-fn mean<const N: usize>(a: &[u8; N], b: &[u8; N]) -> [u8; N] {
-    std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8)
+    // (no line is so far away that this overflows)
+    let far = pitch.max(stride) < 1 << 24 && h <= 16;
+    assert!(far && from.len() >= (h - 1 + half.1) * pitch + N + half.0 && out.len() >= (h - 1) * stride + N);
+    let (from, out) = (from.as_ptr(), out.as_mut_ptr());
+    // SAFETY: `x` is up to half.0 and `y` below h + half.1, as checked above.
+    let at = |x: usize, y: usize| unsafe { load::<N>(from.add(y * pitch + x)) };
+    // SAFETY: `y` is below h, as checked above.
+    let put = |y: usize, v| unsafe {
+        let to = out.add(y * stride);
+        store::<N>(to, if AVERAGE { mean(load::<N>(to), v) } else { v });
+    };
+    match half {
+        (0, 0) => {
+            for y in 0..h {
+                put(y, at(0, y));
+            }
+        }
+        (_, 0) => {
+            for y in 0..h {
+                put(y, mean(at(0, y), at(1, y)));
+            }
+        }
+        (0, _) => {
+            let mut above = at(0, 0);
+            for y in 0..h {
+                let below = at(0, y + 1);
+                put(y, mean(above, below));
+                above = below;
+            }
+        }
+        _ => {
+            let mut above = sums(at(0, 0), at(1, 0));
+            for y in 0..h {
+                let below = sums(at(0, y + 1), at(1, y + 1));
+                put(y, mean4(above, below));
+                above = below;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

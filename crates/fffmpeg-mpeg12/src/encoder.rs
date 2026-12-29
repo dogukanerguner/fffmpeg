@@ -73,6 +73,8 @@ pub struct Mpeg12Encoder {
     closed: bool,
     forced: ForcedKeys,
     waiting: VecDeque<Waiting>,
+    /// Pictures that are done with, to use again.
+    spare: Vec<Planes>,
     refs: [Option<Arc<Planes>>; 2],
     /// The choices of the last P and of the last B picture.
     before: [Vec<Choice>; 2],
@@ -324,6 +326,7 @@ impl Mpeg12Encoder {
             closed,
             forced: ForcedKeys::parse(o, name)?,
             waiting: VecDeque::new(),
+            spare: Vec::new(),
             refs: [None, None],
             before: Default::default(),
             count: 0,
@@ -506,6 +509,7 @@ impl Mpeg12Encoder {
     }
 
     fn code(&mut self, new: Waiting, kind: u8) {
+        let mut room = self.room();
         let mut pic = Picture { kind, ..self.pic };
         let refs = [self.refs[if kind == 3 { 0 } else { 1 }].clone(), self.refs[1].clone().filter(|_| kind == 3)];
         let mut set = self.settings;
@@ -523,11 +527,11 @@ impl Mpeg12Encoder {
             let mut q = self.rate.quantiser(kind, variance);
             loop {
                 let set = Settings { quantiser: code_of(q, pic.coarse), ..set };
-                let coded = frame(&self.seq, &pic, &self.scan, &new.planes, refs, choices.clone(), &set);
+                let coded = frame(&self.seq, &pic, &self.scan, &new.planes, refs, choices.clone(), &set, room);
                 let Some(next) = self.rate.again(q, (coded.data.len() + HEADERS) as f64 * 8.0) else {
                     return Some((coded, q, variance));
                 };
-                give(coded.recon);
+                room = coded.recon;
                 q = next;
             }
         };
@@ -571,14 +575,23 @@ impl Mpeg12Encoder {
             self.before[usize::from(kind) - 2] = coded.choices;
         }
         if kind < 3 {
-            self.refs = [self.refs[1].take(), Some(Arc::new(coded.recon))];
+            drop(refs);
+            let before = std::mem::replace(&mut self.refs[1], Some(Arc::new(coded.recon)));
+            let oldest = std::mem::replace(&mut self.refs[0], before);
+            self.spare.extend(oldest.and_then(Arc::into_inner));
         } else {
-            give(coded.recon);
+            self.spare.push(coded.recon);
         }
-        give(new.planes);
+        self.spare.push(new.planes);
     }
 
-    fn load(&self, v: &VideoFrame) -> Result<Planes> {
+    /// Room for a picture, with anything in it.
+    fn room(&mut self) -> Planes {
+        let (across, down) = self.seq.blocks();
+        self.spare.pop().unwrap_or_else(|| Planes::new(across, down, self.seq.chroma))
+    }
+
+    fn load(&mut self, v: &VideoFrame) -> Result<Planes> {
         let s = &self.seq;
         if v.width != s.width || v.height != s.height || v.format != s.format() {
             return Err(Error::arg(format!(
@@ -591,8 +604,8 @@ impl Mpeg12Encoder {
                 s.format().name()
             )));
         }
-        let (across, down) = s.blocks();
-        let mut p = Planes::new(across, down, s.chroma);
+        let mut p = self.room();
+        let s = &self.seq;
         let (sx, sy) = shifts(s.chroma);
         for i in 0..3 {
             let (w, h) =
@@ -614,18 +627,6 @@ impl Mpeg12Encoder {
         }
         Ok(p)
     }
-}
-
-/// The planes can be used again.
-fn give(p: Planes) {
-    let mut f = VideoFrame::new(PixelFormat::Yuv420p, 0, 0);
-    f.planes = p
-        .data
-        .into_iter()
-        .zip(p.stride)
-        .map(|(data, stride)| fffmpeg_core::Plane { data: data.into(), stride })
-        .collect();
-    fffmpeg_core::planepool::give(Frame::Video(f));
 }
 
 /// `-q:v` and its other names.

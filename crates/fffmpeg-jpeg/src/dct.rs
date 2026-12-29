@@ -16,34 +16,57 @@ const W7: i32 = 4520;
 const ROW_SHIFT: i32 = 11;
 const COL_SHIFT: i32 = 20;
 
-/// The sums shared by both passes: outputs 0..8 before the final shift.
+/// Whether a row that only has a DC term is that times eight. `W4` being one short of 2^14,
+/// this differs in the last bit from the full sum. Measured on the pictures of ffmpeg: its
+/// portable transform does so, the one it takes on AArch64 does not. Ours goes with the
+/// processor, too, so that the pictures are the same on each.
+const DC_ROWS: bool = !cfg!(target_arch = "aarch64");
+
+/// The sums shared by both passes: outputs 0..8 before the final shift. (Damaged files can
+/// hold any coefficient: the sums wrap.)
 #[inline(always)]
 fn idct_sums(x: [i32; 8], bias: i32) -> [i32; 8] {
+    let sum = |a: i32, b: i32, c: i32, d: i32| a.wrapping_add(b).wrapping_add(c.wrapping_add(d));
     let a = W4 * x[0] + bias;
-    let a0 = a + W2 * x[2] + W4 * x[4] + W6 * x[6];
-    let a1 = a + W6 * x[2] - W4 * x[4] - W2 * x[6];
-    let a2 = a - W6 * x[2] - W4 * x[4] + W2 * x[6];
-    let a3 = a - W2 * x[2] + W4 * x[4] - W6 * x[6];
-    let b0 = W1 * x[1] + W3 * x[3] + W5 * x[5] + W7 * x[7];
-    let b1 = W3 * x[1] - W7 * x[3] - W1 * x[5] - W5 * x[7];
-    let b2 = W5 * x[1] - W1 * x[3] + W7 * x[5] + W3 * x[7];
-    let b3 = W7 * x[1] - W5 * x[3] + W3 * x[5] - W1 * x[7];
-    [a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0]
+    let e = [
+        sum(a, W2 * x[2], W4 * x[4], W6 * x[6]),
+        sum(a, W6 * x[2], -W4 * x[4], -W2 * x[6]),
+        sum(a, -W6 * x[2], -W4 * x[4], W2 * x[6]),
+        sum(a, -W2 * x[2], W4 * x[4], -W6 * x[6]),
+    ];
+    let o = [
+        sum(W1 * x[1], W3 * x[3], W5 * x[5], W7 * x[7]),
+        sum(W3 * x[1], -W7 * x[3], -W1 * x[5], -W5 * x[7]),
+        sum(W5 * x[1], -W1 * x[3], W7 * x[5], W3 * x[7]),
+        sum(W7 * x[1], -W5 * x[3], W3 * x[5], -W1 * x[7]),
+    ];
+    let (up, down) = (|k: usize| e[k].wrapping_add(o[k]), |k: usize| e[k].wrapping_sub(o[k]));
+    [up(0), up(1), up(2), up(3), down(3), down(2), down(1), down(0)]
 }
 
 /// The horizontal pass over the first index; the eight lanes of the second index are
-/// the rows. Results are kept in 16 bits like the transform this reproduces. (Every
-/// row goes through the weights, also one that only has a DC term: ffmpeg's AArch64
-/// transform, which is the reference here, has no shortcut for those, and `W4` being
-/// one short of 2^14 makes a shortcut visible in the samples.)
+/// the rows. Results are kept in 16 bits like the transform this reproduces.
 #[inline(always)]
-fn idct_rows(m: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+fn idct_rows(m: &[[i32; 8]; 8], dc_rows: bool) -> [[i32; 8]; 8] {
     let mut o = [[0i32; 8]; 8];
     for j in 0..8 {
         let x = [m[0][j], m[1][j], m[2][j], m[3][j], m[4][j], m[5][j], m[6][j], m[7][j]];
         let s = idct_sums(x, 1 << (ROW_SHIFT - 1));
         for k in 0..8 {
             o[k][j] = (s[k] >> ROW_SHIFT) as i16 as i32;
+        }
+    }
+    if dc_rows {
+        let mut rest = [0; 8];
+        for row in &m[1..] {
+            for j in 0..8 {
+                rest[j] |= row[j];
+            }
+        }
+        for o in &mut o {
+            for j in 0..8 {
+                o[j] = if rest[j] == 0 { (m[0][j] << 3) as i16 as i32 } else { o[j] };
+            }
         }
     }
     o
@@ -82,7 +105,7 @@ pub fn idct_multipliers(quant_zigzag: &[u16; 64]) -> [i32; 64] {
 #[inline(always)]
 fn idct_dc(coef: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
     let dc = (coef[0] as i32 * q[0] + DC_LEVEL) as i16 as i32;
-    let row = ((W4 * dc + (1 << (ROW_SHIFT - 1))) >> ROW_SHIFT) as i16 as i32;
+    let row = if DC_ROWS { dc << 3 } else { (W4 * dc + (1 << (ROW_SHIFT - 1))) >> ROW_SHIFT } as i16 as i32;
     let v = ((W4 * (row + (1 << (COL_SHIFT - 1)) / W4)) >> COL_SHIFT).clamp(0, 255) as u8;
     for y in 0..8 {
         out[y * stride..y * stride + 8].fill(v);
@@ -99,7 +122,7 @@ fn idct_full(coef: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
     }
     m[0][0] = (coef[0] as i32 * q[0] + DC_LEVEL) as i16 as i32;
     // Horizontal pass (first index = column frequency), then vertical.
-    let a = idct_rows(&m);
+    let a = idct_rows(&m, DC_ROWS);
     idct_cols(&transpose(&a), out, stride);
 }
 
