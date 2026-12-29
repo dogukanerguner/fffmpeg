@@ -2,6 +2,8 @@
 
 ## 0.6.1 — 2026-12-29
 
+- **H.265 decoding no longer panics when a stream changes its picture size** while several threads decode: a
+  picture of the old size, let go by a thread at the wrong moment, could be taken for the new size.
 - **Packets of several inputs lie in the right order in the file.** With picture and sound from two files (`-i video -i audio`),
   encoded or copied, the sound could be written up to 30 s and more ahead of the picture in every format (MP4, Matroska,
   MPEG-TS, FLV, ...), which makes players that cannot jump about in the file stall or stay silent. Inputs that are ahead now
