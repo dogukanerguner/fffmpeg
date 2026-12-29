@@ -419,14 +419,17 @@ impl Chain {
         let c = &s.config;
         let (Rect { w, h, .. }, n) = (*rect, 3 + c.alpha as usize);
         let ([g, b, r, a], size) = s.rgb_layout();
+        let order = s.rgb_planes();
         let offset = 1i32 << c.bits;
-        let mut out = vec![0; w * h * size];
-        if out.is_empty() {
-            return vec![out];
+        // (for planar formats this stays empty)
+        let mut out = vec![0; if order.is_some() { 0 } else { w * h * size }];
+        let mut planes = vec![vec![0; 2 * w * h]; if order.is_some() { n } else { 0 }];
+        if w * h == 0 {
+            return if order.is_some() { planes } else { vec![out] };
         }
         let mut lines: Vec<LineDecoder> = sets.iter().map(|&set| LineDecoder::new(s, set, w)).collect();
         let mut rows: Vec<Rows<S>> = (0..n).map(|_| Rows::new(w)).collect();
-        for dst in out.chunks_exact_mut(w * size) {
+        for y in 0..h {
             let mut run_index = lines[0].run_index;
             let mut done: [&[S]; 4] = [&[]; 4];
             for (i, rows) in rows.iter_mut().enumerate() {
@@ -438,12 +441,29 @@ impl Chain {
                 done[i] = &row[LEFT..LEFT + w];
             }
             lines[0].run_index = run_index;
+            let at = y * w;
             let (y, cb, cr) = (&done[0][..w], &done[1][..w], &done[2][..w]);
             let pixel = |i: usize| {
                 let (b, r) = (cb[i].int() - offset, cr[i].int() - offset);
                 let g = y[i].int() - ((b + r) >> 2);
                 (g, b + g, r + g)
             };
+            if let Some([g, b, r, a]) = order {
+                let mut put = |plane: usize, i: usize, v: i32| {
+                    planes[plane].as_chunks_mut::<2>().0[at + i] = (v as u16).to_le_bytes();
+                };
+                for i in 0..w {
+                    let v = pixel(i);
+                    put(g, i, v.0);
+                    put(b, i, v.1);
+                    put(r, i, v.2);
+                    if let Some(v) = done[3].get(i) {
+                        put(a, i, v.int());
+                    }
+                }
+                continue;
+            }
+            let dst = &mut out[at * size..][..w * size];
             if c.bits <= 8 {
                 for (i, d) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let v = pixel(i);
@@ -463,7 +483,11 @@ impl Chain {
                 }
             }
         }
-        vec![out]
+        if order.is_some() {
+            planes
+        } else {
+            vec![out]
+        }
     }
 }
 
@@ -476,7 +500,7 @@ fn part(f: &Waiting, plane: usize, rect: &Rect) -> Rect {
     let chroma = !c.rgb && c.chroma && matches!(plane, 1 | 2);
     let r = if chroma { rect.sub(c.hshift, c.vshift) } else { *rect };
     let d = f.stream.format.desc();
-    let size = if d.planes == 1 { d.bpp as usize / 8 } else { f.stream.format.bytes_per_sample() };
+    let size = if d.planes == 1 { (d.bpp as usize).div_ceil(8) } else { f.stream.format.bytes_per_sample() };
     Rect { x: r.x * size, y: r.y, w: r.w * size, h: r.h }
 }
 

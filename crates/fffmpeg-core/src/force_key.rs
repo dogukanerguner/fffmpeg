@@ -2,6 +2,22 @@
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::rational::Rational;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// The option by which an output and its encoders find each other: any name that both have.
+pub const REQUESTS: &str = "key_requests";
+
+/// Whether somebody who watches the output `name` asks for a key picture now. The output
+/// sets it, and an encoder that sees it takes it back.
+pub fn requests(name: &str) -> Arc<AtomicBool> {
+    static ALL: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    all.retain(|n, f| n == name || Arc::strong_count(f) > 1);
+    all.entry(name.to_string()).or_default().clone()
+}
 
 /// ffmpeg's `-force_key_frames`: a list of times, or `expr:` evaluated per picture with
 /// `n`, `n_forced`, `prev_forced_n`, `prev_forced_t` and `t`.
@@ -17,11 +33,21 @@ pub enum ForcedKeys {
         prev_forced_t: f64,
         first_pts: Option<i64>,
     },
+    /// Whenever a viewer asks, besides the others.
+    Requested(Arc<AtomicBool>, Box<ForcedKeys>),
 }
 
 impl ForcedKeys {
     /// The `force_key_frames` option, if there is one. `who` names the encoder in errors.
     pub fn parse(opts: &Options, who: &str) -> Result<ForcedKeys> {
+        let times = ForcedKeys::parse_times(opts, who)?;
+        Ok(match opts.get(REQUESTS) {
+            Some(name) => ForcedKeys::Requested(requests(name), Box::new(times)),
+            None => times,
+        })
+    }
+
+    fn parse_times(opts: &Options, who: &str) -> Result<ForcedKeys> {
         let Some(spec) = opts.get("force_key_frames").map(str::trim).filter(|v| !v.is_empty()) else {
             return Ok(ForcedKeys::None);
         };
@@ -54,6 +80,7 @@ impl ForcedKeys {
     pub fn wants_key(&mut self, pts: i64, tb: Rational) -> bool {
         match self {
             ForcedKeys::None => false,
+            ForcedKeys::Requested(flag, times) => times.wants_key(pts, tb) | flag.swap(false, Ordering::Relaxed),
             ForcedKeys::Times(times, next) => {
                 let due = times.get(*next).is_some_and(|t| {
                     i128::from(pts) * i128::from(tb.num) * 1_000_000 >= i128::from(*t) * i128::from(tb.den)
@@ -93,6 +120,17 @@ mod tests {
         };
         assert_eq!(keys("0.45,1.2"), [5, 12]);
         assert_eq!(keys("expr:gte(t,n_forced*0.5)"), [0, 5, 10, 15]);
+        let mut o = Options::new();
+        o.set("force_key_frames", "0.5");
+        o.set(REQUESTS, "a test");
+        let mut f = ForcedKeys::parse(&o, "test").unwrap();
+        let asked = |i| {
+            if i == 3 {
+                requests("a test").store(true, Ordering::Relaxed);
+            }
+            i
+        };
+        assert_eq!((0..20).filter(|&i| f.wants_key(asked(i), tb)).collect::<Vec<_>>(), [3, 5]);
         let mut o = Options::new();
         assert!(matches!(ForcedKeys::parse(&o, "test").unwrap(), ForcedKeys::None));
         o.set("force_key_frames", "source");

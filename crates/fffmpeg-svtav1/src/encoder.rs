@@ -119,6 +119,14 @@ fn setup_lock() -> std::sync::MutexGuard<'static, ()> {
     SETUP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// SVT-AV1 (4.1.0 to 4.3.0 at least) sometimes loses count of a reference picture at the end
+/// of a stream, however long the application waits. macOS ends a process that frees a
+/// semaphore whose count is short ("Semaphore object deallocated while in use"), which
+/// happens in 0.4 to 0.9 % of short encodes on an overloaded machine, with a plain C program
+/// too. The threads are stopped there as everywhere, but the memory of an encoder that ran
+/// stays allocated until the process ends.
+const KEEP_HANDLE: bool = cfg!(target_vendor = "apple");
+
 /// Owns the library handle; tears the encoder down on drop.
 struct Handle {
     ptr: *mut ffi::EbComponentType,
@@ -132,7 +140,12 @@ impl Drop for Handle {
         let _setup = setup_lock();
         unsafe {
             if self.initialized {
-                ffi::svt_av1_enc_deinit(self.ptr);
+                // On an error the library has not told its threads to stop, and freeing the
+                // handle would wait for them for ever.
+                let stopped = ffi::svt_av1_enc_deinit(self.ptr) == ffi::EB_ERROR_NONE;
+                if !stopped || KEEP_HANDLE {
+                    return;
+                }
             }
             ffi::svt_av1_enc_deinit_handle(self.ptr);
         }
@@ -356,7 +369,10 @@ pub struct SvtAv1Encoder {
     /// Scratch for planes that cannot be handed to the library in place.
     scratch: [Vec<u8>; 3],
     flushing: bool,
+    /// Nothing more comes out: the stream ended or failed.
     done: bool,
+    /// The library handed out its end-of-stream packet.
+    ended: bool,
 }
 
 // SAFETY: the library handle is not tied to the creating thread; the encoder is only
@@ -374,7 +390,9 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     let mut ptr: *mut ffi::EbComponentType = std::ptr::null_mut();
     // SAFETY: `ptr` receives the new handle; the blob is larger than the library's
     // configuration structure, which the call fills with defaults.
+    let setup = setup_lock();
     let err = unsafe { ffi::svt_av1_enc_init_handle(&mut ptr, &mut *config.0) };
+    drop(setup);
     if err != ffi::EB_ERROR_NONE || ptr.is_null() {
         return Err(lib_error("cannot create an encoder", err));
     }
@@ -428,6 +446,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         scratch: [Vec::new(), Vec::new(), Vec::new()],
         flushing: false,
         done: false,
+        ended: false,
     }))
 }
 
@@ -507,6 +526,7 @@ impl SvtAv1Encoder {
         unsafe { ffi::svt_av1_enc_release_out_buffer(&mut hdr) };
 
         if flags & ffi::EB_BUFFERFLAG_EOS != 0 {
+            self.ended = true;
             self.done = true;
         }
         if flags & ffi::EB_BUFFERFLAG_ERROR_MASK != 0 {
@@ -606,12 +626,28 @@ impl Drop for SvtAv1Encoder {
     /// Let the library finish the pictures it still holds: `svt_av1_enc_deinit` frees
     /// buffers its threads are working on, which crashed now and then when an encoder was
     /// dropped in the middle of a stream.
+    ///
+    /// This also holds after an error: only the end-of-stream packet says that the library is
+    /// finished, not `done`.
     fn drop(&mut self) {
-        if self.sent == 0 || self.done || (!self.flushing && self.flush().is_err()) {
+        if self.sent == 0 || self.ended || (!self.flushing && self.flush().is_err()) {
             return;
         }
-        while !self.done && matches!(self.pull(true), Ok(true)) {
-            self.out.clear();
+        while !self.ended {
+            let mut hdr: *mut ffi::EbBufferHeaderType = std::ptr::null_mut();
+            // SAFETY: valid initialised handle that was sent the end of the stream, so the call
+            // returns; a returned packet is read before it is released, exactly once.
+            unsafe {
+                let err = ffi::svt_av1_enc_get_packet(self.handle.ptr, &mut hdr, 1);
+                if hdr.is_null() {
+                    return;
+                }
+                self.ended = (*hdr).flags & ffi::EB_BUFFERFLAG_EOS != 0;
+                ffi::svt_av1_enc_release_out_buffer(&mut hdr);
+                if err != ffi::EB_ERROR_NONE {
+                    return;
+                }
+            }
         }
     }
 }
@@ -690,6 +726,11 @@ impl Encoder for SvtAv1Encoder {
             return Ok(());
         }
         self.flushing = true;
+        if self.sent == 0 {
+            // Nothing for the library to finish.
+            self.done = true;
+            return Ok(());
+        }
         let mut eos = blank_header();
         eos.header.flags = ffi::EB_BUFFERFLAG_EOS;
         // SAFETY: an end-of-stream header without a picture, valid for the call.

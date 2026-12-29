@@ -628,31 +628,51 @@ struct ColorHold {
     blend: f64,
 }
 
+impl ColorHold {
+    /// A pixel of samples up to `max`.
+    #[inline(always)]
+    fn pixel(&self, c: [i32; 3], max: i32) -> [i32; 3] {
+        let key = self.color.map(|v| v as i32 * (max / 255));
+        let d: f64 = c.iter().zip(key).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let diff = (d / (max as f64 * max as f64 * 3.0)).sqrt();
+        // how much of the grey is used
+        let t = if self.blend > 0.0001 {
+            ((diff - self.similarity) / self.blend).clamp(0.0, 1.0)
+        } else if diff > self.similarity {
+            1.0
+        } else {
+            0.0
+        };
+        if t <= 0.0 {
+            return c;
+        }
+        // ffmpeg's third of the sum is one less from half the range on
+        let sum = c.iter().sum::<i32>();
+        let grey = (sum / 3 - i32::from(sum >= (max + 1) / 2 * 3)) as f64;
+        // (rounded with 16 bits, not with 8)
+        let half = if max > 255 { 0.5 } else { 0.0 };
+        c.map(|v| (v as f64 * (1.0 - t) + grey * t + half) as i32)
+    }
+}
+
 impl VideoFilter for ColorHold {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(RGB8.iter().copied().filter(|f| f.has_alpha()).collect())
+        Some(RGB8.iter().copied().filter(|f| f.has_alpha()).chain([PixelFormat::Rgba64le]).collect())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let (key, similarity, blend) = (self.color, self.similarity, self.blend);
-        map_rgb(&mut frame, |c| {
-            let d: i32 = c.iter().zip(key).map(|(a, b)| (*a as i32 - b as i32).pow(2)).sum();
-            let diff = (d as f64 / (255.0 * 255.0 * 3.0)).sqrt();
-            // how much of the grey is used
-            let t = if blend > 0.0001 {
-                ((diff - similarity) / blend).clamp(0.0, 1.0)
-            } else if diff > similarity {
-                1.0
-            } else {
-                0.0
-            };
-            if t <= 0.0 {
-                return c;
-            }
-            // ffmpeg's third of the sum is one less from 384 on
-            let sum = c.iter().map(|v| *v as i32).sum::<i32>();
-            let grey = (sum / 3 - i32::from(sum > 383)) as f64;
-            c.map(|v| (v as f64 * (1.0 - t) + grey * t) as u8)
-        });
+        if frame.format == PixelFormat::Rgba64le {
+            let (w, h) = (frame.width, frame.height);
+            par_rows(&mut frame.planes[0], h, |_, row| {
+                for px in row[..w * 8].as_chunks_mut::<8>().0 {
+                    let c = [0, 2, 4].map(|i| u16::from_le_bytes([px[i], px[i + 1]]) as i32);
+                    for (i, v) in self.pixel(c, 65535).into_iter().enumerate() {
+                        px[2 * i..][..2].copy_from_slice(&(v as u16).to_le_bytes());
+                    }
+                }
+            });
+        } else {
+            map_rgb(&mut frame, |c| self.pixel(c.map(i32::from), 255).map(|v| v as u8));
+        }
         out.push(frame);
         Ok(())
     }
@@ -663,8 +683,8 @@ fn make_colorhold(o: &Options) -> Result<Box<dyn Filter>> {
     let c = parse_color(opt(o, &["color"]).unwrap_or("black"))?;
     Ok(wrap(ColorHold {
         color: [c.r, c.g, c.b],
-        similarity: opt_f64_range(o, &["similarity"], 0.01, 0.00001, 1.0)?,
-        blend: opt_f64_range(o, &["blend"], 0.0, 0.0, 1.0)?,
+        similarity: opt_f64_range(o, &["similarity"], 0.01, 0.00001, 1.0)? as f32 as f64,
+        blend: opt_f64_range(o, &["blend"], 0.0, 0.0, 1.0)? as f32 as f64,
     }))
 }
 
@@ -743,7 +763,9 @@ mod tests {
         check("epx", "2", Bgra, 1, 0);
         check("epx", "3", Rgba, 1, 0);
         for args in ["0.4", "-0.7:rbal=2", "1.5:bbal=-1"] {
-            check("vibrance", args, Gbrp, 1, 1);
+            if !differs_before_8("vibrance") {
+                check("vibrance", args, Gbrp, 1, 1);
+            }
         }
         // (the partly grey pixels are up to one off)
         for args in ["red:0.3:0.2", "green:0.4", "color=0x406080:similarity=0.2:blend=0.5"] {

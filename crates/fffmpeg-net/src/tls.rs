@@ -75,7 +75,7 @@ fn first<'a>(options: &'a Options, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|n| options.get(n)).filter(|v| !v.is_empty())
 }
 
-fn certificates(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn certificates(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)
         .and_then(|i| i.collect::<std::result::Result<Vec<_>, _>>())
         .map_err(|e| Error::arg(format!("{path}: cannot read certificates: {e}")))?;
@@ -83,6 +83,10 @@ fn certificates(path: &str) -> Result<Vec<CertificateDer<'static>>> {
         return Err(Error::arg(format!("{path}: no certificate in this file (PEM is expected)")));
     }
     Ok(certs)
+}
+
+pub(crate) fn private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_file(path).map_err(|e| Error::arg(format!("{path}: cannot read the private key: {e}")))
 }
 
 /// Client configuration from `-tls_verify` / `-verify` (on unless set to 0) and
@@ -120,8 +124,7 @@ pub fn server(url: &str, options: &Options) -> Result<Arc<rustls::ServerConfig>>
     };
     let (cert, key) = (need(&["cert_file", "cert"])?, need(&["key_file", "key"])?);
     let certs = certificates(cert)?;
-    let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|e| Error::arg(format!("{key}: cannot read the private key: {e}")))?;
+    let key = private_key(key)?;
     let cfg = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .expect("default TLS protocol versions")

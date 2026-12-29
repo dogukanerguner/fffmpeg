@@ -1182,13 +1182,13 @@ fn program_config_in_the_audio_specific_config() {
     let e = encode(&x, sr, 0);
     let (y, _) = decode_frames(&asc, &e.frames());
     assert_eq!(y.len(), 6);
-    // PCE order: SCE(tag 3) -> ch 0 (no such element: silent), CPE(tag 1) -> ch 1,2,
-    // CPE(tag 2) -> ch 3,4 (absent: silent), LFE(tag 0) -> ch 5
-    assert!(y[0].iter().all(|&v| v == 0.0));
-    assert!(snr(&x[4], &y[1], 1024) > 30.0);
-    assert!(snr(&x[5], &y[2], 1024) > 30.0);
-    assert!(y[3].iter().all(|&v| v == 0.0));
-    assert!(snr(&x[3], &y[5], 1024) > 30.0);
+    // By speaker: CPE(tag 1) in front -> ch 0,1; SCE(tag 3) in the middle -> ch 2 (no such
+    // element: silent); LFE(tag 0) -> ch 3; CPE(tag 2) at the back -> ch 4,5 (absent: silent)
+    assert!(snr(&x[4], &y[0], 1024) > 30.0);
+    assert!(snr(&x[5], &y[1], 1024) > 30.0);
+    assert!(y[2].iter().all(|&v| v == 0.0));
+    assert!(snr(&x[3], &y[3], 1024) > 30.0);
+    assert!(y[4].iter().chain(&y[5]).all(|&v| v == 0.0));
 }
 
 #[test]

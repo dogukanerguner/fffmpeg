@@ -71,6 +71,11 @@ pub fn encode_png(frame: &VideoFrame) -> Result<Vec<u8>> {
     png::encode(f, &png::EncOptions::default())
 }
 
+/// The aspect ratio of the pixels of a TIFF file, when it has one.
+pub fn tiff_sar(file: &[u8]) -> Option<fffmpeg_core::Rational> {
+    tiff::probe_sar(file)
+}
+
 /// Register everything this crate provides.
 pub fn register(reg: &mut Registry) {
     // ---- codecs ----
@@ -89,7 +94,7 @@ pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         decoder: Some(gif::make_decoder),
         encoder: Some(gif::make_encoder),
-        pix_fmts: gif::ENC_FORMATS,
+        pix_fmts: gif::PIX_FMTS,
         ..CodecDesc::new(CodecId::Gif, "gif", "CompuServe GIF (Graphics Interchange Format)")
     });
     reg.add_codec(CodecDesc {
@@ -198,6 +203,6 @@ pub fn register(reg: &mut Registry) {
 }
 
 fn apng_encoder(cfg: &fffmpeg_core::EncoderConfig) -> Result<Box<dyn fffmpeg_core::Encoder>> {
-    let o = png::EncOptions::from_config(cfg)?;
-    util::ImageEncoder::boxed(CodecId::Apng, cfg, png::ENC_FORMATS, Box::new(move |f| png::encode(f, &o)))
+    let mut e = png::ApngEncoder::new(png::EncOptions::from_config(cfg)?);
+    util::ImageEncoder::boxed(CodecId::Apng, cfg, png::ENC_FORMATS, Box::new(move |f| e.encode(f)))
 }

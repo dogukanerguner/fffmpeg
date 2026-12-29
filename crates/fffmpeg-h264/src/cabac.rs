@@ -80,6 +80,12 @@ static EXPANDED: [State; 128] = {
     t
 };
 
+/// The context variable of a state number, `pStateIdx << 1 | valMPS` (also for the H.265
+/// decoder: its arithmetic decoder is the same, the contexts are others).
+pub fn context(state: u8) -> State {
+    EXPANDED[state as usize & 127]
+}
+
 /// Per state number: the context variable after an MPS (`NEXT.0[0]`) and after an LPS
 /// (`NEXT.0[1]`).
 #[repr(C, align(64))]
@@ -600,6 +606,24 @@ impl Cabac {
         self.avail -= 1;
         self.refill();
         bit
+    }
+
+    /// Up to 16 bypass bins, the first one on top.
+    #[inline(always)]
+    pub fn bypass_bits(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 16);
+        // (a refill leaves at least 24 bits)
+        let half = self.range >> 1;
+        let (mut v, mut bits) = (self.value, 0);
+        for _ in 0..n {
+            let bit = v >= half;
+            v = (v - if bit { half } else { 0 }) << 1;
+            bits = bits << 1 | bit as u32;
+        }
+        self.value = v;
+        self.avail -= n as i32;
+        self.refill();
+        bits
     }
 
     /// Bypass bin applied as a sign: returns `-v` when the bin is 1.

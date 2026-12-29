@@ -1,0 +1,345 @@
+# Round 7: GIF, APNG and TIFF as ffmpeg writes them by default; RGB to 16-bit gray and YUV.
+
+@r7-gif-default [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -vf scale=320:-2 out.gif
+
+@r7-gif-plain [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 12 out.gif
+
+@r7-gif-fps10 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -vf fps=10,scale=240:-1 out.gif
+
+@r7-gif-odd [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 9 -vf scale=333:-1 out.gif
+
+@r7-gif-lanczos [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf fps=12,scale=300:-1:flags=lanczos out.gif
+
+@r7-gif-up [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 6 -vf scale=700:-2 out.gif
+
+@r7-gif-rgb24 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -pix_fmt rgb24 out.gif
+
+@r7-gif-rgb8 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -pix_fmt rgb8 out.gif
+
+@r7-gif-bgr8 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -pix_fmt bgr8 out.gif
+
+@r7-gif-444 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf format=yuv444p out.gif
+
+@r7-gif-422 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf format=yuv422p out.gif
+
+@r7-gif-p10 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf format=yuv420p10le out.gif
+
+@r7-gif-rgba [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf format=rgba out.gif
+
+@r7-gif-gray [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf format=gray out.gif
+
+@r7-gif-bt709 [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf setparams=colorspace=bt709 out.gif
+
+@r7-gif-full [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=out_range=pc out.gif
+
+@r7-gif-noflags [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=200:-2 -gifflags 0 out.gif
+
+@r7-gif-nooffset [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=200:-2 -gifflags -offsetting out.gif
+
+@r7-gif-notrans [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=200:-2 -gifflags -transdiff out.gif
+
+@r7-gif-c-v [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -c:v gif -f gif out.gif
+
+@r7-gif-still [gif] exact:out.gif
+ffmpeg -y -v error -f lavfi -i color=red:s=32x32:d=0.4 out.gif
+
+@r7-gif-testsrc [gif] exact:out.gif
+ffmpeg -y -v error -f lavfi -i testsrc=s=160x120:d=1 out.gif
+
+@r7-gif-raw-bgr8 [gif] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -f rawvideo -pix_fmt bgr8 - | cksum
+
+@r7-gif-raw-rgb8 [gif] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=rgb24 -f rawvideo -pix_fmt rgb8 - | cksum
+
+@r7-gif-raw-back [gif] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 2 -vf format=rgb8,format=rgb24 -f rawvideo - | cksum
+
+@r7-gif-regions [gif] stdout
+ffmpeg -y -v error -f lavfi -i testsrc=s=160x120:d=1:r=10 o.gif; python3 -c "
+import struct
+d=open('o.gif','rb').read(); p=13+(3<<(d[10]&7)+1); o=[]
+while d[p]!=0x3b:
+    if d[p]==0x21: p+=2
+    else:
+        o.append(struct.unpack('<HHHHB',d[p+1:p+10])); p+=11
+    while d[p]: p+=d[p]+1
+    p+=1
+print(o)"
+
+@r7-apng-rgb24 [gif] exact:out.apng
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf fps=5,scale=160:-1 -pix_fmt rgb24 out.apng
+
+@r7-apng-rgba [gif] exact:out.apng
+ffmpeg -y -v error -f lavfi -i "color=gray:s=160x120:r=10:d=1[a];testsrc=s=40x30:r=10:d=1[b];[a][b]overlay=30+3*n:20" -vf format=rgba out.apng
+
+@r7-apng-testsrc [gif] exact:out.apng
+ffmpeg -y -v error -f lavfi -i testsrc=s=160x120:d=1:r=10 out.apng
+
+@r7-apng-still [gif] exact:out.apng
+ffmpeg -y -v error -f lavfi -i color=red:s=64x64:d=1:r=5 out.apng
+
+@r7-apng-16bit [gif] exact:out.apng
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.4 -vf scale=160:-1 -pix_fmt rgb48le out.apng
+
+@r7-apng-regions [gif] stdout
+ffmpeg -y -v error -f lavfi -i testsrc=s=160x120:d=1:r=10 o.apng; python3 -c "
+import struct
+d=open('o.apng','rb').read(); p=8
+while p<len(d):
+    l,t=struct.unpack('>I4s',d[p:p+8]); b=d[p+8:p+8+l]; p+=12+l
+    if t==b'acTL': print(struct.unpack('>II',b))
+    if t==b'fcTL': print(struct.unpack('>IIIIHHBB',b[4:]))"
+
+@r7-apng-plays [gif] stdout
+ffmpeg -y -v error -f lavfi -i color=red:s=64x64:d=1:r=5 -plays 0 o.apng; python3 -c "
+import struct
+d=open('o.apng','rb').read(); p=8
+while p<len(d):
+    l,t=struct.unpack('>I4s',d[p:p+8]); b=d[p+8:p+8+l]; p+=12+l
+    if t==b'acTL': print(struct.unpack('>II',b))
+    if t==b'fcTL': print(struct.unpack('>IIIIHHBB',b[4:]))"
+
+@r7-apng-nut [gif] exact:out.nut
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=160:-1 -c:v apng out.nut
+
+@r7-tiff-yuv420p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv420p o.tiff
+
+@r7-tiff-yuv422p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv422p o.tiff
+
+@r7-tiff-yuv440p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv440p o.tiff
+
+@r7-tiff-yuv444p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv444p o.tiff
+
+@r7-tiff-yuv410p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv410p o.tiff
+
+@r7-tiff-yuv411p [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt yuv411p o.tiff
+
+@r7-tiff-pal8 [thumb] exact:o.tiff
+ffmpeg -y -v error -f lavfi -i testsrc=s=161x91 -frames:v 1 -vf format=gray,format=pal8 o.tiff
+
+@r7-tiff-monow [thumb] exact:o.tiff
+ffmpeg -y -v error -f lavfi -i color=black:s=160x91 -frames:v 1 -vf format=gray,drawbox=20:9:70:40:white:t=fill -pix_fmt monow o.tiff
+
+@r7-tiff-monob [thumb] exact:o.tiff
+ffmpeg -y -v error -f lavfi -i color=black:s=160x91 -frames:v 1 -vf format=gray,drawbox=20:9:70:40:white:t=fill -pix_fmt monob o.tiff
+
+@r7-tiff-gray16le [thumb] exact:o.tiff
+ffmpeg -y -v error -f lavfi -i testsrc=s=161x91 -frames:v 1 -vf format=gray,format=gray16le o.tiff
+
+@r7-tiff-ya8 [thumb] exact:o.tiff
+ffmpeg -y -v error -f lavfi -i testsrc=s=161x91 -frames:v 1 -vf format=gray,format=ya8 o.tiff
+
+@r7-tiff-rgba64le [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf scale=161:91 -pix_fmt rgba64le o.tiff
+
+@r7-tiff-c-raw [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -compression_algo raw o.tiff
+
+@r7-tiff-c-packbits [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -compression_algo packbits o.tiff
+
+@r7-tiff-c-lzw [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -compression_algo lzw o.tiff
+
+@r7-tiff-c-deflate [thumb] exact:o.tiff
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -compression_algo deflate o.tiff
+
+@r7-words-rgb24-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgb24,format=gray16le -f rawvideo - | cksum
+
+@r7-words-rgb24-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgb24,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-words-bgra-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=bgra,format=gray16le -f rawvideo - | cksum
+
+@r7-words-bgra-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=bgra,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-words-gbrp10le-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=gbrp10le,format=gray16le -f rawvideo - | cksum
+
+@r7-words-gbrp10le-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=gbrp10le,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-words-gbrp12le-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=gbrp12le,format=gray16le -f rawvideo - | cksum
+
+@r7-words-gbrp12le-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=gbrp12le,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-words-rgb48le-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgb48le,format=gray16le -f rawvideo - | cksum
+
+@r7-words-rgb48le-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgb48le,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-words-rgba64le-gray16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgba64le,format=gray16le -f rawvideo - | cksum
+
+@r7-words-rgba64le-yuv444p16le [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf format=rgba64le,format=yuv444p16le -f rawvideo - | cksum
+
+@r7-tiff-dpi [thumb] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -vf setsar=2 -dpi 300 o.tiff; ffprobe -v error -show_entries stream=pix_fmt,sample_aspect_ratio -of csv o.tiff
+
+@r7-framerate-10bit [filters] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 12 -vf format=yuv420p10,framerate=fps=60 -f rawvideo - | cksum
+
+@r7-framerate-12bit [filters] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 12 -vf format=yuv444p12,framerate=fps=50 -f rawvideo - | cksum
+
+@r7-framerate-cfr [filters] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 12 -vf framerate=fps=100 -f rawvideo - | cksum
+
+@r7-pal8-raw [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=pal8 -f rawvideo - | cksum
+
+@r7-pal8-scaled [pixfmt] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf scale=200:-2,format=pal8 -f rawvideo - | cksum
+
+@r7-pal8-png [pixfmt] exact:o.png
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -pix_fmt pal8 o.png
+
+@r7-pal8-gif [gif] exact:out.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=200:-2,format=pal8 out.gif
+
+@r7-ffv1-gray10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gray12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray12le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva420p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva420p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva422p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva422p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva444p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva444p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrp10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrp12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp12le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrap10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrap12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap12le -c:v ffv1 out.mkv
+
+@r7-ffv1-read-gray10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-yuva444p10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva444p10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-gbrp12le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp12le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-gbrap10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-colorkey-16 [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=rgba64le,colorkey=0x0080c0:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorkey-10bit [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=yuv420p10le,colorkey=0x0080c0:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorhold-16 [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=rgba64le,colorhold=0xc08020:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorhold-10bit [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=yuv420p10le,colorhold=0xc08020:0.2 -an -c:v ffv1 o.mkv
+
+# AAC with a program config element, bitstream filters
+
+@r7-pce-adts-decode [audio] near:o.wav
+ffmpeg -y -v error -i $IN/quad.aac -c:a pcm_s16le o.wav
+
+@r7-pce-adts-layout [audio] stdout
+ffprobe -v error -show_entries stream=codec_name,channels,channel_layout,sample_rate -of csv=p=0 $IN/quad.aac
+
+@r7-pce-adts-to-m4a [audio] near:o.m4a
+ffmpeg -y -v error -i $IN/quad.aac -c copy o.m4a
+
+@r7-pce-m4a-to-adts [audio] bytes:o.aac
+ffmpeg -y -v error -i $IN/quad.m4a -c copy o.aac
+
+@r7-pce-m4a-to-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/quad.m4a -c copy o.ts; ffmpeg -y -v error -i o.ts -c:a pcm_s16le o.wav
+
+@r7-bsf-noise [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=100 -f framecrc - | grep -v "^#"
+
+@r7-bsf-noise-default [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0 -c copy -bsf noise -f md5 -
+
+@r7-bsf-noise-drop [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=drop='not(key)*eq(mod(n\,3)\,1)' -f framecrc - | grep -v "^#"
+
+@r7-bsf-noise-dropamount [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=dropamount=3:amount=500 -f framecrc - | grep -v "^#"
+
+@r7-bsf-noise-option [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=nope=3 -f md5 -; echo $?
+
+@r7-bsf-unknown [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v nosuch -f md5 -; echo $?
+
+@r7-bsf-bad-expression [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=pts=foo -f md5 -; echo $?
+
+@r7-bsf-setts-offset [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=pts=PTS+512:dts=DTS+512 -f framecrc - | grep -v "^#"
+
+@r7-bsf-setts-rate [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=ts=N:time_base=1/30 -f framecrc - | grep -v "^#"
+
+@r7-bsf-annexb-md5 [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v h264_mp4toannexb -f md5 -
+
+@r7-bsf-dump-extra [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v h264_mp4toannexb,dump_extra o.h264
+
+@r7-bsf-remove-extra [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.h264 -map 0:v -c copy -bsf:v remove_extra o.h264
+
+@r7-bsf-filter-units [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v filter_units=remove_types=6 o.h264
+
+@r7-bsf-filter-units-mp4 [bsf] near:o.mp4
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v filter_units=pass_types=1-5\|7\|8 o.mp4
+
+@r7-bsf-wrong-codec [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:a -c copy -bsf:a h264_mp4toannexb -f md5 -; echo $?

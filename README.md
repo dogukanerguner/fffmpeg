@@ -88,6 +88,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.265 / HEVC (Main and Main 10) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -335,6 +336,48 @@ without gaps, and sound and picture as far apart as there.
 **Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
 are refused with an error or left out with a warning.
 
+#### WHIP (WebRTC) output
+
+`-f whip https://server/path/whip` publishes to a WebRTC server (RFC 9725), whose viewers see the stream in a browser
+without the seconds of HLS:
+
+```
+fffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a libopus -f whip -authorization TOKEN https://server/live/whip
+```
+
+H.264 and Opus, one stream of each at most; other codecs are refused. WebRTC has no B pictures: libx264 and libfffh264
+get `-bf 0` unless you say otherwise, and a copied stream that has some is refused. A key picture is made when the server
+asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again. Some servers take
+no profile but baseline: `-profile:v baseline`.
+
+| option | meaning |
+|---|---|
+| `authorization` | token for the server (`Authorization: Bearer`); never shown in logs. `user:password@` in the URL works, too |
+| `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
+| `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
+| `pkt_size` | largest packet, default 1200 bytes |
+| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `reconnect 1` | come back when the server was away, as for `rtmp://` |
+
+and those of `https://` (`ca_file`, `tls_verify`, `headers`, `timeout`).
+
+The media is encrypted (DTLS 1.2, SRTP with AES-GCM or AES-CM/HMAC-SHA1), and the server's certificate has to be the one
+that its answer names. ICE, SRTP, the certificates and the session are implemented here from the RFCs and checked with
+their test vectors; the state machine of DTLS is that of the crate `dimpl`. WHIP is part of the feature `network` and
+relies on `ring` for its cryptography, as TLS does here: that crate has parts in C and assembly.
+
+Checked in CI on Linux (`scripts/whip-servers.sh`) against MediaMTX 1.23 (also with TLS, passwords, a restart of the server
+and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pictures and packets of sound that are compared
+arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
+stream and about nine of ten packets of sound; at 4 Mbit/s it often gives up on a missing packet before it can be sent again,
+and pictures can break at 2 % already. On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
+been tried.
+
+**Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
+RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).
+
 #### Icecast output
 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
@@ -570,10 +613,10 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 |---|---|---|
 | macOS, Apple Silicon | macOS 11 or newer (run on 15 and 26 only) | SVT-AV1, libx264 |
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
-| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
@@ -597,7 +640,10 @@ Two encoders are left out of the prebuilt binaries on every platform:
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
   lists the name as "accepted name, served by …". On macOS the hardware encoder
   (`-c:v h264_videotoolbox`) needs far less CPU time; releases up to 0.4.0 used it there when no encoder was named.
-  `-c:v libx265` is served by the hardware HEVC encoder on macOS.
+* **HEVC encoding is Apple's hardware encoder, or nothing.** On macOS `-c:v libx265` and `-c:v hevc` run
+  `hevc_videotoolbox` with constant quality (`libx265` with a warning): 1.28 and 1.77 times the size of x265's default on
+  two test clips, at 0.5 dB less and 2.6 dB more. On Linux and Windows both names are an error (`Unknown encoder`): there is no HEVC
+  encoder in this project.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
@@ -608,14 +654,14 @@ Android) have no prebuilt binary; build from source there.
 cargo install --git https://github.com/dogukanerguner/fffmpeg fffmpeg
 ```
 
-This needs a Rust toolchain and a C/C++ compiler, and installs `fffmpeg` and `fffprobe` to
+This needs a Rust toolchain, a C/C++ compiler and, on x86-64, [`nasm`](https://nasm.us), and installs `fffmpeg` and `fffprobe` to
 `~/.cargo/bin`. A source build picks up SVT-AV1 4.x and x264 when they are installed
 (`brew install svt-av1 x264`, or your distribution's development packages).
 
 ## Building
 
 ```sh
-cargo build --release            # everything (needs a C/C++ compiler for OpenH264 and the AV1 assembly)
+cargo build --release            # everything (needs a C/C++ compiler, and nasm on x86-64)
 cargo build --release --no-default-features --features native   # only the code in this repository
 ```
 
@@ -628,11 +674,12 @@ Feature groups of the `fffmpeg` crate:
 | `native` | ✓ | All containers, filters and the codecs implemented in this repository |
 | `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 and libx264 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
+| `asm` | ✓ | The x86-64 assembly of rav1e and rav1d; needs `nasm` there, nothing on other processors |
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by the native encoder (or libx264 when it is linked), and there is no HEVC or ProRes codec yet.
+encoded by the native encoder (or libx264 when it is linked), HEVC is decoded by the native decoder, and there is no HEVC encoder and no ProRes codec yet.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions
@@ -640,8 +687,10 @@ of the kernels; the best tier the CPU supports is detected once at start-up, so 
 binary runs on any x86-64 machine and no `-C target-cpu` flag is needed. All tiers
 produce identical output. `FFFMPEG_SIMD=scalar|sse2|ssse3|sse4.1|avx2` caps the tier
 (for debugging, or to reproduce what an older CPU runs). The bundled OpenH264 builds its
-x86 assembly when `nasm` is on the PATH; rav1e / rav1d assembly on x86 is opt-in
-(`--features fffmpeg-codecs-video/asm`, also needs `nasm`).
+x86 assembly when `nasm` is on the PATH; that of rav1e and rav1d is part of the default
+features, so an x86-64 build stops with a message when `nasm` is missing. To build without it
+(AV1 then decodes about three times slower):
+`cargo build --release --no-default-features --features native,bridges,hardware,network`.
 
 ## Testing
 
@@ -673,11 +722,12 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
-| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 557 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 670 |
+| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 558 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 671 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
+| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -766,7 +816,8 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | 44.1 → 48 kHz resample (bit-identical output) | 0.12 s | 0.05 s | 2.2× |
 | `atempo=1.25` | 0.24 s | 0.11 s | 2.2× |
 | MJPEG decode, PNG decode, 1080p → 720p lanczos, thumbnail from a seek | | | 2.0–2.1× |
-| 720p → GIF ³, 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
+| 720p → GIF ³ | 0.06 s | 0.03 s | 1.9× |
+| 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
 | **H.264 decode of a static test pattern, one thread** (bit-exact output) | 3.65 s | 2.47 s | 1.47× |
 | AC-3 5.1 → stereo 16 kHz WAV | 0.33 s | 0.22 s | 1.46× |
 | Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms | | | 1.4–1.7× |
@@ -787,7 +838,7 @@ The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
 the OpenH264 encode is 1.3 dB below x264 at the same size).
-³ FFFmpeg computes a palette per frame; ffmpeg's default GIF path uses a fixed palette. FFFmpeg's file is larger.
+³ Same decoded pictures and the same size within 0.1 %.
 
 ## Known limitations
 
@@ -796,10 +847,11 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
-  input and output, `icecast://` for output (see the sections above). Everything else is missing: no SRTP, `rist://`,
-  WebRTC (WHIP), no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+  input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
+  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
+* Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with
+  VideoToolbox; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -808,7 +860,7 @@ This list is long on purpose.
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`) and ProRes use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control for encoders other than
   libx264.
@@ -830,8 +882,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
-  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
-  that work). Any other `-bsf` prints a warning and is not applied.
+  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `vp9_superframe`,
+  `av1_frame_merge`, `extract_extradata`, `null`: the muxers do that work).
+* **Bitstream filters**: `noise`, `setts`, `dump_extra`, `remove_extra` (H.264, HEVC, MPEG-1/2/4), `filter_units` (H.264,
+  HEVC, MPEG-2) and `chomp` are applied to the packets of an output. The others ffmpeg has are refused, as is `-bsf` for an
+  input; `showinfo` and `trace_headers` let the packets pass and print a warning.
 * **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is
   reported ("Option 'x' has not been used for any stream or file … It is ignored.") and the conversion goes
   on. ffmpeg does the same for options of the wrong kind, but rejects names it does not know at all; here an
@@ -935,17 +990,21 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
+  On macOS the memory of a finished SVT-AV1 encoder is given back when the process ends, not before (0.6 GB for 1080p; this
+  matters to programs that use the library for many files): SVT-AV1 can end the process when it is freed, and does so in ffmpeg.
 * **MP3 timestamps** start at 0, where ffmpeg reports a start time of 0.025 s (the decoder delay), so `-ss` on MP3
   input lands 1105 samples away from ffmpeg's cut.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,
   here as there, work `drawbox`, `drawgrid`, `eq`, `colormatrix`, `histeq`, `delogo`, `edgedetect`, `zoompan`, `vignette`,
   `minterpolate`, `perspective`, `smartblur`, `mpdecimate`, `blackframe` and `hqx`.
-  ffmpeg has more in `noise`, `colorkey` and `colorhold`, which take 8 bits here. No filter takes 9, 14 or 16 bits unless it only
-  moves pixels, and FFV1 does not store the 10- and 12-bit formats with alpha, in gray or in planar RGB.
+  ffmpeg's `noise` works with 16 bits, ours with 8. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
+  65535 off). No other filter takes 9, 14 or 16 bits unless it only moves pixels.
+* **FFV1** has gray, RGB and alpha with 10 bits, gray and RGB with 12 bits. Files with 9 or 14 bits, or with YUV and an alpha channel
+  in 12 or 16 bits, are refused, and 16-bit RGB comes out as `rgb48le` instead of `gbrp16le`: the same samples, packed.
 * **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
   amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
-  loses an alpha channel (parts of the lines are black). `gblur`, `cas`, `vibrance` and `framerate` differ by 1 in some samples.
+  loses an alpha channel (parts of the lines are black). `gblur`, `cas` and `vibrance` differ by 1 in some samples.
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
 * **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
   and `deint=interlaced` behaves like `deint=all`.
@@ -954,6 +1013,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
   prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
   third decimal can differ.
+* **GIF output**: the options `-global_palette` and `-gifimage` are not known, nor are the pixel formats `rgb4_byte` and `bgr4_byte`.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text

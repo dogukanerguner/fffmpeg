@@ -1,0 +1,23 @@
+# JPEG without a quality: the quantiser of the first picture (from its table) is ffmpeg's.
+
+@r8-jpg-default-q [thumb] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -update 1 o.jpg; xxd -p o.jpg | tr -d '\n' | grep -o 'ffdb004300....' | head -1
+
+@r8-jpg-default-q-large [thumb] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -update 1 -vf scale=1920:1080 o.jpg; xxd -p o.jpg | tr -d '\n' | grep -o 'ffdb004300....' | head -1
+
+@r8-jpg-default-q-small [thumb] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -update 1 -vf scale=160:90 o.jpg; xxd -p o.jpg | tr -d '\n' | grep -o 'ffdb004300....' | head -1
+
+@r8-jpg-qmin [thumb] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -update 1 -qmin 9 o.jpg; xxd -p o.jpg | tr -d '\n' | grep -o 'ffdb004300....' | head -1
+
+# A video ends at the same quantiser, at about the same quality.
+@r8-mjpeg-default-end [encoders] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf scale=640:360 -c:v mjpeg o.mjpeg; xxd -p o.mjpeg | tr -d '\n' | grep -o 'ffdb004300....' | tail -1
+
+@r8-mjpeg-default [encoders] lossy:o.mkv:30
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf scale=640:360 -c:v mjpeg o.mkv
+
+@r8-mjpeg-high-rate [encoders] lossy:o.mkv:38
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf scale=640:360 -c:v mjpeg -b:v 50M o.mkv

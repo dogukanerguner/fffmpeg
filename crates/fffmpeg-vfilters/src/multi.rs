@@ -1538,7 +1538,11 @@ impl BlendParams {
             }
             let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
             tp.data.par_chunks_mut(tp.stride).take(rows).enumerate().for_each(|(y, trow)| {
-                let pairs = trow[..2 * w].chunks_exact_mut(2).zip(bp.data[y * bp.stride..].chunks_exact(2));
+                let pairs = trow[..2 * w]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(bp.data[y * bp.stride..].as_chunks::<2>().0.iter());
                 if let Some(e) = expr {
                     let mut st = fffmpeg_core::expr::ExprState::new();
                     let mut v = [0.0, y as f64, w as f64, rows as f64, sw, sh, t, (n + 1) as f64, 0.0, 0.0, 0.0, 0.0];

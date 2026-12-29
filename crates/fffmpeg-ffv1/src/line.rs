@@ -4,7 +4,7 @@ use crate::config::{Config, QuantSet};
 use crate::golomb::{self, VlcState};
 use crate::range::{self, Context, Transitions, CUSTOM_ONE, DEFAULT_ONE};
 use fffmpeg_core::pixconv::rgb8_layout;
-use fffmpeg_core::PixelFormat;
+use fffmpeg_core::{PixelFormat, PixelKind};
 
 /// A rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -89,6 +89,17 @@ impl Stream {
             planes.push(PlaneAt { plane: 3, offset: 0, step: 1, area: *r, contexts: 2 });
         }
         planes
+    }
+
+    /// The planes of green, blue, red and alpha in the order in which the colour transform takes
+    /// them, for planar RGB.
+    pub fn rgb_planes(&self) -> Option<[usize; 4]> {
+        if self.format.desc().kind != PixelKind::PlanarRgb {
+            return None;
+        }
+        // With 9 to 15 bits and without alpha green and blue change places (3.7.2.1).
+        let swapped = (9..16).contains(&self.config.bits) && !self.config.alpha;
+        Some(if swapped { [1, 0, 2, 3] } else { [0, 1, 2, 3] })
     }
 
     /// Byte offsets of green, blue, red and alpha in a packed pixel, and its size.

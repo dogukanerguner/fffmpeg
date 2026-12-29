@@ -80,9 +80,9 @@ impl Config {
     pub fn for_format(f: PixelFormat) -> Option<Config> {
         use PixelFormat::*;
         let d = f.desc();
-        let rgb = matches!(f, Bgr0 | Bgra | Rgb48le | Rgba64le);
+        let rgb = matches!(f, Bgr0 | Bgra | Rgb48le | Rgba64le | Gbrp10le | Gbrp12le | Gbrap10le | Gbrap12le);
         let yuv = f.is_yuv() && !matches!(f, Nv12 | Nv21 | P010le | Yuyv422 | Uyvy422);
-        if !(rgb || yuv || matches!(f, Gray8 | Gray16le | Ya8)) {
+        if !(rgb || yuv || matches!(f, Gray8 | Gray10le | Gray12le | Gray16le | Ya8)) {
             return None;
         }
         let set_kind = if d.depth > 8 { 0 } else { 1 };
@@ -353,9 +353,18 @@ pub const FORMATS: &[PixelFormat] = {
         Yuv420p12le,
         Yuv422p12le,
         Yuv444p12le,
+        Yuva444p10le,
+        Yuva422p10le,
+        Yuva420p10le,
         Gray16le,
         Gray8,
+        Gbrp10le,
+        Gbrp12le,
+        Gbrap10le,
+        Gbrap12le,
         Ya8,
+        Gray10le,
+        Gray12le,
         Rgb48le,
         Rgba64le,
     ]

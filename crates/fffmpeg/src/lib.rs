@@ -3,6 +3,7 @@
 //! A media toolkit written in Rust with an ffmpeg-compatible command line.
 //! This crate is the engine: it gathers every format, codec and filter into one
 //! [`Registry`] and runs the threaded transcoding pipeline.
+pub mod bsf;
 pub mod chunked;
 pub mod cli;
 pub mod concat;
@@ -166,6 +167,8 @@ fn build_registry() -> Registry {
     fffmpeg_h264::register(&mut reg);
     #[cfg(feature = "h264enc")]
     fffmpeg_h264enc::register(&mut reg);
+    #[cfg(feature = "hevc")]
+    fffmpeg_hevc::register(&mut reg);
     #[cfg(feature = "codecs-audio")]
     fffmpeg_codecs_audio::register(&mut reg);
     #[cfg(feature = "codecs-video")]
@@ -196,6 +199,14 @@ fn build_registry() -> Registry {
         default_audio: CodecId::PcmMulaw,
         no_file: true,
         ..FormatDesc::new("rtp", "RTP")
+    });
+    #[cfg(feature = "network")]
+    reg.add_format(FormatDesc {
+        muxer: Some(fffmpeg_net::whip::muxer),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Opus,
+        no_file: true,
+        ..FormatDesc::new("whip", "WebRTC-HTTP ingestion protocol")
     });
     #[cfg(all(feature = "network", feature = "mpegts"))]
     reg.add_format(FormatDesc {

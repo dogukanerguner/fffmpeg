@@ -106,7 +106,7 @@ fn h264_encode_quality_ladder() {
     let src = source_bytes(&frames);
     let mut results = Vec::new();
     for q in ["30", "65", "90"] {
-        let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", q)]);
+        let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", q), ("bf", "2")]);
         let (params, packets) = encode("h264_videotoolbox", &cfg, &frames);
         assert!(params.extradata.is_empty(), "no global header requested");
         check_timestamps(&packets, n, true);
@@ -140,7 +140,7 @@ fn hevc_encode_main_and_main10() {
         let src = source_bytes(&frames);
         let mut prev: Option<(usize, f64)> = None;
         for q in ["40", "75"] {
-            let cfg = config(CodecId::Hevc, w, h, fmt, &[("q", q)]);
+            let cfg = config(CodecId::Hevc, w, h, fmt, &[("q", q), ("bf", "2")]);
             let (_, packets) = encode("hevc_videotoolbox", &cfg, &frames);
             check_timestamps(&packets, n, true);
             let nals = annexb_nals(&packets[0].data);
@@ -175,7 +175,7 @@ fn global_header_and_round_trip() {
     for (name, id, nal) in
         [("h264_videotoolbox", CodecId::H264, Nal::H264), ("hevc_videotoolbox", CodecId::Hevc, Nal::Hevc)]
     {
-        let mut cfg = config(id, w, h, PixelFormat::Yuv420p, &[("q", "70")]);
+        let mut cfg = config(id, w, h, PixelFormat::Yuv420p, &[("q", "70"), ("bf", "2")]);
         cfg.global_header = true;
         let (params, packets) = encode(name, &cfg, &frames);
         check_timestamps(&packets, n, true);
@@ -281,7 +281,8 @@ fn rate_control_and_options() {
 
     // H.264 profiles / entropy coder end up in the SPS / PPS.
     for (profile, idc, reorder) in [("baseline", 66u8, false), ("main", 77, true), ("high", 100, true)] {
-        let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("profile", profile), ("level", "4.1")]);
+        let cfg =
+            config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("profile", profile), ("level", "4.1"), ("bf", "2")]);
         let (_, packets) = encode("h264_videotoolbox", &cfg, &frames[..20]);
         let nals = annexb_nals(&packets[0].data);
         let sps = parse_h264_sps(nals[0]).unwrap();
@@ -349,14 +350,14 @@ fn input_variants() {
         f.pts = Some(i as i64 * 40);
         f.duration = 40;
     }
-    let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", "80")]);
+    let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", "80"), ("bf", "2")]);
     let (_, packets) = encode("h264_videotoolbox", &cfg, &padded);
     check_timestamps(&packets, n, true);
     let decoded = ffmpeg_decode(&t, "padded.h264", &packets, "yuv420p");
     assert!(psnr_bytes(&decoded, &src, 8) > 38.0);
 
     // Full range input is signalled in the bitstream.
-    let mut cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", "80")]);
+    let mut cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("q", "80"), ("bf", "2")]);
     cfg.params.color = ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt709, primaries: 1, transfer: 1 };
     let (_, packets) = encode("h264_videotoolbox", &cfg, &planar);
     std::fs::write(t.path("full.h264"), packets.iter().flat_map(|p| p.data.clone()).collect::<Vec<u8>>()).unwrap();
@@ -479,13 +480,11 @@ fn odd_dimensions_and_crf_scale() {
     println!("prores_videotoolbox 4444 {w}x{h}: PSNR {psnr:.2} dB");
     assert!(psnr > 45.0, "prores odd size: PSNR {psnr}");
 
-    // The crf scale behaves like x264's: lower is bigger and better, and the default
-    // sits at crf 23.
+    // The crf scale behaves like x264's: lower is bigger and better.
     let (w, h, n) = (1280usize, 720usize, 30usize);
     let frames = gen_raw(&t, "crf.yuv", "testsrc2", w, h, n, PixelFormat::Yuv420p);
     let src = source_bytes(&frames);
     let mut last: Option<(usize, f64)> = None;
-    let mut sizes = Vec::new();
     for crf in ["18", "23", "28", "36"] {
         let (_, packets) =
             encode("h264_videotoolbox", &config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("crf", crf)]), &frames);
@@ -496,15 +495,13 @@ fn odd_dimensions_and_crf_scale() {
             assert!(size < s && psnr < p, "crf {crf} must be smaller and lower quality than the previous step");
         }
         last = Some((size, psnr));
-        sizes.push(size);
     }
     let (_, packets) = encode("h264_videotoolbox", &config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[]), &frames);
-    // The hardware encoder is not byte-for-byte repeatable when the machine is busy, so the
-    // default is matched to crf 23 within a few percent and told apart from its neighbours.
-    let default_size = packets.iter().map(|p| p.data.len()).sum::<usize>();
-    let off = default_size.abs_diff(sizes[1]) as f64 / sizes[1] as f64;
-    assert!(off < 0.03, "the default quality is crf 23: {default_size} bytes against {}", sizes[1]);
-    assert!(default_size < sizes[0] && default_size > sizes[2], "the default sits between crf 18 and crf 28");
+    // Without options it does what ffmpeg's encoder of this name does: a key frame every 12
+    // pictures and nothing reordered.
+    check_timestamps(&packets, n, false);
+    let keys: Vec<usize> = packets.iter().enumerate().filter(|(_, p)| p.key).map(|(i, _)| i).collect();
+    assert_eq!(keys, [0, 12, 24]);
 }
 
 /// Frames that are not one nominal duration apart: with B-frames the first decode times start

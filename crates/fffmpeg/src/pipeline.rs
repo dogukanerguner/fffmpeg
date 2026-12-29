@@ -13,6 +13,7 @@ use crate::graph::Graph;
 use crate::timing::{DecodeClock, SampleClock};
 use crate::{log_error, log_info, log_verbose, log_warn};
 use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use fffmpeg_core::force_key::REQUESTS;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 /// Options consumed by the front end for inputs (everything else goes to the demuxer / decoders).
 const INPUT_KNOWN: &[&str] = &[
+    "bsf",
     "f",
     "ss",
     "t",
@@ -94,10 +96,6 @@ const NO_OPS: &[&str] = &[
 /// warning, never silently. (README, "Known differences", lists them.)
 const NOT_IMPLEMENTED: &[&str] = &["benchmark_all", "print_graphs", "dump", "hex", "recast_media"];
 
-/// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
-/// do: naming them changes nothing.
-pub const AUTOMATIC_BSFS: &[&str] = &["aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb", "null"];
-
 /// Say which of the given options do nothing (see [`NOT_IMPLEMENTED`]).
 fn warn_not_implemented(cl: &CommandLine) {
     let mut seen: Vec<&str> = Vec::new();
@@ -114,12 +112,6 @@ fn warn_not_implemented(cl: &CommandLine) {
         if NOT_IMPLEMENTED.contains(&name) {
             seen.push(name);
             log_warn!("Option '{name}' is accepted for compatibility with ffmpeg but not implemented: it is ignored.");
-        } else if name == "bsf" {
-            for f in o.value.split(',').map(|f| f.split('=').next().unwrap_or(f).trim()) {
-                if !AUTOMATIC_BSFS.contains(&f) {
-                    log_warn!("Bitstream filter '{f}' is not implemented: the stream is written as it is.");
-                }
-            }
         }
     }
     let _ = NO_OPS;
@@ -496,6 +488,13 @@ fn annotate(url: &str, e: Error) -> Error {
 fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool, from_zero: bool) -> Result<InputFile> {
     if let Some((line, _)) = bad_specifier(fo, "") {
         return Err(Error::arg(line));
+    }
+    for o in fo.all("bsf") {
+        // what would be applied to the packets read; the parsers here see to these
+        let plain = |f: &str| matches!(f, "null" | "" | "h264_mp4toannexb" | "hevc_mp4toannexb" | "aac_adtstoasc");
+        if let Some(f) = o.value.split(',').map(|f| f.split('=').next().unwrap_or(f).trim()).find(|f| !plain(f)) {
+            return Err(Error::unsupported(format!("Bitstream filter '{f}': -bsf is not implemented for inputs.")));
+        }
     }
     let mut options = fo.private_options(INPUT_KNOWN, None);
     take_fflags(&mut options, true);
@@ -1462,6 +1461,16 @@ fn build_plan(
                     return Err(Error::arg(""));
                 }
             }
+            if let Some(spec) = fo.get_for("bsf", plan.ident) {
+                if let Err(refused) = crate::bsf::Chain::parse(spec, plan.codec_id, shows_packets(format.name)) {
+                    let own = format!("{}ost#{oi}:{}", media.letter(), ident.index);
+                    let own = format!("{own}/{}", plan.encoder.map_or("copy", |e| e.name));
+                    for (c, line) in refused.lines {
+                        say(format!("{} {line}", ctx(c.as_deref().unwrap_or(&own))), false);
+                    }
+                    return Err(refused.error);
+                }
+            }
             streams.push(plan);
         }
         let mut attachments = Vec::new();
@@ -1720,6 +1729,11 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
         }
     }
     late
+}
+
+/// An output whose viewers can ask for key pictures.
+fn takes_requests(o: &OutputPlan) -> bool {
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -4298,6 +4312,11 @@ fn utc_now() -> String {
     )
 }
 
+/// Formats that print the packets, or sums of them, as they come.
+fn shows_packets(format: &str) -> bool {
+    matches!(format, "framecrc" | "framemd5" | "framehash" | "crc" | "md5" | "hash" | "streamhash")
+}
+
 /// The description of all RTP outputs together: into the file of `-sdp_file`, or shown.
 struct Sdp {
     file: Option<String>,
@@ -4348,6 +4367,8 @@ struct MuxJob {
     sparse: Vec<bool>,
     /// Per stream: copied rather than encoded.
     copied: Vec<bool>,
+    /// Per stream: `-bsf`.
+    bsf: Vec<Option<crate::bsf::Chain>>,
     /// What messages call the streams.
     labels: Vec<String>,
     video_stream: Option<usize>,
@@ -4655,6 +4676,27 @@ impl MuxState {
                 p.pts = p.pts.map(|v| v + d);
                 p.dts = p.dts.map(|v| v + d);
             }
+            if self.job.bsf[i].is_some() {
+                // expressions (`setts`) can put them in any order; copied sound has one clock
+                if self.job.copied[i] && self.streams[i].as_ref().is_some_and(|s| s.media_type() == MediaType::Audio) {
+                    p.pts = p.dts.or(p.pts);
+                }
+                let after = self.last_dts[i].map(|v| v + 1);
+                match (p.dts, p.pts) {
+                    (Some(d), Some(v)) if d > v => {
+                        log_warn!(
+                            "{} Invalid DTS: {d} PTS: {v}, replacing by guess",
+                            crate::fail::ctx(&self.job.labels[fi])
+                        );
+                        let last = after.unwrap_or(1);
+                        let middle = v + d + last - v.min(d).min(last) - v.max(d).max(last);
+                        (p.pts, p.dts) = (Some(middle), Some(middle));
+                    }
+                    (None, Some(v)) => p.dts = Some(after.map_or(v, |a| v.min(a))),
+                    (Some(d), None) => p.pts = Some(d),
+                    _ => {}
+                }
+            }
             // enforce monotonically increasing dts per stream
             if let (Some(d), Some(prev)) = (p.dts, self.last_dts[i]) {
                 // dts must be strictly increasing within a stream; the checksum formats take
@@ -4710,6 +4752,13 @@ impl MuxState {
     }
 }
 
+/// A packet that a filter cannot take is left out (as in ffmpeg).
+fn bsf_failed(label: &str, e: &Error) -> Vec<Packet> {
+    let why = crate::fail::describe(e).0;
+    log_error!("{} Error applying bitstream filters to a packet: {why}", crate::fail::ctx(label));
+    Vec::new()
+}
+
 fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()> {
     let n = job.nstreams;
     let mut m = MuxState {
@@ -4741,8 +4790,11 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
     let mut stream_end: Vec<Option<i64>> = vec![None; n];
     while let Ok(msg) = rx.recv() {
         match msg {
-            MuxMsg::Ready(i, s) => {
+            MuxMsg::Ready(i, mut s) => {
                 if !m.header_written {
+                    if let Some(bsf) = &mut m.job.bsf[i] {
+                        bsf.init(&mut s).map_err(|e| annotate(&m.job.url, e))?;
+                    }
                     m.streams[i] = Some(*s);
                 }
             }
@@ -4762,10 +4814,18 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
                         let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
                         stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
                     }
-                    m.queues[i].push_back(p);
+                    match &mut m.job.bsf[i] {
+                        Some(bsf) => {
+                            m.queues[i].extend(bsf.run(Some(p)).unwrap_or_else(|e| bsf_failed(&m.job.labels[i], &e)))
+                        }
+                        None => m.queues[i].push_back(p),
+                    }
                 }
             }
             MuxMsg::End(i, fed_end) => {
+                if let Some(bsf) = &mut m.job.bsf[i] {
+                    m.queues[i].extend(bsf.run(None).unwrap_or_else(|e| bsf_failed(&m.job.labels[i], &e)));
+                }
                 m.ended[i] = true;
                 if m.job.limiting[i] && !m.job.sparse[i] && !m.cut[i] {
                     // where the stream ends: the end of its last pictures / samples
@@ -5174,6 +5234,9 @@ fn run_plan(
         file: cl.global("sdp_file").map(str::to_string),
         parts: Mutex::new(outputs.iter().filter(describes).map(|o| (o.index, None)).collect()),
     });
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let requests_of = |output: usize| format!("{run}:{output}");
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -5205,7 +5268,28 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let live = crate::segmux::fifo::wants_reconnect(&o.url, &mopts)?;
+        let bsf: Vec<Option<crate::bsf::Chain>> = o
+            .streams
+            .iter()
+            .map(|s| {
+                let spec = o.fo.get_for("bsf", s.ident)?;
+                let chain = crate::bsf::Chain::parse(spec, s.codec_id, shows_packets(o.format.name)).ok()?;
+                Some(chain).filter(|c| !c.is_empty())
+            })
+            .collect();
+        for (chain, s) in bsf.iter().zip(&o.streams) {
+            let Some(chain) = chain else { continue };
+            mopts.set("bsf_applied", "1");
+            let mp4_form = matches!(s.source, Source::Stream { file, stream }
+                if fffmpeg_core::h26x::is_mp4_extradata(&inputs[file].streams[stream].params.extradata));
+            if chain.rewrites_extradata(mp4_form) {
+                mopts.set("bsf_extradata", "1");
+            }
+        }
+        if takes_requests(o) {
+            mopts.set(REQUESTS, requests_of(o.index));
+        }
+        let live = crate::segmux::fifo::wants_reconnect(o.format.name, &o.url, &mopts)?;
         let (muxer, meter) = if (live || o.fo.get("f") == Some("fifo")) && !dry_run {
             let m = crate::segmux::fifo::FifoMuxer::new(o.format, &o.url, &mopts, live)?;
             let meter = m.meter();
@@ -5308,6 +5392,7 @@ fn run_plan(
                 limiting: limiting(o),
                 sparse,
                 copied: o.streams.iter().map(|s| s.encoder.is_none()).collect(),
+                bsf,
                 labels: o
                     .streams
                     .iter()
@@ -5469,6 +5554,7 @@ fn run_plan(
             ["rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "rtp://", "icecast://"]
                 .iter()
                 .any(|s| o.url.contains(s))
+                || o.format.name == "whip"
         });
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a
@@ -5717,11 +5803,34 @@ fn run_plan(
                     if let Some(q) = o.fo.get_for_default("q", st.ident, MediaType::Video) {
                         options.set("q", q);
                     }
+                    if st.media == MediaType::Video && takes_requests(o) {
+                        options.set(REQUESTS, requests_of(o.index));
+                        // WebRTC has no B pictures (ffmpeg wants to be told so)
+                        let said = ["x264-params", "x264opts"].iter().filter_map(|k| options.get(k));
+                        let said = options.contains("bf") || said.into_iter().any(|p| p.contains("bframes"));
+                        if o.format.name == "whip" && !said {
+                            options.set("bf", "0");
+                        }
+                    }
                     let bit_rate =
                         o.fo.get_for_default("b", st.ident, MediaType::Video)
                             .map(|v| parse_size(v).ok_or_else(|| Error::arg(format!("invalid bitrate '{v}'"))))
                             .transpose()?
                             .unwrap_or(0);
+                    if enc.name.ends_with("_videotoolbox") && o.fo.get_for("c", st.ident) != Some(enc.name) {
+                        // Asked for as `libx265` or `hevc`: the defaults are those of a software
+                        // encoder, constant quality among them, not VideoToolbox's.
+                        if bit_rate == 0
+                            && !["q", "crf", "constant_quality", "global_quality"].iter().any(|n| options.contains(n))
+                        {
+                            options.set("crf", "23");
+                        }
+                        for (name, value) in [("g", "250"), ("bf", "2")] {
+                            if options.get(name).is_none() {
+                                options.set(name, value);
+                            }
+                        }
+                    }
                     let forced_rate = o.fo.get_for("r", st.ident).and_then(Rational::parse).filter(|r| r.is_valid());
                     let sample_fmt_req = o.fo.get_for("sample_fmt", st.ident).and_then(SampleFormat::from_name);
                     if st.media == MediaType::Audio {

@@ -77,7 +77,7 @@ impl BlockHeader {
         }
         let version = u16::from_le_bytes([d[8], d[9]]);
         let size = le32(d, 4) as usize + 8;
-        if !(0x402..=0x410).contains(&version) || size < HEADER || size > 1 << 25 || size % 2 != 0 {
+        if !(0x402..=0x410).contains(&version) || !(HEADER..=1 << 25).contains(&size) || !size.is_multiple_of(2) {
             return None;
         }
         let total = match le32(d, 12) {
@@ -128,7 +128,7 @@ fn sub_blocks(mut d: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 
 fn put_sub_block(out: &mut Vec<u8>, id: u8, data: &[u8]) {
     let words = data.len().div_ceil(2);
-    let id = id | if data.len() % 2 != 0 { 0x40 } else { 0 };
+    let id = id | if !data.len().is_multiple_of(2) { 0x40 } else { 0 };
     if words > 255 {
         out.push(id | 0x80);
         out.extend_from_slice(&(words as u32).to_le_bytes()[..3]);
@@ -136,7 +136,7 @@ fn put_sub_block(out: &mut Vec<u8>, id: u8, data: &[u8]) {
         out.extend([id, words as u8]);
     }
     out.extend_from_slice(data);
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         out.push(0);
     }
 }
@@ -360,7 +360,7 @@ impl BitWriter {
             let n = 8 - self.n;
             self.put((1 << n) - 1, n);
         }
-        if self.out.len() % 2 != 0 {
+        if !self.out.len().is_multiple_of(2) {
             self.out.push(0xff);
         }
         self.out
@@ -1026,7 +1026,7 @@ fn default_mask(channels: u16) -> u64 {
 
 /// Samples per block, by the rule of ffmpeg's encoder.
 fn block_len(rate: u32, channels: usize) -> usize {
-    let mut n = if rate % 2 == 0 { rate as usize / 2 } else { rate as usize }.max(1);
+    let mut n = if rate.is_multiple_of(2) { rate as usize / 2 } else { rate as usize }.max(1);
     while n * channels > 150_000 {
         n /= 2;
     }

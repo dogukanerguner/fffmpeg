@@ -21,6 +21,13 @@ impl<'a> BitReader<'a> {
         BitReader { data, pos: 0, acc: 0, n: 0 }
     }
 
+    /// The plain reader at the same position.
+    pub fn plain(&self) -> fffmpeg_core::bits::BitReader<'a> {
+        let mut r = fffmpeg_core::bits::BitReader::new(self.data);
+        r.skip(self.position());
+        r
+    }
+
     /// Bit position from the start.
     #[inline]
     pub fn position(&self) -> usize {

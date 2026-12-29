@@ -14,6 +14,41 @@
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
+- **Change of default: JPEG and MJPEG come out at ffmpeg's size when no quality is given** (0.97 to 1.03 times on the test clips;
+  before, 1.5 times for a picture and 3.4 times for a video, at higher quality). As in ffmpeg the encoder then aims at 200 kbit/s
+  or `-b:v`, between `-qmin` and `-qmax`; most videos end at the coarsest quantiser. **Give `-q:v 2` to `-q:v 5` for good
+  quality**; files made with `-q:v` have not changed.
+- **Change of default: `h264_videotoolbox` and `hevc_videotoolbox` without options do what ffmpeg's do**: VideoToolbox chooses the
+  bit rate, a key frame every 12 pictures, no B pictures (before: constant quality, 250, B pictures). `-c:v libx265` and
+  `-c:v hevc` keep constant quality.
+- `libsvtav1` on macOS: no more crash at the end of an encode ("Semaphore object deallocated while in use", a fault of SVT-AV1
+  that also ends ffmpeg now and then). On every system an encoder dropped after an error now lets the library finish first.
+- **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
+  ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
+  1.5 to 2.6 times as large as ffmpeg's. `-gifflags` works. For a palette made for the pictures use `palettegen` and
+  `paletteuse`, as with ffmpeg.
+- APNG: only the rectangle that changed is written (a third of the size for a test pattern of which a part moves), and `-plays`
+  is 1 unless given, as in ffmpeg; animations used to repeat for ever.
+- TIFF: PackBits is the default, YUV pictures are stored as YUV (before: uncompressed RGB, twice ffmpeg's size), `-compression_algo
+  lzw`, `-dpi`, palettes, the pixel aspect ratio; YCbCr files are read.
+- FFV1 reads and writes `gray10le`, `gray12le`, `yuva420p10le`, `yuva422p10le`, `yuva444p10le`, `gbrp10le`, `gbrp12le`,
+  `gbrap10le` and `gbrap12le`; such files were refused.
+- Pixel formats `rgb8` and `bgr8`, with ffmpeg's dithers; `format=pal8` gives ffmpeg's palette and pixels.
+- `colorkey` and `colorhold` work with 16 bits on deep pictures, as ffmpeg's do.
+- RGB to `gray16le` and `yuv444p16le` gives ffmpeg's samples (they were up to 246 too low), and `framerate` with 10 and 12 bits
+  those of ffmpeg's `framerate` (up to 4 off).
+- **An H.265 / HEVC decoder in pure Rust** (`hevc`): Main and Main 10, on every platform. Until now H.265 was decoded only
+  on macOS, by the system. All 147 streams of the JCT-VC conformance suite for version 1 are bit-exact. It decodes
+  several pictures at a time. Two camera clips in 1080p with 8 and 10 bits, four CPUs: 1.22–1.76 times as fast as ffmpeg
+  6.1 on arm64 (Neoverse-N2), 0.92–0.99 times as fast as ffmpeg 8.0 on x86-64 (EPYC 9V45), where one thread reaches
+  0.81–0.92. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
+- AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
+  from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
+- `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
+  `hevc_mp4toannexb` also when the output is a checksum. Other filters of ffmpeg's are refused; so far they left a
+  warning and an unfiltered file. An unknown filter or option ends with ffmpeg's message and exit status.
+- An x86-64 build from source includes the assembly of rav1e and rav1d, as the released binaries do, and needs `nasm`;
+  without it the build stops and says how to go on (AV1 decoded three times slower in such builds, and nothing said so).
 
 ## 0.6.0 — 2026-12-29
 
@@ -32,6 +67,9 @@
   sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
 - **RTSP output** (`-f rtsp rtsp://server/live`) and **RTP** without a server: `-f rtp rtp://host:port` with `-sdp_file`,
   `.sdp` files as inputs, and `-f rtp_mpegts`.
+- **WHIP output** (`-f whip https://server/live/whip`): H.264 and Opus to a WebRTC server, in pure Rust apart from `ring`,
+  which TLS uses already. Key pictures when the server asks for them, lost packets again, `-reconnect 1`.
+- `h264_videotoolbox` and `hevc_videotoolbox` heed `-force_key_frames` (it was ignored).
 - **Icecast output**: `-f mp3 icecast://source:password@host:8000/live.mp3`.
 - `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
   network (0.5.0 and libsrt with a small `kmrefreshrate`).
@@ -41,6 +79,8 @@
 - Opus 5.1 decoding on x86-64 needs about 30 % less CPU time, as much as ffmpeg 6.1 on four cores (in 0.5.1 1.35 to 1.5
   times that of ffmpeg 8), and is 2.6 to 2.7 times as fast there (1.8 to 2.0 before); on one thread 1.15 to 1.2 times as
   fast (0.8 before). On four cores it needs 53 to 56 MB, no more than ffmpeg (57 to 58).
+- WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus on x86-64 (1.35 to 1.45 before), with the same bitstream as
+  before. opus-pure is now part of the repository, with our changes (`crates/opus-pure`).
 - Encoders for E-AC-3, WavPack, G.722 and SBC (the last two write ffmpeg's bytes), decoders for WavPack, G.722 and SBC, and
   their file formats. TTA in Matroska, read and written.
 - **Filters with 10 and 12 bits per sample.** The blur, colour, deinterlace, field, keying, denoise and analysis filters keep
@@ -56,10 +96,6 @@
 - `swapuv` on RGB pictures works on their chroma (it swapped blue and red), blend expressions and modes per component work on
   RGB pictures, and `siti`, `signalstats` and ten other filters take gray pictures with their full range, as ffmpeg's do.
 - `rotate=ow=rotw(…)` gives ffmpeg's size where it is odd.
-- Opus 5.1 decoding on x86-64 needs a third less CPU time, 0.9 to 1.0 times that of ffmpeg 8 (it was 1.35 to 1.5 times)
-  and is 2.7 to 3.1 times as fast on four cores (1.8 to 2.0 before); on one thread 1.1 to 1.2 times as fast (0.8 before).
-  WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
-  before. opus-pure is now part of the repository, with these changes (`crates/opus-pure`).
 - PNG files are compressed by a deflate encoder of our own: 2.2 to 2.5 times as fast as ffmpeg on synthetic pictures
   (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to

@@ -647,7 +647,12 @@ mod tests {
                             "note: ffmpeg older than 8.1: bwdif={args}: edge rows of the first/last frame skipped"
                         );
                     }
-                    for (i, (o, t)) in ours.iter().zip(&theirs).enumerate() {
+                    // From 8.1.3 on the first frame is another one (whichever compiler built it).
+                    let new = crate::testutil::ffmpeg_release().is_some_and(|v| v >= (8, 1, 3));
+                    if new {
+                        eprintln!("note: ffmpeg 8.1.3 or newer: bwdif={args}: first frame skipped");
+                    }
+                    for (i, (o, t)) in ours.iter().zip(&theirs).enumerate().skip(new as usize) {
                         let same = if old && (i == 0 || i == ours.len() - 1) {
                             crate::testutil::interior_bytes(o, 0, 4) == crate::testutil::interior_bytes(t, 0, 4)
                         } else {

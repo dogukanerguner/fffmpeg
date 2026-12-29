@@ -2085,6 +2085,7 @@ fn parse_audio_entry(fourcc: [u8; 4], body: &[u8], is_qt: bool, stsd_version: u8
             if asc.channels > 0 {
                 channels = asc.channels as u32;
             }
+            p.channel_mask = fffmpeg_core::h26x::AacPce::of_config(&p.extradata).map_or(0, |c| c.mask);
             p.profile = Some(asc.object_type as i32 - 1);
             p.frame_size = if asc.ext_sample_rate > asc.sample_rate { 2048 } else { 1024 };
         }

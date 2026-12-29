@@ -39,7 +39,9 @@ DEEP_WITH = ["yuv420p", "yuv444p", "nv12", "yuyv422", "gray", "rgb24", "bgra", "
 DEEP_SIZES = [((64, 48), (64, 48)), ((480, 270), (320, 180)), ((320, 180), (480, 272)), ((64, 48), (32, 80))]
 WIDTH = {"yuv420p": 1.5, "yuv422p": 2, "yuv444p": 3, "p0": 1.5, "rgb48le": 3, "rgba64le": 4}
 BITS = {"yuv420p": 12, "yuv422p": 16, "yuv444p": 24, "gray": 8, "nv12": 12, "yuyv422": 16, "uyvy422": 16, "rgb24": 24,
-        "bgr24": 24, "rgba": 32, "bgra": 32, "gbrp": 24, "yuva420p": 20, "yuv410p": 9}
+        "bgr24": 24, "rgba": 32, "bgra": 32, "gbrp": 24, "yuva420p": 20, "yuv410p": 9, "yuv411p": 12, "yuv440p": 16}
+# one byte per pixel: dithered in order from halved chroma, by error diffusion from the others
+SMALL_FROM = ["yuv420p", "yuva420p", "yuv422p", "yuv440p", "yuv411p", "nv12", "yuv444p", "rgb24", "bgra", "gray"]
 
 
 def depth(fmt):
@@ -118,6 +120,13 @@ def main():
                 lines.append(run(sf, *s, df, *d, "bicubic" if s != d else "-"))
                 if i and (sf in DEEP[:4] or df in DEEP[:4]):
                     lines.append(run(sf, *s, df, *d, ["bilinear", "area", "lanczos"][i - 1]))
+    for i, sf in enumerate(SMALL_FROM):
+        for df in ("bgr8", "rgb8"):
+            lines.append(run(sf, 64, 48, df, 64, 48, "-"))
+            if df == "bgr8":
+                lines += [run(sf, *s, df, *d, "bicubic") for s, d in MATRIX_SIZES[i % 2::2]]
+    for sf in ("rgb24", "bgra", "gbrp", "rgb48le", "rgba64le"):
+        lines += [run(sf, 64, 48, df, 64, 48, "-") for df in ("gray16le", "yuv444p16le")]
     skipped = sum(line is None for line in lines)
     lines = list(dict.fromkeys(line for line in lines if line))
     root = pathlib.Path(__file__).resolve().parent.parent

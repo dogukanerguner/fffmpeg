@@ -1203,6 +1203,75 @@ pub(crate) fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 // APNG: frames arrive as complete PNG files carrying an fcTL chunk (see `apng.rs`)
 // ---------------------------------------------------------------------------------
 
+/// Pictures of an animation: only the rectangle that changed, except for the first one.
+pub(crate) struct ApngEncoder {
+    options: EncOptions,
+    last: Option<VideoFrame>,
+}
+
+impl ApngEncoder {
+    pub(crate) fn new(options: EncOptions) -> ApngEncoder {
+        ApngEncoder { options, last: None }
+    }
+
+    pub(crate) fn encode(&mut self, frame: &VideoFrame) -> Result<Vec<u8>> {
+        let part = self.last.as_ref().and_then(|last| changed_part(last, frame));
+        let data = match part {
+            None => encode(frame, &self.options)?,
+            Some((x, y, part)) => {
+                let mut fctl = [0u8; 26];
+                for (o, v) in [(4, part.width), (8, part.height), (12, x), (16, y)] {
+                    fctl[o..o + 4].copy_from_slice(&(v as u32).to_be_bytes());
+                }
+                let mut chunk = Vec::with_capacity(38);
+                put_chunk(&mut chunk, b"fcTL", &fctl);
+                encode_with(&part, &self.options, &chunk)?
+            }
+        };
+        self.last = Some(frame.clone());
+        Ok(data)
+    }
+}
+
+/// The smallest rectangle of `cur` with all that differs from `last` (one pixel if nothing
+/// does). `None`: the pictures cannot be compared, or have less than a byte per pixel.
+fn changed_part(last: &VideoFrame, cur: &VideoFrame) -> Option<(usize, usize, VideoFrame)> {
+    let (w, h) = (cur.width, cur.height);
+    let desc = cur.format.desc();
+    let bpp = desc.bpp as usize / 8;
+    let same_palette = || last.planes.get(1).map(|p| &p.data) == cur.planes.get(1).map(|p| &p.data);
+    if bpp == 0 || (last.format, last.width, last.height) != (cur.format, w, h) || !same_palette() {
+        return None;
+    }
+    let line = |f: &VideoFrame, y: usize| y * f.planes[0].stride..y * f.planes[0].stride + w * bpp;
+    let (mut left, mut right, mut rows) = (w, 0, None);
+    for y in 0..h {
+        let (a, b) = (last.planes[0].data.get(line(last, y))?, cur.planes[0].data.get(line(cur, y))?);
+        if a == b {
+            continue;
+        }
+        let differs = |i: &usize| a[*i] != b[*i];
+        left = left.min((0..left * bpp).find(differs).map_or(left, |i| i / bpp));
+        right = right.max((right * bpp..w * bpp).rev().find(differs).map_or(right, |i| i / bpp + 1));
+        rows = Some((rows.map_or(y, |(first, _)| first), y + 1));
+    }
+    let (left, right, (top, bottom)) = match rows {
+        Some(rows) => (left, right, rows),
+        None => (0, 1, (0, 1)),
+    };
+    let mut part = VideoFrame::new(cur.format, right - left, bottom - top);
+    part.copy_props(cur);
+    let stride = part.planes[0].stride;
+    for (y, out) in (top..bottom).zip(part.planes[0].data.chunks_mut(stride)) {
+        let from = y * cur.planes[0].stride;
+        out[..(right - left) * bpp].copy_from_slice(&cur.planes[0].data[from + left * bpp..from + right * bpp]);
+    }
+    if let (Some(to), Some(from)) = (part.planes.get_mut(1), cur.planes.get(1)) {
+        to.data.clone_from(&from.data);
+    }
+    Some((left, top, part))
+}
+
 pub(crate) struct ApngDecoder {
     width: usize,
     height: usize,

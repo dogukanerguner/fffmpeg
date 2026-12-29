@@ -62,6 +62,8 @@ fn key_level(diff: f64, similarity: f64, blend: f64, max: i32) -> i32 {
 
 struct ColorKey {
     key: Rgba,
+    similarity: f64,
+    blend: f64,
     /// Alpha indexed by the squared RGB distance (0 ..= 3·255²).
     lut: Vec<u8>,
 }
@@ -74,14 +76,28 @@ fn make_colorkey(o: &Options) -> Result<Box<dyn Filter>> {
     let lut = (0..=3 * 255 * 255)
         .map(|d2| key_alpha((d2 as f64 / (255.0 * 255.0 * 3.0)).sqrt(), similarity, blend))
         .collect();
-    Ok(common::wrap(ColorKey { key, lut }))
+    Ok(common::wrap(ColorKey { key, similarity, blend, lut }))
 }
 
 impl VideoFilter for ColorKey {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(RGB_ALPHA.to_vec())
+        Some(RGB_ALPHA.iter().copied().chain([PixelFormat::Rgba64le]).collect())
     }
     fn filter(&mut self, mut f: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
+        if f.format == PixelFormat::Rgba64le {
+            let key = [self.key.r, self.key.g, self.key.b].map(|v| v as f64 * 257.0);
+            let (similarity, blend, w, h) = (self.similarity, self.blend, f.width, f.height);
+            common::par_rows(&mut f.planes[0], h, |_, row| {
+                for px in row[..w * 8].as_chunks_mut::<8>().0 {
+                    let sample = |i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]) as f64;
+                    let d2: f64 = (0..3).map(|i| (sample(i) - key[i]).powi(2)).sum();
+                    let level = key_level((d2 / (65535.0 * 65535.0 * 3.0)).sqrt(), similarity, blend, 65535);
+                    px[6..].copy_from_slice(&(level as u16).to_le_bytes());
+                }
+            });
+            out.push(f);
+            return Ok(());
+        }
         let (r, g, b, a, _) = rgb8_layout(f.format).unwrap_or((0, 1, 2, Some(3), 4));
         let a = a.unwrap_or(3);
         let (kr, kg, kb) = (self.key.r as i32, self.key.g as i32, self.key.b as i32);

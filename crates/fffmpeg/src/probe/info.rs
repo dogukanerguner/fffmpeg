@@ -529,6 +529,8 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         CodecId::Hevc => hevc_details(info, s, data),
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
+        #[cfg(feature = "image")]
+        CodecId::Tiff => info.codec_sar = fffmpeg_image::tiff_sar(data).map(|r| (r.num, r.den)),
         CodecId::Gif => {
             info.pix_fmt = Some("bgra".into());
             if data.len() > 12 && data.starts_with(b"GIF") && data[12] != 0 {

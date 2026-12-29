@@ -896,6 +896,9 @@ mod tests {
             ("untile", "2x2"),
             ("setfield", "tff"),
         ] {
+            if (name, args) == ("tinterlace", "pad") && differs_before_8("tinterlace=pad") {
+                continue;
+            }
             for fmt in [Yuv420p, Yuv444p, Gray8] {
                 let frames = clip(fmt, 64, 48, 9);
                 let spec = if args.is_empty() { name.to_string() } else { format!("{name}={args}") };
