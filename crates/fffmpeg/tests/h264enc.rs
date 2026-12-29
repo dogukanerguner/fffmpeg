@@ -485,7 +485,7 @@ fn option_errors_and_forced_key_pictures() {
     };
     fails(&["-preset", "warp"], "ultrafast");
     fails(&["-tune", "speed"], "zerolatency");
-    fails(&["-profile:v", "high422"], "baseline");
+    fails(&["-profile:v", "high444"], "baseline");
     fails(&["-level", "9.9"], "level");
     fails(&["-crf", "abc"], "crf");
     fails(&["-x264-params", "nonsense=1"], "nonsense");
@@ -582,6 +582,40 @@ fn default_software_encoder() {
     assert!(want == encode("b.h264", &["-c:v", "h264"]), "-c:v h264");
     assert!(want == encode("c.h264", &["-c:v", "libx264"]), "-c:v libx264");
     assert!(want == encode("d.h264", &[]), "no -c:v");
+}
+
+/// 4:2:2 pictures stay 4:2:2 (High 4:2:2) unless the command asks for something else.
+#[test]
+fn chroma_422() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("chroma-422");
+    let pattern = format!("testsrc2=s={W}x{H}:r=24");
+    for fmt in ["yuv422p", "yuv422p10le"] {
+        let src = d.path(&format!("{fmt}.mkv"));
+        ffmpeg(&["-f", "lavfi", "-i", &pattern, "-frames:v", "24", "-pix_fmt", fmt, "-c:v", "ffv1", &src]);
+        for (i, options) in
+            [&[][..], &["-preset", "ultrafast"], &["-preset", "veryfast", "-coder", "cavlc"]].into_iter().enumerate()
+        {
+            let out = d.path(&format!("{fmt}{i}.mp4"));
+            let mut a = vec!["-i", &src, "-c:v", "libfffh264"];
+            a.extend_from_slice(options);
+            a.push(&out);
+            fff(&a);
+            assert_eq!(probe(&out, "stream=profile,pix_fmt"), format!("High 4:2:2,{fmt}"), "{options:?}");
+            let raw = |bin: &str| {
+                ok(bin, &["-v", "error", "-nostdin", "-i", &out, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", fmt, "-"])
+                    .stdout
+            };
+            let (theirs, ours) = (raw("ffmpeg"), raw(FFFMPEG));
+            assert_eq!(theirs.len(), W * H * 2 * 24 * if fmt == "yuv422p" { 1 } else { 2 });
+            assert!(theirs == ours, "{fmt} {options:?}: decoders disagree");
+        }
+        let out = d.path(&format!("{fmt}-420.mp4"));
+        fff(&["-i", &src, "-c:v", "libfffh264", "-pix_fmt", "yuv420p", &out]);
+        assert_eq!(probe(&out, "stream=profile,pix_fmt"), "High,yuv420p");
+    }
 }
 
 /// 10-bit pictures stay 10-bit (High 10) unless the command asks for something else.

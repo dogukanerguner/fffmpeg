@@ -6,6 +6,8 @@
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
   at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
   A source with 10 bits is now encoded with 10 bits, as libx264 does; `-pix_fmt yuv420p` gives 8. WHIP outputs always get 8.
+- **H.264 with 4:2:2, without libx264** (High 4:2:2, 8 and 10 bits): `-pix_fmt yuv422p` and `yuv422p10le` work with `libfffh264` in every
+  preset. A 4:2:2 source is now encoded as 4:2:2, as libx264 does; `-pix_fmt yuv420p` gives 4:2:0.
 - **The built-in H.264 decoder takes High 10 and High 4:2:2**, with 4:0:0, 4:2:0 and 4:2:2, progressive and interlaced, on every
   platform; before, only VideoToolbox on macOS decoded them. Bit-exact with ffmpeg on the conformance streams of these profiles that were tested.
   With 10 bits it takes 0.72 to 0.80 times ffmpeg's time on a Neoverse-N2 (all threads), but 1.2 to 1.4 times on an EPYC 7763.

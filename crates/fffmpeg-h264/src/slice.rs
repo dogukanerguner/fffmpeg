@@ -379,7 +379,7 @@ impl Ctx {
             // SAFETY: the RBSP buffer is padded and outlives the slice.
             unsafe { self.cabac.init(self.cabac_base, self.cabac_len) };
             let variant = if h.slice_type == SLICE_I { 0 } else { 1 + h.cabac_init_idc as usize };
-            init_states(&mut self.cabac_state, variant, h.qp);
+            init_states(&mut self.cabac_state, variant, h.qp, self.format.chroma == 3);
         }
         if self.mbaff {
             return self.decode_slice_data_aff(h);

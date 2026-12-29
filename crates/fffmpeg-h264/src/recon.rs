@@ -298,14 +298,25 @@ impl Ctx {
         }
     }
 
-    /// Add the residual of one luma 4x4 block.
+    /// Coefficient counts by 4x4 block (see `SCAN8`) of luma or, in 4:4:4 video, of plane `p`.
     #[inline(always)]
-    unsafe fn add_luma4<const X: bool>(&mut self, blk: usize, dst: *mut u8) {
-        let n = self.nnz_cache[SCAN8[blk] as usize];
+    fn counts<const X: bool>(&self, p: usize) -> &[u8] {
+        if X && p > 0 {
+            &self.nnzc_cache[p - 1]
+        } else {
+            &self.nnz_cache
+        }
+    }
+
+    /// Add the residual of one 4x4 block of plane `p`.
+    #[inline(always)]
+    unsafe fn add_luma4<const X: bool>(&mut self, p: usize, blk: usize, dst: *mut u8) {
+        let n = self.counts::<X>(p)[SCAN8[blk] as usize];
         if n != 0 {
-            // SAFETY: block `blk < 16` is inside the buffer; the caller vouches for `dst`.
+            // SAFETY: block `blk < 16` of plane `p` is inside the buffer; the caller vouches
+            // for `dst`.
             unsafe {
-                let b = self.coef_at::<X>(blk);
+                let b = self.coef_at::<X>(16 * p + blk);
                 if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct4_dc_add)(dst, self.ls, b);
                 } else {
@@ -316,12 +327,12 @@ impl Ctx {
     }
 
     #[inline(always)]
-    unsafe fn add_luma8<const X: bool>(&mut self, b8: usize, dst: *mut u8) {
-        let n = self.nnz8[b8];
+    unsafe fn add_luma8<const X: bool>(&mut self, p: usize, b8: usize, dst: *mut u8) {
+        let n = if X && p > 0 { self.nnzc8[p - 1][b8] } else { self.nnz8[b8] };
         if n != 0 {
             // SAFETY: as in `add_luma4`.
             unsafe {
-                let b = self.coef_at::<X>(4 * b8);
+                let b = self.coef_at::<X>(16 * p + 4 * b8);
                 if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct8_dc_add)(dst, self.ls, b);
                 } else {
@@ -332,8 +343,20 @@ impl Ctx {
     }
 
     pub fn recon_intra<const IL: bool, const X: bool>(&mut self) -> R<()> {
+        self.recon_intra_plane::<IL, X>(0)?;
+        if X && self.format.chroma == 3 {
+            self.recon_intra_plane::<IL, X>(1)?;
+            return self.recon_intra_plane::<IL, X>(2);
+        }
+        self.recon_intra_chroma::<IL, X>()
+    }
+
+    /// Luma, and in 4:4:4 video the other planes in the same way.
+    #[inline(always)]
+    fn recon_intra_plane<const IL: bool, const X: bool>(&mut self, p: usize) -> R<()> {
         const ERR: &str = "intra prediction from unavailable samples";
-        let y = self.luma_at::<X>();
+        let y = if X && p > 0 { self.chroma_at::<X>(p - 1) } else { self.luma_at::<X>() };
+        // (The planes of 4:4:4 video have the stride of luma.)
         let ls = self.ls;
         let bits = self.format.depth as u32;
         let (top, left, tl, tr) = (self.ia_top, self.ia_left, self.ia_topleft, self.ia_topright);
@@ -358,7 +381,14 @@ impl Ctx {
                 } else {
                     pred16(y, ls, self.intra16_mode, top, left);
                 }
-                if self.luma_dc_nz {
+                if X && p > 0 {
+                    if self.chroma_dc_nz[p - 1] {
+                        let Some(pps) = self.pps.as_ref() else { return Err("no active PPS") };
+                        let qmul = pps.dequant4[p][self.qpc[p - 1] as usize][0];
+                        let coef = (self.coef.0.as_mut_ptr() as *mut i32).add(256 * p);
+                        luma_dc(coef, &mut self.plane_dc32[p - 1], qmul);
+                    }
+                } else if self.luma_dc_nz {
                     let Some(pps) = self.pps.as_ref() else { return Err("no active PPS") };
                     let qmul = pps.dequant4[0][self.qp as usize][0];
                     if X {
@@ -370,8 +400,8 @@ impl Ctx {
                 for blk in 0..16 {
                     let (bx, by) = BLK_XY[blk];
                     let d = y.offset(by as isize * 4 * ls + self.sx::<X>(bx as isize * 4));
-                    let b = self.coef_at::<X>(blk);
-                    if self.nnz_cache[SCAN8[blk] as usize] != 0 {
+                    let b = self.coef_at::<X>(16 * p + blk);
+                    if self.counts::<X>(p)[SCAN8[blk] as usize] != 0 {
                         (self.dsp.idct4_add_tr)(d, ls, b);
                     } else if first::<X>(b) != 0 {
                         (self.dsp.idct4_dc_add)(d, ls, b);
@@ -407,7 +437,7 @@ impl Ctx {
                         let e = edge8(d, ls, has_top, has_left, has_tl, has_top && has_tr);
                         pred_nxn::<8>(d, ls, mode, &e, has_top, has_left);
                     }
-                    self.add_luma8::<X>(b8, d);
+                    self.add_luma8::<X>(p, b8, d);
                 }
             } else {
                 for blk in 0..16usize {
@@ -442,10 +472,22 @@ impl Ctx {
                         let e = edge4(d, ls, has_top, has_left, has_tl, has_top && has_tr);
                         pred_nxn::<4>(d, ls, mode, &e, has_top, has_left);
                     }
-                    self.add_luma4::<X>(blk, d);
+                    self.add_luma4::<X>(p, blk, d);
                 }
             }
+        }
+        Ok(())
+    }
 
+    /// The chroma planes of the other formats.
+    #[inline(always)]
+    fn recon_intra_chroma<const IL: bool, const X: bool>(&mut self) -> R<()> {
+        const ERR: &str = "intra prediction from unavailable samples";
+        let bits = self.format.depth as u32;
+        let (top, left, tl) = (self.ia_top, self.ia_left, self.ia_topleft);
+        let lh = if IL && self.mbaff { self.ia_left_h } else { [left; 2] };
+        // SAFETY: as in `recon_intra_plane`.
+        unsafe {
             if X && self.format.chroma == 0 {
                 self.gray_chroma();
                 return Ok(());
@@ -510,6 +552,8 @@ impl Ctx {
         // SAFETY: detached from `self`; the table is not modified while decoding.
         let dsp: &crate::dsp::Dsp = unsafe { &*(&self.dsp as *const _) };
         let (ls, cs) = (self.ls, self.cs);
+        // 4:4:4: the other planes have blocks of the size of luma, and its interpolation.
+        let full = X && self.format.chroma == 3;
         // Log2 of the chroma subsampling.
         let (sx, sy) = if X { ((self.mb_cw == 8) as i32, (self.mb_ch == 8) as i32) } else { (1, 1) };
         let ch = h >> sy;
@@ -530,14 +574,20 @@ impl Ctx {
                 8 => 1,
                 _ => 2,
             };
+            let lwc = lw + !full as usize;
             if r0 >= 0 && r1 >= 0 {
                 let ref0 = &*(&self.refs[rs][0][r0 as usize & 31] as *const RefPic);
                 let ref1 = &*(&self.refs[rs][1][r1 as usize & 31] as *const RefPic);
                 let (mv0, mv1) = (self.mv_cache[0][idx], self.mv_cache[1][idx]);
                 self.need_ref(rs, 0, r0 as usize & 31, py + (mv0.y as i32 >> 2) + h as i32 + 3);
                 self.need_ref(rs, 1, r1 as usize & 31, py + (mv1.y as i32 >> 2) + h as i32 + 3);
-                self.mc_luma::<IL, X>(false, dy, ref0, px, py, w, h, mv0);
-                self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, ref0, px, py, w, h, mv0);
+                self.mc_luma::<IL, X>(0, false, dy, ref0, px, py, w, h, mv0);
+                if full {
+                    self.mc_luma::<IL, X>(1, false, dc[0], ref0, px, py, w, h, mv0);
+                    self.mc_luma::<IL, X>(2, false, dc[1], ref0, px, py, w, h, mv0);
+                } else {
+                    self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, ref0, px, py, w, h, mv0);
+                }
                 let (w0, w1) =
                     (&self.weights[0][(r0 as usize & 31) >> wsh], &self.weights[1][(r1 as usize & 31) >> wsh]);
                 // (log2 denominator, weight 0, weight 1, combined offset) for luma, Cb, Cr.
@@ -575,13 +625,23 @@ impl Ctx {
                 }
                 let tmp = self.tmp.as_mut_ptr() as *mut u8;
                 match wl {
-                    None => self.mc_luma::<IL, X>(true, dy, ref1, px, py, w, h, mv1),
+                    None => self.mc_luma::<IL, X>(0, true, dy, ref1, px, py, w, h, mv1),
                     Some((d, a, b, o)) => {
-                        self.mc_luma::<IL, X>(false, tmp, ref1, px, py, w, h, mv1);
+                        self.mc_luma::<IL, X>(0, false, tmp, ref1, px, py, w, h, mv1);
                         (dsp.biweight[lw])(dy, tmp, ls, h as i32, d, a, b, o);
                     }
                 }
                 match wc {
+                    _ if full => {
+                        for c in 0..2 {
+                            let Some((d, a, b, o)) = wc.map(|p| p[c]) else {
+                                self.mc_luma::<IL, X>(1 + c, true, dc[c], ref1, px, py, w, h, mv1);
+                                continue;
+                            };
+                            self.mc_luma::<IL, X>(1 + c, false, tmp, ref1, px, py, w, h, mv1);
+                            (dsp.biweight[lw])(dc[c], tmp, cs, h as i32, d, a, b, o);
+                        }
+                    }
                     None => self.mc_chroma::<IL, X>(&dsp.avg_chroma, dc, ref1, px, py, w, h, mv1),
                     Some(p) => {
                         // Both planes go through the scratch buffer: Cb at 0, Cr 8 samples to the right.
@@ -638,8 +698,13 @@ impl Ctx {
                 let rp = &*(&self.refs[rs][list][r as usize & 31] as *const RefPic);
                 let mv = self.mv_cache[list][idx];
                 self.need_ref(rs, list, r as usize & 31, py + (mv.y as i32 >> 2) + h as i32 + 3);
-                self.mc_luma::<IL, X>(false, dy, rp, px, py, w, h, mv);
-                self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, rp, px, py, w, h, mv);
+                self.mc_luma::<IL, X>(0, false, dy, rp, px, py, w, h, mv);
+                if full {
+                    self.mc_luma::<IL, X>(1, false, dc[0], rp, px, py, w, h, mv);
+                    self.mc_luma::<IL, X>(2, false, dc[1], rp, px, py, w, h, mv);
+                } else {
+                    self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, rp, px, py, w, h, mv);
+                }
                 if self.weight_mode == 1 {
                     let we = &self.weights[list][(r as usize & 31) >> wsh];
                     if we.luma_flag {
@@ -647,7 +712,7 @@ impl Ctx {
                     }
                     if we.chroma_flag {
                         for c in 0..2 {
-                            (dsp.weight[lw + 1])(
+                            (dsp.weight[lwc])(
                                 dc[c],
                                 cs,
                                 ch as i32,
@@ -666,6 +731,7 @@ impl Ctx {
     #[allow(clippy::too_many_arguments)]
     unsafe fn mc_luma<const IL: bool, const X: bool>(
         &mut self,
+        plane: usize,
         avg: bool,
         dst: *mut u8,
         rp: &RefPic,
@@ -713,9 +779,9 @@ impl Ctx {
                 yi < top || yi + h as i32 + bottom > (self.mb_h * 16) as i32
             };
             let src = if xi < left || xi + w as i32 + right > (self.mb_w * 16) as i32 || outside {
-                self.edge_luma::<X>(rp.planes[0], xi, yi, w, h, field)
+                self.edge_luma::<X>(rp.planes[plane], xi, yi, w, h, field)
             } else {
-                rp.planes[0].offset(yi as isize * ls + self.sx::<X>(xi as isize))
+                rp.planes[plane].offset(yi as isize * ls + self.sx::<X>(xi as isize))
             };
             f(dst, src, ls)
         }
@@ -983,30 +1049,39 @@ impl Ctx {
             if self.cbp == 0 {
                 return;
             }
-            if self.cbp & 15 != 0 {
-                let y = self.luma_at::<X>();
+            let full = X && self.format.chroma == 3;
+            for p in 0..if full { 3 } else { 1 } {
+                if self.cbp & 15 == 0 {
+                    break;
+                }
+                let y = if X && p > 0 { self.chroma_at::<X>(p - 1) } else { self.luma_at::<X>() };
                 let ls = self.ls;
                 if t & MB_T8X8 != 0 {
                     for b8 in 0..4usize {
                         self.add_luma8::<X>(
+                            p,
                             b8,
                             y.offset((b8 >> 1) as isize * 8 * ls + self.sx::<X>((b8 & 1) as isize * 8)),
                         );
                     }
                 } else {
                     // Only the blocks with coefficients, not a test per block.
-                    let mut coded = coded_blocks(&self.nnz_cache);
+                    let mut coded =
+                        if X && p > 0 { coded_blocks(&self.nnzc_cache[p - 1]) } else { coded_blocks(&self.nnz_cache) };
                     while coded != 0 {
                         let at = coded.trailing_zeros() as usize;
                         coded &= coded - 1;
                         self.add_luma4::<X>(
+                            p,
                             RASTER[at] as usize,
                             y.offset((at >> 2) as isize * 4 * ls + self.sx::<X>((at & 3) as isize * 4)),
                         );
                     }
                 }
             }
-            if X {
+            if full {
+                // (Done above.)
+            } else if X {
                 self.add_chroma_residual_ext(false);
             } else {
                 self.add_chroma_residual(false);

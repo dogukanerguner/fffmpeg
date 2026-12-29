@@ -678,6 +678,14 @@ impl Ctx {
         unsafe { self.filter_edge(y, c, ls, cs, true, 1, bs, &th, c_same) }
     }
 
+    /// [`Ctx::filter_edge`] for 4:4:4 video: the filter of luma for all planes.
+    unsafe fn filter_full(&self, y: *mut u8, c: [*mut u8; 2], ls: isize, dir: usize, bs: Strength, th: &[Thresh; 3]) {
+        for (p, th) in [y, c[0], c[1]].into_iter().zip(th) {
+            // SAFETY: forwarded.
+            unsafe { self.filter_edge(p, c, ls, ls, false, dir, bs, &[*th; 3], false) };
+        }
+    }
+
     /// Thresholds (luma, Cb, Cr) for the edge between the macroblock with `qp` /
     /// chroma QPs `qpc` in slice `sd` and macroblock `n`.
     #[inline(always)]
@@ -757,14 +765,15 @@ impl Ctx {
                     )
                 };
                 let depth = self.format.depth as u32;
+                let half = self.mb_cw == 8;
                 if self.px == 0 {
                     edge_rows::<u8>(y, ls, 2, false, g_bs, &th[0], depth);
-                    edge_rows::<u8>(c[0], cs, crows as usize / 4, true, g_bs, &th[1], depth);
-                    edge_rows::<u8>(c[1], cs, crows as usize / 4, true, g_bs, &th[2], depth);
+                    edge_rows::<u8>(c[0], cs, crows as usize / 4, half, g_bs, &th[1], depth);
+                    edge_rows::<u8>(c[1], cs, crows as usize / 4, half, g_bs, &th[2], depth);
                 } else {
                     edge_rows::<u16>(y, ls, 2, false, g_bs, &th[0], depth);
-                    edge_rows::<u16>(c[0], cs, crows as usize / 4, true, g_bs, &th[1], depth);
-                    edge_rows::<u16>(c[1], cs, crows as usize / 4, true, g_bs, &th[2], depth);
+                    edge_rows::<u16>(c[0], cs, crows as usize / 4, half, g_bs, &th[1], depth);
+                    edge_rows::<u16>(c[1], cs, crows as usize / 4, half, g_bs, &th[2], depth);
                 }
             }
         }
@@ -785,6 +794,8 @@ impl Ctx {
     ) {
         let t = self.type_of(m.xy);
         let nz = self.nz_mask[m.xy] as u32;
+        // (The other planes of 4:4:4 video get the filter of luma.)
+        let half = self.mb_cw == 8;
         for j in 0..2usize {
             let n = m.top + j * self.mb_w;
             if self.slice_table[n] == u32::MAX {
@@ -807,8 +818,8 @@ impl Ctx {
             // SAFETY: rows of the current macroblock and of the pair above it.
             unsafe {
                 self.filter(m.y.offset(j * m.ls), 2 * m.ls, false, 1, bs, &th[0]);
-                self.filter(m.c[0].offset(j * m.cs), 2 * m.cs, true, 1, bs, &th[1]);
-                self.filter(m.c[1].offset(j * m.cs), 2 * m.cs, true, 1, bs, &th[2]);
+                self.filter(m.c[0].offset(j * m.cs), 2 * m.cs, half, 1, bs, &th[1]);
+                self.filter(m.c[1].offset(j * m.cs), 2 * m.cs, half, 1, bs, &th[2]);
             }
         }
     }
@@ -825,6 +836,8 @@ impl Ctx {
             return;
         }
         let (ls, cs) = (m.ls, m.cs);
+        // 4:4:4: the other planes are filtered like luma.
+        let full = X && self.mb_cw == 16;
         let ylim = m.ylim;
         let (a_off, b_off) = (sd.alpha_offset as i32, sd.beta_offset as i32);
         // SAFETY: `xy` and its checked neighbours are inside the picture.
@@ -936,7 +949,11 @@ impl Ctx {
                         ]
                     };
                     let c_same = same_offsets(&sd.chroma_qp_offset) && same_offsets(&noff);
-                    self.filter_edge(y, c, ls, cs, true, dir, bs, &th, c_same);
+                    if full {
+                        self.filter_full(y, c, ls, dir, bs, &th);
+                    } else {
+                        self.filter_edge(y, c, ls, cs, true, dir, bs, &th, c_same);
+                    }
                 }
                 let mv_edges = if dir == 0 { mv_v } else { mv_h };
                 if !intra && nz == 0 && mv_edges == 0 {
@@ -944,7 +961,7 @@ impl Ctx {
                 }
                 // Across the rows of 4:2:2 every edge of luma has one of chroma at the same
                 // height, also where the luma transform is 8x8.
-                let tall = X && dir == 1 && self.mb_ch == 16;
+                let tall = X && !full && dir == 1 && self.mb_ch == 16;
                 for edge in 1..4usize {
                     let luma = !(t8 && edge != 2);
                     if !luma && !tall {
@@ -971,6 +988,11 @@ impl Ctx {
                         y.offset(step)
                     };
                     let c_same = same_offsets(&sd.chroma_qp_offset);
+                    if full {
+                        let by = if dir == 1 { step * ls } else { step << self.px };
+                        self.filter_full(y, c.map(|p| p.wrapping_offset(by)), ls, dir, bs, &inner);
+                        continue;
+                    }
                     if tall {
                         let c = c.map(|p| p.wrapping_offset(step * cs));
                         self.filter_tall(y, c, ls, cs, luma, bs, &inner, c_same);

@@ -528,7 +528,10 @@ late. The worst one was 2.4 dB lower than libx264's at 1 Mbit/s, where that one'
 with 10 bits is encoded with 10 bits unless `-pix_fmt yuv420p` asks for 8 (WHIP outputs always get 8), `-crf` means the same as
 with 8 bits, and `-qp` runs from 0 to 63: 12 more than with 8 bits for the same quantiser.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
+4:2:2 (High 4:2:2, `-pix_fmt yuv422p` or `yuv422p10le`) works in the same way, with every preset. A 4:2:2 source stays 4:2:2, as with libx264; most
+browsers and hardware decoders play only 4:2:0, which `-pix_fmt yuv420p` gives (WHIP outputs always get it).
+
+Not there: interlaced coding, 4:4:4, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
 are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
@@ -608,6 +611,14 @@ With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at 
 | bits | −35 / −36 % | −15 / −12 % | −5 / −5 % | −1 / −3 % | −3 / +1 % | −7 / −4 % | −11 / −7 % |
 | x86-64 (EPYC 7763), one thread / all | 1.84 / 1.63 | 1.21 / 1.05 | 0.98 / 0.94 | 0.90 / 0.83 | 0.87 / 0.78 | 0.94 / 0.84 | 0.98 / 0.90 |
 | arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
+
+4:2:2 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
+all planes / SSIM). Screen content is the weak spot: at `medium` that clip needs 10 % (8 bits) and 26 % (10 bits) more than with libx264.
+
+| | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---|---|---|---|---|---|
+| 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −5 / −4 / −7 % | −1 / +1 / −2 % | −6 / −2 / 0 % | −10 / −5 / −4 % | −13 / −8 / −6 % |
+| 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −4 / −2 / −5 % | 0 / +2 / 0 % | −5 / 0 / +3 % | −9 / −4 / 0 % | −12 / −7 / −3 % |
 
 ### Things ffmpeg does not have
 

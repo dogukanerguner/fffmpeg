@@ -345,8 +345,39 @@ pub struct WeightEntry {
 /// CABAC context offsets of `significant_coeff_flag` and `last_significant_coeff_flag`
 /// by block category (0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC,
 /// 4 chroma AC, 5 luma 8x8), for frame and field macroblocks.
-pub static SIG_BASE: [[u16; 6]; 2] = [[105, 120, 134, 149, 152, 402], [277, 292, 306, 321, 324, 436]];
-pub static LAST_BASE: [[u16; 6]; 2] = [[166, 181, 195, 210, 213, 417], [338, 353, 367, 382, 385, 451]];
+///
+/// In 4:4:4 video Cb has the categories 6 to 9 and Cr 10 to 13 (as 0, 1, 2 and 5 for luma),
+/// with contexts `PLANE_CTX` and twice that further on.
+pub static SIG_BASE: [[u16; 14]; 2] = [planes([105, 120, 134, 149, 152, 402]), planes([277, 292, 306, 321, 324, 436])];
+pub static LAST_BASE: [[u16; 14]; 2] = [planes([166, 181, 195, 210, 213, 417]), planes([338, 353, 367, 382, 385, 451])];
+/// Where the interleaved flags (see `cabac::slot`) of each category start.
+pub static MAP_BASE: [[u16; 14]; 2] = [maps(&SIG_BASE[0], 105), maps(&SIG_BASE[1], 277)];
+
+/// The categories of all planes from those of luma and 4:2:0 chroma.
+pub const fn planes(luma: [u16; 6]) -> [u16; 14] {
+    let mut t = [0; 14];
+    let mut cat = 0;
+    while cat < 14 {
+        t[cat] = if cat < 6 {
+            luma[cat]
+        } else {
+            luma[[0, 1, 2, 5][(cat - 6) % 4]] + (crate::cabac::PLANE_CTX * (1 + (cat - 6) / 4)) as u16
+        };
+        cat += 1;
+    }
+    t
+}
+
+const fn maps(sig: &[u16; 14], first: u16) -> [u16; 14] {
+    let mut t = [0; 14];
+    let mut cat = 0;
+    while cat < 14 {
+        let plane = if cat < 6 { 0 } else { (crate::cabac::PLANE_CTX * (1 + (cat - 6) / 4)) as u16 };
+        t[cat] = 2 * (sig[cat] - plane) - first + plane;
+        cat += 1;
+    }
+    t
+}
 
 /// Aligned coefficient storage: 16 luma, 4 Cb and 4 Cr blocks of 16. With `Ctx::ext`
 /// the coefficients are `i32` and there are 16 blocks of each plane.
@@ -564,8 +595,9 @@ pub struct Ctx {
     pub scan4_dc: &'static [u8; 16],
     pub scan8: &'static [u8; 64],
     pub scan8_cavlc: &'static [[u8; 16]; 4],
-    pub sig_base: &'static [u16; 6],
-    pub last_base: &'static [u16; 6],
+    pub sig_base: &'static [u16; 14],
+    pub map_base: &'static [u16; 14],
+    pub last_base: &'static [u16; 14],
     pub sig8: &'static [u8; 63],
     pub qp: i32,
     pub qpc: [i32; 2],
@@ -599,6 +631,10 @@ pub struct Ctx {
     pub nnzc_cache: [[u8; 40]; 2],
     /// Total coefficients of each 8x8 luma block when the 8x8 transform is used.
     pub nnz8: [u8; 4],
+    /// The same of Cb and Cr in 4:4:4 video.
+    pub nnzc8: [[u8; 4]; 2],
+    /// Intra16x16 DC levels of Cb and Cr in 4:4:4 video.
+    pub plane_dc32: [[i32; 16]; 2],
     pub coef: Box<Coefs>,
     pub luma_dc: [i16; 16],
     pub chroma_dc: [[i16; 4]; 2],
@@ -644,7 +680,7 @@ pub fn fill_rect<T: Copy>(c: &mut [T; 40], idx: usize, w: usize, h: usize, v: T)
 /// The luma blocks of the macroblock with coefficients, from `nnz_cache`: bit
 /// `4 * y + x` for the block in column `x`, row `y`.
 #[inline(always)]
-pub fn coded_blocks(c: &[u8; 64]) -> u16 {
+pub fn coded_blocks<const N: usize>(c: &[u8; N]) -> u16 {
     let mut mask = 0;
     for y in 0..4 {
         let row = u32::from_le_bytes([c[12 + 8 * y], c[13 + 8 * y], c[14 + 8 * y], c[15 + 8 * y]]);
@@ -784,6 +820,7 @@ impl Ctx {
             scan8: &ZIGZAG8_T,
             scan8_cavlc: &ZIGZAG8_CAVLC,
             sig_base: &SIG_BASE[0],
+            map_base: &MAP_BASE[0],
             last_base: &LAST_BASE[0],
             sig8: &SIG_CTX_8X8,
             qp: 26,
@@ -810,6 +847,8 @@ impl Ctx {
             ipred_cache: [-1; 40],
             nnz_cache: [0; 64],
             nnzc_cache: [[0; 40]; 2],
+            nnzc8: [[0; 4]; 2],
+            plane_dc32: [[0; 16]; 2],
             nnz8: [0; 4],
             coef: Box::new(Coefs([0; 2 * 48 * 16])),
             luma_dc: [0; 16],
@@ -1057,6 +1096,7 @@ impl Ctx {
         self.scan8 = [&ZIGZAG8_T, &FIELD8_T][f];
         self.scan8_cavlc = [&ZIGZAG8_CAVLC, &FIELD8_CAVLC][f];
         self.sig_base = &SIG_BASE[f];
+        self.map_base = &MAP_BASE[f];
         self.last_base = &LAST_BASE[f];
         self.sig8 = [&SIG_CTX_8X8, &SIG_CTX_8X8_FIELD][f];
     }
@@ -1322,6 +1362,30 @@ impl Ctx {
                     unavailable
                 };
                 c[12 + 8 * i..16 + 8 * i].fill(0);
+            }
+        }
+    }
+
+    /// 4:4:4 video with CABAC, a macroblock with the 8x8 transform: `coded_block_flag` of its
+    /// 8x8 blocks is predicted from 8x8 blocks only (clause 9.3.3.1.1.9): neighbours with the
+    /// 4x4 transform count as blocks without coefficients.
+    pub fn only_8x8_neighbours(&mut self) {
+        let small = |t: u16| t != 0 && t & (MB_T8X8 | MB_PCM) == 0;
+        let left = if self.mbaff {
+            std::array::from_fn(|h| self.left_type != 0 && small(self.type_of(self.left_xy[h])))
+        } else {
+            [small(self.left_type); 2]
+        };
+        let top = small(self.top_type);
+        let [cb, cr] = &mut self.nnzc_cache;
+        for c in [&mut self.nnz_cache[..], &mut cb[..], &mut cr[..]] {
+            if top {
+                c[4..8].fill(0);
+            }
+            for i in 0..4 {
+                if left[i >> 1] {
+                    c[11 + 8 * i] = 0;
+                }
             }
         }
     }

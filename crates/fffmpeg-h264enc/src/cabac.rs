@@ -405,7 +405,7 @@ mod tests {
             assert_ne!(*bytes.last().unwrap(), 0);
             bytes.extend_from_slice(&[0; 16]);
             let mut st = [0u64; dec::NUM_CTX];
-            dec::init_states(&mut st, variant, qp);
+            dec::init_states(&mut st, variant, qp, false);
             let mut d = dec::Cabac::empty();
             // SAFETY: `bytes` outlives `d` and has 16 bytes of padding.
             unsafe { d.init(bytes.as_ptr(), bytes.len() - 16) };

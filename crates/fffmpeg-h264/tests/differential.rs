@@ -195,6 +195,17 @@ cases! {
     high422_mbaff: "mp4", I_MOTION, 40, "-pix_fmt yuv422p10le -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4";
     high422_mbaff_cavlc: "mp4", I_MOTION, 40, "-pix_fmt yuv422p -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2";
     high422_pcm: "mp4", NOISE, 10, "-pix_fmt yuv422p10le -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high444: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -bf 3 -refs 4";
+    high444_cavlc: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -coder 0 -bf 2";
+    high444_10bit: "mp4", MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 3 -refs 4 -preset slower";
+    high444_10bit_no_8x8dct: "mp4", MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 2 -x264-params 8x8dct=0";
+    high444_matrices: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -bf 2 -x264-params cqm=jvt:cb-qp-offset=4";
+    high444_weighted: "mp4", FADE, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 2 -x264-params weightp=2:weightb=1";
+    high444_mbaff: "mp4", I_MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4";
+    high444_mbaff_cavlc: "mp4", I_MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2";
+    high444_pcm: "mp4", NOISE, 10, "-pix_fmt yuv444p -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high444_rgb: "mp4", MOTION, 40, "-pix_fmt gbrp -c:v libx264rgb -bf 2";
+    high444_odd_size: "mp4", "testsrc2=s=323x243:r=25", 20, "-pix_fmt yuv444p -c:v libx264 -bf 2";
     high422_odd_height: "mp4", "testsrc2=s=322x243:r=25", 20, "-pix_fmt yuv422p -c:v libx264 -bf 2";
     monochrome: "mp4", MOTION, 40, "-pix_fmt gray -c:v libx264 -bf 2";
     monochrome_cavlc: "mp4", MOTION, 40, "-pix_fmt gray -c:v libx264 -coder 0 -bf 2";
@@ -256,10 +267,7 @@ fn unsupported_streams_are_rejected_at_construction() {
         return;
     }
     let tmp = TempDir::new("unsupported");
-    let cases = [
-        ("lossless", "-pix_fmt yuv420p -c:v libx264 -qp 0"),
-        ("yuv444", "-pix_fmt yuv444p -c:v libx264 -profile:v high444"),
-    ];
+    let cases = [("lossless", "-pix_fmt yuv420p -c:v libx264 -qp 0")];
     for (name, enc) in cases {
         let file = tmp.path(&format!("{name}.mp4"));
         if let Err(e) = encode(MOTION, 5, enc, &file) {
