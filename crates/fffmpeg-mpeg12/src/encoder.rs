@@ -619,7 +619,12 @@ impl Mpeg12Encoder {
 /// The planes can be used again.
 fn give(p: Planes) {
     let mut f = VideoFrame::new(PixelFormat::Yuv420p, 0, 0);
-    f.planes = p.data.into_iter().zip(p.stride).map(|(data, stride)| fffmpeg_core::Plane { data, stride }).collect();
+    f.planes = p
+        .data
+        .into_iter()
+        .zip(p.stride)
+        .map(|(data, stride)| fffmpeg_core::Plane { data: data.into(), stride })
+        .collect();
     fffmpeg_core::planepool::give(Frame::Video(f));
 }
 

@@ -261,7 +261,7 @@ impl Mpeg12Decoder {
         let (_, sy) = shifts(seq.chroma);
         for (i, (mut data, stride)) in p.data.into_iter().zip(p.stride).enumerate() {
             data.truncate(stride * if i == 0 { seq.height } else { seq.height.div_ceil(1 << sy) });
-            f.planes.push(Plane { data, stride });
+            f.planes.push(Plane { data: data.into(), stride });
         }
         f.pts = stamp.pts;
         f.duration = stamp.duration;
