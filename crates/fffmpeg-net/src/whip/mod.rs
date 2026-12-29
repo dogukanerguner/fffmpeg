@@ -56,6 +56,8 @@ struct Settings {
     active: bool,
     buffer: usize,
     certificate: Option<dimpl::DtlsCertificate>,
+    /// RTP time of time 0.
+    base: Option<u32>,
 }
 
 impl Settings {
@@ -91,6 +93,7 @@ impl Settings {
             active,
             buffer: number("ts_buffer_size", 1 << 20, 0, 1 << 30)?.max(65_536),
             certificate,
+            base: Flags::parse(options)?.base,
         })
     }
 }
@@ -291,7 +294,7 @@ fn trouble(kind: io::ErrorKind, what: impl std::fmt::Display) -> Error {
     io::Error::new(kind, format!("whip: {what}")).into()
 }
 
-fn track(s: &Stream, size: usize, cname: &str) -> Result<(Sending, offer::Track)> {
+fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sending, offer::Track)> {
     let video = match s.params.codec_id {
         CodecId::H264 => true,
         CodecId::Opus => false,
@@ -312,7 +315,7 @@ fn track(s: &Stream, size: usize, cname: &str) -> Result<(Sending, offer::Track)
         let two = (s.params.channels == 2) as u8;
         ("opus/48000/2", format!("minptime=10;useinbandfec=1;stereo={two};sprop-stereo={two}"), &["nack"])
     };
-    let sending = Sending::new(packer, Flags::default(), cname);
+    let sending = Sending::new(packer, Flags { base, ..Flags::default() }, cname);
     let ssrc = sending.ssrc;
     Ok((sending, offer::Track { video, payload, map: map.into(), format, feedback, ssrc }))
 }
@@ -356,7 +359,7 @@ impl Whip {
         let (tracks, offered): (Vec<_>, Vec<_>) = streams
             .iter()
             // (the tag of SRTP is part of the packet)
-            .map(|s| track(s, o.size - srtp::OVERHEAD, &cname))
+            .map(|s| track(s, o.size - srtp::OVERHEAD, o.base, &cname))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

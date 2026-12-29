@@ -33,6 +33,14 @@ on:
         description: "Commits for the stress test, as a JSON list (default: this one)"
         required: false
         default: '[""]'
+      soak:
+        description: "Only the soak test (scripts/soak.py), for so many minutes"
+        required: false
+        default: ""
+      soak_restart:
+        description: "In the soak test the server is started again every so many minutes"
+        required: false
+        default: "20"
   pull_request:
     paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "crates/fffmpeg-net/src/rtsp/**", "crates/fffmpeg-net/src/link.rs", "crates/fffmpeg-net/src/whip/**", "scripts/whip-*", "scripts/rtmp-servers.sh", "scripts/rtsp-*", "scripts/rtp-servers.sh", "crates/fffmpeg-net/src/icecast.rs", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
 
@@ -48,7 +56,7 @@ env:
 
 jobs:
   servers:
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs.soak }}
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +101,7 @@ jobs:
 
   # The runner has no ffmpeg of its own, and the tests against it are skipped in ci.yml.
   windows:
-    if: ${{ !inputs.stress && contains(inputs.protocols || 'srt', 'srt') }}
+    if: ${{ !inputs.stress && !inputs.soak && contains(inputs.protocols || 'srt', 'srt') }}
     name: srt on Windows
     runs-on: windows-latest
     timeout-minutes: 40
@@ -122,7 +130,7 @@ jobs:
 
   # The handshake and the socket on another system, against the Windows build of MediaMTX.
   windows-whip:
-    if: ${{ !inputs.stress && contains(inputs.protocols || 'whip', 'whip') && !inputs.whip_parts }}
+    if: ${{ !inputs.stress && !inputs.soak && contains(inputs.protocols || 'whip', 'whip') && !inputs.whip_parts }}
     name: whip on Windows
     runs-on: windows-latest
     timeout-minutes: 90
@@ -182,5 +190,49 @@ jobs:
         with:
           name: dumps-${{ strategy.job-index }}
           path: ${{ runner.temp }}/dumps
+          if-no-files-found: ignore
+          retention-days: 5
+
+  # Hours of publishing beside ffmpeg; never red, the summary has the findings ("FAIL").
+  soak:
+    if: ${{ inputs.soak }}
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [rtmp, srt, rtsp, hls, whip]
+    name: soak ${{ matrix.protocol }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    continue-on-error: true
+    env:
+      # As it is released.
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: soak
+      - name: ffmpeg
+        timeout-minutes: 25
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/80retries
+          for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg nasm && break; sleep $((i * 20)); done
+          ffmpeg -version | head -1
+      - run: cargo build --release -p fffmpeg --bin fffmpeg
+      - name: Soak
+        timeout-minutes: 300
+        run: python3 scripts/soak.py target/release/fffmpeg ${{ matrix.protocol }} "${{ inputs.soak }}" "${{ inputs.soak_restart }}" soak 2>&1 | tee soak.txt || true
+      - name: Summary
+        if: always()
+        run: (echo '```'; sed -n '/^== /,$p' soak.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-${{ matrix.protocol }}
+          path: |
+            soak.txt
+            soak/*.log
           if-no-files-found: ignore
           retention-days: 5
