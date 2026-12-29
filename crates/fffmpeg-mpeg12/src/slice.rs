@@ -2,7 +2,7 @@
 use crate::bits::Bits;
 use crate::dct;
 use crate::header::{Picture, Scan, Sequence, FRAME};
-use crate::mc::{predict, Source};
+use crate::mc::{self, predict, Source};
 use crate::tables::{BACKWARD, COARSE_SCALE, FORWARD, INTRA, PATTERN, QUANT};
 use crate::vlc::{Tables, NOWHERE, RUN_END, RUN_ESCAPE, TABLES};
 
@@ -424,6 +424,9 @@ impl Job<'_> {
         dmv: [i32; 2],
     ) -> Halt<()> {
         let frame = self.pic.structure == FRAME;
+        if frame && mode == Mode::Whole && self.seq.chroma == 1 && self.whole::<WIDE>(band, (x, row), dirs, mv) {
+            return Ok(());
+        }
         let mine = self.parity();
         let mut average = false;
         for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
@@ -479,6 +482,58 @@ impl Job<'_> {
             average = true;
         }
         Ok(())
+    }
+
+    /// [`Job::predict`] for what is by far the most: frame vectors in 4:2:0. False if this
+    /// was not done (or in part, so that all has to be done again).
+    #[inline(always)]
+    fn whole<const WIDE: bool>(
+        &self,
+        band: &mut Band,
+        place: (usize, usize),
+        dirs: u8,
+        mv: &[[[i32; 2]; 2]; 2],
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            #[allow(unsafe_code)]
+            // SAFETY: the caller of `predict` promises AVX2.
+            return unsafe { self.whole_wide(band, place, dirs, mv) };
+        }
+        self.whole_on(band, place, dirs, mv)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn whole_wide(&self, band: &mut Band, place: (usize, usize), dirs: u8, mv: &[[[i32; 2]; 2]; 2]) -> bool {
+        self.whole_on(band, place, dirs, mv)
+    }
+
+    #[inline(always)]
+    fn whole_on(&self, band: &mut Band, (x, row): (usize, usize), dirs: u8, mv: &[[[i32; 2]; 2]; 2]) -> bool {
+        let to = (x * 16, (row - band.first) * 16);
+        let mut average = false;
+        for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
+            if dirs & flag == 0 {
+                continue;
+            }
+            let Some(from) = self.refs[s] else { return false };
+            let full = i32::from(self.pic.full_pel[s]);
+            let v = mv[0][s].map(|v| v << full);
+            let (px, py) = (x as i32 * 32, row as i32 * 32);
+            let luma = (px + v[0], py + v[1]);
+            let chroma = (px / 2 + v[0] / 2, py / 2 + v[1] / 2);
+            let done = if average {
+                mc::macroblock::<true>(from, luma, chroma, &mut band.planes, band.stride, to)
+            } else {
+                mc::macroblock::<false>(from, luma, chroma, &mut band.planes, band.stride, to)
+            };
+            if !done {
+                return false;
+            }
+            average = true;
+        }
+        true
     }
 
     /// The frame that holds the reference field of a field picture (7.6.2.1).

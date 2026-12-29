@@ -1,4 +1,5 @@
 //! Motion compensation (7.6.4): blocks from a reference at half sample positions.
+use crate::slice::Planes;
 
 /// A plane of a reference picture, or one field of it.
 #[derive(Clone, Copy)]
@@ -95,49 +96,122 @@ fn blend_n<const N: usize, const AVERAGE: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    use crate::simd::{load, mean, mean4, store, sums};
     if h == 0 {
         return;
     }
     // (no line is so far away that this overflows)
     let far = pitch.max(stride) < 1 << 24 && h <= 16;
     assert!(far && from.len() >= (h - 1 + half.1) * pitch + N + half.0 && out.len() >= (h - 1) * stride + N);
-    let (from, out) = (from.as_ptr(), out.as_mut_ptr());
-    // SAFETY: `x` is up to half.0 and `y` below h + half.1, as checked above.
-    let at = |x: usize, y: usize| unsafe { load::<N>(from.add(y * pitch + x)) };
-    // SAFETY: `y` is below h, as checked above.
-    let put = |y: usize, v| unsafe {
-        let to = out.add(y * stride);
+    // SAFETY: the lengths are checked above.
+    unsafe { blend_at::<N, AVERAGE, 1>([from.as_ptr()], pitch, half, h, [out.as_mut_ptr()], stride) }
+}
+
+/// The same block of `M` planes that are alike.
+///
+/// # Safety
+/// `h + half.1` lines of `N + half.0` samples can be read at each `from`, `h` of `N` samples
+/// can be read and written at each `out`, and nobody else uses them.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn blend_at<const N: usize, const AVERAGE: bool, const M: usize>(
+    from: [*const u8; M],
+    pitch: usize,
+    half: (usize, usize),
+    h: usize,
+    out: [*mut u8; M],
+    stride: usize,
+) {
+    use crate::simd::{load, mean, mean4, store, sums};
+    // SAFETY: `x` is up to half.0 and `y` below h + half.1, as promised.
+    let at = |p: usize, x: usize, y: usize| unsafe { load::<N>(from[p].add(y * pitch + x)) };
+    // SAFETY: `y` is below h, as promised.
+    let put = |p: usize, y: usize, v| unsafe {
+        let to = out[p].add(y * stride);
         store::<N>(to, if AVERAGE { mean(load::<N>(to), v) } else { v });
     };
     match half {
         (0, 0) => {
-            for y in 0..h {
-                put(y, at(0, y));
+            for p in 0..M {
+                for y in 0..h {
+                    put(p, y, at(p, 0, y));
+                }
             }
         }
         (_, 0) => {
-            for y in 0..h {
-                put(y, mean(at(0, y), at(1, y)));
+            for p in 0..M {
+                for y in 0..h {
+                    put(p, y, mean(at(p, 0, y), at(p, 1, y)));
+                }
             }
         }
         (0, _) => {
-            let mut above = at(0, 0);
-            for y in 0..h {
-                let below = at(0, y + 1);
-                put(y, mean(above, below));
-                above = below;
+            for p in 0..M {
+                let mut above = at(p, 0, 0);
+                for y in 0..h {
+                    let below = at(p, 0, y + 1);
+                    put(p, y, mean(above, below));
+                    above = below;
+                }
             }
         }
         _ => {
-            let mut above = sums(at(0, 0), at(1, 0));
-            for y in 0..h {
-                let below = sums(at(0, y + 1), at(1, y + 1));
-                put(y, mean4(above, below));
-                above = below;
+            for p in 0..M {
+                let mut above = sums(at(p, 0, 0), at(p, 1, 0));
+                for y in 0..h {
+                    let below = sums(at(p, 0, y + 1), at(p, 1, y + 1));
+                    put(p, y, mean4(above, below));
+                    above = below;
+                }
             }
         }
     }
+}
+
+/// A macroblock of a frame in 4:2:0 from `(x, y)` in half samples of the luma, of which
+/// `(ox, oy)` is the place in `out`. False if it is not in the picture as a whole: then
+/// nothing was done.
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) fn macroblock<const AVERAGE: bool>(
+    from: &Planes,
+    (x, y): (i32, i32),
+    chroma: (i32, i32),
+    out: &mut [&mut [u8]; 3],
+    stride: [usize; 3],
+    (ox, oy): (usize, usize),
+) -> bool {
+    let (s, t) = (from.stride, stride);
+    let split = |(x, y): (i32, i32)| ((x >> 1) as usize, (y >> 1) as usize, (x & 1) as usize, (y & 1) as usize);
+    let ((lx, ly, hx, hy), (cx, cy, kx, ky)) = (split((x, y)), split(chroma));
+    // (a negative place is a very large one)
+    let inside = (lx | ly | cx | cy | ox | oy) < 1 << 20
+        && lx + 16 + hx <= s[0]
+        && cx + 8 + kx <= s[1]
+        && s[0].max(t[0]).max(s[1]).max(t[1]) < 1 << 24
+        && s[1] == s[2]
+        && t[1] == t[2];
+    if !inside {
+        return false;
+    }
+    let (a, c) = (ly * s[0] + lx, cy * s[1] + cx);
+    let (b, d) = (oy * t[0] + ox, (oy >> 1) * t[1] + (ox >> 1));
+    let enough = from.data[0].len() >= a + (15 + hy) * s[0] + 16 + hx
+        && from.data[1].len().min(from.data[2].len()) >= c + (7 + ky) * s[1] + 8 + kx
+        && out[0].len() >= b + 15 * t[0] + 16
+        && out[1].len().min(out[2].len()) >= d + 7 * t[1] + 8;
+    if !enough {
+        return false;
+    }
+    // SAFETY: the last sample of every block is in its plane, as checked above; `out` is
+    // borrowed for this alone, and its planes are three slices.
+    unsafe {
+        let luma = [from.data[0].as_ptr().add(a)];
+        blend_at::<16, AVERAGE, 1>(luma, s[0], (hx, hy), 16, [out[0].as_mut_ptr().add(b)], t[0]);
+        let both = [from.data[1].as_ptr().add(c), from.data[2].as_ptr().add(c)];
+        let to = [out[1].as_mut_ptr().add(d), out[2].as_mut_ptr().add(d)];
+        blend_at::<8, AVERAGE, 2>(both, s[1], (kx, ky), 8, to, t[1]);
+    }
+    true
 }
 
 #[cfg(test)]
