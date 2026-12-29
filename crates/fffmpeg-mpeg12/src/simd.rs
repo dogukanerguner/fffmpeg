@@ -117,6 +117,22 @@ pub(crate) fn level<const ADD: bool>(v: i32, out: &mut [u8], stride: usize) {
     }
 }
 
+/// The squared differences of 8 rows of 8 samples.
+#[inline(always)]
+pub(crate) fn squares(a: &[u8], step: usize, b: &[u8], pitch: usize) -> u32 {
+    assert!(step.max(pitch) < 1 << 24 && a.len() >= step * 7 + 8 && b.len() >= pitch * 7 + 8);
+    let mut t = no_squares();
+    for y in 0..4 {
+        // SAFETY: `y * 2 + 1` is below 8; the lengths are checked above.
+        let two = |p: &[u8], step: usize| unsafe {
+            let p = p.as_ptr().add(y * 2 * step);
+            beside(load::<8>(p), load::<8>(p.add(step)))
+        };
+        t = squared(t, two(a, step), two(b, pitch));
+    }
+    sum_of(t)
+}
+
 /// The absolute differences of 8 rows of 8 samples from `left`, and of the 8 beside from `right`.
 #[inline(always)]
 pub(crate) fn sums_from(a: &[u8], pitch: usize, left: u8, right: u8) -> (u32, u32) {
@@ -258,6 +274,34 @@ mod arm {
     #[inline(always)]
     pub(crate) fn total_of(t: Total) -> u32 {
         unsafe { vaddlvq_u16(vaddq_u16(t.0, t.1)) }
+    }
+
+    /// The first halves of two rows.
+    #[inline(always)]
+    pub(crate) fn beside(a: Row, b: Row) -> Row {
+        unsafe { vcombine_u8(vget_low_u8(a), vget_low_u8(b)) }
+    }
+
+    /// Squares that were added up.
+    pub(crate) type Squares = uint32x4_t;
+
+    #[inline(always)]
+    pub(crate) fn no_squares() -> Squares {
+        unsafe { vdupq_n_u32(0) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn squared(t: Squares, a: Row, b: Row) -> Squares {
+        unsafe {
+            let d = vabdq_u8(a, b);
+            let low = vmull_u8(vget_low_u8(d), vget_low_u8(d));
+            vpadalq_u16(vpadalq_u16(t, low), vmull_high_u8(d, d))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sum_of(t: Squares) -> u32 {
+        unsafe { vaddvq_u32(t) }
     }
 
     #[derive(Clone, Copy)]
@@ -456,6 +500,37 @@ mod x86 {
     }
 
     /// Four rows of four, turned.
+    /// The first halves of two rows.
+    #[inline(always)]
+    pub(crate) fn beside(a: Row, b: Row) -> Row {
+        unsafe { _mm_unpacklo_epi64(a, b) }
+    }
+
+    /// Squares that were added up.
+    pub(crate) type Squares = __m128i;
+
+    #[inline(always)]
+    pub(crate) fn no_squares() -> Squares {
+        unsafe { _mm_setzero_si128() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn squared(t: Squares, a: Row, b: Row) -> Squares {
+        unsafe {
+            let (d, zero) = (_mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a)), _mm_setzero_si128());
+            let (low, high) = (_mm_unpacklo_epi8(d, zero), _mm_unpackhi_epi8(d, zero));
+            _mm_add_epi32(t, _mm_add_epi32(_mm_madd_epi16(low, low), _mm_madd_epi16(high, high)))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn sum_of(t: Squares) -> u32 {
+        unsafe {
+            let t = _mm_add_epi32(t, _mm_shuffle_epi32::<0b01_00_11_10>(t));
+            _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_shuffle_epi32::<0b10_11_00_01>(t))) as u32
+        }
+    }
+
     #[inline(always)]
     fn four(a: __m128, b: __m128, c: __m128, d: __m128) -> [__m128; 4] {
         unsafe {
@@ -718,6 +793,28 @@ mod portable {
 
     #[inline(always)]
     pub(crate) fn halves(t: Total) -> (u32, u32) {
+        t
+    }
+
+    #[inline(always)]
+    pub(crate) fn beside(a: Row, b: Row) -> Row {
+        std::array::from_fn(|i| if i < 8 { a[i] } else { b[i - 8] })
+    }
+
+    pub(crate) type Squares = u32;
+
+    #[inline(always)]
+    pub(crate) fn no_squares() -> Squares {
+        0
+    }
+
+    #[inline(always)]
+    pub(crate) fn squared(t: Squares, a: Row, b: Row) -> Squares {
+        t + a.iter().zip(&b).map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum::<u32>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn sum_of(t: Squares) -> u32 {
         t
     }
 

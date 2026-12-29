@@ -372,6 +372,9 @@ struct Coder<'a> {
     /// Levels per unit of a coefficient, by its place in a block.
     recip: [[[f32; 8]; 8]; 4],
     most: f32,
+    /// Squared differences of a predicted block, luma and chroma, below which every level is
+    /// zero: no coefficient is larger than the root of their sum.
+    empty: [u32; 2],
     /// The place in the scan by the place in a block.
     order: [u8; 64],
 }
@@ -397,7 +400,13 @@ impl<'a> Coder<'a> {
                 order[place] = n as u8;
             }
         }
-        Coder { job, source, set, scale, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 }, order }
+        let empty = [1, 3].map(|w| {
+            let least = job.scan.weight[w].iter().min().map_or(0.0, |&w| f32::from(w));
+            let first = (1.0 - set.rounding[1]).max(0.0) * least * scale as f32 / 16.0;
+            // (a little less, for what the transform's arithmetic adds)
+            (first * first * 0.999) as u32
+        });
+        Coder { job, source, set, scale, empty, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 }, order }
     }
 
     fn row(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
@@ -464,7 +473,13 @@ impl<'a> Coder<'a> {
         let split = !job.pic.plain && self.field_lines(band, x, c.intra);
         let mut pattern = 0u32;
         for (i, l) in levels.iter_mut().enumerate().take(blocks) {
-            let rows = self.residual::<C>(band, x, i, split, c.intra);
+            let (source, step, pred, pitch) = self.lines(band, x, i, split, c.intra);
+            let chroma = usize::from(i >= 4 && job.seq.chroma > 1);
+            if !c.intra && crate::simd::squares(source, step, pred, pitch) < self.empty[chroma] {
+                l.set = 0;
+                continue;
+            }
+            let rows = Self::residual::<C>(source, step, pred, pitch);
             self.quantise::<C>(dct::fdct::<C>(rows), i, c.intra, l);
             if c.intra || l.set != 0 {
                 pattern |= 0x800 >> i;
@@ -568,14 +583,27 @@ impl<'a> Coder<'a> {
         (p, line * stride[p] + (x * 16 >> sx) + bx, if split { stride[p] * 2 } else { stride[p] })
     }
 
-    /// The rows of block `i` less their prediction.
+    /// Block `i` in the source and its prediction, with the distances of their lines.
     #[inline(always)]
-    fn residual<C: Cpu>(&self, band: &Band, x: usize, i: usize, split: bool, intra: bool) -> [C::F; 8] {
+    fn lines<'b>(
+        &'b self,
+        band: &'b Band,
+        x: usize,
+        i: usize,
+        split: bool,
+        intra: bool,
+    ) -> (&'b [u8], usize, &'b [u8], usize) {
         let (p, from, step) = self.place(band.stride, x, i, split);
         let (_, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
         let base = (band.first * 16 >> sy) * band.stride[p];
         let source = &self.source.data[p][base + from..];
         let (pred, pitch) = if intra { (&[0; 8][..], 0) } else { (&band.planes[p][from..], step) };
+        (source, step, pred, pitch)
+    }
+
+    /// The rows of a block less their prediction.
+    #[inline(always)]
+    fn residual<C: Cpu>(source: &[u8], step: usize, pred: &[u8], pitch: usize) -> [C::F; 8] {
         assert!(step < 1 << 24 && source.len() >= step * 7 + 8 && pred.len() >= pitch * 7 + 8);
         let (source, pred) = (source.as_ptr(), pred.as_ptr());
         let mut rows = [C::splat(0.0); 8];
