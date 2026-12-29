@@ -272,3 +272,49 @@ impl Tables {
         Some(if v >> (size - 1) != 0 { v } else { v + 1 - (1 << size) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a look for two gives is what one after the other gives.
+    #[test]
+    fn two_codes_at_once() {
+        for table in &TABLES.coefficients {
+            let mut both = 0;
+            for bits in 0..1u32 << 16 {
+                let data = [(bits >> 8) as u8, bits as u8, 0x55, 0x55, 0, 0, 0, 0];
+                let mut b = Bits::new(&data);
+                let two = table.two(&b);
+                let first = table.peek(&b);
+                if two.is_other() {
+                    // the first one alone is too long for this, or no coefficient
+                    let short = first.run() <= usize::from(RUN_END) && first.len() <= Pair::BITS;
+                    assert!(!short, "{bits:#x}");
+                    continue;
+                }
+                let (mut n, mut len, mut ends) = (0, 0, false);
+                for (place, twice, sign) in [two.coefficient::<0>(), two.coefficient::<1>()] {
+                    if place == usize::from(NOWHERE) {
+                        assert_eq!((twice, sign), (0, 0));
+                        continue;
+                    }
+                    let e = table.peek(&b);
+                    assert_eq!((place, twice, sign), (n + e.run(), e.level() * 2, e.sign()), "{bits:#x}");
+                    n = place + 1;
+                    len += e.len();
+                    both += 1;
+                    b.drop(e.len());
+                }
+                if two.ends() {
+                    let e = table.peek(&b);
+                    assert_eq!(e.run(), usize::from(RUN_END), "{bits:#x}");
+                    len += e.len();
+                    ends = true;
+                }
+                assert_eq!((two.moves(), two.len(), two.ends()), (n, len, ends), "{bits:#x}");
+            }
+            assert!(both > 1 << 16);
+        }
+    }
+}
