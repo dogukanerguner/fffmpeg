@@ -83,9 +83,10 @@ impl Search<'_> {
                 at[i] = self.at(v[i]);
             }
         }
-        let sums = sad4(self.block, self.pitch, self.from.data, at, self.from.stride, self.h);
+        // (every other line will do here)
+        let sums = sad4(self.block, self.pitch * 2, self.from.data, at, self.from.stride * 2, self.h / 2);
         for i in 0..4 {
-            let c = sums[i] + self.rate(v[i]);
+            let c = sums[i] * 2 + self.rate(v[i]);
             if valid[i] && c < *cost {
                 (*best, *cost) = (v[i], c);
             }
@@ -105,7 +106,7 @@ impl Search<'_> {
             (v, v.map(inside))
         };
         let mut best = [0, 0];
-        let mut cost = self.cost(best, u32::MAX);
+        let mut cost = u32::MAX;
         let mut seen = [[0i32; 2]; 8];
         let mut n = 1;
         for &c in candidates {
@@ -115,7 +116,7 @@ impl Search<'_> {
                 n += 1;
             }
         }
-        let mut i = 1;
+        let mut i = 0;
         while i < n {
             let v = [0, 1, 2, 3].map(|k| seen[(i + k) & 7]);
             self.four(v, [0, 1, 2, 3].map(|k| i + k < n), &mut best, &mut cost);
@@ -142,6 +143,7 @@ impl Search<'_> {
         }
         // half samples: beside, above and below, then between these, the better ones first
         let whole = best;
+        cost = self.cost(whole, u32::MAX);
         let v = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|d: [i32; 2]| [whole[0] + d[0], whole[1] + d[1]]);
         let mut costs = [u32::MAX; 4];
         if (0..2).all(|t| whole[t] - 2 >= lim[t].0 && whole[t] + 2 <= lim[t].1) {
