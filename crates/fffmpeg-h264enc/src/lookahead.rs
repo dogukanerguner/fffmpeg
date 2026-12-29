@@ -19,8 +19,8 @@ pub trait Source: Sync {
     fn halve(&self, y: usize, to: &mut [u8]);
     /// Sum and sum of squares of the samples of a macroblock in one of the planes.
     fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32);
-    /// Rows of a macroblock's chroma blocks.
-    fn mb_ch(&self) -> usize;
+    /// Columns and rows of a macroblock's chroma blocks.
+    fn mb_c(&self) -> [usize; 2];
 }
 
 /// Half-resolution version of a source picture.
@@ -99,7 +99,7 @@ impl LowRes {
         // ---- intra costs and variances
         let mut intra = vec![0u16; mb_w * mb_h];
         let stats;
-        let chroma = 8 * pic.mb_ch();
+        let chroma = pic.mb_c()[0] * pic.mb_c()[1];
         let mut energy = vec![0f32; if aq { mb_w * mb_h } else { 0 }];
         {
             let intra_s = crate::frame::Shared::new(mb_w * mb_h, 0u16);
@@ -123,8 +123,9 @@ impl LowRes {
                                 let (s, ss) = pic.sums(k, mx, my);
                                 sums[k][0] += s as u64;
                                 sums[k][1] += ss as u64;
-                                // (4:2:2 chroma counts as much as that of 4:2:0)
-                                (ss as f32 - (s as f32 * s as f32) / n as f32) * if n == 128 { 0.5 } else { 1.0 }
+                                // (chroma counts as much as that of 4:2:0)
+                                let more = if k == 0 { 1.0 } else { n as f32 / 64.0 };
+                                (ss as f32 - (s as f32 * s as f32) / n as f32) / more
                             };
                             let v = (var(0, 256) + var(1, chroma) + var(2, chroma)) / (1 << (2 * S::MORE)) as f32;
                             if aq {

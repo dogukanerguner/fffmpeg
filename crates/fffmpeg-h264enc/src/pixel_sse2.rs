@@ -426,12 +426,12 @@ pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32
 }
 
 /// See `scalar::hpel_filter`.
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
     hpel_filter_with(planes, y0, y1, pixel_avx2::available())
 }
 
 /// [`hpel_filter`], with AVX2 for the bulk of a row if `avx2` (which must be available).
-pub(crate) fn hpel_filter_with(planes: &[Plane; 4], y0: isize, y1: isize, avx2: bool) {
+pub(crate) fn hpel_filter_with(planes: [&Plane; 4], y0: isize, y1: isize, avx2: bool) {
     assert!(!avx2 || pixel_avx2::available());
     let p = &planes[0];
     let stride = p.stride as isize;

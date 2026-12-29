@@ -3,9 +3,27 @@
 use fffmpeg_h264::cabac_tables::{CABAC_INIT, RANGE_LPS};
 use std::sync::OnceLock;
 
-/// Room for the 460 context variables of frame-coded 4:2:0 streams, rounded up so that a
-/// masked index needs no check.
-pub const NUM_CTX: usize = 512;
+/// Room for the context variables of frame-coded streams, rounded up so that a masked index
+/// needs no check: 460 of 4:2:0, then those that only 4:4:4 has, see [`FULL_CTX`].
+pub const NUM_CTX: usize = 1024;
+/// The context variables of streams that are not 4:4:4 are below this.
+pub const FEW_CTX: usize = 512;
+
+/// Where the residual contexts of a 4:4:4 stream's Cb and Cr planes are here, relative to
+/// [`FULL_CTX`] and `PLANE_CTX` more: they are those of the four kinds of luma blocks once more
+/// (Intra16x16 DC and AC, 4x4, 8x8), and start out the same. By kind the first luma context,
+/// the number of contexts and the place, for `coded_block_flag`, the significance map, its last
+/// position and the levels.
+pub(crate) const PLANE_CTX: usize = 168;
+pub(crate) const FULL_CTX: usize = 460;
+pub(crate) const FULL_MAP: [[(usize, usize, usize); 4]; 4] = [
+    [(85, 4, 0), (89, 4, 4), (93, 4, 8), (93, 4, 12)],
+    [(105, 15, 16), (120, 14, 31), (134, 15, 45), (402, 15, 60)],
+    [(166, 15, 75), (181, 14, 90), (195, 15, 104), (417, 9, 119)],
+    [(227, 10, 128), (237, 10, 138), (247, 10, 148), (426, 10, 158)],
+];
+/// `coded_block_flag` of the 8x8 luma blocks of 4:4:4 streams.
+pub(crate) const LUMA8_CBF: usize = FULL_CTX + 2 * PLANE_CTX;
 
 /// `transIdxLps` (Table 9-45).
 const LPS_NEXT: [u8; 64] = [
@@ -83,6 +101,12 @@ pub fn init_states(states: &mut States, variant: usize, slice_qp: i32) {
         let pre = (((mn[0] as i32 * qp) >> 4) + mn[1] as i32).clamp(1, 126);
         *st = if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as u8;
     }
+    for (from, n, to) in FULL_MAP.into_iter().flatten() {
+        for plane in 0..2 {
+            states.copy_within(from..from + n, FULL_CTX + plane * PLANE_CTX + to);
+        }
+    }
+    states.copy_within(93..97, LUMA8_CBF);
 }
 
 /// Where bins go: the arithmetic coder or the bit counter.
@@ -291,16 +315,16 @@ impl BinSink for CabacEncoder {
 }
 
 /// Counts the cost of bins in 1/256 bit while tracking the context states.
-#[derive(Clone)]
-pub struct CabacCost {
-    pub states: States,
+pub struct CabacCost<'a> {
+    pub states: &'a mut States,
     pub bits: u32,
     table: &'static [u32; 256],
 }
 
-impl CabacCost {
-    pub fn new(states: &States) -> CabacCost {
-        CabacCost { states: *states, bits: 0, table: cost_table() }
+impl<'a> CabacCost<'a> {
+    /// `states` develop from what they are.
+    pub fn new(states: &'a mut States) -> CabacCost<'a> {
+        CabacCost { states, bits: 0, table: cost_table() }
     }
 }
 
@@ -347,7 +371,7 @@ impl BinSink for StaticCost<'_> {
     fn terminate(&mut self, _bin: u32) {}
 }
 
-impl BinSink for CabacCost {
+impl BinSink for CabacCost<'_> {
     #[inline(always)]
     fn bin(&mut self, ctx: usize, bin: u32) {
         let s = &mut self.states[ctx % NUM_CTX];
@@ -429,7 +453,8 @@ mod tests {
         let mut seed = 99u64;
         let mut enc = CabacEncoder::new();
         enc.start(Vec::new(), 0, 30);
-        let mut cost = CabacCost::new(&enc.states);
+        let mut states = enc.states;
+        let mut cost = CabacCost::new(&mut states);
         for _ in 0..50000 {
             let ctx = (rng(&mut seed) % 64) as usize;
             let bin = (rng(&mut seed) % 10 < (ctx % 10) as u32) as u32;

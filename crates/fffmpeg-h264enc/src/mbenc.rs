@@ -8,7 +8,7 @@ use super::transform::*;
 use crate::cabac::{Live, States};
 use crate::config::Params;
 use crate::state::*;
-use crate::syntax::{write_mb_cabac, CabacMbState};
+use crate::syntax::{categories, write_mb_cabac, CabacMbState};
 use fffmpeg_h264::intra::{edge4, edge8};
 use fffmpeg_h264::tables::{BLK_XY, CHROMA422_DC_SCAN, ZIGZAG4, ZIGZAG8};
 use std::sync::Mutex;
@@ -113,7 +113,7 @@ impl FrameEnc<'_> {
 }
 
 /// About how many bits a macroblock takes. Only the proportions matter.
-fn rough_size(md: &MbData) -> u32 {
+fn rough_size(md: &MbData, more: Option<&[Levels; 2]>) -> u32 {
     if md.class == SKIP {
         return 1;
     }
@@ -125,9 +125,11 @@ fn rough_size(md: &MbData) -> u32 {
         n += 24;
     } else {
         n += levels(&md.luma_dc);
+        n += more.iter().flat_map(|l| l.iter()).map(|l| levels(&l.dc)).sum::<u32>();
     }
     for b in (0..4).filter(|b| md.cbp >> b & 1 != 0) {
         n += levels(&md.luma[b * 64..][..64]);
+        n += more.iter().flat_map(|l| l.iter()).map(|l| levels(&l.luma[b * 64..][..64])).sum::<u32>();
     }
     if md.cbp >> 4 != 0 {
         n += md.chroma_dc.iter().map(|l| levels(l)).sum::<u32>();
@@ -299,6 +301,8 @@ pub struct MbEnc<'a> {
     last_fresh: bool,
     /// Contexts as they are before the macroblock `at` (column, row), for rate estimates.
     pub(crate) live: Box<Live>,
+    /// Context states for [`Self::rd_cost`] to work with.
+    pub(crate) states: Box<States>,
     at: (usize, usize),
     snap: Box<LumaSnap>,
     /// The way of intra coding to take, and the one that was best when all were tried.
@@ -334,6 +338,7 @@ impl<'a> MbEnc<'a> {
             tmp: Al([0; 1024]),
             last_fresh: false,
             live: Box::new(Live::new(&f.contexts.start)),
+            states: Box::new(f.contexts.start),
             at: (0, 0),
             snap: Box::new(LumaSnap {
                 px: [0; 256],
@@ -356,6 +361,32 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     pub(crate) fn md(&self) -> &'a mut MbData {
         self.f.st.mb.at(self.mby * self.f.st.g.mb_w + self.mbx)
+    }
+
+    /// The levels of Cb and Cr of 4:4:4 video.
+    #[inline(always)]
+    pub(crate) fn more(&self) -> &'a mut [Levels; 2] {
+        self.f.st.full.at(self.mby * self.f.st.g.mb_w + self.mbx)
+    }
+
+    /// The coefficient counts of plane `pl`, which is luma or coded like it.
+    #[inline(always)]
+    pub(crate) fn counts(&self, pl: usize) -> &'a crate::frame::Shared<u8> {
+        if pl == 0 {
+            &self.f.st.nnz
+        } else {
+            &self.f.st.nnzc[pl - 1]
+        }
+    }
+
+    /// The quantiser of plane `pl`.
+    #[inline(always)]
+    pub(crate) fn qp_of(&self, pl: usize) -> u8 {
+        if pl == 0 {
+            self.qp
+        } else {
+            self.qpc()
+        }
     }
 
     /// Quantise the coefficients from scan position `first` on of a 4x4 block (raster
@@ -384,7 +415,15 @@ impl<'a> MbEnc<'a> {
     /// # Safety
     /// `src` must be 8x8 samples of the source plane, `pred` of the reconstruction plane.
     #[inline(always)]
-    pub(crate) unsafe fn tq8(&self, src: *const Px, pred: *const Px, c: &mut [Coef; 64], q: &Qp, rdo: bool) -> u64 {
+    pub(crate) unsafe fn tq8(
+        &self,
+        src: *const Px,
+        pred: *const Px,
+        c: &mut [Coef; 64],
+        q: &Qp,
+        rdo: bool,
+        cat: usize,
+    ) -> u64 {
         let (mf, shift) = (&self.f.qt.mf8[q.m], q.shift + 1);
         if !rdo {
             // SAFETY: same contract.
@@ -395,7 +434,7 @@ impl<'a> MbEnc<'a> {
         // SAFETY: same contract; `c` holds 64 values.
         unsafe { pixel::diff::<8>(src, self.ss, pred, self.rs, c.as_mut_ptr()) };
         fdct8(c);
-        if super::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, &self.live.costs) == 0 {
+        if super::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, cat, &self.live.costs) == 0 {
             return 0;
         }
         pixel::nonzero64(c)
@@ -467,7 +506,7 @@ impl<'a> MbEnc<'a> {
             self.at = (mbx + 1, mby);
         }
         if let Some(rows) = self.f.rows {
-            rows.add(mby, rough_size(self.md()));
+            rows.add(mby, rough_size(self.md(), self.f.p.full().then(|| &*self.more())));
         }
     }
 
@@ -477,7 +516,7 @@ impl<'a> MbEnc<'a> {
         self.mby = mby;
         f.st.wide.set(f.st.g.mb(mbx, mby), 0);
         let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
-        let (cx, cy) = (px / 2, (mby * f.p.mb_ch) as isize);
+        let (cx, cy) = ((mbx * f.p.mb_cw) as isize, (mby * f.p.mb_ch) as isize);
         self.src = [f.src.y.at(px, py), f.src.u.at(cx, cy), f.src.v.at(cx, cy)];
         self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(cx, cy), f.rec.v.at(cx, cy)];
         self.qp = f.qp_mb[mby * f.st.g.mb_w + mbx];
@@ -569,6 +608,11 @@ impl<'a> MbEnc<'a> {
         }
         md.class = best.0;
         md.t8x8 = best.0 == I8X8;
+        if self.f.p.full() {
+            md.cbp |= self.enc_full_intra(md);
+            self.finish_intra(md);
+            return Some(best.1);
+        }
         let cmode = self.chroma_decide();
         md.chroma_mode = cmode;
         let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
@@ -587,19 +631,27 @@ impl<'a> MbEnc<'a> {
     fn encode_intra_rd(&mut self, md: &mut MbData, (m16, c16): (u8, u32)) -> Option<u32> {
         let p = self.f.p;
         self.enc_i16(md, m16);
-        let cmode = self.chroma_decide();
-        md.chroma_mode = cmode;
-        let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
-        // SAFETY: the macroblock's chroma blocks and their available neighbours are inside the planes.
-        unsafe {
-            pred_chroma(self.rec[1], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
-            pred_chroma(self.rec[2], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
+        (md.class, md.t8x8) = (I16X16, false);
+        // The way the other planes of 4:4:4 video are coded now, and their part of the pattern.
+        let full = p.full();
+        let mut others = (I16X16, 0);
+        let mut cc = 0;
+        if full {
+            others.1 = self.enc_full_intra(md);
+        } else {
+            let cmode = self.chroma_decide();
+            md.chroma_mode = cmode;
+            let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
+            // SAFETY: the macroblock's chroma blocks and their available neighbours are inside the planes.
+            unsafe {
+                pred_chroma(self.rec[1], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
+                pred_chroma(self.rec[2], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
+            }
+            cc = self.enc_chroma(md, true) << 4;
         }
-        let cc = self.enc_chroma(md, true) << 4;
         let mbi = self.f.st.g.mb(self.mbx, self.mby);
         let dcf = self.f.st.dcf.get(mbi);
-        md.cbp = (md.cbp & 15) | cc;
-        (md.class, md.t8x8) = (I16X16, false);
+        md.cbp = (md.cbp & 15) | cc | others.1;
         self.finish_intra(md);
         let (only, enough) = (self.only, self.enough);
         let first = match only {
@@ -625,6 +677,10 @@ impl<'a> MbEnc<'a> {
             if let Some(c) = cost {
                 md.cbp = (md.cbp & 15) | cc;
                 (md.class, md.t8x8) = (class, class == I8X8);
+                if full {
+                    others = (class, self.enc_full_intra(md));
+                    md.cbp |= others.1;
+                }
                 self.finish_intra(md);
                 let j = if only.is_some() { 0 } else { self.rd_cost(md) };
                 if j < best.2 {
@@ -646,6 +702,12 @@ impl<'a> MbEnc<'a> {
         }
         md.cbp = (md.cbp & 15) | cc;
         (md.class, md.t8x8) = (best.0, best.0 == I8X8);
+        if full {
+            if others.0 != best.0 {
+                others.1 = self.enc_full_intra(md);
+            }
+            md.cbp |= others.1;
+        }
         self.finish_intra(md);
         Some(best.1)
     }
@@ -712,7 +774,7 @@ impl<'a> MbEnc<'a> {
                 break;
             }
             predict(dst, m as i8);
-            let nz = if N == 4 { self.tq_rec4(x, y, q, &mut lv[..16]) } else { self.tq_rec8(x, y, q, &mut lv) };
+            let nz = if N == 4 { self.tq_rec4(0, x, y, q, &mut lv[..16]) } else { self.tq_rec8(0, x, y, q, &mut lv) };
             let flag = self.live.costs[68];
             let mode_bits = if m as i8 == pm { flag[1] } else { flag[0] + 3 * 256 };
             // SAFETY: guaranteed by the caller.
@@ -837,9 +899,19 @@ impl<'a> MbEnc<'a> {
 
     /// Encode the luma of an Intra16x16 macroblock with prediction `mode`.
     fn enc_i16(&mut self, md: &mut MbData, mode: u8) {
+        md.i16_mode = mode;
+        let (ac, dc) = self.enc_i16_plane(0, &mut md.luma, &mut md.luma_dc, mode);
+        md.cbp = if ac { 15 } else { 0 };
+        self.f.st.dcf.set(self.f.st.g.mb(self.mbx, self.mby), dc as u8);
+    }
+
+    /// Encode plane `pl` of an Intra16x16 macroblock. Are there AC levels, and DC levels?
+    #[inline(always)]
+    fn enc_i16_plane(&self, pl: usize, luma: &mut [i16; 256], luma_dc: &mut [i16; 16], mode: u8) -> (bool, bool) {
         let f = self.f;
         let st = f.st;
-        let q = qparams(self.qp, true);
+        let (nnz, cat) = (self.counts(pl), categories(pl)[1]);
+        let q = qparams(self.qp_of(pl), true);
         let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
         let (top, left) = (self.mby > 0, self.mbx > 0);
         let mut coef = [Al([0 as Coef; 16]); 16];
@@ -849,14 +921,14 @@ impl<'a> MbEnc<'a> {
         // SAFETY: the macroblock and its available neighbours are inside the planes;
         // coefficient blocks hold 16 values.
         unsafe {
-            pred16(self.rec[0], self.rs as isize, mode, top, left);
+            pred16(self.rec[pl], self.rs as isize, mode, top, left);
             for i in 0..16 {
                 let (x, y) = (i & 3, i >> 2);
                 let c = &mut coef[i].0;
                 pixel::sub_dct4(
-                    self.src[0].add(y * 4 * self.ss + x * 4),
+                    self.src[pl].add(y * 4 * self.ss + x * 4),
                     self.ss,
-                    self.rec[0].add(y * 4 * self.rs + x * 4),
+                    self.rec[pl].add(y * 4 * self.rs + x * 4),
                     self.rs,
                     c.as_mut_ptr(),
                 );
@@ -866,7 +938,7 @@ impl<'a> MbEnc<'a> {
                     *c = [0; 16];
                     continue;
                 }
-                nz[i] = self.quant4(c, &q, 1, 1) as u8;
+                nz[i] = self.quant4(c, &q, 1, cat) as u8;
                 any_ac |= nz[i] != 0;
             }
         }
@@ -878,24 +950,22 @@ impl<'a> MbEnc<'a> {
             any_dc |= dcl[i] != 0;
         }
         for i in 0..16 {
-            md.luma_dc[i] = dcl[ZIGZAG4[i] as usize];
+            luma_dc[i] = dcl[ZIGZAG4[i] as usize];
         }
-        md.i16_mode = mode;
-        md.cbp = if any_ac { 15 } else { 0 };
         let dcq = if any_dc { idct_dequant_luma_dc(&dcl, v[0], q.div6) } else { [0; 16] };
         for z in 0..16 {
             let (x, y) = (BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
             let i = y * 4 + x;
             let c = &mut coef[i].0;
-            let lv = &mut md.luma[16 * z..16 * z + 16];
+            let lv = &mut luma[16 * z..16 * z + 16];
             for k in 1..16 {
                 lv[k] = c[ZIGZAG4[k] as usize] as i16;
             }
             lv[0] = 0;
-            st.nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz[i]);
+            nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz[i]);
             // SAFETY: the 4x4 block is inside the plane; `c` holds 16 coefficients.
             unsafe {
-                let dst = self.rec[0].add(y * 4 * self.rs + x * 4);
+                let dst = self.rec[pl].add(y * 4 * self.rs + x * 4);
                 if nz[i] != 0 {
                     dequant4(c, v, q.div6, true);
                     c[0] = dcq[i];
@@ -906,22 +976,82 @@ impl<'a> MbEnc<'a> {
                 }
             }
         }
-        let mbi = st.g.mb(self.mbx, self.mby);
-        st.dcf.set(mbi, any_dc as u8);
+        (any_ac, any_dc)
     }
 
-    /// Transform, quantise and reconstruct one 4x4 luma block whose prediction is in
+    /// Encode Cb and Cr of an intra macroblock of 4:4:4 video like its luma, which has just been coded: in the
+    /// same way, with its prediction modes. Returns their part of the coded block pattern.
+    #[inline(never)]
+    fn enc_full_intra(&mut self, md: &MbData) -> u8 {
+        let st = self.f.st;
+        let g = st.g;
+        let q = qparams(self.qpc(), true);
+        let mbi = g.mb(self.mbx, self.mby);
+        let (mut cbp, mut dcf) = (0, 0);
+        for (pl, to) in (1..3).zip(self.more()) {
+            match md.class {
+                I16X16 => {
+                    let (ac, dc) = self.enc_i16_plane(pl, &mut to.luma, &mut to.dc, md.i16_mode);
+                    cbp |= if ac { 15 } else { 0 };
+                    dcf |= (dc as u8) << pl;
+                }
+                I8X8 => {
+                    for b in 0..4 {
+                        let (x, y) = (b & 1, b >> 1);
+                        let (fx, fy) = (self.mbx * 2 + x, self.mby * 2 + y);
+                        let (top, left) = (fy > 0, fx > 0);
+                        let topright = [top, top && self.mbx + 1 < g.mb_w, true, false][b];
+                        let mode = st.i4mode.get(g.b4(2 * fx, 2 * fy)) as u8;
+                        let lv = &mut to.luma[64 * b..64 * b + 64];
+                        // SAFETY: the block and its available neighbours are inside the plane.
+                        unsafe {
+                            let dst = self.rec[pl].add(y * 8 * self.rs + x * 8);
+                            let e = edge8(dst, self.rs as isize, top, left, top && left, topright);
+                            pred_nxn::<8>(dst, self.rs as isize, mode, &e, top, left);
+                        }
+                        let nz = self.tq_rec8(pl, x, y, q, lv);
+                        self.set_nnz8(pl, b, lv, nz);
+                        cbp |= ((nz != 0) as u8) << b;
+                    }
+                }
+                _ => {
+                    for z in 0..16 {
+                        let (x, y) = (BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
+                        let (fx, fy) = (self.mbx * 4 + x, self.mby * 4 + y);
+                        let (top, left) = (fy > 0, fx > 0);
+                        let topright =
+                            top && if y == 0 { fx + 1 < g.mb_w * 4 } else { x < 3 && !(x == 1 && (y == 1 || y == 3)) };
+                        let idx = g.b4(fx, fy);
+                        let mode = st.i4mode.get(idx) as u8;
+                        // SAFETY: as above.
+                        unsafe {
+                            let dst = self.rec[pl].add(y * 4 * self.rs + x * 4);
+                            let e = edge4(dst, self.rs as isize, top, left, top && left, topright);
+                            pred_nxn::<4>(dst, self.rs as isize, mode, &e, top, left);
+                        }
+                        let nz = self.tq_rec4(pl, x, y, q, &mut to.luma[16 * z..16 * z + 16]);
+                        self.counts(pl).set(idx, nz as u8);
+                        cbp |= ((nz != 0) as u8) << (z >> 2);
+                    }
+                }
+            }
+        }
+        st.dcf.set(mbi, if md.class == I16X16 { st.dcf.get(mbi) & 1 } else { 0 } | dcf);
+        cbp
+    }
+
+    /// Transform, quantise and reconstruct one 4x4 block of plane `pl` whose prediction is in
     /// the reconstruction plane. Levels go to `lv` in scan order. Returns the number
     /// of non-zero levels.
     #[inline(always)]
-    fn tq_rec4(&self, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
+    fn tq_rec4(&self, pl: usize, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
         let f = self.f;
         let mut c = Al([0 as Coef; 16]);
         // SAFETY: the 4x4 block is inside both planes; `c` holds 16 coefficients.
         unsafe {
-            let dst = self.rec[0].add(y * 4 * self.rs + x * 4);
-            pixel::sub_dct4(self.src[0].add(y * 4 * self.ss + x * 4), self.ss, dst, self.rs, c.0.as_mut_ptr());
-            let nz = self.quant4(&mut c.0, &q, 0, 2);
+            let dst = self.rec[pl].add(y * 4 * self.rs + x * 4);
+            pixel::sub_dct4(self.src[pl].add(y * 4 * self.ss + x * 4), self.ss, dst, self.rs, c.0.as_mut_ptr());
+            let nz = self.quant4(&mut c.0, &q, 0, categories(pl)[2]);
             if nz == 0 {
                 lv[..16].fill(0);
                 return 0;
@@ -935,13 +1065,14 @@ impl<'a> MbEnc<'a> {
 
     /// As [`Self::tq_rec4`] for an 8x8 block (`x`, `y` in 8x8 units).
     #[inline(always)]
-    fn tq_rec8(&self, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
+    fn tq_rec8(&self, pl: usize, x: usize, y: usize, q: Qp, lv: &mut [i16]) -> u32 {
         let f = self.f;
         let mut c = Al([0 as Coef; 64]);
         // SAFETY: the 8x8 block is inside both planes; `c` holds 64 coefficients.
         unsafe {
-            let dst = self.rec[0].add(y * 8 * self.rs + x * 8);
-            let mask = self.tq8(self.src[0].add(y * 8 * self.ss + x * 8), dst, &mut c.0, &q, self.rdoq);
+            let dst = self.rec[pl].add(y * 8 * self.rs + x * 8);
+            let src = self.src[pl].add(y * 8 * self.ss + x * 8);
+            let mask = self.tq8(src, dst, &mut c.0, &q, self.rdoq, categories(pl)[3]);
             if mask == 0 {
                 lv[..64].fill(0);
                 return 0;
@@ -956,20 +1087,20 @@ impl<'a> MbEnc<'a> {
     /// Store the coefficient counts of 8x8 transform block `b8` in the 4x4 array the
     /// way the entropy coder in use counts them.
     #[inline(always)]
-    pub(crate) fn set_nnz8(&self, b8: usize, lv: &[i16], nz: u32) {
-        let st = self.f.st;
+    pub(crate) fn set_nnz8(&self, pl: usize, b8: usize, lv: &[i16], nz: u32) {
+        let (st, nnz) = (self.f.st, self.counts(pl));
         let (x, y) = (self.mbx * 4 + (b8 & 1) * 2, self.mby * 4 + (b8 >> 1) * 2);
         let idx = st.g.b4(x, y);
         let s4 = st.g.s4;
         if self.f.p.cabac || nz == 0 {
             let n = nz.min(64) as u8;
             for o in [0, 1, s4, s4 + 1] {
-                st.nnz.set(idx + o, n);
+                nnz.set(idx + o, n);
             }
         } else {
             for (k, o) in [0, 1, s4, s4 + 1].into_iter().enumerate() {
                 let n = (0..16).filter(|i| lv[4 * i + k] != 0).count();
-                st.nnz.set(idx + o, n as u8);
+                nnz.set(idx + o, n as u8);
             }
         }
     }
@@ -1059,7 +1190,7 @@ impl<'a> MbEnc<'a> {
             } else {
                 best.0 - 1
             };
-            let nz = self.tq_rec4(x, y, q, &mut md.luma[16 * z..16 * z + 16]);
+            let nz = self.tq_rec4(0, x, y, q, &mut md.luma[16 * z..16 * z + 16]);
             st.nnz.set(idx, nz as u8);
             if self.enough != u64::MAX && z & 3 == 3 {
                 dist += self.ssd8(z >> 2);
@@ -1160,8 +1291,8 @@ impl<'a> MbEnc<'a> {
                 best.0 - 1
             };
             let lv = &mut md.luma[64 * b..64 * b + 64];
-            let nz = self.tq_rec8(x, y, q, lv);
-            self.set_nnz8(b, lv, nz);
+            let nz = self.tq_rec8(0, x, y, q, lv);
+            self.set_nnz8(0, b, lv, nz);
             if self.enough != u64::MAX {
                 dist += self.ssd8(b);
                 if dist > self.enough {

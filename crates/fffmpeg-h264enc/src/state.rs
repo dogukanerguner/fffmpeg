@@ -33,6 +33,15 @@ pub const PRED_BI: u8 = 2;
 /// Direct prediction of an 8x8 sub-macroblock of B_8x8.
 pub const PRED_DIRECT: u8 = 3;
 
+/// The levels of a chroma plane of 4:4:4 video, which is coded like luma: as `luma` and
+/// `luma_dc` of [`MbData`].
+#[derive(Clone)]
+#[repr(C, align(32))]
+pub struct Levels {
+    pub luma: [i16; 256],
+    pub dc: [i16; 16],
+}
+
 /// Everything the entropy coder needs to write one macroblock.
 #[derive(Clone)]
 #[repr(C, align(32))]
@@ -180,17 +189,22 @@ pub struct MbState {
     pub refi: [Shared<i8>; 2],
     /// The block is direct predicted (B_Skip, B_Direct_16x16, direct sub-macroblock).
     pub direct8: Shared<u8>,
-    /// Chroma coefficient counts per 4x4 chroma block, `[plane]`, see [`Geom::chroma`].
+    /// Chroma coefficient counts per 4x4 chroma block, `[plane]`, see [`Geom::chroma`]; with 4:4:4
+    /// as `nnz`.
     pub nnzc: [Shared<u8>; 2],
     // ---- unbordered, per macroblock
     pub mb: Shared<MbData>,
+    /// The levels of Cb and Cr (only with 4:4:4).
+    pub full: Shared<[Levels; 2]>,
 }
 
 impl MbState {
-    pub fn new(mb_w: usize, mb_h: usize, mb_ch: usize) -> MbState {
-        let g = Geom::new(mb_w, mb_h, mb_ch);
-        let nc = g.s8 * (mb_h * g.c4 + 1);
+    /// `mb_c`: columns and rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_c: [usize; 2]) -> MbState {
+        let g = Geom::new(mb_w, mb_h, mb_c[1]);
         let n4 = g.s4 * (mb_h * 4 + 1);
+        let full = mb_c[0] == 16;
+        let nc = if full { n4 } else { g.s8 * (mb_h * g.c4 + 1) };
         let n8 = g.s8 * (mb_h * 2 + 1);
         let nmb = g.smb * (mb_h + 1);
         MbState {
@@ -212,6 +226,10 @@ impl MbState {
             direct8: Shared::new(n8, 0),
             nnzc: [Shared::new(nc, 0x80), Shared::new(nc, 0x80)],
             mb: Shared::new(mb_w * mb_h, MbData::new()),
+            full: Shared::new(
+                if full { mb_w * mb_h } else { 0 },
+                [(); 2].map(|_| Levels { luma: [0; 256], dc: [0; 16] }),
+            ),
         }
     }
 }

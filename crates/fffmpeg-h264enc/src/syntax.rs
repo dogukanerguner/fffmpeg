@@ -1,9 +1,10 @@
 //! Macroblock layer syntax (ITU-T H.264 clause 7.3.5) for both entropy coders.
 use crate::bits::BitWriter;
 use crate::cabac::BinSink;
+use crate::cabac::{FULL_CTX, FULL_MAP, LUMA8_CBF, PLANE_CTX};
 use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 use crate::state::*;
-use fffmpeg_h264::tables::{BLK_XY, GOLOMB_CBP_INTER, GOLOMB_CBP_INTRA, LAST_CTX_8X8, SIG_CTX_8X8};
+use fffmpeg_h264::tables::{BLK_XY, GOLOMB_CBP_INTER, GOLOMB_CBP_INTRA, GOLOMB_CBP_LUMA, LAST_CTX_8X8, SIG_CTX_8X8};
 use fffmpeg_h264::vlc::{
     CHROMA422_DC_TOKEN_BITS, CHROMA422_DC_TOKEN_LEN, CHROMA422_DC_TOTAL_ZEROS_BITS, CHROMA422_DC_TOTAL_ZEROS_LEN,
     CHROMA_DC_TOKEN_BITS, CHROMA_DC_TOKEN_LEN, CHROMA_DC_TOTAL_ZEROS_BITS, CHROMA_DC_TOTAL_ZEROS_LEN, COEFF_TOKEN_BITS,
@@ -16,6 +17,8 @@ pub struct SliceEnv {
     pub slice_type: u8,
     /// `num_ref_idx_active` per list.
     pub num_ref: [u32; 2],
+    /// 4:4:4: Cb and Cr are coded like luma.
+    pub full: bool,
     /// `transform_8x8_mode_flag` of the PPS.
     pub t8x8: bool,
 }
@@ -33,6 +36,11 @@ fn cbp_codes() -> &'static [[u8; 48]; 2] {
         }
         t
     })
+}
+
+/// As [`cbp_codes`] for 4:4:4 video.
+fn cbp_codes_full(inter: bool, cbp: u8) -> u32 {
+    GOLOMB_CBP_LUMA[inter as usize].iter().position(|&c| c == cbp).unwrap_or(0) as u32
 }
 
 /// `mb_type` value of a non-skipped macroblock as the bitstream numbers it within its
@@ -205,6 +213,52 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
     w.put(len, bits as u32);
 }
 
+/// The residual of a plane that is coded like luma, with the levels `luma` and `dc`; `nnz` are its
+/// coefficient counts.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn cavlc_plane(
+    w: &mut BitWriter,
+    st: &MbState,
+    md: &MbData,
+    mbx: usize,
+    mby: usize,
+    nnz: &crate::frame::Shared<u8>,
+    luma: &[i16; 256],
+    dc: &[i16; 16],
+) {
+    let g = st.g;
+    let (bx0, by0) = (mbx * 4, mby * 4);
+    let nc_luma = |x: usize, y: usize| {
+        let idx = g.b4(bx0 + x, by0 + y);
+        nc_of(nnz.get(idx - 1), nnz.get(idx - g.s4))
+    };
+    if md.class == I16X16 {
+        cavlc_block(w, dc, 0, 16, nc_luma(0, 0));
+    }
+    let blocks = luma.as_chunks::<16>().0;
+    for b8 in 0..4 {
+        if md.cbp & (1 << b8) == 0 {
+            continue;
+        }
+        for k in 0..4 {
+            let z = 4 * b8 + k;
+            let nc = nc_luma(BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
+            if md.class == I16X16 {
+                cavlc_block(w, &blocks[z], 1, 15, nc);
+            } else if md.t8x8 {
+                let mut t = [0i16; 16];
+                for (i, v) in t.iter_mut().enumerate() {
+                    *v = luma[64 * b8 + 4 * i + k];
+                }
+                cavlc_block(w, &t, 0, 16, nc);
+            } else {
+                cavlc_block(w, &blocks[z], 0, 16, nc);
+            }
+        }
+    }
+}
+
 /// Write the macroblock layer of a non-skipped macroblock with CAVLC.
 /// `qp_delta` is only written when the macroblock carries it.
 pub fn write_mb_cavlc(
@@ -236,11 +290,15 @@ pub fn write_mb_cavlc(
                     w.put(4, m as u32);
                 }
             }
-            w.ue(md.chroma_mode as u32);
+            if !env.full {
+                w.ue(md.chroma_mode as u32);
+            }
         }
         I16X16 => {
             w.ue(intra_off + i16_type(md));
-            w.ue(md.chroma_mode as u32);
+            if !env.full {
+                w.ue(md.chroma_mode as u32);
+            }
         }
         _ => {
             if env.slice_type == SLICE_P {
@@ -281,7 +339,12 @@ pub fn write_mb_cavlc(
         }
     }
     if md.class != I16X16 {
-        w.ue(cbp_codes()[!is_intra(md.class) as usize][md.cbp as usize] as u32);
+        let inter = !is_intra(md.class);
+        w.ue(if env.full {
+            cbp_codes_full(inter, md.cbp)
+        } else {
+            cbp_codes()[inter as usize][md.cbp as usize] as u32
+        });
         if md.cbp & 15 != 0 && env.t8x8 && !is_intra(md.class) {
             w.put1(md.t8x8);
         }
@@ -291,34 +354,12 @@ pub fn write_mb_cavlc(
     }
     w.se(qp_delta);
 
-    let (bx0, by0) = (mbx * 4, mby * 4);
-    let nc_luma = |x: usize, y: usize| {
-        let idx = g.b4(bx0 + x, by0 + y);
-        nc_of(st.nnz.get(idx - 1), st.nnz.get(idx - g.s4))
-    };
-    if md.class == I16X16 {
-        cavlc_block(w, &md.luma_dc, 0, 16, nc_luma(0, 0));
-    }
-    let luma = md.luma.as_chunks::<16>().0;
-    for b8 in 0..4 {
-        if md.cbp & (1 << b8) == 0 {
-            continue;
+    cavlc_plane(w, st, md, mbx, mby, &st.nnz, &md.luma, &md.luma_dc);
+    if env.full {
+        for (nnz, l) in st.nnzc.iter().zip(st.full.at(mby * g.mb_w + mbx)) {
+            cavlc_plane(w, st, md, mbx, mby, nnz, &l.luma, &l.dc);
         }
-        for k in 0..4 {
-            let z = 4 * b8 + k;
-            let nc = nc_luma(BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
-            if md.class == I16X16 {
-                cavlc_block(w, &luma[z], 1, 15, nc);
-            } else if md.t8x8 {
-                let mut t = [0i16; 16];
-                for (i, v) in t.iter_mut().enumerate() {
-                    *v = md.luma[64 * b8 + 4 * i + k];
-                }
-                cavlc_block(w, &t, 0, 16, nc);
-            } else {
-                cavlc_block(w, &luma[z], 0, 16, nc);
-            }
-        }
+        return;
     }
     let cc = md.cbp >> 4;
     if cc != 0 {
@@ -343,13 +384,36 @@ pub fn write_mb_cavlc(
 // CABAC
 // ----------------------------------------------------------------------------------
 
-static CBF_BASE: [usize; 5] = [85, 89, 93, 97, 101];
-pub(crate) static SIG_BASE: [usize; 6] = [105, 120, 134, 149, 152, 402];
-pub(crate) static LAST_BASE: [usize; 6] = [166, 181, 195, 210, 213, 417];
-pub(crate) static ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
+/// The first contexts of kind `k` of [`FULL_MAP`] by residual block category.
+const fn bases(k: usize, few: [usize; 6]) -> [usize; 14] {
+    let mut t = [0; 14];
+    let mut i = 0;
+    while i < 6 {
+        t[i] = few[i];
+        i += 1;
+    }
+    while i < 14 {
+        t[i] = FULL_CTX + (i - 6) / 4 * PLANE_CTX + FULL_MAP[k][(i - 6) % 4].2;
+        i += 1;
+    }
+    t
+}
+
+pub(crate) static CBF_BASE: [usize; 14] = bases(0, [85, 89, 93, 97, 101, LUMA8_CBF]);
+pub(crate) static SIG_BASE: [usize; 14] = bases(1, [105, 120, 134, 149, 152, 402]);
+pub(crate) static LAST_BASE: [usize; 14] = bases(2, [166, 181, 195, 210, 213, 417]);
+pub(crate) static ABS_BASE: [usize; 14] = bases(3, [227, 237, 247, 257, 266, 426]);
+
+/// The categories of the blocks of plane `pl` that are coded like luma: Intra16x16 DC and AC, 4x4
+/// and 8x8 blocks.
+#[inline(always)]
+pub(crate) fn categories(pl: usize) -> [usize; 4] {
+    [[0, 1, 2, 5], [6, 7, 8, 9], [10, 11, 12, 13]][pl]
+}
 
 /// Significance map and levels of one block (levels in scan order; at least one is non-zero).
-/// Categories: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC, 4 chroma AC, 5 luma 8x8.
+/// Categories: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC, 4 chroma AC, 5 luma 8x8,
+/// and for 4:4:4 video 6 to 9 and 10 to 13 as 0, 1, 2 and 5 for Cb and Cr.
 pub fn cabac_block<S: BinSink>(s: &mut S, cat: usize, levels: &[i16]) {
     if levels.len() <= 16 {
         cabac_block_n::<S, 16>(s, cat, levels)
@@ -373,7 +437,7 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
     let mut nzl = [0i16; N];
     let mut n = 0;
     for (i, &l) in levels[..last].iter().enumerate() {
-        let (cs, cl) = if cat == 5 {
+        let (cs, cl) = if N == 64 {
             (sig + SIG_CTX_8X8[i] as usize, lastb + LAST_CTX_8X8[i] as usize)
         } else {
             (sig + dc8(i), lastb + dc8(i))
@@ -390,7 +454,7 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
     n += 1;
     // The last position of the block is implied.
     if last != max - 1 {
-        let (cs, cl) = if cat == 5 {
+        let (cs, cl) = if N == 64 {
             (sig + SIG_CTX_8X8[last] as usize, lastb + LAST_CTX_8X8[last] as usize)
         } else {
             (sig + dc8(last), lastb + dc8(last))
@@ -476,6 +540,79 @@ fn cabac_mvd_comp<S: BinSink>(s: &mut S, base: usize, sum: u32, v: i32) {
 pub struct CabacMbState {
     /// The previous macroblock in decoding order had a non-zero `mb_qp_delta`.
     pub last_dqp: bool,
+}
+
+/// The residual of plane `pl`, which is coded like luma, with the levels `luma` and `dc`; `nnz` are its
+/// coefficient counts, `ldc` and `tdc` the flags of the DC blocks to the left and above.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn cabac_plane<const FULL: bool, S: BinSink>(
+    s: &mut S,
+    st: &MbState,
+    md: &MbData,
+    mbx: usize,
+    mby: usize,
+    pl: usize,
+    [ldc, tdc]: [u32; 2],
+    nnz: &crate::frame::Shared<u8>,
+    luma: &[i16; 256],
+    dc: &[i16; 16],
+) {
+    let g = st.g;
+    let mbi = g.mb(mbx, mby);
+    let una = is_intra(md.class) as u32;
+    let cats = categories(pl);
+    let flag = |n: u8| if n & 0x80 != 0 { una } else { (n != 0) as u32 };
+    if md.class == I16X16 {
+        let coded = dc.iter().any(|&l| l != 0);
+        s.bin(CBF_BASE[cats[0]] + (((ldc >> pl) & 1) + 2 * ((tdc >> pl) & 1)) as usize, coded as u32);
+        if coded {
+            cabac_block(s, cats[0], dc);
+        }
+    }
+    for b8 in 0..4 {
+        if md.cbp & (1 << b8) == 0 {
+            continue;
+        }
+        if md.t8x8 {
+            // The flag of an 8x8 block is only coded in 4:4:4 video, and blocks of the 4x4 transform
+            // around it count as empty for it.
+            let mut coded = true;
+            if FULL {
+                let idx = g.b4(mbx * 4 + (b8 & 1) * 2, mby * 4 + (b8 >> 1) * 2);
+                let near = |inside: bool, mb: usize, at: usize| {
+                    let small = !inside && st.class.get(mb) != UNAVAIL && st.t8x8.get(mb) == 0;
+                    if small {
+                        0
+                    } else {
+                        flag(nnz.get(at))
+                    }
+                };
+                let inc = near(b8 & 1 != 0, mbi - 1, idx - 1) + 2 * near(b8 >> 1 != 0, mbi - g.smb, idx - g.s4);
+                coded = nnz.get(idx) != 0;
+                s.bin(CBF_BASE[cats[3]] + inc as usize, coded as u32);
+            }
+            if coded {
+                cabac_block(s, cats[3], &luma[64 * b8..64 * b8 + 64]);
+            }
+            continue;
+        }
+        for k in 0..4 {
+            let z = 4 * b8 + k;
+            let idx = g.b4(mbx * 4 + BLK_XY[z].0 as usize, mby * 4 + BLK_XY[z].1 as usize);
+            let inc = (flag(nnz.get(idx - 1)) + 2 * flag(nnz.get(idx - g.s4))) as usize;
+            let (cat, lv) = if md.class == I16X16 {
+                (cats[1], &luma[16 * z + 1..16 * z + 16])
+            } else {
+                (cats[2], &luma[16 * z..16 * z + 16])
+            };
+            let coded = nnz.get(idx) != 0;
+            s.bin(CBF_BASE[cat] + inc, coded as u32);
+            if coded {
+                cabac_block(s, cat, lv);
+            }
+        }
+    }
 }
 
 /// Write one macroblock with CABAC, starting with `mb_skip_flag` in P / B slices.
@@ -594,11 +731,13 @@ pub fn write_mb_cabac<S: BinSink>(
         let inc = (avail(lc) && is_intra(lc) && st.chroma_mode.get(mbi - 1) != 0) as usize
             + (avail(tc) && is_intra(tc) && st.chroma_mode.get(mbi - g.smb) != 0) as usize;
         let m = md.chroma_mode;
-        s.bin(64 + inc, (m != 0) as u32);
-        if m != 0 {
-            s.bin(67, (m != 1) as u32);
-            if m != 1 {
-                s.bin(67, (m != 2) as u32);
+        if !env.full {
+            s.bin(64 + inc, (m != 0) as u32);
+            if m != 0 {
+                s.bin(67, (m != 1) as u32);
+                if m != 1 {
+                    s.bin(67, (m != 2) as u32);
+                }
             }
         }
     } else if md.class == INTER {
@@ -671,7 +810,9 @@ pub fn write_mb_cabac<S: BinSink>(
         let ca = if avail(lc) { (lcbp >> 4) & 3 } else { 0 };
         let cb = if avail(tc) { (tcbp >> 4) & 3 } else { 0 };
         let cc = cbp >> 4;
-        s.bin(77 + (ca != 0) as usize + 2 * (cb != 0) as usize, (cc != 0) as u32);
+        if !env.full {
+            s.bin(77 + (ca != 0) as usize + 2 * (cb != 0) as usize, (cc != 0) as u32);
+        }
         if cc != 0 {
             s.bin(77 + 4 + (ca == 2) as usize + 2 * (cb == 2) as usize, (cc == 2) as u32);
         }
@@ -702,36 +843,14 @@ pub fn write_mb_cabac<S: BinSink>(
         if avail(tc) { st.dcf.get(mbi - g.smb) as u32 } else { 7 * una },
     );
     let flag = |n: u8| if n & 0x80 != 0 { una } else { (n != 0) as u32 };
-    if md.class == I16X16 {
-        let coded = md.luma_dc.iter().any(|&l| l != 0);
-        s.bin(CBF_BASE[0] + ((ldc & 1) + 2 * (tdc & 1)) as usize, coded as u32);
-        if coded {
-            cabac_block(s, 0, &md.luma_dc);
+    if !env.full {
+        cabac_plane::<false, S>(s, st, md, mbx, mby, 0, [ldc, tdc], &st.nnz, &md.luma, &md.luma_dc);
+    } else {
+        cabac_plane::<true, S>(s, st, md, mbx, mby, 0, [ldc, tdc], &st.nnz, &md.luma, &md.luma_dc);
+        for (pl, l) in st.full.at(mby * g.mb_w + mbx).iter().enumerate() {
+            cabac_plane::<true, S>(s, st, md, mbx, mby, 1 + pl, [ldc, tdc], &st.nnzc[pl], &l.luma, &l.dc);
         }
-    }
-    for b8 in 0..4 {
-        if md.cbp & (1 << b8) == 0 {
-            continue;
-        }
-        if md.t8x8 {
-            cabac_block(s, 5, &md.luma[64 * b8..64 * b8 + 64]);
-            continue;
-        }
-        for k in 0..4 {
-            let z = 4 * b8 + k;
-            let idx = g.b4(mbx * 4 + BLK_XY[z].0 as usize, mby * 4 + BLK_XY[z].1 as usize);
-            let inc = (flag(st.nnz.get(idx - 1)) + 2 * flag(st.nnz.get(idx - g.s4))) as usize;
-            let (cat, lv) = if md.class == I16X16 {
-                (1, &md.luma[16 * z + 1..16 * z + 16])
-            } else {
-                (2, &md.luma[16 * z..16 * z + 16])
-            };
-            let coded = st.nnz.get(idx) != 0;
-            s.bin(CBF_BASE[cat] + inc, coded as u32);
-            if coded {
-                cabac_block(s, cat, lv);
-            }
-        }
+        return;
     }
     let cc = md.cbp >> 4;
     if cc != 0 {

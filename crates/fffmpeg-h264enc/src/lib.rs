@@ -127,8 +127,10 @@ pub fn register(reg: &mut Registry) {
         pix_fmts: &[
             PixelFormat::Yuv420p,
             PixelFormat::Yuv422p,
+            PixelFormat::Yuv444p,
             PixelFormat::Yuv420p10le,
             PixelFormat::Yuv422p10le,
+            PixelFormat::Yuv444p10le,
             PixelFormat::Gray8,
             PixelFormat::Gray10le,
         ],
