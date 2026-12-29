@@ -271,8 +271,9 @@ mod tests {
             let mut states = [0u8; crate::cabac::NUM_CTX];
             crate::cabac::init_states(&mut states, 1 + round % 3, rnd(52) as i32);
             let costs = crate::cabac::bin_costs(&states);
-            // Chroma DC, a 4x4 block, its AC coefficients, an 8x8 block.
-            let (cat, n) = [(3, 4), (2, 16), (1, 15), (5, 64)][round % 4];
+            // Chroma DC, a 4x4 block, its AC coefficients, an 8x8 block, and those of 4:4:4 Cb and Cr.
+            let (cat, n) = [(3, 4), (2, 16), (1, 15), (5, 64), (8, 16), (7, 15), (9, 64), (12, 16), (11, 15), (13, 64)]
+                [round % 10];
             let mut mag = [0u32; 64];
             let most = [1 << 17, 3 << 16, 40 << 16][rnd(3) as usize];
             for _ in 0..1 + rnd(6) {

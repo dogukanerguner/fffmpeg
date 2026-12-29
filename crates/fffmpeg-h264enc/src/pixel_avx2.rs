@@ -508,8 +508,8 @@ fn narrow(v: __m256i) -> __m128i {
 /// # Safety
 /// As [`hpel_vertical`].
 #[target_feature(enable = "avx2")]
-pub unsafe fn hpel_outputs(planes: &[Plane; 4], y: isize, mid: &[i16]) -> usize {
-    let p = &planes[0];
+pub unsafe fn hpel_outputs(planes: [&Plane; 4], y: isize, mid: &[i16]) -> usize {
+    let p = planes[0];
     let x0 = -(p.pad as isize - 3);
     let n = p.w + 2 * p.pad - 6;
     assert!(mid.len() >= n + 5);

@@ -1,6 +1,6 @@
 //! [`super::rdoq`] with AVX2: all coding states at once.
 use super::px::*;
-use super::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
+use super::rdoq::{is_8x8, quant_with, CTX1, CTX2, WEIGHT};
 use super::transform::MAX_LEVEL;
 use crate::cabac::{BinCosts, NUM_CTX};
 use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
