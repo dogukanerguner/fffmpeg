@@ -18,7 +18,9 @@
   four CPUs: 1.31 times as fast on an Intel Xeon 8573C and 1.40 times on a Neoverse-V3 (a tie before, 0.98 and 0.97 times), with 112
   and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
-  about 1 % less time; on all cores there is no measurable difference.
+  about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
+  Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
+  Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
 - `equalizer`, `highpass` and the other biquad filters work on both channels of a stereo stream at once: a chain of two of them
   and a compressor needs 7 to 14 % less CPU time.
 - AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
