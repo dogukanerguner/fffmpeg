@@ -117,7 +117,7 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(mxf::create),
         default_video: CodecId::Mpeg2Video,
         default_audio: CodecId::PcmS16le,
-        codecs: &[CodecId::H264, CodecId::PcmS16le, CodecId::PcmS24le],
+        codecs: &[CodecId::Mpeg2Video, CodecId::H264, CodecId::PcmS16le, CodecId::PcmS24le],
         ..FormatDesc::new("mxf", "MXF (Material eXchange Format)")
     });
     reg.add_format(FormatDesc {

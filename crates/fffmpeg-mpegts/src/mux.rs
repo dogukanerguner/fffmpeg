@@ -64,7 +64,7 @@ fn float_opt(opts: &Options, key: &str, default: f64) -> Result<f64> {
 
 /// Converts access units to Annex B with an access unit delimiter and, on keyframes,
 /// parameter sets.
-struct NalConv {
+pub(crate) struct NalConv {
     hevc: bool,
     mp4: bool,
     nal_len: usize,
@@ -73,7 +73,7 @@ struct NalConv {
 }
 
 impl NalConv {
-    fn new(codec: CodecId, extradata: &[u8]) -> NalConv {
+    pub(crate) fn new(codec: CodecId, extradata: &[u8]) -> NalConv {
         let hevc = codec == CodecId::Hevc;
         let mut c = NalConv { hevc, mp4: false, nal_len: 4, ps: Vec::new() };
         if h26x::is_mp4_extradata(extradata) {
@@ -180,7 +180,7 @@ impl NalConv {
         i == data.len() && !ranges.is_empty()
     }
 
-    fn convert(&self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
+    pub(crate) fn convert(&self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
         out.clear();
         out.reserve(data.len() + self.ps.len() + 16);
         if self.mp4 && self.mp4_nals(data, ranges) {

@@ -279,7 +279,10 @@ impl MatroskaMuxer {
                 let v = ebml::begin_master(b, id::VIDEO);
                 ebml::put_uint(b, id::PIXEL_WIDTH, par.width as u64);
                 ebml::put_uint(b, id::PIXEL_HEIGHT, par.height as u64);
-                if known_progressive(par, st.metadata.get_ci("encoder")) {
+                if par.field_order != 0 {
+                    ebml::put_uint(b, id::FLAG_INTERLACED, 1);
+                    ebml::put_uint(b, id::FIELD_ORDER, u64::from(par.field_order));
+                } else if known_progressive(par, st.metadata.get_ci("encoder")) {
                     ebml::put_uint(b, id::FLAG_INTERLACED, 2);
                 }
                 let sar = par.sar;

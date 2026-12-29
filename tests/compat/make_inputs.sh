@@ -164,3 +164,11 @@ EOF_PY
 # a layout without a channel configuration: AAC with a program config element
 "${F[@]}" -f lavfi -i "aevalsrc=0.3*sin(440*2*PI*t)|0.3*sin(660*2*PI*t)|0.3*sin(880*2*PI*t)|0.3*sin(1100*2*PI*t):c=quad:s=48000:d=3" -c:a aac -b:a 256k quad.m4a
 "${F[@]}" -i quad.m4a -c copy quad.aac
+
+# --- MPEG-2 video and program streams ----------------------------------------------------
+M2=(-f lavfi -i testsrc2=s=352x288:r=25:d=6 -f lavfi -i "sine=f=440:r=48000:d=6" -pix_fmt yuv420p -q:v 3 -bf 2)
+"${F[@]}" "${M2[@]}" -c:v mpeg2video -c:a mp2 m2.mpg
+"${F[@]}" "${M2[@]}" -c:v mpeg1video -c:a mp2 m1.mpg
+"${F[@]}" "${M2[@]}" -c:v mpeg2video -c:a ac3 m2.vob
+"${F[@]}" "${M2[@]}" -c:v mpeg2video -c:a pcm_s16le m2.mxf
+"${F[@]}" -f lavfi -i testsrc2=s=352x288:r=25:d=2,setfield=tff -c:v mpeg2video -pix_fmt yuv422p -flags +ildct+ilme -q:v 3 -bf 2 m2i.ts
