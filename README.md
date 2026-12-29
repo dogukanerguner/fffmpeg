@@ -747,7 +747,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
 | `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
-| `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | @N@ | @M@ |
+| `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -1068,6 +1068,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
   format are placeholders, as in ffmpeg. A seek in a program stream starts at the picture asked for (ffmpeg started
   9 pictures later on a test file), and the duration counts the last pictures (ffmpeg's is up to 0.12 s shorter). `-target dv` and `dv50` are refused.
+* **`fffprobe`** gives the first packet of MPEG-1 and MPEG-2 video in Matroska no decoding time; ffprobe works one out.
 * **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
   read both alike.
 * **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg

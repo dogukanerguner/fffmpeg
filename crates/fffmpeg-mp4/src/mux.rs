@@ -1728,6 +1728,12 @@ impl Mp4Muxer {
             Ffv1 => &[b"FFV1"],
             Mjpeg if mov => &[b"jpeg", b"mjpa", b"mjpb"],
             Png if mov => &[b"png "],
+            Mpeg1Video if mov => &[b"m1v "],
+            Mpeg2Video if mov => &[
+                b"m2v1", b"xdv1", b"xdv2", b"xdv3", b"xdv4", b"xdv5", b"xdv6", b"xdv7", b"xdv8", b"xdv9", b"xdva",
+                b"xdvb", b"xdvc", b"xdvd", b"xdve", b"xdvf", b"xd51", b"xd54", b"xd55", b"xd59", b"xd5a", b"xd5b",
+                b"xd5c", b"xd5d", b"xd5e", b"xd5f",
+            ],
             Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video => &[b"mp4v"],
             ProRes => &[b"apcn", b"apch", b"apcs", b"apco", b"ap4h", b"ap4x"],
             Aac => &[b"mp4a"],
@@ -1784,6 +1790,9 @@ impl Mp4Muxer {
                     p.codec_id.name()
                 )));
             }
+        }
+        if p.codec_id == Mpeg2Video && mov {
+            return Ok(xdcam_tag(p));
         }
         if p.codec_id == ProRes {
             return Ok(match p.profile {
@@ -1876,8 +1885,8 @@ impl Mp4Muxer {
                     Mpeg4 => esds(w, 0x20, 4, &p.extradata),
                     Mjpeg if !mov => esds(w, 0x6C, 4, &[]),
                     Png if !mov => esds(w, 0x6D, 4, &[]),
-                    Mpeg2Video => esds(w, 0x61, 4, &[]),
-                    Mpeg1Video => esds(w, 0x6A, 4, &[]),
+                    Mpeg2Video if !mov => esds(w, 0x61, 4, &[]),
+                    Mpeg1Video if !mov => esds(w, 0x6A, 4, &[]),
                     Ffv1 if !p.extradata.is_empty() => w.bx(b"glbl", |w| w.bytes(&p.extradata)),
                     _ => {}
                 }
@@ -3428,5 +3437,53 @@ mod tests {
         assert_eq!(parse_timecode("01:00:00:00", 25), Some((90000, false)));
         assert_eq!(parse_timecode("00:01:00;02", 30), Some((1800, true)));
         assert_eq!(parse_timecode("1:2:3", 25), None);
+    }
+}
+
+/// The tag of MPEG-2 video in QuickTime files: the sizes and whole frame rates of XDCAM have
+/// their own ones (`xdv.` with 4:2:0, `xd5.` with 4:2:2), as in ffmpeg's files.
+fn xdcam_tag(p: &CodecParameters) -> [u8; 4] {
+    let wide = p.pix_fmt == Some(fffmpeg_core::PixelFormat::Yuv422p);
+    let known = wide || p.pix_fmt == Some(fffmpeg_core::PixelFormat::Yuv420p);
+    let r = p.frame_rate.reduced();
+    let last = match (p.width, p.height, r.num, p.field_order != 0) {
+        _ if r.den != 1 || !known => return *b"m2v1",
+        (1280, 720, 24, false) => b'4',
+        (1280, 720, 25, false) => b'5',
+        (1280, 720, 30, false) => b'1',
+        (1280, 720, 50, false) => b'a',
+        (1280, 720, 60, false) => b'9',
+        (1440, 1080, 24, false) if !wide => b'6',
+        (1440, 1080, 25, false) if !wide => b'7',
+        (1440, 1080, 25, true) if !wide => b'3',
+        (1440, 1080, 30, false) if !wide => b'8',
+        (1440, 1080, 30, true) if !wide => b'2',
+        (1920, 1080, 24, false) => b'd',
+        (1920, 1080, 25, false) => b'e',
+        (1920, 1080, 25, true) => b'c',
+        (1920, 1080, 30, false) => b'f',
+        (1920, 1080, 30, true) => b'b',
+        _ => return *b"m2v1",
+    };
+    [b'x', b'd', if wide { b'5' } else { b'v' }, last]
+}
+
+#[cfg(test)]
+mod xdcam {
+    use super::*;
+
+    #[test]
+    fn tags() {
+        let tag = |w, h, rate, fmt, field| {
+            let mut p = CodecParameters::video(CodecId::Mpeg2Video, w, h, fmt);
+            (p.frame_rate, p.field_order) = (rate, field);
+            xdcam_tag(&p)
+        };
+        use fffmpeg_core::PixelFormat::*;
+        assert_eq!(&tag(1920, 1080, Rational::new(25, 1), Yuv420p, 9), b"xdvc");
+        assert_eq!(&tag(1920, 1080, Rational::new(25, 1), Yuv422p, 0), b"xd5e");
+        assert_eq!(&tag(1440, 1080, Rational::new(25, 1), Yuv422p, 0), b"m2v1");
+        assert_eq!(&tag(1920, 1080, Rational::new(30000, 1001), Yuv422p, 0), b"m2v1");
+        assert_eq!(&tag(352, 288, Rational::new(25, 1), Yuv420p, 0), b"m2v1");
     }
 }
