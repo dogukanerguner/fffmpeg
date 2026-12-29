@@ -289,13 +289,23 @@ mod arm {
                 let (r, s) = (vtrn1q_f32(c, d), vtrn2q_f32(c, d));
                 let wide = |v| vreinterpretq_f64_f32(v);
                 let (p, q, r, s) = (wide(p), wide(q), wide(r), wide(s));
-                [vtrn1q_f64(p, r), vtrn1q_f64(q, s), vtrn2q_f64(p, r), vtrn2q_f64(q, s)].map(|v| vreinterpretq_f32_f64(v))
+                [vtrn1q_f64(p, r), vtrn1q_f64(q, s), vtrn2q_f64(p, r), vtrn2q_f64(q, s)]
+                    .map(|v| vreinterpretq_f32_f64(v))
             };
             let a = four(m[0][0], m[1][0], m[2][0], m[3][0]);
             let b = four(m[4][0], m[5][0], m[6][0], m[7][0]);
             let c = four(m[0][1], m[1][1], m[2][1], m[3][1]);
             let d = four(m[4][1], m[5][1], m[6][1], m[7][1]);
-            [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [a[3], b[3]], [c[0], d[0]], [c[1], d[1]], [c[2], d[2]], [c[3], d[3]]]
+            [
+                [a[0], b[0]],
+                [a[1], b[1]],
+                [a[2], b[2]],
+                [a[3], b[3]],
+                [c[0], d[0]],
+                [c[1], d[1]],
+                [c[2], d[2]],
+                [c[3], d[3]],
+            ]
         }
         #[inline(always)]
         fn quantise(c: Self::F, recip: Self::F, bias: Self::F, most: Self::F) -> int16x8_t {
@@ -500,7 +510,16 @@ mod x86 {
             let b = four(m[4][0], m[5][0], m[6][0], m[7][0]);
             let c = four(m[0][1], m[1][1], m[2][1], m[3][1]);
             let d = four(m[4][1], m[5][1], m[6][1], m[7][1]);
-            [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [a[3], b[3]], [c[0], d[0]], [c[1], d[1]], [c[2], d[2]], [c[3], d[3]]]
+            [
+                [a[0], b[0]],
+                [a[1], b[1]],
+                [a[2], b[2]],
+                [a[3], b[3]],
+                [c[0], d[0]],
+                [c[1], d[1]],
+                [c[2], d[2]],
+                [c[3], d[3]],
+            ]
         }
         #[inline(always)]
         fn quantise(c: Self::F, recip: Self::F, bias: Self::F, most: Self::F) -> __m128i {
@@ -725,7 +744,11 @@ mod portable {
         fn quantise(c: [f32; 8], recip: [f32; 8], bias: [f32; 8], most: [f32; 8]) -> [i16; 8] {
             std::array::from_fn(|i| {
                 let l = (c[i].abs() * recip[i] + bias[i]).min(most[i]) as i16;
-                if c[i] < 0.0 { -l } else { l }
+                if c[i] < 0.0 {
+                    -l
+                } else {
+                    l
+                }
             })
         }
         #[inline(always)]
@@ -778,5 +801,84 @@ mod tests {
             }
             assert_eq!(a, b);
         }
+    }
+
+    /// All that a [`Cpu`] can do, on `d`.
+    #[inline(always)]
+    fn everything<C: Cpu>(d: &[u8; 256]) -> (Vec<f32>, Vec<i16>, u64) {
+        // SAFETY: eight of 256 bytes, from `i * 8` and `i * 8 + 90` on.
+        let m: [C::F; 8] =
+            std::array::from_fn(|i| unsafe { C::difference(d.as_ptr().add(i * 8), d.as_ptr().add(i * 8 + 90)) });
+        let recip: [f32; 8] = std::array::from_fn(|i| f32::from(d[200 + i]) / 2550.0);
+        let t = C::transpose(m);
+        let mut f = Vec::new();
+        for i in 0..8 {
+            for v in [m[i], t[i], C::add(m[i], t[i]), C::sub(m[i], t[i]), C::mul(m[i], C::load(&recip))] {
+                f.extend(C::store(v));
+            }
+        }
+        let q = m.map(|c| C::quantise(c, C::load(&recip), C::splat(0.375), C::splat(20.0)));
+        (f, q.iter().flat_map(|q| C::levels(*q)).collect(), C::occupied(q))
+    }
+
+    #[test]
+    fn processors_are_exact() {
+        let mut s = 3u32;
+        for _ in 0..2000 {
+            let d: [u8; 256] = std::array::from_fn(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 24) as u8
+            });
+            let right = everything::<Portable>(&d);
+            assert_eq!(right.1.iter().enumerate().fold(0, |b, (i, v)| b | u64::from(*v != 0) << i), right.2);
+            assert!(right == everything::<Native>(&d));
+            #[cfg(target_arch = "x86_64")]
+            if crate::wide() {
+                #[target_feature(enable = "avx2")]
+                fn wide(d: &[u8; 256]) -> (Vec<f32>, Vec<i16>, u64) {
+                    everything::<Avx2>(d)
+                }
+                // SAFETY: the processor has AVX2.
+                assert!(right == unsafe { wide(&d) });
+            }
+        }
+    }
+
+    #[test]
+    fn differences_are_exact() {
+        let mut s = 5u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (s >> 24) as u8
+                })
+                .collect()
+        };
+        for h in [8, 16] {
+            let (a, b) = (noise(20 * 16), noise(40 * 40));
+            // (in half samples)
+            let right = |x: usize, y: usize| -> u32 {
+                let mut sum = 0;
+                for (j, i) in (0..h).flat_map(|j| (0..16).map(move |i| (j, i))) {
+                    let at = |dx: usize, dy: usize| u32::from(b[((y + dy) / 2 + j) * 40 + (x + dx) / 2 + i]);
+                    let p = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4;
+                    sum += p.abs_diff(u32::from(a[j * 20 + i]));
+                }
+                sum
+            };
+            let from = &b[5 * 40 + 7..];
+            assert_eq!(sad::<false, false>(&a, 20, from, 40, h, u32::MAX), right(14, 10));
+            assert_eq!(sad::<true, false>(&a, 20, from, 40, h, u32::MAX), right(15, 10));
+            assert_eq!(sad::<false, true>(&a, 20, from, 40, h, u32::MAX), right(14, 11));
+            assert_eq!(sad::<true, true>(&a, 20, from, 40, h, u32::MAX), right(15, 11));
+            assert!(sad::<false, false>(&a, 20, from, 40, h, 100) >= 100);
+            let four = sad4(&a, 20, &b, [0, 41, 207, 20 * 40 + 3], 40, h);
+            assert_eq!(four, [right(0, 0), right(2, 2), right(14, 10), right(6, 40)]);
+            assert_eq!(sad_around(&a, 20, &b, 207, 40, h), [right(13, 10), right(15, 10), right(14, 9), right(14, 11)]);
+        }
+        let a = noise(8 * 20);
+        let sum = |x: usize, v: u8| (0..8).flat_map(|y| &a[y * 20 + x..][..8]).map(|a| u32::from(a.abs_diff(v))).sum();
+        assert_eq!(sums_from(&a, 20, 77, 200), (sum(0, 77), sum(8, 200)));
     }
 }

@@ -140,7 +140,7 @@ impl Search<'_> {
                 }
             }
         }
-        // half samples: beside, above and below, then between the better ones of these
+        // half samples: beside, above and below, then between these, the better ones first
         let whole = best;
         let v = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|d: [i32; 2]| [whole[0] + d[0], whole[1] + d[1]]);
         let mut costs = [u32::MAX; 4];
@@ -163,7 +163,7 @@ impl Search<'_> {
         }
         let side = if costs[1] < costs[0] { 1 } else { -1 };
         let line = if costs[3] < costs[2] { 1 } else { -1 };
-        for d in [[side, line], [-side, line]] {
+        for d in [[side, line], [-side, line], [side, -line], [-side, -line]] {
             let v = [whole[0] + d[0], whole[1] + d[1]];
             if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
                 let c = self.cost(v, cost);
@@ -171,6 +171,26 @@ impl Search<'_> {
                     (best, cost) = (v, c);
                 }
             }
+        }
+        // a corner that is better may lead on through a valley
+        let mut from = [best[0] - whole[0], best[1] - whole[1]];
+        for _ in 0..if from[0] != 0 && from[1] != 0 { 3 } else { 0 } {
+            let centre = best;
+            for d in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]] {
+                // (not again what the step before has seen)
+                let seen = (from[0] + d[0]).abs() <= 1 && (from[1] + d[1]).abs() <= 1;
+                let v = [centre[0] + d[0], centre[1] + d[1]];
+                if !seen && (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
+                    let c = self.cost(v, cost);
+                    if c < cost {
+                        (best, cost) = (v, c);
+                    }
+                }
+            }
+            if best == centre {
+                break;
+            }
+            from = [best[0] - centre[0], best[1] - centre[1]];
         }
         (best, cost)
     }

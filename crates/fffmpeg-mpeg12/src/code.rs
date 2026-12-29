@@ -88,7 +88,9 @@ pub(crate) fn plan(
     (rows.into_iter().flat_map(|r| r.0).collect(), left)
 }
 
-/// Code `source` as the picture `pic` says, predicted as [`plan`] found.
+/// Code `source` as the picture `pic` says, predicted as [`plan`] found; `recon` is room for
+/// what a decoder makes of it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame(
     seq: &Sequence,
     pic: &Picture,
@@ -97,13 +99,13 @@ pub(crate) fn frame(
     refs: [Option<&Planes>; 2],
     choices: Vec<Choice>,
     set: &Settings,
+    mut recon: Planes,
 ) -> Coded {
     let (across, down) = seq.blocks();
     let mut pic = *pic;
     let codes = f_codes(seq.mpeg2, pic.kind, &choices);
     pic.f_code = codes;
     let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
-    let mut recon = Planes::new(across, down, seq.chroma);
     let mut done = vec![false; across * down];
     let coder = Coder::new(&job, source, set);
     let one = |mut band: Band| {
@@ -317,7 +319,8 @@ impl Chooser<'_> {
                 let mut sum = extra(0) + ((4 * price) >> 4);
                 for mine in 0..2 {
                     let hint = [[whole[0], whole[1] / 2]];
-                    let tries = [0, 1].map(|other| search(s, Some((mine, other)), &hint).map(|(v, c, _)| (c, v, other)));
+                    let tries =
+                        [0, 1].map(|other| search(s, Some((mine, other)), &hint).map(|(v, c, _)| (c, v, other)));
                     if let Some((cost, v, other)) = tries.into_iter().flatten().min() {
                         sum += cost;
                         c.mv[mine][s] = v;
