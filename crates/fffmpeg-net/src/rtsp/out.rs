@@ -19,6 +19,7 @@ use super::{bind_pair, control_url, failed, number_pair, sdp, transport_field, L
 use crate::log::{verbose, warning};
 use crate::udp;
 use fffmpeg_core::{Error, MediaType, Metadata, Muxer, Output, Packet, Rational, Result, Stream};
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -296,6 +297,57 @@ impl Drop for TsWriter {
     }
 }
 
+/// Holds pictures back until the sound of their time leaves, too.
+///
+/// Servers and receivers such as MediaMTX go by when packets arrive, not by the reports: they take
+/// a key picture for one that is shown at once. With B pictures it is sent some pictures ahead of
+/// its time, and whoever plays the stream from there hears the sound that much too late.
+#[derive(Default)]
+struct Hold {
+    queue: VecDeque<Packet>,
+    /// The most that a picture was sent ahead of its time so far, in seconds. 0: nothing is held.
+    /// (The key picture alone is not enough: measured with MediaMTX. The picture after it, which
+    /// shows how many B pictures there are, has come before the first one leaves.)
+    lead: f64,
+}
+
+/// More than the reordering of pictures explains.
+const LEAD: f64 = 1.0;
+/// The sound may be this much behind before the pictures go without it.
+const SILENT: f64 = 0.3;
+
+impl Hold {
+    fn at(p: &Packet) -> f64 {
+        p.dts.or(p.pts).unwrap_or(0) as f64 * p.time_base.num as f64 / p.time_base.den.max(1) as f64
+    }
+
+    /// What goes out now that `p` has come, in this order.
+    fn next(&mut self, p: &Packet, video: bool, go: &mut dyn FnMut(&Packet) -> Result<()>) -> Result<()> {
+        if let (true, Some(pts), Some(dts)) = (video, p.pts, p.dts) {
+            let l = (pts - dts) as f64 * p.time_base.num as f64 / p.time_base.den.max(1) as f64;
+            if l <= LEAD {
+                self.lead = self.lead.max(l);
+            }
+        }
+        let lead = self.lead;
+        if lead == 0.0 {
+            return go(p);
+        }
+        // (half a millisecond for what the clocks round)
+        let until = if video { Hold::at(p) - lead - SILENT } else { Hold::at(p) - lead + 0.0005 };
+        if video {
+            self.queue.push_back(p.clone());
+        }
+        while let Some(q) = self.queue.pop_front_if(|q| Hold::at(q) <= until) {
+            go(&q)?;
+        }
+        if video {
+            return Ok(());
+        }
+        go(p)
+    }
+}
+
 /// The connection to a server that takes our streams.
 struct Session {
     client: Client,
@@ -312,6 +364,9 @@ struct Record {
     size: Option<usize>,
     session: Option<Session>,
     clock: Clock,
+    hold: Hold,
+    /// The streams that others are held back for, and those that are.
+    video: Vec<bool>,
 }
 
 /// `-f rtsp`
@@ -330,7 +385,16 @@ pub fn rtsp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dy
     if o.listen {
         return Ok(Box::new(Serve::new(url, o, flags, size, options)));
     }
-    Ok(Box::new(Record { url, options: o, flags, size, session: None, clock: Clock::default() }))
+    Ok(Box::new(Record {
+        url,
+        options: o,
+        flags,
+        size,
+        session: None,
+        clock: Clock::default(),
+        hold: Hold::default(),
+        video: Vec::new(),
+    }))
 }
 
 /// All streams, and their part of the description. Each is called `streamid=` and its number.
@@ -460,6 +524,7 @@ impl Session {
 impl Muxer for Record {
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let title = metadata.get_ci("title").unwrap_or("");
+        self.video = streams.iter().map(|s| s.media_type() == MediaType::Video).collect();
         for &lower in &self.options.lower {
             if let Some(s) = self.begin(streams, title, lower)? {
                 self.session = Some(s);
@@ -473,11 +538,19 @@ impl Muxer for Record {
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
         let Some(s) = &mut self.session else { return Ok(()) };
         s.look()?;
-        s.each(p.stream_index, &mut self.clock, |sending, clock, send| sending.write(p, clock, send))
+        let clock = &mut self.clock;
+        let mut go = |p: &Packet| s.each(p.stream_index, clock, |sending, clock, send| sending.write(p, clock, send));
+        match self.video.get(p.stream_index) {
+            Some(&video) if self.video.contains(&!video) => self.hold.next(p, video, &mut go),
+            _ => go(p),
+        }
     }
 
     fn write_trailer(&mut self) -> Result<()> {
         let Some(mut s) = self.session.take() else { return Ok(()) };
+        for p in std::mem::take(&mut self.hold.queue) {
+            s.each(p.stream_index, &mut self.clock, |sending, clock, send| sending.write(&p, clock, send))?;
+        }
         for i in 0..s.tracks.len() {
             s.each(i, &mut self.clock, |sending, clock, send| sending.end(clock, send))?;
         }
@@ -502,6 +575,42 @@ impl Drop for Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_wait_for_the_sound() {
+        let make = |stream_index, pts, dts| Packet {
+            stream_index,
+            pts: Some(pts),
+            dts: Some(dts),
+            time_base: Rational::new(1, 1000),
+            ..Default::default()
+        };
+        let order = |packets: &[Packet]| {
+            let (mut h, mut out) = (Hold::default(), Vec::new());
+            for p in packets {
+                let mut go = |p: &Packet| {
+                    out.push((p.stream_index, p.dts.unwrap()));
+                    Ok(())
+                };
+                h.next(p, p.stream_index == 0, &mut go).unwrap();
+            }
+            (out, h.queue.len())
+        };
+        // the key picture is shown at 80: it leaves with the sound of that time
+        let all: Vec<Packet> = (0..5).flat_map(|i| [make(0, i * 40 + 80, i * 40), make(1, i * 40, i * 40)]).collect();
+        let want = vec![(1, 0), (1, 40), (0, 0), (1, 80), (0, 40), (1, 120), (0, 80), (1, 160)];
+        assert_eq!(order(&all), (want, 2));
+        // the sound ends: the pictures do not wait for ever
+        let alone: Vec<Packet> = (0..20).map(|i| make(0, i * 40 + 80, i * 40)).collect();
+        assert_eq!(order(&alone).0.last(), Some(&(0, 360)));
+        // the second picture is further ahead: the first one waits for it, too
+        let mut more = all.clone();
+        more[2].pts = Some(160);
+        assert_eq!(order(&more).0[..5], [(1, 0), (1, 40), (1, 80), (0, 0), (1, 120)]);
+        // without B pictures nothing waits
+        let plain: Vec<Packet> = (0..3).flat_map(|i| [make(0, i * 40, i * 40), make(1, i * 40, i * 40)]).collect();
+        assert_eq!(order(&plain), (vec![(0, 0), (1, 0), (0, 40), (1, 40), (0, 80), (1, 80)], 0));
+    }
 
     #[test]
     fn addresses() {

@@ -62,7 +62,7 @@ session() {
   local s r; port=$((port + 10)); rm -f s.sdp got.mkv
   local out=(-map 0:v -c copy -f rtp "rtp://${AT:-127.0.0.1}:$port" -map 0:a -c copy ${WITH:-} -f rtp "rtp://${AT:-127.0.0.1}:$((port + 4))" -sdp_file s.sdp)
   [ -z "${LATE:-}" ] && "$2" -v error -nostdin -y -t 0.1 -i "$4" "${out[@]}" > /dev/null 2>&1
-  timeout -k 5 60 "$3" -v error -nostdin -y -protocol_whitelist file,udp,rtp -i "$([ -n "${LATE:-}" ] && while [ ! -s s.sdp ]; do sleep 0.1; done; echo s.sdp)" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1 & r=$!
+  timeout -k 5 60 "$3" -v error -nostdin -y -protocol_whitelist file,udp,rtp -i "$([ -n "${LATE:-}" ] && while [ ! -s s.sdp ]; do sleep 0.1; done; echo s.sdp)" -t 5 -map 0 -c copy ${GET:-} got.mkv > rx.log 2>&1 & r=$!
   [ -z "${LATE:-}" ] && sleep 1.5
   "$2" -v error -nostdin -re -i "$4" "${out[@]}" > tx.log 2>&1 & s=$!
   wait $r; r=$?
@@ -74,7 +74,7 @@ session() {
 # publish NAME SENDER RECEIVER SOURCE TRANSPORT: to an input that listens. LOGIN: the name and password it asks for
 publish() {
   local r url; port=$((port + 10)); rm -f got.mkv; url="rtsp://${LOGIN:+$LOGIN@}${AT:-127.0.0.1}:$port/live"
-  timeout -k 5 40 "$3" -v error -nostdin -y -listen_timeout 20 -rtsp_flags listen -i "$url" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1 & r=$!
+  timeout -k 5 40 "$3" -v error -nostdin -y -listen_timeout 20 -rtsp_flags listen -i "$url" -t 5 -map 0 -c copy ${GET:-} got.mkv > rx.log 2>&1 & r=$!
   sleep 2
   [ -n "${LOGIN:-}" ] && { timeout 20 "$2" -v error -nostdin -re -i "$4" -map 0 -c copy -rtsp_transport "$5" -f rtsp "${url/:dummy/:wrong}" > no.log 2>&1 && bad "$1: a wrong password will do"; }
   timeout -k 5 40 "$2" -v error -nostdin -re -i "$4" -map 0 -c copy ${WITH:-} -rtsp_transport "$5" -f rtsp "$url" > tx.log 2>&1
@@ -83,10 +83,11 @@ publish() {
 }
 
 # serve NAME SOURCE PLAYERS...: our output listens and all players come at once, or 1 s after each other (LATE=1).
-# A player is a command that writes to OUT, from URL, for about 5 s.
+# A player is a command that writes to OUT, from URL, for about 5 s. (Without the burst that -re begins with, as a
+# live source: GStreamer over UDP and MediaMTX go by when packets arrive.)
 serve() {
   local s i r name="$1" src="$2" logs=() pids=(); port=$((port + 10)); shift 2
-  "$FF" -v error -nostdin -re -i "$src" -map 0 -c copy ${WITH:-} -rtsp_flags listen -listen_timeout 20 -f rtsp "rtsp://${LOGIN:+$LOGIN@}${AT:-127.0.0.1}:$port/live" > tx.log 2>&1 & s=$!
+  "$FF" -v error -nostdin -re -readrate_initial_burst 0 -i "$src" -map 0 -c copy ${WITH:-} -rtsp_flags listen -listen_timeout 20 -f rtsp "rtsp://${LOGIN:+$LOGIN@}${AT:-127.0.0.1}:$port/live" > tx.log 2>&1 & s=$!
   sleep 1; i=0
   for x in "$@"; do
     i=$((i + 1)); rm -f "got$i.mkv"
@@ -95,12 +96,13 @@ serve() {
   done
   i=0
   for x in "$@"; do
-    i=$((i + 1)); wait "${pids[$((i - 1))]}"; r=$?; [ $r = 130 ] && r=0; mv "got$i.mkv" got.mkv 2> /dev/null
+    i=$((i + 1)); wait "${pids[$((i - 1))]}"; r=$?; [[ $x = *INT* && $r = 124 ]] && r=0; # (GStreamer is told to stop)
+     mv "got$i.mkv" got.mkv 2> /dev/null
     judge "$name, player $i ($(echo "$x" | grep -oE 'gst-launch|fffmpeg|ffmpeg' | head -1))" "$src" 4 $r "rx$i.log" hole ${CHECK:-}
   done
   wait $s; r=$?; [ $r = 0 ] || bad "$name: the server ends with $r: $(tail -3 tx.log)"
 }
-plays() { echo "timeout -k 5 40 $1 -v error -nostdin -y -rtsp_transport $2 -i \$URL -t 5 -map 0 -c copy \$OUT"; }
+plays() { echo "timeout -k 5 40 $1 -v error -nostdin -y -rtsp_transport $2 -i \$URL -t 5 -map 0 -c copy ${GET:-} \$OUT"; }
 
 # transport stream NAME SENDER RECEIVER
 stream() {
@@ -142,18 +144,20 @@ for s in $PEERS; do
       LOGIN=camera:dummypassword publish "rtsp, a password, $t, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv $t
       LOGIN=camera:dummypassword publish "rtsp, a password, $t, ours to ours" "$FF" "$FF" h264-aac.mkv $t
     done
-    # AAC in its other packets
+    # AAC in its other packets (ffmpeg does not mark the ones it gets as keys, and copies none without -copyinkf)
+    GET="-copyinkf:a"
     WITH="-rtpflags latm" session "rtp, LATM, ours to ffmpeg" "$FF" ffmpeg h264-aac.mkv
-    WITH="-rtpflags latm" session "rtp, LATM, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv anysync
+    GET= WITH="-rtpflags latm" session "rtp, LATM, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv anysync
     WITH="-rtpflags latm" publish "rtsp, LATM, tcp, ours to ffmpeg" "$FF" ffmpeg h264-aac.mkv tcp
-    WITH="-rtpflags latm" publish "rtsp, LATM, tcp, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv tcp
+    GET= WITH="-rtpflags latm" publish "rtsp, LATM, tcp, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv tcp
+    WITH="-rtpflags latm" serve "serving LATM" h264-aac.mkv "$(plays ffmpeg tcp)"
+    GET=
     # players
     for f in h264-aac h265-opus; do
       serve "serving $f" $f.mkv "$(plays ffmpeg tcp)" "$(plays ffmpeg udp)" "$(plays "$FF" tcp)" "$(plays "$FF" udp)"
       LATE=1 serve "serving $f, one after the other" $f.mkv "$(plays ffmpeg tcp)" "$(plays ffmpeg udp)" "$(plays "$FF" tcp)" "$(plays "$FF" udp)"
     done
     LOGIN=camera:dummypassword serve "serving with a password" h264-opus.mkv "$(plays ffmpeg tcp)" "$(plays "$FF" udp)"
-    WITH="-rtpflags latm" serve "serving LATM" h264-aac.mkv "$(plays ffmpeg tcp)"
     # IPv6
     if ping -c 1 ::1 > /dev/null 2>&1; then
       AT="[::1]" session "IPv6, rtp, ours to ffmpeg" "$FF" ffmpeg h264-opus.mkv
@@ -211,7 +215,7 @@ for s in $PEERS; do
       [ $r = 0 ] || tail -3 tx.log
       judge "rtsp, h264-opus, $t, rtspclientsink to ours" h264-opus.mkv 5 $r rx.log
     done
-    # as a player of ours, and LATM from it
+    # as a player of ours
     gst() { echo "timeout -s INT -k 5 9 gst-launch-1.0 -e rtspsrc location=\$URL protocols=$1 latency=300 name=s s. ! ${2//!/ ! } ! queue ! matroskamux name=m ! filesink location=\$OUT s. ! ${3//!/ ! } ! queue ! m."; }
     for t in tcp udp; do
       LOGIN=camera:dummypassword serve "serving h264-opus, $t" h264-opus.mkv "$(gst $t rtph264depay!h264parse rtpopusdepay!opusparse)" "$(plays ffmpeg $t)"
@@ -219,41 +223,33 @@ for s in $PEERS; do
       CHECK=anysync serve "serving bframes-aac, $t (sound: anysync)" bframes-aac.mkv "$(gst $t rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse)"
     done
     WITH="-rtpflags latm" serve "serving h264-aac as LATM" h264-aac.mkv "$(gst tcp rtph264depay!h264parse rtpmp4adepay!aacparse)"
-    port=$((port + 10)); rm -f got.mkv
-    timeout -k 5 40 "$FF" -v error -nostdin -y -listen_timeout 20 -i "rtsp://127.0.0.1:$port/live" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1 & r=$!
-    sleep 1
-    gst-launch-1.0 rtspclientsink name=s protocols=tcp location="rtsp://127.0.0.1:$port/live" filesrc location=h264-aac.mkv ! matroskademux name=d \
-      d. ! queue ! h264parse ! s. d. ! queue ! aacparse ! rtpmp4apay ! s. > tx.log 2>&1 & p=$!
-    wait $r; r=$?
-    stop $p
-    judge "rtsp, LATM, rtspclientsink to ours" h264-aac.mkv 5 $r rx.log
     cat > gst.py <<P
 import gi
 gi.require_version("Gst", "1.0"); gi.require_version("GstRtspServer", "1.0"); gi.require_version("GstRtsp", "1.0")
 from gi.repository import Gst, GstRtspServer, GstRtsp, GLib
 Gst.init(None)
 server = GstRtspServer.RTSPServer(); server.set_service("18610")
-def mount(path, multicast):
+def mount(path, multicast, file="h264-opus.mkv", sound="opusparse ! rtpopuspay"):
     f = GstRtspServer.RTSPMediaFactory()
-    f.set_launch("( filesrc location=$W/h264-opus.mkv ! matroskademux name=d d. ! queue ! h264parse ! rtph264pay pt=96 name=pay0 d. ! queue ! opusparse ! rtpopuspay pt=97 name=pay1 )")
+    f.set_launch("( filesrc location=$W/" + file + " ! matroskademux name=d d. ! queue ! h264parse ! rtph264pay pt=96 name=pay0 d. ! queue ! " + sound + " pt=97 name=pay1 )")
     if multicast:
         pool = GstRtspServer.RTSPAddressPool()
         pool.add_range("239.8.8.1", "239.8.8.9", 26000, 26100, 1)
         f.set_address_pool(pool); f.set_protocols(GstRtsp.RTSPLowerTrans.UDP_MCAST)
     server.get_mount_points().add_factory(path, f)
-mount("/any", False); mount("/group", True)
+mount("/any", False); mount("/group", True); mount("/latm", False, "h264-aac.mkv", "aacparse ! rtpmp4apay")
 server.attach(None); print("READY", flush=True); GLib.MainLoop().run()
 P
     python3 gst.py > gstreamer.log 2>&1 & g=$!
     sleep 4
-    for x in "http any" "udp_multicast group"; do
+    for x in "http any h264-opus" "udp_multicast group h264-opus" "tcp latm h264-aac"; do
       set -- $x; rm -f got.mkv; go=; [ "$1" = udp_multicast ] && go=apart && apart true
       host=127.0.0.1; [ -n "$go" ] && host=10.77.0.1
       $go timeout -k 5 40 "$FF" -v verbose -nostdin -y -rtsp_transport "$1" -i "rtsp://$host:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
-      judge "gstreamer's server, $1" h264-opus.mkv 5 $? rx.log
+      judge "gstreamer's server, $1, $2" $3.mkv 5 $? rx.log
       rm -f got.mkv
       $go timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport "$1" -i "rtsp://$host:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
-      SHOWN=1 judge "gstreamer's server, $1, ffmpeg" h264-opus.mkv 5 $? rx.log
+      SHOWN=1 judge "gstreamer's server, $1, $2, ffmpeg" $3.mkv 5 $? rx.log
     done
     stop $g ;;
   mediamtx)
@@ -308,18 +304,18 @@ Y
       [ $r = 0 ] || tail -3 tx.log
       judge "$1" "$3" 5 $r rx.log hole ${CHECK:-}
     }
-    # (B pictures: the server moves them against the sound, whoever sends; see rtp-reports.py)
-    CHECK=anysync PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, bframes-aac, tcp, pulled by us (sound: anysync)" "$FF" bframes-aac.mkv $u live/b
+    # (B pictures: the server goes by when packets arrive, and we send them so that this fits)
+    PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, bframes-aac, tcp, pulled by us" "$FF" bframes-aac.mkv $u live/b
     SHOWN=1 PULL="$FF -rtsp_transport tcp" to "the same published by ffmpeg" ffmpeg bframes-aac.mkv $u live/bf
     # (here it takes the times of our reports)
     PULL="$FF -rtsp_transport tcp" to "the same with useAbsoluteTimestamp" "$FF" bframes-aac.mkv $u live/absolute
-    to "publishing to mediamtx, LATM" "$FF" h264-aac.mkv $u live/latm -rtpflags latm
+    PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, LATM" "$FF" h264-aac.mkv $u live/latm -rtpflags latm
     to "publishing to mediamtx, IPv6, tcp" "$FF" h264-opus.mkv "rtsp://[::1]:8554" live/six -rtsp_transport tcp
     to "publishing to mediamtx, IPv6, udp" "$FF" h264-opus.mkv "rtsp://[::1]:8554" live/sixu -rtsp_transport udp
     # it as a player of ours
     for x in "tcp 18554 pulled" "udp 18555 pulledudp"; do
       set -- $x; rm -f got.mkv
-      "$FF" -v error -nostdin -re -stream_loop 2 -i h264-opus.mkv -t 25 -map 0 -c copy -rtsp_flags listen -listen_timeout 30 -f rtsp "rtsp://camera:dummypassword@127.0.0.1:$2/live" > tx.log 2>&1 & p=$!
+      "$FF" -v error -nostdin -re -readrate_initial_burst 0 -stream_loop 2 -i h264-opus.mkv -t 25 -map 0 -c copy -rtsp_flags listen -listen_timeout 30 -f rtsp "rtsp://camera:dummypassword@127.0.0.1:$2/live" > tx.log 2>&1 & p=$!
       sleep 2
       timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport tcp -i "$u/$3" -t 4 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
       judge "mediamtx pulls from us, $1" h264-opus.mkv 4 $r rx.log anysync hole
@@ -414,7 +410,7 @@ X
     "$FF" -v error -nostdin -re -i tone.flac -t 5 -c:a libmp3lame -f mp3 "icecast://source:wrongpassword@127.0.0.1:18700/no.mp3" > no.log 2>&1; r=$?
     [ $r != 0 ] && ! grep -q wrongpassword no.log && say "ok   icecast, wrong password: exit $r: $(head -1 no.log)" || bad "wrong password: exit $r $(head -2 no.log)"
     # encrypted: by Icecast itself if it has TLS, or by OpenSSL in front of it
-    openssl req -x509 -newkey rsa:2048 -nodes -keyout ice.key -out ice.crt -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 2> /dev/null
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ice.key -out ice.crt -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE 2> /dev/null
     cat ice.crt ice.key > ice.pem
     if grep -qi "no SSL\|without TLS" ice/error.log || ! ldd "$(command -v icecast2)" | grep -q libssl; then
       way="OpenSSL in front"; socat OPENSSL-LISTEN:18701,reuseaddr,fork,cert=ice.pem,verify=0 TCP:127.0.0.1:18700 > tls.log 2>&1 & t=$!; i="$i $t"

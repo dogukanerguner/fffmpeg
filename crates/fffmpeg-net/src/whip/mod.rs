@@ -127,7 +127,7 @@ impl Port {
         Ok(Port { socket, six })
     }
 
-    fn send(&self, all: &Out) {
+    fn send(&self, all: &[(SocketAddr, Vec<u8>)]) {
         for (i, (to, data)) in all.iter().enumerate() {
             // A key picture is a burst that not every buffer on the way has room for.
             if i > 0 && i % BURST == 0 {
@@ -252,6 +252,8 @@ struct Whip {
     wanted: Arc<AtomicBool>,
     video: Option<usize>,
     last: Option<i64>,
+    /// The next packet does not go out before.
+    due: Option<Instant>,
 }
 
 /// `-f whip`
@@ -281,6 +283,7 @@ pub fn muxer(out: Output, options: &Options) -> Result<Box<dyn Muxer>> {
         wanted,
         video: None,
         last: None,
+        due: None,
     }))
 }
 
@@ -492,8 +495,19 @@ impl Muxer for Whip {
             s.send(report, b, &mut out);
             Ok(())
         })?;
+        let pause = s.pause();
         drop(s);
-        c.shared.port.send(&out);
+        let Some(pause) = pause else {
+            c.shared.port.send(&out);
+            return Ok(());
+        };
+        for one in &out {
+            let now = Instant::now();
+            let due = self.due.filter(|d| *d > now).unwrap_or(now);
+            std::thread::sleep(due - now);
+            self.due = Some(due + pause);
+            c.shared.port.send(std::slice::from_ref(one));
+        }
         Ok(())
     }
 

@@ -5,6 +5,11 @@
 - **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
   reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
   flushes files, too.
+- **RTSP output can serve players itself**: `-rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live`. Several at once, over
+  UDP and TCP, with or without a password.
+- RTSP: a listening input asks for the user and password of its URL. AAC as MP4A-LATM is received, and sent with `-rtpflags latm`.
+- `udp://`, `srt://`, `icecast://` and `-f rtp_mpegts` outputs send every packet at once, as ffmpeg does, instead of waiting for a full
+  datagram: slow streams arrive 20 to 50 ms earlier.
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.

@@ -293,11 +293,12 @@ in pure Rust, written from the RFCs:
 fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
 fffmpeg -re -i in.mp4 -c copy -f rtsp rtsp://server:8554/live           # publish (ANNOUNCE, RECORD)
 fffmpeg -listen_timeout 60 -i rtsp://0.0.0.0:8554/live -c copy out.mp4  # wait for a publisher
+fffmpeg -re -i in.mp4 -c copy -rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live  # serve players
 fffmpeg -re -i in.mp4 -map 0:v -c copy -f rtp rtp://host:5004 -map 0:a -c copy -f rtp rtp://host:5006 -sdp_file s.sdp
 fffmpeg -i s.sdp -c copy out.mp4
 ```
 
-* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
+* H.264, H.265, AAC (also as MP4A-LATM; `-rtpflags latm` sends it so), Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
   metadata, are left out with a warning; `-allowed_media_types video` leaves out the sound.
 * `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
   refuses UDP or, for inputs, nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. For inputs
@@ -308,7 +309,12 @@ fffmpeg -i s.sdp -c copy out.mp4
 * Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`), and what is sent has such
   reports, also when each stream is an output of its own.
 * Basic and Digest (MD5, SHA-256) authentication; passwords are not printed, and not sent on to another server after a
-  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). As a listener it asks for no password.
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). A listener whose URL has
+  a user and a password asks for them (Digest, MD5) and goes on waiting when they are wrong.
+* `-rtsp_flags listen` on an output (ffmpeg has no such thing) makes it a server for players: it waits for the first one
+  (`-listen_timeout` in seconds), then goes on whether somebody is there or not. Others can join and leave at any time and
+  begin with a key picture, which libx264 and libfffh264 make when somebody comes. Over UDP or TCP, `rtsps://` with `-cert_file` and
+  `-key_file`; up to 200 connections. A player that is too slow for the stream misses pictures, the others do not.
 * `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media; `stimeout`, the old
   name, works too), `buffer_size`, `min_port` / `max_port`, `user_agent`, `pkt_size`; `-reconnect 1` for outputs as with
   RTMP.
@@ -327,13 +333,14 @@ without gaps, and sound and picture as far apart as there.
   MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
   Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
   GStreamer's server and MediaMTX.
-* H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
-  leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
-  `-bf 0` avoids it.
-* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
+* H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
+  a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
+  time (a delay of two or three pictures). GStreamer's `sdpdemux` with our `rtp://` moves the sound by about 0.13 s, as it does
+  with any sender that sends pictures when they are decoded; `-bf 0` avoids it.
+* Not checked against another implementation: redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
   SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
 
-**Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
+**Missing**: SRTP, serving players by multicast or through HTTP tunnels, seeking, and other payload formats. These
 are refused with an error or left out with a warning.
 
 #### WHIP (WebRTC) output
