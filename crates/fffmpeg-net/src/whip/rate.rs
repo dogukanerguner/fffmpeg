@@ -15,6 +15,9 @@ const QUEUE: f64 = 0.06;
 const SETTLE: Duration = Duration::from_millis(1500);
 /// Less lost than this is let pass.
 const LOSS: f64 = 0.04;
+/// This many packets are looked at for that, and at least for so many windows: key pictures lose
+/// more than others.
+const SAMPLE: (u32, u32) = (100, 4);
 /// When fewer bits do not help against the losses, it is not tried again within this time.
 const RANDOM: Duration = Duration::from_secs(60);
 /// The shortest way is looked for anew in this time, because clocks differ and ways change.
@@ -100,6 +103,8 @@ pub struct Rate {
     next: u16,
     begun: Instant,
     window: Window,
+    /// Packets lost, all of them, and windows, over a longer time: a few say little.
+    losses: (u32, u32, u32),
     /// The shortest time that a packet took, now and in the time before, and since when.
     shortest: [f64; 2],
     turned: Instant,
@@ -112,9 +117,11 @@ pub struct Rate {
     changed: Option<Instant>,
     /// The queue at the last cut (seconds).
     queue: f64,
-    /// A cut because of losses: how many there were, and the limit before.
-    trial: Option<(f64, Option<f64>)>,
-    random: Option<Instant>,
+    /// Cuts because of losses: how many there were before the first and the last one, and the
+    /// limit then.
+    trial: Option<(f64, f64, Option<f64>)>,
+    /// Losses that fewer bits do not help against: since when, how many.
+    random: Option<(Instant, f64)>,
     /// What was sent lately, for servers that only tell a number.
     sent: (Instant, f64, f64),
 }
@@ -126,6 +133,7 @@ impl Rate {
             next: 0,
             begun: now,
             window: Window::default(),
+            losses: (0, 0, 0),
             shortest: [f64::MAX; 2],
             turned: now,
             last_arrival: None,
@@ -208,7 +216,6 @@ impl Rate {
         }
         self.shortest[0] = self.shortest[0].min(least);
         let queue = least - self.shortest[0].min(self.shortest[1]);
-        let loss = w.lost as f64 / (w.lost + w.arrived) as f64;
         let through = w.bits / (last - first).max(WINDOW.as_secs_f64() * 0.8);
         let settled = self.changed.is_none_or(|c| now.saturating_duration_since(c) >= SETTLE);
         if queue > QUEUE {
@@ -226,19 +233,32 @@ impl Rate {
         }
         self.queue = f64::MAX;
         if !settled {
+            self.losses = (0, 0, 0);
             return;
         }
-        if let Some((before, limit)) = self.trial.take() {
-            if loss > before * 0.6 {
+        self.losses = (self.losses.0 + w.lost, self.losses.1 + w.lost + w.arrived, self.losses.2 + 1);
+        if self.losses.1 >= SAMPLE.0 && self.losses.2 >= SAMPLE.1 {
+            let loss = self.losses.0 as f64 / self.losses.1 as f64;
+            self.losses = (0, 0, 0);
+            let (first, last, full) = self.trial.take().unwrap_or((f64::MAX, f64::MAX, self.limit));
+            if loss > first * 0.6 {
                 // They have nothing to do with us.
-                (self.limit, self.random) = (limit, Some(now));
+                (self.limit, self.random) = (full, Some((now, loss)));
+            } else if loss > last * 0.6 {
+                // Nor has what is left of them.
+                self.random = Some((now, loss));
+            }
+            if loss > LOSS && !self.is_random(loss, now) {
+                self.trial = Some((if first == f64::MAX { loss } else { first }, loss, full));
+                self.cut(through * 0.95, through, now);
+                return;
             }
         }
-        let is_random = self.random.is_some_and(|r| now.saturating_duration_since(r) < RANDOM);
-        if loss > LOSS && !is_random {
-            self.trial = Some((loss, self.limit));
-            self.cut(through * 0.95, through, now);
-        } else if let Some(l) = &mut self.limit {
+        let loss = w.lost as f64 / (w.lost + w.arrived) as f64;
+        if loss > LOSS && !self.is_random(loss, now) {
+            return;
+        }
+        if let Some(l) = &mut self.limit {
             // Slowly where it was too much the last time.
             *l *= match *l / self.knee {
                 0.85..1.1 => 1.02,
@@ -246,6 +266,11 @@ impl Rate {
                 _ => 1.08,
             };
         }
+    }
+
+    fn is_random(&self, loss: f64, now: Instant) -> bool {
+        // (more than that is something new)
+        self.random.is_some_and(|(r, l)| now.saturating_duration_since(r) < RANDOM && loss < l * 1.5 + 0.03)
     }
 
     fn cut(&mut self, to: f64, knee: f64, now: Instant) {
@@ -371,6 +396,29 @@ mod tests {
     fn losses_that_are_not_ours() {
         let s = simulate(180, 1.0, 10, |_| 20e6);
         assert!(mean(&s) > 3.6e6, "{s:?}");
+    }
+
+    /// Some of the limits are found by chance: with little to go by, no cut may be for good.
+    #[test]
+    fn few_packets_and_random_losses() {
+        let start = Instant::now();
+        let (mut r, mut x, mut worst) = (Rate::new(start), 7u32, f64::MAX);
+        for i in 0..1800u64 {
+            // ten packets in a tenth of a second: 0.96 Mbit/s
+            let now = start + Duration::from_millis(i * 100);
+            let first = r.sent(1200, now);
+            for _ in 1..10 {
+                r.sent(1200, now);
+            }
+            let times = (0..10).map(|n| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((x >> 8) % 10 != 0).then_some(i as f64 * 0.1 + n as f64 * 0.009 + 0.02)
+            });
+            r.arrivals(&Arrivals { first, times: times.collect() }, now + Duration::from_millis(95));
+            worst = r.limit().unwrap_or(f64::MAX).min(worst);
+        }
+        assert!(worst > 5e5, "{worst}");
+        assert!(r.limit().is_none_or(|l| l > 9e5), "{:?}", r.limit());
     }
 
     #[test]

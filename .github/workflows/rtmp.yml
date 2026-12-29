@@ -41,6 +41,10 @@ on:
         description: "Only WHIP through a bad network (scripts/whip-loss.sh): this commit against these, separated by spaces"
         required: false
         default: ""
+      soak_protocols:
+        description: "Protocols of the soak test, as a JSON list"
+        required: false
+        default: '["rtmp", "srt", "rtsp", "hls", "whip"]'
       soak_restart:
         description: "In the soak test the server is started again every so many minutes"
         required: false
@@ -203,7 +207,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: [rtmp, srt, rtsp, hls, whip]
+        protocol: ${{ fromJSON(inputs.soak_protocols || '["rtmp"]') }}
     name: soak ${{ matrix.protocol }}
     runs-on: ubuntu-latest
     timeout-minutes: 350

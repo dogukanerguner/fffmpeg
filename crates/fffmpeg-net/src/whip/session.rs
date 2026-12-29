@@ -805,8 +805,8 @@ mod tests {
             r
         };
         for i in 0..7 {
-            ask(&mut b, &mut a, now, &report(i * 28, 100 + i));
-            now += Duration::from_millis(100);
+            ask(&mut b, &mut a, now, &report(i * 28, 100 + i * 6));
+            now += Duration::from_millis(400);
         }
         a.s.poll(now, &mut Out::new());
         let limit = wish.limit.load(Ordering::Relaxed);

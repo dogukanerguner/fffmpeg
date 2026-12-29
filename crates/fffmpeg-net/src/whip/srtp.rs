@@ -103,8 +103,9 @@ pub struct Context {
     reports: Keys,
     /// The number of the next report.
     next: u32,
-    /// Of the reports received: the highest number, and which of the 64 up to it were there.
-    seen: Option<(u32, u64)>,
+    /// Of the reports received, by their sender: the highest number, and which of the 64 up to it
+    /// were there.
+    seen: Vec<(u32, u32, u64)>,
 }
 
 /// How often the sequence number of a stream has begun anew.
@@ -160,7 +161,7 @@ impl Received {
 impl Context {
     pub fn new(profile: SrtpProfile, key: &[u8; 16], salt: &[u8]) -> Context {
         let keys = |first| Keys::new(profile, key, salt, first);
-        Context { media: keys(0), reports: keys(3), next: 1, seen: None }
+        Context { media: keys(0), reports: keys(3), next: 1, seen: Vec::new() }
     }
 
     /// Both directions from what DTLS has agreed on: what we send, what we receive.
@@ -290,13 +291,18 @@ impl Context {
                 (number, [head, plain].concat())
             }
         };
-        self.is_new(word & !ENCRYPTED).then_some(out)
+        self.is_new(u32::from_be_bytes(ssrc), word & !ENCRYPTED).then_some(out)
     }
 
-    /// 3.3.2. (One list for all senders of reports: the numbers are counted per connection.)
-    fn is_new(&mut self, index: u32) -> bool {
-        let Some((high, mask)) = &mut self.seen else {
-            self.seen = Some((index, 1));
+    /// 3.3.2. Every sender counts for itself (3.2.3), and one server can be several: pion reports
+    /// arrivals, losses and wishes for key pictures under different names.
+    fn is_new(&mut self, sender: u32, index: u32) -> bool {
+        let Some((_, high, mask)) = self.seen.iter_mut().find(|s| s.0 == sender) else {
+            // (only the peer gets this far; a list without end it does not get)
+            if self.seen.len() >= 64 {
+                self.seen.remove(0);
+            }
+            self.seen.push((sender, index, 1));
             return true;
         };
         if index > *high {
@@ -363,7 +369,7 @@ mod tests {
     fn gcm() -> Context {
         // (the vectors give the keys of the session, not those they are made from)
         let keys = || Keys::gcm(&array("000102030405060708090a0b0c0d0e0f"), array("51756964 2070726f 2071756f"));
-        Context { media: keys(), reports: keys(), next: 0x5d4, seen: None }
+        Context { media: keys(), reports: keys(), next: 0x5d4, seen: Vec::new() }
     }
 
     /// RFC 7714, 16.1.1 and 17.1.
@@ -416,6 +422,12 @@ mod tests {
                 assert_eq!(from.open_report(&all[50][..n]), None);
             }
             assert!(from.open_report(&all[50]).is_some());
+            // another sender, whose numbers are behind
+            let (mut late, mut other) = (Context::pair(profile, &material, true).unwrap().0, report.clone());
+            other[4] ^= 1;
+            let want = other.clone();
+            late.protect_report(&mut other);
+            assert_eq!((from.open_report(&other), from.open_report(&other)), (Some(want), None));
             assert!(Context::pair(profile, &material[..50], true).is_none());
         }
         for profile in [SrtpProfile::AES128_CM_SHA1_80, SrtpProfile::AEAD_AES_128_GCM] {
