@@ -4,7 +4,7 @@ use crate::dct;
 use crate::header::{Picture, Scan, Sequence, FRAME};
 use crate::mc::{predict, Source};
 use crate::tables::{BACKWARD, COARSE_SCALE, FORWARD, INTRA, PATTERN, QUANT};
-use crate::vlc::{Tables, RUN_END, RUN_ESCAPE, TABLES};
+use crate::vlc::{Tables, NOWHERE, RUN_END, RUN_ESCAPE, TABLES};
 
 /// A reconstructed frame. The planes have whole macroblocks.
 #[derive(Clone, Default)]
@@ -88,8 +88,9 @@ pub(crate) enum Mode {
 struct State {
     tables: &'static Tables,
     /// For each matrix, by the place in the scan: the place in the block, and over it (from
-    /// bit 8 on) the weight times the scale.
-    steps: [[u32; 64]; 4],
+    /// bit 8 on) the weight times the scale. Behind the 64 there are places that do not count,
+    /// with a weight of 0 (as far as [`crate::vlc::Pair`] can tell one: twice [`NOWHERE`]).
+    steps: [[u32; 256]; 4],
     /// Where the blocks lie in a macroblock: the distance from its first sample and that of the
     /// lines; the second list is for the field DCT.
     places: [[(usize, usize); 12]; 2],
@@ -139,13 +140,15 @@ impl Job<'_> {
         let b = &mut b;
         let mut st = State {
             tables: &TABLES,
-            steps: [[0; 64]; 4],
+            steps: [[u32::from(NOWHERE); 256]; 4],
             places: self.places(band.stride),
             pmv: Default::default(),
             dc: [0; 3],
             scale: 0,
             dirs: 0,
         };
+        // (as long as a place can tell, see `State::steps`; all zero between the blocks)
+        let mut block = [0i16; 128];
         self.reset_dc(&mut st);
         if self.seq.tall() {
             b.skip(3);
@@ -162,7 +165,7 @@ impl Job<'_> {
         let mut at = row * self.across + st.tables.increment(b, self.seq.mpeg2).ok_or(bad)? - 1;
         loop {
             let place = self.within(band, at)?;
-            self.macroblock::<WIDE>(b, &mut st, band, place)?;
+            self.macroblock::<WIDE>(b, &mut st, band, place, &mut block)?;
             if b.overrun() {
                 return Err(Stop::Damaged);
             }
@@ -255,6 +258,7 @@ impl Job<'_> {
         st: &mut State,
         band: &mut Band,
         (x, row): (usize, usize),
+        block: &mut [i16; 128],
     ) -> Halt<()> {
         let frame = self.pic.structure == FRAME;
         let kind = st.tables.kind(b, self.pic.kind).ok_or(Stop::Damaged)?;
@@ -340,16 +344,17 @@ impl Job<'_> {
             if pattern & (0x800 >> i) == 0 {
                 continue;
             }
-            let mut block = [0i16; 64];
-            let coefs = if has(INTRA) { self.intra(b, st, i, &mut block)? } else { self.other(b, st, i, &mut block)? };
+            let coefs = if has(INTRA) { self.intra(b, st, i, block)? } else { self.other(b, st, i, block)? };
+            let Some(block) = block.first_chunk_mut::<64>() else { continue };
             let (p, first) = if i < 4 { (0, first[0]) } else { (1 + (i & 1), first[1]) };
             let (place, pitch) = places[i];
             let out = &mut band.planes[p][first + place..];
             if has(INTRA) {
-                dct::reconstruct_known::<WIDE, false>(&block, coefs, out, pitch);
+                dct::reconstruct_known::<WIDE, false>(block, coefs, out, pitch);
             } else {
-                dct::reconstruct_known::<WIDE, true>(&block, coefs, out, pitch);
+                dct::reconstruct_known::<WIDE, true>(block, coefs, out, pitch);
             }
+            *block = [0; 64];
         }
         Ok(())
     }
@@ -549,7 +554,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 64]) -> Halt<u32> {
+    fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 128]) -> Halt<u32> {
         let plane = if i < 4 { 0 } else { 1 + (i & 1) };
         st.dc[plane] += st.tables.dc(b, plane > 0).ok_or(Stop::Damaged)?;
         let dc = st.dc[plane] << (3 - self.pic.dc_precision);
@@ -564,7 +569,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 64]) -> Halt<u32> {
+    fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 128]) -> Halt<u32> {
         let steps = &st.steps[if i >= 4 && self.seq.chroma > 1 { 3 } else { 1 }];
         let table = &st.tables.coefficients[0];
         let (mut n, mut sum) = (0, 0);
@@ -591,17 +596,45 @@ impl Job<'_> {
         &self,
         b: &mut Bits,
         table: &crate::vlc::Coefficients,
-        steps: &[u32; 64],
+        steps: &[u32; 256],
         mut n: usize,
         mut sum: i32,
-        block: &mut [i16; 64],
+        block: &mut [i16; 128],
     ) -> Halt<u32> {
         // (a copy stays in registers)
         let mut r = *b;
         let mut places = 0;
         r.fill();
         let mut fresh = true;
+        let mut put = |n: usize, twice: i32, sign: i32| {
+            let step = steps[n & 255];
+            let v = saturate(MPEG2, ((twice | i32::from(OTHER)) * (step >> 8) as i32) >> 5, sign);
+            block[(step & 127) as usize] = v as i16;
+            places |= step;
+            sum ^= v;
+        };
         loop {
+            let two = table.two(&r);
+            if !two.is_other() {
+                r.drop(two.len());
+                let ((a, twice, sign), (b, twice2, sign2)) = (two.coefficient::<0>(), two.coefficient::<1>());
+                // (one that is not there goes where it does not count)
+                put(n + a, twice, sign);
+                put(n + b, twice2, sign2);
+                n += two.moves();
+                if n > 64 {
+                    return Err(Stop::Damaged);
+                }
+                if two.ends() {
+                    break;
+                }
+                // two times these bits and an escape (28) are there after filling up
+                if !fresh {
+                    r.fill();
+                }
+                fresh = !fresh;
+                continue;
+            }
             let e = table.peek(&r);
             n += e.run();
             let (level, sign);
@@ -627,22 +660,13 @@ impl Job<'_> {
                 if n > 63 {
                     return Err(Stop::Damaged);
                 }
-                fresh = false;
             } else {
                 return Err(Stop::Damaged);
             }
-            let twice = level * 2 + i32::from(OTHER);
-            let step = steps[n & 63];
-            let v = saturate(MPEG2, (twice * (step >> 8) as i32) >> 5, sign);
-            block[(step & 63) as usize] = v as i16;
-            places |= step;
-            sum ^= v;
+            put(n, level * 2, sign);
             n += 1;
-            // two codes (of 17 bits at most) are there after filling up
-            if !fresh {
-                r.fill();
-            }
-            fresh = !fresh;
+            r.fill();
+            fresh = true;
         }
         r.fill();
         *b = r;

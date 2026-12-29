@@ -64,8 +64,73 @@ pub(crate) const RUN_END: u8 = 64;
 pub(crate) const RUN_ESCAPE: u8 = 128;
 const RUN_NONE: u8 = 192;
 
-/// Codes that begin with seven zeros are looked up in `long`.
+/// Up to two coefficients, and perhaps the end of the block, by the next bits.
+///
+/// From the lowest bit on: the length of all (8 bits); what follows (8 bits: [`Pair::END`],
+/// [`Pair::OTHER`]); the places of both, counted from the next one in the scan (8 bits each,
+/// [`NOWHERE`] for one that is not there); twice the levels (8 bits each); by how much the next
+/// place moves (8 bits); the signs (4 bits each, 0 or 15).
+#[derive(Clone, Copy)]
+pub(crate) struct Pair(u64);
+
+/// A place behind the 64 of every block, wherever in the scan it is counted from.
+pub(crate) const NOWHERE: u8 = 64;
+
+impl Pair {
+    pub const BITS: u32 = 11;
+    /// The block ends here.
+    const END: u8 = 1;
+    /// Something that [`Coefficients::peek`] has to tell.
+    const OTHER: u8 = 2;
+
+    /// `list`: length with the sign, run, level, sign.
+    fn new(list: &[(u8, u8, u8, bool)], end: Option<u8>) -> Pair {
+        let (mut len, mut next) = (end.unwrap_or(0), 0);
+        let (mut places, mut twice, mut signs) = ([NOWHERE; 2], [0; 2], 0);
+        for (i, &(l, run, level, sign)) in list.iter().enumerate() {
+            len += l;
+            places[i] = next + run;
+            twice[i] = level * 2;
+            next += run + 1;
+            signs |= if sign { 15 << (4 * i) } else { 0 };
+        }
+        let what = if end.is_some() { Pair::END } else { 0 };
+        Pair(u64::from_le_bytes([len, what, places[0], places[1], twice[0], twice[1], next, signs]))
+    }
+
+    /// Of all together.
+    #[inline(always)]
+    pub fn len(self) -> u32 {
+        self.0 as u32 & 63
+    }
+
+    #[inline(always)]
+    pub fn is_other(self) -> bool {
+        self.0 & (Pair::OTHER as u64) << 8 != 0
+    }
+
+    #[inline(always)]
+    pub fn ends(self) -> bool {
+        self.0 & (Pair::END as u64) << 8 != 0
+    }
+
+    #[inline(always)]
+    pub fn moves(self) -> usize {
+        (self.0 >> 48 & 255) as usize
+    }
+
+    /// The place, twice the level, and the sign (0 or -1) of the first (0) or second one (1).
+    #[inline(always)]
+    pub fn coefficient<const I: usize>(self) -> (usize, i32, i32) {
+        let place = self.0 >> (16 + 8 * I) & 255;
+        let twice = self.0 >> (32 + 8 * I) & 255;
+        (place as usize, twice as i32, ((self.0 << (4 - 4 * I)) as i64 >> 63) as i32)
+    }
+}
+
+/// Codes that begin with seven zeros are looked up in `long`, one or two short ones in `pairs`.
 pub(crate) struct Coefficients {
+    pairs: [Pair; 1 << Pair::BITS],
     short: [Entry; 2048],
     long: [Entry; 1024],
 }
@@ -73,7 +138,8 @@ pub(crate) struct Coefficients {
 impl Coefficients {
     fn new(list: &[(u16, u8, u8, u8)], end: (u16, u8)) -> Coefficients {
         const NO_CODE: Entry = Entry::new(0, RUN_NONE, 0, 0);
-        let mut t = Coefficients { short: [NO_CODE; 2048], long: [NO_CODE; 1024] };
+        let other = Pair(u64::from(Pair::OTHER) << 8);
+        let mut t = Coefficients { pairs: [other; 1 << Pair::BITS], short: [NO_CODE; 2048], long: [NO_CODE; 1024] };
         // (`len` with the sign)
         let mut set = |code: usize, len: u8, e: Entry| {
             let begin = code << (17 - len);
@@ -88,7 +154,32 @@ impl Coefficients {
         }
         set(end.0.into(), end.1, Entry::new(end.1, RUN_END, 0, 0));
         set(ESCAPE.0.into(), ESCAPE.1, Entry::new(ESCAPE.1, RUN_ESCAPE, 0, 0));
+        for (bits, pair) in t.pairs.iter_mut().enumerate() {
+            // one code after the other, as long as all their bits are here
+            let (mut list, mut end, mut used) = (vec![], None, 0);
+            while list.len() < 2 || end.is_none() {
+                let e = t.short[(bits << used & ((1 << Pair::BITS) - 1)) << (11 - Pair::BITS)];
+                let run = e.run() as u8;
+                if e.len() == 0 || used + e.len() > Pair::BITS || run > RUN_END || list.len() == 2 && run < RUN_END {
+                    break;
+                }
+                used += e.len();
+                if run == RUN_END {
+                    end = Some(e.len() as u8);
+                    break;
+                }
+                list.push((e.len() as u8, run, e.level() as u8, e.sign() < 0));
+            }
+            if used > 0 {
+                *pair = Pair::new(&list, end);
+            }
+        }
         t
+    }
+
+    #[inline(always)]
+    pub fn two(&self, b: &Bits) -> Pair {
+        self.pairs[b.peek(Pair::BITS) as usize & ((1 << Pair::BITS) - 1)]
     }
 
     #[inline(always)]
