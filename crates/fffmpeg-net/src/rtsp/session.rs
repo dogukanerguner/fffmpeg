@@ -6,13 +6,17 @@
 //! | `localaddr` | the interface for multicast, or the address to receive on |
 //! | `reorder_queue_size`, `max_delay`, `buffer_size`, `allowed_media_types` | as for RTSP |
 use super::payload::Payload;
-use super::{demuxer, look, rtp, sdp, Describe, Live, Options, Pair, Pump, Track};
+use super::{demuxer, look, rtp, sdp, Back, Describe, Live, Options, Pair, Pump, Track};
 use crate::log::{verbose, warning};
 use fffmpeg_core::io::{interrupted, url_scheme};
 use fffmpeg_core::{Demuxer, Error, Input, Metadata, ProbeData, Result};
 use std::io::{self, Read};
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+
+/// Without a limit of the user's: longer than any server needs for the first picture.
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// A description is a page of text.
 const LARGEST: u64 = 1 << 20;
@@ -116,6 +120,37 @@ pub fn open_sdp(mut input: Input, options: &fffmpeg_core::Options, describe: Des
     }
     verbose!("rtp: waiting for {} streams", tracks.len());
     open(tracks, params, from, session.name, &o, describe)
+}
+
+/// Streams that come by another way than sockets of ours: `data` has twice the number of a stream
+/// and its packet, or one more and a report; `back` takes our reports, and is dropped at the end.
+pub(crate) fn open_fed(
+    media: &[sdp::Media],
+    data: Receiver<(u8, Vec<u8>)>,
+    back: Back,
+    options: &fffmpeg_core::Options,
+    describe: Describe,
+) -> Result<Box<dyn Demuxer>> {
+    let mut o = Options::parse(options, false)?;
+    // (what is asked for again takes its time)
+    if options.get("max_delay").is_none() {
+        o.max_delay = Duration::from_millis(400);
+    }
+    let (mut tracks, mut params) = (Vec::new(), Vec::new());
+    for m in media {
+        let (payload, p) = Payload::new(m)?;
+        let n = tracks.len() as u8 * 2;
+        let mut t = Track::new(m, payload, &p, (n, n + 1), None, &o);
+        t.order = super::rtp::Order::new(o.max_delay, o.queue);
+        tracks.push(t);
+        params.push(p);
+    }
+    let pump = Pump { data, stop: Default::default(), thread: None };
+    let mut live = Live::new(None, Some(pump), tracks, o.link.rw_timeout.or(Some(SILENCE)));
+    live.back = Some(back);
+    first(&mut live)?;
+    look(&mut live, &mut params, describe)?;
+    Ok(demuxer(live, params, Metadata::new()))
 }
 
 fn open(

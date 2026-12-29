@@ -3,6 +3,7 @@
 //! server's wishes come in.
 use super::ice::{Ice, Login, Out};
 use super::rate::{self, Rate};
+use super::receive::Receiver;
 use super::srtp::{self, Context, Rollover};
 use super::{cert, crypto};
 use crate::log::verbose;
@@ -130,6 +131,8 @@ pub struct Session {
     last_key: Option<Instant>,
     pub resent: u64,
     extras: Vec<Extras>,
+    /// If we are the ones who watch.
+    receiver: Option<Receiver>,
     rate: Rate,
     /// Whether the server says anything about it.
     is_told: bool,
@@ -180,9 +183,23 @@ fn extend(packet: &[u8], e: &Extras, rate: &mut Rate, time: Duration, now: Insta
 }
 
 impl Session {
-    /// What the answer of the server has brought, and the encoder that can make fewer bits.
-    pub fn agree(&mut self, extras: Vec<Extras>, wish: Arc<rate_wish::Shared>) {
-        (self.extras, self.wish) = (extras, wish);
+    /// What the answer of the server has brought.
+    pub fn agree(&mut self, extras: Vec<Extras>) {
+        self.extras = extras;
+    }
+
+    /// The encoder that can make fewer bits.
+    pub fn follow(&mut self, wish: Arc<rate_wish::Shared>) {
+        self.wish = wish;
+    }
+
+    pub fn receive(&mut self, r: Receiver) {
+        self.receiver = Some(r);
+    }
+
+    /// Packets that came only after they were asked for.
+    pub fn repaired(&self) -> u64 {
+        self.receiver.as_ref().map_or(0, |r| r.repaired)
     }
 
     /// `keep`: so many packets of each stream can be sent again.
@@ -229,6 +246,7 @@ impl Session {
             last_key: None,
             resent: 0,
             extras: Vec::new(),
+            receiver: None,
             rate: Rate::new(now),
             is_told: false,
             wish: Arc::default(),
@@ -252,6 +270,8 @@ impl Session {
 
     fn fail(&mut self, why: impl Into<String>) {
         self.failed.get_or_insert(why.into());
+        // (whoever reads from it sees the end)
+        self.receiver = None;
     }
 
     /// What has not come about yet.
@@ -284,7 +304,20 @@ impl Session {
             Some(128..=191) if data.get(1).is_some_and(|t| (192..=223).contains(t)) => {
                 let Some((_, theirs)) = &mut self.keys else { return };
                 if let Some(report) = theirs.open_report(data) {
+                    if let Some(r) = &mut self.receiver {
+                        r.report(&report);
+                    }
                     self.report(&report, now, out);
+                }
+            }
+            Some(128..=191) if data.len() >= 12 => {
+                let (Some((_, theirs)), Some(r)) = (&self.keys, &mut self.receiver) else { return };
+                let ssrc = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+                let known = r.seen.len();
+                match r.seen(ssrc).and_then(|seen| theirs.open(data, seen)) {
+                    Some(p) => r.packet(p, now),
+                    // (a source that nobody has vouched for does not count)
+                    None => r.seen.truncate(known),
                 }
             }
             _ => {}
@@ -309,6 +342,9 @@ impl Session {
         self.ice.poll(now, out);
         self.traffic.poll(now);
         self.ask_for_less();
+        for r in self.receiver.as_mut().map(|r| r.wishes(now)).unwrap_or_default() {
+            self.send(true, &r, now, out);
+        }
         while self.later.front().is_some_and(|(due, ..)| *due <= now) {
             out.extend(self.later.pop_front().map(|(_, to, data)| (to, data)));
         }
@@ -538,6 +574,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use super::super::srtp::Received;
     use super::*;
 
     struct Side {
@@ -718,9 +755,10 @@ mod tests {
         let wish = Arc::new(rate_wish::Shared::default());
         wish.full.store(4_000_000, Ordering::Relaxed);
         let extras = Extras { ssrc: 7, again: Some((107, 9)), numbers: Some(3), time: Some(2) };
-        a.s.agree(vec![extras], wish.clone());
+        a.s.agree(vec![extras]);
+        a.s.follow(wish.clone());
         run(&mut a, &mut b, &mut now, 1000, &mut || false);
-        let theirs = |b: &Side, d: &[u8], index: u64| b.s.keys.as_ref().unwrap().1.open(d, index);
+        let theirs = |b: &Side, d: &[u8]| b.s.keys.as_ref().unwrap().1.open(d, &mut Received::default());
         let ask = |b: &mut Side, a: &mut Side, now, report: &[u8]| {
             let (mut out, mut back) = (Out::new(), Out::new());
             b.s.send(true, report, now, &mut out);
@@ -733,7 +771,7 @@ mod tests {
             let packet = [&[0x80, 0x80 | 106, 0, i, 0, 0, 0, 1, 0, 0, 0, 7][..], &[i; 50]].concat();
             a.s.send(false, &packet, now, &mut sent);
         }
-        let plain = theirs(&b, &sent[5].1, 5).unwrap();
+        let plain = theirs(&b, &sent[5].1).unwrap();
         assert_eq!((plain.len(), &plain[12..20]), (62 + 12, &[0xbe, 0xde, 0, 2, 0x31, 0, 5, 0x22][..]));
         assert_eq!((plain[23], &plain[24..]), (0, &[5; 50][..]));
         let nack = [0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 7, 0, 150, 0, 0];
@@ -749,7 +787,7 @@ mod tests {
             let seq = u16::from_be_bytes([d[2], d[3]]);
             assert!(last.is_none_or(|l: u16| seq.wrapping_sub(l) < 3 && seq != l), "always a new number");
             last = Some(seq);
-            let plain = theirs(&b, d, seq as u64).unwrap();
+            let plain = theirs(&b, d).unwrap();
             assert_eq!((plain[1], &plain[4..12]), (0x80 | 107, &[0, 0, 0, 1, 0, 0, 0, 9][..]));
             assert_eq!(&plain[24..], [&[0, 150][..], &[150; 50]].concat());
         }

@@ -21,9 +21,13 @@ mod cert;
 mod crypto;
 mod ice;
 mod offer;
+mod play;
 mod rate;
+mod receive;
 mod session;
 mod srtp;
+
+pub use play::demuxer;
 
 use crate::http::HttpClient;
 use crate::log::{verbose, warning};
@@ -214,7 +218,6 @@ struct Connection {
     /// What the server calls this session, and the host that knows our token.
     resource: Option<String>,
     origin: String,
-    tracks: Vec<Sending>,
 }
 
 impl Connection {
@@ -253,6 +256,7 @@ struct Whip {
     options: Options,
     settings: Settings,
     connection: Option<Connection>,
+    tracks: Vec<Sending>,
     clock: Clock,
     wanted: Arc<AtomicBool>,
     wish: Arc<rate_wish::Shared>,
@@ -262,9 +266,8 @@ struct Whip {
     due: Option<Instant>,
 }
 
-/// `-f whip`
-pub fn muxer(out: Output, options: &Options) -> Result<Box<dyn Muxer>> {
-    let url = out.name().to_string();
+/// The options for HTTP: with the token, if there is one.
+fn login(url: &str, options: &Options) -> Result<Options> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(Error::arg("whip: the URL of the server begins with https:// or http://"));
     }
@@ -279,12 +282,20 @@ pub fn muxer(out: Output, options: &Options) -> Result<Box<dyn Muxer>> {
         let more = http.get("headers").unwrap_or("").trim_end().to_string();
         http.set("headers", format!("{more}\r\nAuthorization: Bearer {token}\r\n").trim_start());
     }
+    Ok(http)
+}
+
+/// `-f whip`
+pub fn muxer(out: Output, options: &Options) -> Result<Box<dyn Muxer>> {
+    let url = out.name().to_string();
+    let http = login(&url, options)?;
     let wanted = options.get(force_key::REQUESTS).map(force_key::requests).unwrap_or_default();
     Ok(Box::new(Whip {
         url,
         settings: Settings::parse(options)?,
         options: http,
         connection: None,
+        tracks: Vec::new(),
         clock: Clock::default(),
         wanted,
         wish: options.get(force_key::REQUESTS).map(rate_wish::shared).unwrap_or_default(),
@@ -324,9 +335,9 @@ fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sen
         )
     };
     let sending = Sending::new(packer, Flags { base, ..Flags::default() }, cname);
-    let ssrc = sending.ssrc;
-    let again = video.then(|| (AGAIN, u32::from_be_bytes(ice::random())));
-    Ok((sending, offer::Track { video, payload, map: map.into(), format, feedback, ssrc, again }))
+    let ssrc = Some((sending.ssrc, u32::from_be_bytes(ice::random())));
+    let formats = vec![offer::Format { payload, map: map.into(), parameters: format, again: video.then_some(AGAIN) }];
+    Ok((sending, offer::Track { video, formats, feedback, ssrc }))
 }
 
 /// Our own address on the way to the server.
@@ -361,46 +372,56 @@ fn authority(u: &str) -> String {
     }
 }
 
-impl Whip {
-    fn connect(&self, streams: &[Stream]) -> Result<Connection> {
-        let o = &self.settings;
-        let cname = format!("{:016x}", u64::from_be_bytes(ice::random()));
-        let (tracks, offered): (Vec<_>, Vec<_>) = streams
-            .iter()
-            // (the tag of SRTP and the extensions are part of the packet)
-            .map(|s| track(s, o.size - srtp::OVERHEAD - EXTRAS, o.base, &cname))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
-        if offered.is_empty() || [true, false].iter().any(|v| offered.iter().filter(|t| t.video == *v).count() > 1) {
-            return Err(Error::Unsupported("whip: other than one picture and one sound".into()));
-        }
+/// Who the encoder of a stream listens to.
+#[derive(Default)]
+struct Wishes {
+    key: Arc<AtomicBool>,
+    rate: Arc<rate_wish::Shared>,
+}
+
+/// What the server has said to an offer.
+struct Answer {
+    text: String,
+    sections: Vec<offer::Section>,
+}
+
+impl Connection {
+    /// Offer the streams, or ask for them. `check`: whether the answer will do, and what is to be
+    /// done with the session before anything arrives.
+    fn open(
+        url: &str,
+        options: &Options,
+        o: &Settings,
+        (cname, offered): (&str, &[offer::Track]),
+        wishes: Wishes,
+        check: impl FnOnce(&Answer, &mut Session) -> Result<()>,
+    ) -> Result<Connection> {
         let certificate = match &o.certificate {
             Some(c) => c.clone(),
             None => cert::generate().ok_or_else(|| trouble(io::ErrorKind::Other, "could not make a certificate"))?,
         };
         let port = Port::open(o.buffer).map_err(|e| trouble(e.kind(), format!("no UDP port: {e}")))?;
         let number = port.socket.local_addr()?.port();
-        let hosts: Vec<SocketAddr> = local_address(&authority(&self.url))
+        let hosts: Vec<SocketAddr> = local_address(&authority(url))
             .filter(|ip| ip.is_ipv4() || port.six)
             .map(|ip| SocketAddr::new(ip, number))
             .into_iter()
             .collect();
         let login = Login::new();
         let text = offer::Offer {
-            tracks: &offered,
+            tracks: offered,
             login: &login,
             fingerprint: &cert::fingerprint("sha-256", &certificate.certificate).unwrap_or_default(),
             setup: if o.active { "active" } else { "actpass" },
-            cname: &cname,
+            cname,
             hosts: &hosts,
         }
         .write();
 
-        let client = HttpClient::from_options(&self.options)?;
-        let origin = url::host_of(&self.url);
+        let client = HttpClient::from_options(options)?;
+        let origin = url::host_of(url);
         let kind = [("Content-Type", "application/sdp"), ("Accept", "application/sdp")];
-        let mut r = client.request(&self.url, &origin, "POST", &kind, Some(text.as_bytes()))?;
+        let mut r = client.request(url, &origin, "POST", &kind, Some(text.as_bytes()))?;
         let resource = r.header("location").map(|l| url::resolve(&r.url, l));
         let mut answer = String::new();
         let read = (&mut r.body).take(1 << 20).read_to_string(&mut answer);
@@ -414,25 +435,9 @@ impl Whip {
             // `passive` is what waits. (An answer must not be `actpass`; who says so waits, too.)
             client: a.setup != "active",
         };
-        let extras: Vec<Extras> = (offered.iter().zip(&a.sections))
-            .map(|(t, s)| Extras {
-                ssrc: t.ssrc,
-                again: s.again(t.payload).and_then(|p| Some((p, t.again?.1))),
-                numbers: s.extension(offer::NUMBERS),
-                time: s.extension(offer::TIME),
-            })
-            .collect();
-        let mut session = Session::new(ends, certificate, o.limit, o.history, self.wanted.clone(), Instant::now())
+        let mut session = Session::new(ends, certificate, o.limit, o.history, wishes.key, Instant::now())
             .map_err(|e| trouble(io::ErrorKind::Other, format!("DTLS: {e}")))?;
-        verbose!(
-            "whip: lost packets go {}, {}",
-            if extras.iter().any(|e| e.again.is_some()) { "into a stream of their own" } else { "out as they were" },
-            match extras.iter().any(|e| e.numbers.is_some()) {
-                true => "the server reports what arrives",
-                false => "the server does not report when packets arrive",
-            }
-        );
-        session.agree(extras, self.wish.clone());
+        session.follow(wishes.rate);
         let shared = Arc::new(Shared {
             port,
             session: Mutex::new(session),
@@ -442,7 +447,7 @@ impl Whip {
         if resource.is_none() {
             warning!("whip: the server gives its session no name (Location): it cannot be ended properly");
         }
-        let mut c = Connection { shared, thread: None, client, resource, origin, tracks };
+        let mut c = Connection { shared, thread: None, client, resource, origin };
         read.map_err(|e| trouble(e.kind(), format!("the answer of the server cannot be read: {e}")))?;
         let bad = |what: &str| Err(trouble(io::ErrorKind::InvalidData, what));
         if a.login.name.is_empty() || a.login.password.is_empty() || a.fingerprints.is_empty() {
@@ -454,19 +459,9 @@ impl Whip {
         if a.sections.len() != offered.len() {
             return bad("the server's answer does not fit the offer");
         }
-        for (t, s) in offered.iter().zip(&a.sections) {
-            if !s.accepted || !s.payloads.contains(&t.payload) {
-                let hint = if t.video && !t.format.contains("id=42") { "; -profile:v baseline may help" } else { "" };
-                let what = format!("the server does not take {} ({}){hint}", t.map, t.format);
-                return Err(trouble(io::ErrorKind::Other, what));
-            }
-        }
-        verbose!(
-            "whip: {} at {:?}, setup:{}",
-            if c.resource.is_some() { "session" } else { "server" },
-            a.candidates,
-            a.setup
-        );
+        let a = (Answer { text: answer, sections: a.sections }, a.candidates, a.setup);
+        check(&a.0, &mut c.shared.session())?;
+        verbose!("whip: {} at {:?}, setup:{}", if c.resource.is_some() { "session" } else { "server" }, a.1, a.2);
 
         let (begun, shared) = (Instant::now(), c.shared.clone());
         c.thread = Some(std::thread::Builder::new().name("whip".into()).spawn(move || shared.listen())?);
@@ -494,6 +489,57 @@ impl Whip {
     }
 }
 
+impl Whip {
+    fn connect(&mut self, streams: &[Stream]) -> Result<Connection> {
+        let o = &self.settings;
+        let cname = format!("{:016x}", u64::from_be_bytes(ice::random()));
+        let (tracks, offered): (Vec<_>, Vec<_>) = streams
+            .iter()
+            // (the tag of SRTP and the extensions are part of the packet)
+            .map(|s| track(s, o.size - srtp::OVERHEAD - EXTRAS, o.base, &cname))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        if offered.is_empty() || [true, false].iter().any(|v| offered.iter().filter(|t| t.video == *v).count() > 1) {
+            return Err(Error::Unsupported("whip: other than one picture and one sound".into()));
+        }
+        self.tracks = tracks;
+        let wishes = Wishes { key: self.wanted.clone(), rate: self.wish.clone() };
+        Connection::open(&self.url, &self.options, o, (&cname, &offered), wishes, |a, session| {
+            agree(&offered, a, session)
+        })
+    }
+}
+
+/// The server takes what is offered, and says how.
+fn agree(offered: &[offer::Track], a: &Answer, session: &mut Session) -> Result<()> {
+    let mut extras = Vec::new();
+    for (t, s) in offered.iter().zip(&a.sections) {
+        let (Some(f), Some((ssrc, again))) = (t.formats.first(), t.ssrc) else { continue };
+        if !s.accepted || !s.payloads.contains(&f.payload) {
+            let hint = if t.video && !f.parameters.contains("id=42") { "; -profile:v baseline may help" } else { "" };
+            let what = format!("the server does not take {} ({}){hint}", f.map, f.parameters);
+            return Err(trouble(io::ErrorKind::Other, what));
+        }
+        extras.push(Extras {
+            ssrc,
+            again: s.again(f.payload).filter(|_| f.again.is_some()).map(|p| (p, again)),
+            numbers: s.extension(offer::NUMBERS),
+            time: s.extension(offer::TIME),
+        });
+    }
+    verbose!(
+        "whip: lost packets go {}, {}",
+        if extras.iter().any(|e| e.again.is_some()) { "into a stream of their own" } else { "out as they were" },
+        match extras.iter().any(|e| e.numbers.is_some()) {
+            true => "the server reports what arrives",
+            false => "the server does not report when packets arrive",
+        }
+    );
+    session.agree(extras);
+    Ok(())
+}
+
 impl Muxer for Whip {
     fn write_header(&mut self, streams: &[Stream], _: &Metadata) -> Result<()> {
         self.video = streams.iter().position(|s| s.params.codec_id == CodecId::H264);
@@ -511,7 +557,7 @@ impl Muxer for Whip {
             }
             self.last = p.pts.or(self.last);
         }
-        let Some(sending) = c.tracks.get_mut(p.stream_index) else { return Ok(()) };
+        let Some(sending) = self.tracks.get_mut(p.stream_index) else { return Ok(()) };
         let mut out = Out::new();
         let mut s = c.shared.session();
         if let Some(why) = s.failure() {
@@ -547,7 +593,7 @@ impl Muxer for Whip {
     }
 
     fn time_base(&self, stream: usize) -> Option<Rational> {
-        let t = self.connection.as_ref()?.tracks.get(stream)?;
+        let t = self.tracks.get(stream)?;
         Some(Rational::new(1, t.packer.clock as i64))
     }
 }

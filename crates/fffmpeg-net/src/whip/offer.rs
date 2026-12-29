@@ -3,17 +3,23 @@
 use super::ice::Login;
 use std::net::{IpAddr, SocketAddr};
 
-/// A stream that is offered.
-pub struct Track {
-    pub video: bool,
+/// One way in which a stream can come.
+pub struct Format {
     pub payload: u8,
     /// `opus/48000/2`
     pub map: String,
-    pub format: String,
+    pub parameters: String,
+    /// The payload type of what is sent again (RFC 4588).
+    pub again: Option<u8>,
+}
+
+/// A stream that is offered, or asked for.
+pub struct Track {
+    pub video: bool,
+    pub formats: Vec<Format>,
     pub feedback: &'static [&'static str],
-    pub ssrc: u32,
-    /// Payload type and source for what is sent again (RFC 4588).
-    pub again: Option<(u8, u32)>,
+    /// Its source and that of what is sent again; none if we want to receive.
+    pub ssrc: Option<(u32, u32)>,
 }
 
 /// Numbers for all packets of the connection, whose arrival the server reports.
@@ -42,24 +48,35 @@ impl Offer<'_> {
             "v=0\r\no=- {id} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE{group}\r\na=msid-semantic: WMS *\r\n"
         );
         for (i, t) in self.tracks.iter().enumerate() {
-            let (kind, p) = (if t.video { "video" } else { "audio" }, t.payload);
-            let more = t.again.map(|(p, _)| format!(" {p}")).unwrap_or_default();
-            s += &format!("m={kind} 9 UDP/TLS/RTP/SAVPF {p}{more}\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
+            let kind = if t.video { "video" } else { "audio" };
+            let all: String =
+                t.formats.iter().flat_map(|f| [Some(f.payload), f.again]).flatten().map(|p| format!(" {p}")).collect();
+            s += &format!("m={kind} 9 UDP/TLS/RTP/SAVPF{all}\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
             s += &format!("a=ice-ufrag:{}\r\na=ice-pwd:{}\r\n", self.login.name, self.login.password);
             s += &format!("a=fingerprint:sha-256 {}\r\na=setup:{}\r\n", self.fingerprint, self.setup);
-            s += &format!("a=mid:{i}\r\na=sendonly\r\na=msid:{} {kind}\r\na=rtcp-mux\r\na=rtcp-rsize\r\n", self.cname);
-            s += &format!("a=rtpmap:{p} {}\r\na=fmtp:{p} {}\r\n", t.map, t.format);
-            for f in t.feedback {
-                s += &format!("a=rtcp-fb:{p} {f}\r\n");
+            s += &format!("a=mid:{i}\r\na=rtcp-mux\r\na=rtcp-rsize\r\n");
+            for f in &t.formats {
+                let p = f.payload;
+                s += &format!("a=rtpmap:{p} {}\r\n", f.map);
+                if !f.parameters.is_empty() {
+                    s += &format!("a=fmtp:{p} {}\r\n", f.parameters);
+                }
+                t.feedback.iter().for_each(|f| s += &format!("a=rtcp-fb:{p} {f}\r\n"));
+                if let Some(again) = f.again {
+                    s += &format!("a=rtpmap:{again} rtx/90000\r\na=fmtp:{again} apt={p}\r\n");
+                }
             }
-            for (id, name) in EXTENSIONS {
-                s += &format!("a=extmap:{id} {name}\r\n");
+            if t.ssrc.is_some() {
+                s += &format!("a=sendonly\r\na=msid:{} {kind}\r\n", self.cname);
+                EXTENSIONS.iter().for_each(|(id, name)| s += &format!("a=extmap:{id} {name}\r\n"));
+            } else {
+                s += "a=recvonly\r\n";
             }
-            if let Some((again, ssrc)) = t.again {
-                s += &format!("a=rtpmap:{again} rtx/90000\r\na=fmtp:{again} apt={p}\r\n");
-                s += &format!("a=ssrc-group:FID {} {ssrc}\r\n", t.ssrc);
+            let has_two = t.formats.iter().any(|f| f.again.is_some());
+            if let Some((ssrc, again)) = t.ssrc.filter(|_| has_two) {
+                s += &format!("a=ssrc-group:FID {ssrc} {again}\r\n");
             }
-            for ssrc in [t.ssrc].into_iter().chain(t.again.map(|a| a.1)) {
+            for ssrc in t.ssrc.iter().flat_map(|(s, a)| [Some(s), has_two.then_some(a)]).flatten() {
                 s += &format!("a=ssrc:{ssrc} cname:{c}\r\na=ssrc:{ssrc} msid:{c} {kind}\r\n", c = self.cname);
             }
             for (n, a) in self.hosts.iter().enumerate() {
@@ -201,12 +218,14 @@ mod tests {
     fn offers() {
         let t = |video, payload| Track {
             video,
-            payload,
-            map: "x/90000".into(),
-            format: "a=1".into(),
+            formats: vec![Format {
+                payload,
+                map: "x/90000".into(),
+                parameters: "a=1".into(),
+                again: video.then_some(107),
+            }],
             feedback: &["nack"],
-            ssrc: 5,
-            again: video.then_some((107, 6)),
+            ssrc: Some((5, 6)),
         };
         let o = Offer {
             tracks: &[t(false, 111), t(true, 106)],

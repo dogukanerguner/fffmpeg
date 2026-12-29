@@ -4404,7 +4404,7 @@ fn source_kind(i: &InputFile) -> crate::balance::Kind {
         false
     };
     if ["udp", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "tcp", "unix"].contains(&scheme)
-        || i.format.name == "sdp"
+        || ["sdp", "whep"].contains(&i.format.name)
     {
         Kind::Live
     } else if fffmpeg_core::io::is_pipe_url(&i.url) || scheme == "pipe" || scheme == "fd" || fifo() {

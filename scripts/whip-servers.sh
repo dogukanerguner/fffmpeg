@@ -34,7 +34,7 @@ judge() {
   if [ "$3" = 0 ] && [ "$c" = 0 ]; then say "ok   $1: $seen"
   else bad "$1: exit $3: $seen $(grep -vE 'frame=|^ ' "$4" | tail -6 | cut -c1-250 | tr '\n' '|')"; fi
 }
-noted() { grep -oE "encrypted with .*|connected after .*|stream of their own|server reports what arrives|the network takes about [0-9]+ kbit/s|[0-9]+ packets were sent again" "$1" | tr '\n' ',' | sed 's/^/     (/; s/,$/)\n/'; }
+noted() { grep -oE "encrypted with .*|connected after .*|stream of their own|server reports what arrives|the network takes about [0-9]+ kbit/s|[0-9]+ packets were sent again|[0-9]+ packets came when they were asked for again" "$1" | tr '\n' ',' | sed 's/^/     (/; s/,$/)\n/'; }
 # refused NAME WORDS URL [OPTIONS]: it fails quickly, says why, and shows no password
 refused() {
   timeout 30 "$FF" -v error -nostdin -re -i "${SRC:-h264-opus.mkv}" -t 5 -map 0 -c copy "${@:4}" -f whip "$3" > no.log 2>&1; local r=$?
@@ -116,6 +116,19 @@ Y
       to "" $2.mkv $u live/lossy-$2-$l 8554; judge "mediamtx, $2, $l% of UDP lost" $2.mkv $? tx.log anysync lossy; noted tx.log
       sudo tc qdisc del dev lo root
     done
+    # and we watch (WHEP)
+    for x in "h264-opus 0" "slow-opus 0" "h264-opus 5" "slow-opus 5"; do
+      set -- $x; l=$2 f=$1; rm -f got.mkv
+      [ $l = 0 ] || sudo tc qdisc replace dev lo root handle 1: prio && [ $l = 0 ] || sudo tc qdisc replace dev lo parent 1:3 handle 30: netem loss $l% &&
+        [ $l = 0 ] || sudo tc filter replace dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff flowid 1:3
+      ffmpeg -v error -nostdin -re -i $f.mkv -map 0 -c copy -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/live/watch-$f-$l > tx.log 2>&1 & p=$!
+      sleep 2.5
+      timeout -k 5 40 "$FF" -v verbose -nostdin -y -f whep -i $u/live/watch-$f-$l/whep -t 5 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
+      stop $p; [ $l = 0 ] || sudo tc qdisc del dev lo root
+      judge "whep from mediamtx, $f, $l% lost" $f.mkv $r rx.log anysync $([ $l = 0 ] && echo hole || echo lossy); noted rx.log
+    done
+    timeout 20 "$FF" -v error -nostdin -f whep -i $u/live/nobody/whep -t 1 -f null - > no.log 2>&1; r=$?
+    [ $r != 0 ] && [ $r != 124 ] && say "ok   whep, no such stream: exit $r: $(head -1 no.log | cut -c1-160)" || bad "whep, no such stream: exit $r: $(tail -2 no.log)"
     # the server goes away and comes back
     "$FF" -v warning -nostdin -re -stream_loop -1 -i h264-opus.mkv -t 60 -map 0 -c copy -reconnect 1 -reconnect_delay_max 2 -f whip "$u/live/again/whip" > tx.log 2>&1 & p=$!
     sleep 5; docker restart -t 1 whip-a > /dev/null; n=0; b=$SECONDS

@@ -326,7 +326,7 @@ mod tests {
                         free = at + queue + 9600.0 / room(second);
                     }
                     // (its clock runs a bit faster)
-                    report.push((n, (!gone).then(|| (free + 0.02) * 1.0001 + 1000.0)));
+                    report.push((n, (!gone).then_some((free + 0.02) * 1.0001 + 1000.0)));
                 }
                 if f % 3 == 2 && !report.is_empty() {
                     let first = report[0].0;
