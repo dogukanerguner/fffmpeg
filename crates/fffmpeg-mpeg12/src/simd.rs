@@ -161,6 +161,35 @@ pub(crate) fn sums_from(a: &[u8], pitch: usize, left: u8, right: u8) -> (u32, u3
     halves(t)
 }
 
+/// The differences of two blocks of eight columns and `h` (up to 16) rows, `u` and `v`, from
+/// what lies side by side in `patch`, 16 apart.
+#[inline(always)]
+pub(crate) fn sad_beside(u: &[u8], v: &[u8], pitch: usize, patch: &[u8; 256], h: usize) -> u32 {
+    let far = pitch < 1 << 24 && (1..=16).contains(&h);
+    assert!(far && u.len().min(v.len()) >= (h - 1) * pitch + 8);
+    let mut t = nothing();
+    for y in 0..h {
+        // SAFETY: `y` is below h; the lengths are checked above, and `patch` has 16 rows.
+        unsafe {
+            let own = beside(load::<8>(u.as_ptr().add(y * pitch)), load::<8>(v.as_ptr().add(y * pitch)));
+            t = differences(t, own, load::<16>(patch.as_ptr().add(y * 16)));
+        }
+    }
+    total_of(t)
+}
+
+/// Every sample of `a` the mean of itself and that of `b`.
+#[inline(always)]
+pub(crate) fn average(a: &mut [u8; 256], b: &[u8; 256]) {
+    for y in 0..16 {
+        // SAFETY: both have 16 rows of 16.
+        unsafe {
+            let p = a.as_mut_ptr().add(y * 16);
+            store::<16>(p, mean(load::<16>(p), load::<16>(b.as_ptr().add(y * 16))));
+        }
+    }
+}
+
 /// [`sad`] of 16 rows or fewer at four places of `b` at once, without a limit.
 #[inline(always)]
 pub(crate) fn sad4(a: &[u8], pitch: usize, b: &[u8], at: [usize; 4], stride: usize, h: usize) -> [u32; 4] {

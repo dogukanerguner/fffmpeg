@@ -34,6 +34,23 @@ pub(crate) struct Choice {
     pub select: [[usize; 2]; 2],
 }
 
+/// What another picture found, and how many pictures it is behind its references (a negative
+/// number if it comes before).
+#[derive(Default)]
+pub(crate) struct Found {
+    pub choices: Vec<Choice>,
+    pub apart: [i64; 2],
+}
+
+/// A vector for `now` pictures from one for `then`, in 256ths.
+fn stretch(now: i64, then: i64) -> i32 {
+    if then == 0 {
+        0
+    } else {
+        (now * 256 / then).clamp(-2048, 2048) as i32
+    }
+}
+
 const INTRA_CHOICE: Choice =
     Choice { intra: true, mode: Mode::Whole, dirs: 0, mv: [[[0; 2]; 2]; 2], select: [[0; 2]; 2] };
 
@@ -62,8 +79,9 @@ pub(crate) struct Coded {
 }
 
 /// The prediction of every macroblock of `source`, coded as `pic`, and what is left of the
-/// luma after it: the sum of the variances of the macroblocks. `before` are the choices of
-/// the last picture of its kind, which are a good place to begin the search. (The variance is 0
+/// luma after it: the sum of the variances of the macroblocks. `before` are the last picture
+/// of its kind and the last reference picture, whose vectors are a good place to begin the
+/// search; `apart` is how far this one is from its references. (The variance is 0
 /// if [`Settings::variance`] does not ask for it.)
 pub(crate) fn plan(
     seq: &Sequence,
@@ -71,13 +89,15 @@ pub(crate) fn plan(
     matrices: &Scan,
     source: &Planes,
     refs: [Option<&Planes>; 2],
-    before: &[Choice],
+    before: [&Found; 2],
+    apart: [i64; 2],
     set: &Settings,
 ) -> (Vec<Choice>, f64) {
     let (across, down) = seq.blocks();
     let job = Job { seq, pic, scan: matrices, refs, partner: None, across, down };
+    let by = before.map(|f| [0, 1].map(|s| f.apart.map(|then| stretch(apart[s], then))));
     let rows = |row| {
-        let c = Chooser { job: &job, source, before, set, row };
+        let c = Chooser { job: &job, source, before, by, set, row };
         if pic.kind == 1 {
             let left = match set.variance {
                 true => (0..across).map(|x| c.left_over(x, &INTRA_CHOICE)).sum::<f64>(),
@@ -158,7 +178,10 @@ fn f_codes(mpeg2: bool, kind: u8, choices: &[Choice]) -> [[u8; 2]; 2] {
 struct Chooser<'a> {
     job: &'a Job<'a>,
     source: &'a Planes,
-    before: &'a [Choice],
+    before: [&'a Found; 2],
+    /// `[which of these][for forward or backward][from its forward or backward one]`: what to
+    /// multiply its vectors with, in 256ths.
+    by: [[[i32; 2]; 2]; 2],
     set: &'a Settings,
     row: usize,
 }
@@ -246,15 +269,18 @@ impl Chooser<'_> {
         let block = &self.source.data[0][self.row * 16 * pitch + x * 16..];
         let price = u32::from(self.set.quantiser) * if self.job.pic.coarse { 10 } else { 20 };
         // what was found here and around in the picture before
-        let mut near: [[[i32; 2]; 6]; 2] = [[[0; 2]; 6]; 2];
-        let around = [(0i32, 0i32), (1, 0), (0, 1), (-1, 0), (0, -1)];
+        let mut near: [[[i32; 2]; 7]; 2] = [[[0; 2]; 7]; 2];
+        let around = [(0, 0i32, 0i32), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0, -1, 0), (0, 0, -1)];
         for (s, near) in near.iter_mut().enumerate() {
             near[0] = left[s];
-            for (n, (dx, dy)) in near[1..].iter_mut().zip(around) {
+            for (n, (which, dx, dy)) in near[1..].iter_mut().zip(around) {
                 let (a, b) = (x as i32 + dx, self.row as i32 + dy);
                 if a >= 0 && b >= 0 && (a as usize) < across && (b as usize) < down {
-                    if let Some(c) = self.before.get(b as usize * across + a as usize) {
-                        *n = c.mv[0][s];
+                    if let Some(c) = self.before[which].choices.get(b as usize * across + a as usize) {
+                        // (from the other direction if it has none in this one)
+                        let own = if c.dirs & [FORWARD, BACKWARD][s] != 0 { s } else { 1 - s };
+                        let by = self.by[which][s][own];
+                        *n = c.mv[0][own].map(|v| (v * by + 128) >> 8);
                         if c.mode == Mode::Two {
                             n[1] *= 2;
                         }
@@ -301,7 +327,9 @@ impl Chooser<'_> {
                 }
             }
         }
-        if let [Some((f, _, rf)), Some((b, _, rb))] = found {
+        // the vectors come from luma alone, but the choice is between all samples
+        let mut colour = 0;
+        if let [Some((f, cf, rf)), Some((b, cb, rb))] = found {
             let mut patch: Block16 = [0; 256];
             let (px, py) = (x as i32 * 32, self.row as i32 * 32);
             for (s, v, average) in [(0, f, false), (1, b, true)] {
@@ -309,13 +337,29 @@ impl Chooser<'_> {
                     crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, average);
                 }
             }
-            let dirs = FORWARD | BACKWARD;
+            let (mut p, q) = (self.chroma_patch(x, 0, f), self.chroma_patch(x, 1, b));
+            let (kf, kb) = (self.chroma(x, &p), self.chroma(x, &q));
+            crate::simd::average(&mut p, &q);
+            let both = FORWARD | BACKWARD;
             // the vectors cost what they cost alone
-            let rates = rf + rb + extra(dirs);
-            let c = rates + sad::<false, false>(block, pitch, &patch, 16, 16, cost.saturating_sub(rates));
-            if c < cost {
-                (best, cost) = (Choice { intra: false, dirs, mv: [[f, b]; 2], ..Default::default() }, c);
+            let c = rf + rb + sad::<false, false>(block, pitch, &patch, 16, 16, u32::MAX);
+            let none = [0; 2];
+            let ways = [
+                (FORWARD, [[f, none], [none; 2]], cf, kf),
+                (BACKWARD, [[none, b], [none; 2]], cb, kb),
+                (both, [[f, b]; 2], c, self.chroma(x, &p)),
+            ];
+            let mut least = u32::MAX;
+            for (dirs, mv, c, k) in ways {
+                let c = c + extra(dirs);
+                if c + k < least {
+                    (best, cost, colour) = (Choice { intra: false, dirs, mv, ..Default::default() }, c, k);
+                    least = c + k;
+                }
             }
+        } else if !best.intra {
+            let s = usize::from(best.dirs == BACKWARD);
+            colour = self.chroma(x, &self.chroma_patch(x, s, best.mv[0][s]));
         }
         if self.set.fields {
             for s in 0..1 + usize::from(bidirectional) {
@@ -338,10 +382,65 @@ impl Chooser<'_> {
             }
         }
         let own = (40 * price) >> 4;
-        if cost >= own && flatness(block, pitch) + own <= cost {
-            best = Choice { intra: true, ..Default::default() };
+        let cost = cost.saturating_add(colour);
+        if cost >= own {
+            let flat = flatness(block, pitch) + own;
+            if flat <= cost && flat + self.chroma_flatness(x) <= cost {
+                best = Choice { intra: true, ..Default::default() };
+            }
         }
         best
+    }
+
+    /// Both blocks of chroma as [`Choice::mv`] `v` takes them from reference `s`, side by side.
+    #[inline(always)]
+    fn chroma_patch(&self, x: usize, s: usize, v: [i32; 2]) -> Block16 {
+        let mut patch: Block16 = [0; 256];
+        let (sx, sy) = shifts(self.job.seq.chroma);
+        let v = [v[0] / (1 << sx), v[1] / (1 << sy)];
+        let (px, py) = ((x as i32 * 32) >> sx, (self.row as i32 * 32) >> sy);
+        if let Some(r) = self.job.refs[s] {
+            for p in 1..3 {
+                let out = &mut patch[(p - 1) * 8..];
+                crate::mc::predict(r.source(p), px + v[0], py + v[1], 8, 16 >> sy, out, 16, false);
+            }
+        }
+        patch
+    }
+
+    /// The planes of chroma from the macroblock on, the distance of their lines and its height.
+    #[inline(always)]
+    fn chroma_source(&self, x: usize) -> (&[u8], &[u8], usize, usize) {
+        let (_, sy) = shifts(self.job.seq.chroma);
+        let (pitch, h) = (self.source.stride[1], 16 >> sy);
+        let at = self.row * h * pitch + x * 8;
+        (&self.source.data[1][at..], &self.source.data[2][at..], pitch, h)
+    }
+
+    /// The differences of chroma from what [`Self::chroma_patch`] gave.
+    #[inline(always)]
+    fn chroma(&self, x: usize, patch: &Block16) -> u32 {
+        let (u, v, pitch, h) = self.chroma_source(x);
+        crate::simd::sad_beside(u, v, pitch, patch, h)
+    }
+
+    /// As [`flatness`], for chroma.
+    #[inline(always)]
+    fn chroma_flatness(&self, x: usize) -> u32 {
+        let (u, v, pitch, h) = self.chroma_source(x);
+        let mut total = 0;
+        for y in (0..h).step_by(8) {
+            let [u, v] = [&u[y * pitch..], &v[y * pitch..]];
+            let mean = |p: &[u8]| {
+                let sum = p.chunks(pitch).take(8).flat_map(|l| &l[..8]).map(|&s| u32::from(s)).sum::<u32>();
+                ((sum + 32) >> 6) as u8
+            };
+            let mut patch: Block16 = [mean(v); 256];
+            let mean = mean(u);
+            patch.chunks_exact_mut(16).for_each(|l| l[..8].fill(mean));
+            total += crate::simd::sad_beside(u, v, pitch, &patch, 8);
+        }
+        total
     }
 }
 
@@ -362,9 +461,9 @@ fn flatness(block: &[u8], pitch: usize) -> u32 {
 struct Levels {
     /// The coefficients as [`dct::fdct`] gives them.
     coef: [[f32; 8]; 8],
-    /// In the order of the scan; what [`Levels::set`] does not name is not valid.
-    level: [i16; 64],
-    /// A bit for each level that is not zero, that of the first one lowest.
+    /// By the place in the block; what [`Levels::set`] does not name is not valid.
+    level: [[i16; 8]; 8],
+    /// A bit for each level that is not zero, that of the first one in the scan lowest.
     set: u64,
 }
 
@@ -445,7 +544,7 @@ impl<'a> Coder<'a> {
         w.put(0, 1);
         let mut m = Memory { pmv: Default::default(), dc: [0; 3], skipped: 0, last: None };
         self.reset_dc(&mut m);
-        let mut levels = [const { Levels { coef: [[0.0; 8]; 8], level: [0; 64], set: 0 } }; 12];
+        let mut levels = [const { Levels { coef: [[0.0; 8]; 8], level: [[0; 8]; 8], set: 0 } }; 12];
         for (x, c) in choices.iter().enumerate() {
             let edge = x == 0 || x + 1 == choices.len();
             self.macroblock::<C, WIDE>(&mut w, &mut m, band, x, c, edge, &mut levels);
@@ -654,16 +753,13 @@ impl<'a> Coder<'a> {
         let mut left = C::occupied(q);
         out.set = 0;
         if left != 0 {
-            let mut by_place = [[0i16; 8]; 8];
             for k in 0..8 {
-                by_place[k] = C::levels(q[k]);
+                out.level[k] = C::levels(q[k]);
             }
             while left != 0 {
                 let place = left.trailing_zeros() as usize;
                 left &= left - 1;
-                let n = usize::from(self.order[place]) & 63;
-                out.level[n] = by_place[place >> 3][place & 7];
-                out.set |= 1 << n;
+                out.set |= 1 << (self.order[place] & 63);
             }
             if !intra {
                 for k in 0..8 {
@@ -676,7 +772,7 @@ impl<'a> Coder<'a> {
             let precision = self.job.pic.dc_precision;
             let step = (8 >> precision) as f32;
             let dc = C::store(coef[0])[0] * dct::scale(0);
-            out.level[0] = (dc / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
+            out.level[0][0] = (dc / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
             out.set |= 1;
         }
     }
@@ -692,7 +788,8 @@ impl<'a> Coder<'a> {
             let rest = l.set & !(1 << last);
             let first = rest == 0;
             let run = if first { last } else { last - 1 - rest.ilog2() as usize };
-            let level = usize::from(l.level[last].unsigned_abs());
+            let place = usize::from(self.job.scan.place[last]) & 63;
+            let level = usize::from(l.level[place >> 3][place & 7].unsigned_abs());
             if level > 2 {
                 return;
             }
@@ -701,7 +798,6 @@ impl<'a> Coder<'a> {
                 0 => 24,
                 n => n,
             };
-            let place = usize::from(self.job.scan.place[last]);
             let (coef, recip) = (l.coef[place >> 3][place & 7], recip[place >> 3][place & 7]);
             let scale = dct::scale(place);
             let (coef, error) = (coef * scale, (coef.abs() - (level as f32 + 0.5) / recip) * scale);
@@ -721,17 +817,17 @@ impl<'a> Coder<'a> {
         let (mut left, mut next) = (l.set, 0);
         if intra {
             let plane = if i < 4 { 0 } else { 1 + (i & 1) };
-            let d = i32::from(l.level[0]) - m.dc[plane];
-            m.dc[plane] = i32::from(l.level[0]);
+            let d = i32::from(l.level[0][0]) - m.dc[plane];
+            m.dc[plane] = i32::from(l.level[0][0]);
             let size = 32 - d.unsigned_abs().leading_zeros();
             put(w, if plane == 0 { DC_SIZE_LUMA } else { DC_SIZE_CHROMA }[size as usize]);
             if size > 0 {
                 w.put(if d > 0 { d } else { d + (1 << size) - 1 } as u32, size);
             }
             (left, next) = (left & !1, 1);
-        } else if left & 1 != 0 && l.level[0].unsigned_abs() == 1 {
+        } else if left & 1 != 0 && l.level[0][0].unsigned_abs() == 1 {
             // the first coefficient of a block has a code of its own
-            w.put(0b10 | u32::from(l.level[0] < 0), 2);
+            w.put(0b10 | u32::from(l.level[0][0] < 0), 2);
             (left, next) = (left & !1, 1);
         }
         // (64 of the longest codes, 28 bits, and the end)
@@ -740,7 +836,8 @@ impl<'a> Coder<'a> {
         while left != 0 {
             let n = left.trailing_zeros() as usize;
             left &= left - 1;
-            let (run, v) = (n - next, l.level[n]);
+            let place = usize::from(self.job.scan.place[n]) & 63;
+            let (run, v) = (n - next, l.level[place >> 3][place & 7]);
             next = n + 1;
             let (size, sign) = (usize::from(v.unsigned_abs()), u32::from(v < 0));
             let code = if run < 32 && size < 64 { codes[run][size] } else { 0 };
@@ -790,19 +887,19 @@ impl<'a> Coder<'a> {
         let mut block = [0i16; 64];
         let (mut sum, mut left, mut places) = (0, l.set, 0);
         if intra {
-            sum = i32::from(l.level[0]) << (3 - self.job.pic.dc_precision);
+            sum = i32::from(l.level[0][0]) << (3 - self.job.pic.dc_precision);
             block[0] = sum as i16;
             left &= !1;
         }
         while left != 0 {
             let n = left.trailing_zeros() as usize;
             left &= left - 1;
-            let v = i32::from(l.level[n]);
+            let place = usize::from(self.job.scan.place[n]) & 63;
+            let v = i32::from(l.level[place >> 3][place & 7]);
             let twice = v.abs() * 2 + i32::from(!intra);
             let r = saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v >> 31);
-            let place = self.job.scan.place[n] & 63;
-            block[usize::from(place)] = r as i16;
-            places |= u32::from(place);
+            block[place] = r as i16;
+            places |= place as u32;
             sum ^= r;
         }
         if mpeg2 && sum & 1 == 0 {
