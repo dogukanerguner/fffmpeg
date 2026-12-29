@@ -11,8 +11,12 @@
 - **The built-in H.264 decoder takes High 10 and High 4:2:2**, with 4:0:0, 4:2:0 and 4:2:2, progressive and interlaced, on every
   platform; before, only VideoToolbox on macOS decoded them. Bit-exact with ffmpeg on the conformance streams of these profiles that were tested.
   With 10 bits it takes 0.72 to 0.80 times ffmpeg's time on a Neoverse-N2 (all threads), but 1.2 to 1.4 times on an EPYC 7763.
-- `libfffh264` with many threads codes more of the pictures at the same time: B pictures together with the picture after them, and the
-  in-loop filter while the rest of the picture is still being decided. The streams are the same as before.
+- `libfffh264` with many threads codes more of the pictures at the same time from `faster` on: B pictures together with the picture
+  after them, and the in-loop filter while the rest of the picture is still being decided. With ten threads (Apple M5, busy with other work)
+  that took 2 to 9 % less time from `faster` to `slow`; with four it made no difference. The streams are the same as before.
+
+## 0.7.0 — 2026-12-29
+
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
   **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times

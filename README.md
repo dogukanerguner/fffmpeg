@@ -822,24 +822,29 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 66 | 58 | 8 | 0 | 1.89× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 66 | 65 | 1 | 0 | 2.17× |
+| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.59× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.90× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
-Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×.
-Against ffmpeg 8.0.1 nearly every row of audio, remuxing, FFV1 and MJPEG is closer (`EQ + compressor` 1.36×, it was 3.00×;
-resampling 3.95×, it was 20×). 2.17× is the number to go by.
+**The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
+two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
+SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
+1.98× and 2.26×.
+Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
+a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
 
-**The closest jobs on x86-64:**
+**The slowest and the closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| AV1 1080p decode → null (rav1d vs dav1d; 0.97× on AArch64) | 1.113 s | 1.182 s | 0.94× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 9.050 s | 8.782 s | 1.03× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.295 s | 4.120 s | 1.04× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 7.667 s | 7.317 s | 1.05× |
-| H.264 decode → null, camera: ducks 720p50, CRF 23 (all cores) | 2.170 s | 1.948 s | 1.11× |
+| 1080p → MPEG-2 (8 Mbit/s, 2 B pictures) | 0.819 s | 3.081 s | 0.27× |
+| MPEG-2 1080p decode → null | 0.154 s | 0.315 s | 0.49× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.574 s | 1.406 s | 1.12× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 2.064 s | 1.836 s | 1.12× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 2.465 s | 2.192 s | 1.12× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.173 s | 2.796 s | 1.13× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 5.846 s | 5.079 s | 1.15× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
