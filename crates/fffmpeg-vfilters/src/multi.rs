@@ -1474,7 +1474,7 @@ struct BlendParams {
     exprs: [Option<Expr>; 4],
     luts: Vec<Option<Vec<u8>>>,
     /// Per plane: the same without a table.
-    fast: Vec<Option<fn(&mut [u8], &[u8])>>,
+    fast: Vec<Option<BlendRow>>,
 }
 
 impl BlendParams {
@@ -1588,10 +1588,13 @@ impl BlendParams {
     }
 }
 
+/// Blends the second row into the first.
+type BlendRow = fn(&mut [u8], &[u8]);
+
 /// How one plane is blended.
 #[derive(Clone, Copy)]
 enum Blender<'a> {
-    Fast(fn(&mut [u8], &[u8])),
+    Fast(BlendRow),
     Table(&'a [u8]),
 }
 
@@ -1600,8 +1603,8 @@ const BLEND_BAND: usize = 16 << 10;
 
 /// The modes that need no division but by 255, at full opacity, as loops that compile to
 /// vector instructions. The others go through a table.
-fn fast_blend(mode: &str) -> Option<fn(&mut [u8], &[u8])> {
-    /// `v / 255`, up to 2 * 255 * 255
+fn fast_blend(mode: &str) -> Option<BlendRow> {
+    /// `v / 255`, up to 255 * 255
     #[inline(always)]
     fn per(v: i32) -> i32 {
         ((v as u32 * 32897) >> 23) as i32
@@ -1635,7 +1638,11 @@ fn fast_blend(mode: &str) -> Option<fn(&mut [u8], &[u8])> {
         "phoenix" => row!(|a, b| a.min(b) - a.max(b) + 255),
         "multiply" => row!(|a, b| per(a * b)),
         "screen" => row!(|a, b| 255 - per((255 - a) * (255 - b))),
-        "exclusion" => row!(|a, b| a + b - per(2 * a * b)),
+        "exclusion" => row!(|a, b| {
+            let q = per(a * b);
+            let rest = a * b - 255 * q;
+            a + b - 2 * q - (2 * rest >= 255) as i32
+        }),
         "hardlight" => row!(|a, b| if b < 128 { 2 * per(a * b) } else { 255 - 2 * per((255 - a) * (255 - b)) }),
         "overlay" => row!(|a, b| if a < 128 { 2 * per(a * b) } else { 255 - 2 * per((255 - a) * (255 - b)) }),
         _ => return None,

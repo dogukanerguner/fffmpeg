@@ -2340,7 +2340,7 @@ fn run_demuxer(
     loop {
         // Nothing is kept while this waits, or while other streams are being read.
         turns += 1;
-        if !boxes.is_empty() && (balance.must_wait(inp.index) || turns % GROUP.0 == 0) {
+        if !boxes.is_empty() && (balance.must_wait(inp.index) || turns.is_multiple_of(GROUP.0)) {
             for b in &boxes {
                 outbox(b).flush();
             }
