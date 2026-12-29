@@ -1,13 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
+  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all
+  cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
+  1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
+- JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
+
 ## 0.7.0 — 2026-12-29
 
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
-  Encoder and decoder have hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against ffmpeg 8.0.1 on four CPUs, in 1080p:
-  on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and
-  1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding 1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times.
-- JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
+  **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times
+  ffmpeg's speed, on AArch64 (against ffmpeg 6.1.1) at 0.39–0.87 and 0.35–0.71.
 - **MPEG program streams** are read and written: `.mpg`, `.vob`, `-f mpeg` / `vob` / `dvd` / `svcd` / `vcd`, and
   `-target [pal-|ntsc-|film-]dvd` / `svcd` / `vcd`.
 - MXF takes MPEG-2 video, and `.mxf`, `.mpg` and `.vob` get ffmpeg's default codecs.
