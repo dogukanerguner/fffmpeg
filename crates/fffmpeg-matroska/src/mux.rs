@@ -1007,7 +1007,7 @@ impl Muxer for MatroskaMuxer {
                 if self.webm {
                     return Err(Error::unsupported("WebM cannot store attachments"));
                 }
-                if st.metadata.get_ci("filename").map_or(true, str::is_empty) {
+                if st.metadata.get_ci("filename").is_none_or(str::is_empty) {
                     return Err(Error::arg(format!("matroska: attachment stream {i} has no filename tag")));
                 }
                 if attachment_mime(st).is_none() {
@@ -1233,7 +1233,7 @@ fn known_progressive(par: &fffmpeg_core::CodecParameters, encoder: Option<&str>)
             } else {
                 fffmpeg_core::h26x::AvcConfig::from_annexb(&par.extradata).and_then(|c| c.sps.into_iter().next())
             };
-            sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).map_or(false, |i| i.frame_mbs_only)
+            sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).is_some_and(|i| i.frame_mbs_only)
         }
         // encoded, not copied out of a container that says nothing
         CodecId::Mjpeg => encoder.is_some(),

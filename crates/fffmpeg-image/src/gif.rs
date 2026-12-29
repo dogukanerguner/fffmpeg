@@ -979,7 +979,7 @@ fn palettise_indexed(
     for y in y0..y0 + h {
         for x in x0..x0 + w {
             let i = y * fw + x;
-            if cur[i] == 0 || changed.map_or(false, |c| !c[i]) {
+            if cur[i] == 0 || changed.is_some_and(|c| !c[i]) {
                 need_trans = true;
             } else {
                 used[p.data[y * p.stride + x] as usize] = true;
@@ -993,7 +993,7 @@ fn palettise_indexed(
             let i = y * fw + x;
             let v = p.data[y * p.stride + x];
             idx.push(match trans {
-                Some(t) if cur[i] == 0 || changed.map_or(false, |c| !c[i]) => t,
+                Some(t) if cur[i] == 0 || changed.is_some_and(|c| !c[i]) => t,
                 _ => v,
             });
         }
@@ -1035,7 +1035,7 @@ fn palettise_rgb(
         let at = |k: usize| (y0 + k / w) * fw + x0 + k % w;
         let get = |k: usize| {
             let i = at(k);
-            (cur[i] != 0 && changed.map_or(true, |c| c[i])).then(|| {
+            (cur[i] != 0 && changed.is_none_or(|c| c[i])).then(|| {
                 let c = cur[i].to_le_bytes();
                 [c[0], c[1], c[2]]
             })
@@ -1050,7 +1050,7 @@ fn palettise_rgb(
             let row = &cur[y * fw + x0..][..w];
             let mask = changed.map(|m| &m[y * fw + x0..][..w]);
             for (x, (o, &c)) in out.iter_mut().zip(row).enumerate() {
-                if c != 0 && mask.map_or(true, |m| m[x]) {
+                if c != 0 && mask.is_none_or(|m| m[x]) {
                     *o = q.map_sample(c);
                 }
             }
@@ -1344,7 +1344,7 @@ pub(crate) fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>>
         let data_off = im.data.as_ptr() as usize - base;
         let start = data_off - 10 - im.lct.map_or(0, |t| t.len());
         let full = im.x == 0 && im.y == 0 && im.w >= screen.width && im.h >= screen.height;
-        let key = i == 0 || (full && im.gce.map_or(true, |g| g.trans.is_none()));
+        let key = i == 0 || (full && im.gce.is_none_or(|g| g.trans.is_none()));
         frames.push(FrameRef { gce: im.gce, start, end: data_off + im.data.len(), pts, delay, key });
         pts += delay;
         max_w = max_w.max(im.x + im.w);

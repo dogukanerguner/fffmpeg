@@ -120,7 +120,7 @@ impl<R: Render> Filter for Source<R> {
         Ok(())
     }
     fn is_done(&self) -> bool {
-        self.base.frames.map_or(false, |m| self.base.n >= m)
+        self.base.frames.is_some_and(|m| self.base.n >= m)
     }
     fn is_finite_source(&self) -> bool {
         self.base.frames.is_some()

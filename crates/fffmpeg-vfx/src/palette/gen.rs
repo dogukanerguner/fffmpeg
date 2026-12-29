@@ -205,7 +205,7 @@ pub(crate) fn quantize(hist: &[(u32, u64)], n: usize) -> Vec<u32> {
         // The splittable box with the largest error.
         let mut pick: Option<usize> = None;
         for (i, c) in cubes.iter().enumerate() {
-            if c.end - c.start > 1 && pick.map_or(true, |p| c.sse > cubes[p].sse) {
+            if c.end - c.start > 1 && pick.is_none_or(|p| c.sse > cubes[p].sse) {
                 pick = Some(i);
             }
         }

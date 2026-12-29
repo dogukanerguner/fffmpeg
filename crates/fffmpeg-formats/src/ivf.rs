@@ -201,7 +201,7 @@ impl Demuxer for IvfDemuxer {
             return Err(Error::unsupported("ivf: cannot seek in a non-seekable input"));
         }
         let target = rescale(ts_us, Rational::MICROS, self.streams[0].time_base);
-        if self.index.last().map_or(true, |&(_, pts)| pts <= target) {
+        if self.index.last().is_none_or(|&(_, pts)| pts <= target) {
             self.scan_index(target)?;
         }
         let i = self.index.partition_point(|&(_, pts)| pts <= target);

@@ -1276,7 +1276,7 @@ impl SilenceRemove {
         if self.copy_ts && len > 0 && self.out_pos + len as i64 != pos {
             self.flush_out(out);
         }
-        if self.out_buf.first().map_or(true, |c| c.is_empty()) {
+        if self.out_buf.first().is_none_or(|c| c.is_empty()) {
             self.out_pos = pos;
         }
         for (b, v) in self.out_buf.iter_mut().zip(sample) {
@@ -1290,7 +1290,7 @@ impl SilenceRemove {
         if self.copy_ts && len > 0 && self.out_pos + len as i64 != pos {
             self.flush_out(out);
         }
-        if self.out_buf.first().map_or(true, |c| c.is_empty()) {
+        if self.out_buf.first().is_none_or(|c| c.is_empty()) {
             self.out_pos = pos;
         }
         for (b, c) in self.out_buf.iter_mut().zip(planes) {
@@ -1328,7 +1328,7 @@ impl SilenceRemove {
     }
 
     fn hold_push(&mut self, pos: i64, sample: &[f32]) {
-        if self.hold.first().map_or(true, |c| c.is_empty()) {
+        if self.hold.first().is_none_or(|c| c.is_empty()) {
             self.hold_pos = pos;
         }
         for (h, v) in self.hold.iter_mut().zip(sample) {
@@ -1344,7 +1344,7 @@ impl SilenceRemove {
         if self.start_keep == 0 {
             return;
         }
-        if self.keep.first().map_or(true, |c| c.is_empty()) {
+        if self.keep.first().is_none_or(|c| c.is_empty()) {
             self.keep_pos = pos;
         }
         for (k, v) in self.keep.iter_mut().zip(sample) {

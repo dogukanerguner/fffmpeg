@@ -1242,7 +1242,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             for k in 0..count {
                 let base = if k >= 8 {
                     1
-                } else if first_greater.map_or(true, |g| k < g) {
+                } else if first_greater.is_none_or(|g| k < g) {
                     2
                 } else if first_greater == Some(k) {
                     3

@@ -1240,7 +1240,7 @@ fn build_plan(
                             continue;
                         }
                         let sc = stream_score(st);
-                        if best.map_or(true, |(_, b)| sc > b) {
+                        if best.is_none_or(|(_, b)| sc > b) {
                             best = Some(((f, s), sc));
                         }
                     }
@@ -2617,7 +2617,7 @@ fn run_decoder(
                 }
                 // the duration runs from the first picture kept, as in ffmpeg's `trim`
                 let from = *video_first.get_or_insert(t_us);
-                if job.end_us.map_or(false, |e| t_us - from >= e) {
+                if job.end_us.is_some_and(|e| t_us - from >= e) {
                     return true;
                 }
             }
@@ -3165,7 +3165,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     // Before waiting for input: hand on whatever the outputs still hold.
     let flush = |graph: &mut Graph, out_tx: &mut Vec<Option<BatchTx<EncMsg>>>| {
         for (o, slot) in out_tx.iter_mut().enumerate() {
-            if slot.as_mut().map_or(false, |tx| !tx.flush()) {
+            if slot.as_mut().is_some_and(|tx| !tx.flush()) {
                 *slot = None;
                 graph.outputs[o].closed = true;
             }
@@ -3737,7 +3737,7 @@ fn send_video(
 ) -> Result<bool> {
     let mut frame = Some(frame);
     for k in 0..count {
-        if job.max_frames.map_or(false, |m| st.frames >= m) {
+        if job.max_frames.is_some_and(|m| st.frames >= m) {
             break;
         }
         if let Some(end) = job.end_us {
@@ -4111,7 +4111,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                     break 'recv;
                 }
             }
-            if last || st.done || (job.media == MediaType::Video && job.max_frames.map_or(false, |m| st.frames >= m)) {
+            if last || st.done || (job.media == MediaType::Video && job.max_frames.is_some_and(|m| st.frames >= m)) {
                 break 'recv;
             }
         }
@@ -4119,7 +4119,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     drop(rx);
     if alive {
         if let Some(g) = &mut tail {
-            if !job.max_frames.map_or(false, |m| st.frames >= m) {
+            if !job.max_frames.is_some_and(|m| st.frames >= m) {
                 g.input_eof(0)?;
                 for (_, f) in g.take_outputs() {
                     if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared)? {
@@ -4265,7 +4265,7 @@ fn video_sync_mode(
     let mut mode = if has_rate { Mode::Cfr } else { Mode::for_format(muxer) };
     if mode == Mode::Cfr {
         // a file with nothing but this stream may start late without the gap being filled
-        let alone = src.map_or(false, |(f, _)| inputs[f].streams.len() == 1 && inputs[f].ts_offset_us == 0);
+        let alone = src.is_some_and(|(f, _)| inputs[f].streams.len() == 1 && inputs[f].ts_offset_us == 0);
         if alone || cl.global("copyts").is_some() {
             mode = Mode::Vscfr;
         }
@@ -4708,7 +4708,7 @@ impl MuxState {
                 let least = prev + i64::from(!equal);
                 if d < least {
                     p.dts = Some(least);
-                    if p.pts.map_or(false, |pp| pp < least) {
+                    if p.pts.is_some_and(|pp| pp < least) {
                         p.pts = Some(least);
                     }
                 }
@@ -4947,7 +4947,7 @@ fn confirm_overwrite(url: &str, cl: &CommandLine) -> std::result::Result<(), cra
         return Ok(());
     }
     let path = url.strip_prefix("file:").unwrap_or(url);
-    let exists = std::fs::symlink_metadata(path).map_or(false, |m| {
+    let exists = std::fs::symlink_metadata(path).is_ok_and(|m| {
         // devices (/dev/null) and pipes are written to, not replaced
         m.file_type().is_file() || m.file_type().is_symlink() || m.file_type().is_dir()
     }) && std::fs::metadata(path).map_or(true, |m| m.file_type().is_file() || m.file_type().is_dir());
@@ -5323,7 +5323,7 @@ fn run_plan(
                     inp.streams
                         .iter()
                         .filter(|st| {
-                            media.map_or(true, |m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
+                            media.is_none_or(|m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
                         })
                         .nth(nth)
                         .map(|st| st.metadata.clone())
@@ -5477,7 +5477,7 @@ fn run_plan(
                 Source::Graph { graph, .. } if graph_origin[graph].is_none() => Default::default(),
                 _ => src.map(|s| s.disposition).unwrap_or_default(),
             };
-            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-'))
+            if o.fo.get("map_metadata").is_some_and(|v| v.starts_with('-'))
                 || matches!(st.source, Source::Graph { graph, .. } if graph_origin[graph].is_none())
             {
                 md = Metadata::new();
@@ -5986,7 +5986,7 @@ fn run_plan(
     let few_frames = !cl.outputs.is_empty()
         && cl.outputs.iter().all(|o| {
             let limits = o.all("frames");
-            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().map_or(false, |n| n <= 8))
+            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().is_ok_and(|n| n <= 8))
         });
     for (f, inp) in inputs.iter().enumerate() {
         for (s, sinks) in dec_sinks[f].iter_mut().enumerate() {

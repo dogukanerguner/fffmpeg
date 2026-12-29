@@ -188,7 +188,7 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
         }
         let body_start = pos + 8;
         let Some(body_end) =
-            body_start.checked_add(len).filter(|&e| e.checked_add(4).map_or(false, |x| x <= data.len()))
+            body_start.checked_add(len).filter(|&e| e.checked_add(4).is_some_and(|x| x <= data.len()))
         else {
             // Truncated file: keep what is left of the image data.
             if &ty == b"IDAT" && hdr.is_some() && body_start < data.len() {
@@ -1312,8 +1312,8 @@ impl Decoder for ApngDecoder {
         }
         if fctl.width != sub.width
             || fctl.height != sub.height
-            || fctl.x.checked_add(sub.width).map_or(true, |e| e > self.width)
-            || fctl.y.checked_add(sub.height).map_or(true, |e| e > self.height)
+            || fctl.x.checked_add(sub.width).is_none_or(|e| e > self.width)
+            || fctl.y.checked_add(sub.height).is_none_or(|e| e > self.height)
         {
             return Err(Error::invalid("apng: frame region outside the canvas"));
         }

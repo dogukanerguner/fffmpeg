@@ -735,7 +735,7 @@ fn check_options(filter: &str, opts: &fffmpeg_core::Options, read: &[String]) ->
 /// before it looks whether there is such a filter.
 pub(crate) fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
     let first = pf.args.split(':').next().unwrap_or("");
-    if first.is_empty() || first.contains('=') || !positional.map_or(true, |p| p.is_empty()) {
+    if first.is_empty() || first.contains('=') || !positional.is_none_or(|p| p.is_empty()) {
         return None;
     }
     let rest = graph.split_once(&format!("{}={}", pf.name, pf.args)).map_or("", |(_, r)| r);

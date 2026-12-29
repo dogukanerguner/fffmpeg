@@ -883,7 +883,7 @@ impl AviDemuxer {
                 Some(n) if n < self.tracks.len() => return Ok((n, [h[2], h[3]], pos, size)),
                 _ => {}
             }
-            if plausible_tag(tag) && self.input.remaining().map_or(true, |rem| size as u64 <= rem) {
+            if plausible_tag(tag) && self.input.remaining().is_none_or(|rem| size as u64 <= rem) {
                 self.skip_body(size)?;
                 continue;
             }
@@ -1049,7 +1049,7 @@ impl AviDemuxer {
             for (i, t) in self.tracks.iter().enumerate() {
                 if let Some(e) = t.index.get(t.cursor) {
                     let time = t.time_us(e.cum);
-                    if best.map_or(true, |(_, b)| time < b) {
+                    if best.is_none_or(|(_, b)| time < b) {
                         best = Some((i, time));
                     }
                 }

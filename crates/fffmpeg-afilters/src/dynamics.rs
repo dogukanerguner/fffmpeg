@@ -1294,7 +1294,7 @@ impl Filter for Dynaudnorm {
         // smoothed value exists (this is what ffmpeg does).
         if !self.pending.is_empty() && !self.any_out {
             let mut guard = 0;
-            while self.chains.first().map_or(false, |c| c.smoothed.is_empty()) && guard < 4 * self.filter_size + 8 {
+            while self.chains.first().is_some_and(|c| c.smoothed.is_empty()) && guard < 4 * self.filter_size + 8 {
                 for ci in 0..self.chains.len() {
                     let g = match self.chains[ci].original.front() {
                         Some(g) => LocalGain { gain: g.gain, active: true },
