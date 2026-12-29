@@ -64,8 +64,15 @@ struct Sent {
     times: u32,
 }
 
+/// Enough for an ordinary packet with everything that is added to it.
+const ROOM: usize = 1300;
+
 /// One stream.
 struct Track {
+    /// Buffers for the history, made all at once and used again and again. Hundreds of small blocks
+    /// that come and go between those of the pictures would keep the heap from using large ones
+    /// again (1.9 MB more in an hour).
+    spare: Vec<Vec<u8>>,
     ssrc: u32,
     rollover: Rollover,
     history: VecDeque<Sent>,
@@ -491,9 +498,10 @@ impl Session {
         let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
         let i = self.tracks.iter().position(|t| t.ssrc == ssrc).unwrap_or_else(|| {
             self.tracks.push(Track {
+                spare: (0..self.keep).map(|_| Vec::with_capacity(ROOM)).collect(),
                 ssrc,
                 rollover: Rollover::default(),
-                history: VecDeque::new(),
+                history: VecDeque::with_capacity(self.keep),
                 extras: self.extras.iter().find(|e| e.ssrc == ssrc).copied().unwrap_or_default(),
                 next: u16::from_be_bytes(super::ice::random()) >> 1,
                 again: Rollover::default(),
@@ -506,11 +514,14 @@ impl Session {
         let mut data = extend(packet, &t.extras, &mut self.rate, now.saturating_duration_since(self.begun), now);
         ours.protect(&mut data, &mut t.rollover);
         if t.history.len() >= self.keep {
-            t.history.pop_front();
+            t.spare.extend(t.history.pop_front().map(|s| s.data));
         }
+        let mut kept = t.spare.pop().unwrap_or_default();
+        kept.clear();
+        kept.extend_from_slice(&data);
         let plain = t.extras.again.map(|_| packet.to_vec());
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
-        t.history.push_back(Sent { seq, data: data.clone(), plain, again: None, times: 0 });
+        t.history.push_back(Sent { seq, data: kept, plain, again: None, times: 0 });
         out.push((to, data));
         self.traffic.sent += 1;
     }

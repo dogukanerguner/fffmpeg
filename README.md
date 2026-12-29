@@ -406,11 +406,19 @@ been tried.
 **When the network has less room** the encoder makes fewer bits. The server's reports about arrivals (transport-wide
 congestion control; or its own number, REMB) show that packets wait or get lost, and libx264, libfffh264 and VideoToolbox go
 down to what comes through, never above `-b:v`, and up again afterwards. libx264 can only do that with a buffer: with `-b:v`
-alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself. With
-`-c copy` nothing can be done about it. In the same CI run, 4 Mbit/s of libx264
-through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX, two runs each): 402 and 406 of 420 pictures and 16
-complaints of the decoder, at about 1.0 Mbit/s; without this response 310 and 325 pictures and 674 complaints. Ten seconds after
-the way is free again it sends 3.2 Mbit/s.
+alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself.
+Measured in CI with 4 Mbit/s of libx264 through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX): 402 to 407 of 420
+pictures arrive meanwhile, at about 1.0 Mbit/s; without this response it was 310 and 325. In the seconds 10 to 24 after the way is
+free again it sends 3.8 to 3.9 Mbit/s.
+
+With `-c copy` nobody can make fewer bits. When packets wait on the way, pictures are left out with a warning: first those that no other
+picture needs, then all up to the next key picture. In the same test about a quarter of the pictures arrive (100 to 166 of 420 in
+seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
+leave nothing out.
+
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
+takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
+does not wait for that (5 of 100 above a second), but not every server may allow it.
 
 **Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
 tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP

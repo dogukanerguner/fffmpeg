@@ -186,6 +186,12 @@ def report(programs, whole, restarts):
             slope = sum((t - x) * (k - y) for t, k in late) / sum((t - x) ** 2 for t, _ in late) * 60
             say(f"   memory after {WARM:.0f} minutes: {slope:+.0f} KB in an hour")
             m0, m1 = p.memory[0][1] / 1024, late[0][1] / 1024
+            top, steps = late[0][1], []
+            for t, m in late:
+                if m > top + 200:
+                    steps.append(f"{t:.1f}':+{m - top}")
+                top = max(top, m)
+            say(f"   steps of more than 200 KB after that: {' '.join(steps) or 'none'}")
             say(f"   from the start until then: {m0:.1f} to {m1:.1f} MB; at the end {late[-1][1] / 1024:.1f}")
             half = len(late) // 2
             grown = (sum(k for _, k in late[half:]) / (len(late) - half) - sum(k for _, k in late[:half]) / half) / 1024
