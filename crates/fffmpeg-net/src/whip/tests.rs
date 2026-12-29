@@ -513,7 +513,7 @@ fn sessions_leave_nothing() {
         return;
     }
     let session = |n: usize| {
-        let (url, thread) = server(n % 2 == 0);
+        let (url, thread) = server(n.is_multiple_of(2));
         let id = format!("growth {n}");
         let mut m = muxer(Output::null(&url), &options(&[(force_key::REQUESTS, &id)])).unwrap();
         m.write_header(&streams(), &Metadata::new()).unwrap();

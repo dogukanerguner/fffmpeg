@@ -52,7 +52,10 @@ for s in $PEERS; do
     printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > ext
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.crt 2> /dev/null
     chmod a+r server.key
-    conf() { cat <<Y
+    conf() {
+      local ice="${5:-}"
+      [ -z "$ice" ] || ice="webrtcICEServers2: [{url: '$ice', username: me, password: dummypassword, clientOnly: yes}]"
+      cat <<Y
 logLevel: debug
 rtspAddress: :$1
 rtspTransports: [tcp]
@@ -65,7 +68,7 @@ webrtcEncryption: $3
 webrtcServerKey: /cfg/server.key
 webrtcServerCert: /cfg/server.crt
 webrtcLocalUDPAddress: :$4
-${5:+webrtcICEServers2: [{url: "$5", username: me, password: dummypassword, clientOnly: yes}]}
+$ice
 authInternalUsers:
 - user: any
   permissions:
