@@ -789,6 +789,8 @@ struct Flags {
     offsetting: bool,
     /// Unchanged pixels become transparent.
     transdiff: bool,
+    /// `-global_palette`: the colours go in front of the file, not of the picture.
+    global: bool,
 }
 
 /// The colours of a format with a fixed palette.
@@ -838,6 +840,8 @@ struct GifEncoder {
     /// Largest palette of a true-colour picture (the transparent entry included).
     colors: usize,
     flags: Flags,
+    /// `-gifimage`: every picture stands for itself.
+    single: bool,
     /// Previous source picture, `None` when the canvas is cleared / unknown.
     prev: Option<Arc<Vec<u32>>>,
     size: (usize, usize),
@@ -975,7 +979,7 @@ fn palettise_indexed(
     for y in y0..y0 + h {
         for x in x0..x0 + w {
             let i = y * fw + x;
-            if cur[i] == 0 || changed.map_or(false, |c| !c[i]) {
+            if cur[i] == 0 || changed.is_some_and(|c| !c[i]) {
                 need_trans = true;
             } else {
                 used[p.data[y * p.stride + x] as usize] = true;
@@ -989,7 +993,7 @@ fn palettise_indexed(
             let i = y * fw + x;
             let v = p.data[y * p.stride + x];
             idx.push(match trans {
-                Some(t) if cur[i] == 0 || changed.map_or(false, |c| !c[i]) => t,
+                Some(t) if cur[i] == 0 || changed.is_some_and(|c| !c[i]) => t,
                 _ => v,
             });
         }
@@ -1031,7 +1035,7 @@ fn palettise_rgb(
         let at = |k: usize| (y0 + k / w) * fw + x0 + k % w;
         let get = |k: usize| {
             let i = at(k);
-            (cur[i] != 0 && changed.map_or(true, |c| c[i])).then(|| {
+            (cur[i] != 0 && changed.is_none_or(|c| c[i])).then(|| {
                 let c = cur[i].to_le_bytes();
                 [c[0], c[1], c[2]]
             })
@@ -1046,7 +1050,7 @@ fn palettise_rgb(
             let row = &cur[y * fw + x0..][..w];
             let mask = changed.map(|m| &m[y * fw + x0..][..w]);
             for (x, (o, &c)) in out.iter_mut().zip(row).enumerate() {
-                if c != 0 && mask.map_or(true, |m| m[x]) {
+                if c != 0 && mask.is_none_or(|m| m[x]) {
                     *o = q.map_sample(c);
                 }
             }
@@ -1113,7 +1117,7 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
         height: h,
         bg: if fixed { 31 } else { pal.trans.unwrap_or(31) },
         aspect: 0,
-        gct: Some(&pal.palette),
+        gct: p.flags.global.then_some(&pal.palette[..]),
     };
     let image = Image {
         gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
@@ -1122,7 +1126,7 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
         w: pal.w,
         h: pal.h,
         interlace: false,
-        lct: None,
+        lct: (!p.flags.global).then_some(&pal.palette[..]),
         data: &data,
     };
     build_packet(&screen, &image)
@@ -1186,7 +1190,7 @@ impl Encoder for GifEncoder {
         let cur = Arc::new(cur);
         let prev = self.prev.take();
         packet.key = prev.is_none();
-        self.prev = if transparent { None } else { Some(cur.clone()) };
+        self.prev = if transparent || self.single { None } else { Some(cur.clone()) };
         let indexed = (v.format == PixelFormat::Pal8 || fixed_palette(v.format).is_some()).then(|| Arc::new(v.clone()));
         let picture = Picture {
             size,
@@ -1274,7 +1278,8 @@ pub(crate) fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         time_base: cfg.time_base,
         dither,
         colors,
-        flags: Flags { offsetting, transdiff },
+        flags: Flags { offsetting, transdiff, global: cfg.options.get_bool("global_palette", true) },
+        single: cfg.options.get_bool("gifimage", false),
         prev: None,
         size: (0, 0),
         held: None,
@@ -1339,7 +1344,7 @@ pub(crate) fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>>
         let data_off = im.data.as_ptr() as usize - base;
         let start = data_off - 10 - im.lct.map_or(0, |t| t.len());
         let full = im.x == 0 && im.y == 0 && im.w >= screen.width && im.h >= screen.height;
-        let key = i == 0 || (full && im.gce.map_or(true, |g| g.trans.is_none()));
+        let key = i == 0 || (full && im.gce.is_none_or(|g| g.trans.is_none()));
         frames.push(FrameRef { gce: im.gce, start, end: data_off + im.data.len(), pts, delay, key });
         pts += delay;
         max_w = max_w.max(im.x + im.w);
@@ -1627,6 +1632,33 @@ mod tests {
         let mut enc = Vec::new();
         lzw_encode(2, &px, &mut enc);
         assert!(enc.len() < 400);
+    }
+
+    /// ffmpeg's `-gifimage` writes no picture as a difference, `-global_palette 0` gives each
+    /// a table of its own.
+    #[test]
+    fn single_images_and_local_palettes() {
+        let frames: Vec<VideoFrame> = (0..3)
+            .map(|n| {
+                let mut f = VideoFrame::new(PixelFormat::Bgr8, 16, 16);
+                f.planes[0].data[n] = 7;
+                f
+            })
+            .collect();
+        for (opts, whole, local) in [
+            (&[][..], false, false),
+            (&[("gifimage", "1")][..], true, false),
+            (&[("global_palette", "0")][..], false, true),
+        ] {
+            for (n, p) in encode_frames(&frames, opts).iter().enumerate() {
+                let (screen, pos) = parse_screen(&p.data).unwrap();
+                let blocks = parse_blocks(&p.data, pos);
+                let im = &blocks.images[0];
+                assert_eq!((im.w, im.h) == (16, 16), whole || n == 0, "{opts:?} {n}");
+                assert_eq!((im.lct.is_some(), screen.gct.is_none()), (local, local), "{opts:?} {n}");
+                assert_eq!(p.key, whole || n == 0);
+            }
+        }
     }
 
     #[test]

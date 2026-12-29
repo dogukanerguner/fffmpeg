@@ -124,7 +124,7 @@ impl Chunker {
         let at = |frame: u64| self.start.saturating_add((frame / self.block_samples).saturating_mul(self.block as u64));
         let end = self.end.or(self.input.size());
         // (a time inside the last sample is not rounded up past the end)
-        let rounds = self.block_samples == 1 && end.map_or(true, |e| at(nearest) < e || at(floor) >= e);
+        let rounds = self.block_samples == 1 && end.is_none_or(|e| at(nearest) < e || at(floor) >= e);
         let mut target = at(if rounds { nearest } else { floor });
         if let Some(e) = end {
             if target > e {

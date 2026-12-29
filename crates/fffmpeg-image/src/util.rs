@@ -259,7 +259,7 @@ impl<'a> Rd<'a> {
 pub(crate) const MAX_PIXELS: usize = 1 << 29;
 
 pub(crate) fn check_dims(w: usize, h: usize) -> Result<()> {
-    if w == 0 || h == 0 || w > 1 << 24 || h > 1 << 24 || w.checked_mul(h).map_or(true, |n| n > MAX_PIXELS) {
+    if w == 0 || h == 0 || w > 1 << 24 || h > 1 << 24 || w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
         return Err(Error::invalid(format!("invalid image size {w}x{h}")));
     }
     Ok(())

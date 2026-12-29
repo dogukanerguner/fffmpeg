@@ -373,14 +373,14 @@ fn scan(url: &str, format: &FormatDesc, streams: &[Stream], options: &fffmpeg_co
             }
         }
         if let Some(pts) = p.pts {
-            if s.min_pts[i].map_or(true, |m| pts < m) {
+            if s.min_pts[i].is_none_or(|m| pts < m) {
                 s.min_pts[i] = Some(pts);
             }
             let end = pts + p.duration.max(0);
-            if s.end[i].map_or(true, |m| end > m) {
+            if s.end[i].is_none_or(|m| end > m) {
                 s.end[i] = Some(end);
             }
-            if p.pos.is_some() && p.pos != last_pos[i] && s.end_at_pos[i].map_or(true, |m| end > m) {
+            if p.pos.is_some() && p.pos != last_pos[i] && s.end_at_pos[i].is_none_or(|m| end > m) {
                 s.end_at_pos[i] = Some(end);
             }
             if seen[i].len() < 64 {

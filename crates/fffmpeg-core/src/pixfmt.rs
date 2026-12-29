@@ -49,6 +49,8 @@ pub enum PixelFormat {
     Abgr,
     /// `Bgra` without a meaning of the fourth byte.
     Bgr0,
+    /// `Rgba` without a meaning of the fourth byte.
+    Rgb0,
     Rgb48le,
     Rgba64le,
     /// One byte per pixel: three bits of red (the highest), three of green, two of blue.
@@ -144,6 +146,7 @@ impl PixelFormat {
             Argb,
             Abgr,
             Bgr0,
+            Rgb0,
             Rgb48le,
             Rgba64le,
             Rgb8,
@@ -215,6 +218,7 @@ impl PixelFormat {
             Argb => d("argb", PackedRgb, 1, 4, 8, 0, 0, true, 32),
             Abgr => d("abgr", PackedRgb, 1, 4, 8, 0, 0, true, 32),
             Bgr0 => d("bgr0", PackedRgb, 1, 3, 8, 0, 0, false, 32),
+            Rgb0 => d("rgb0", PackedRgb, 1, 3, 8, 0, 0, false, 32),
             Rgb48le => d("rgb48le", PackedRgb, 1, 3, 16, 0, 0, false, 48),
             Rgba64le => d("rgba64le", PackedRgb, 1, 4, 16, 0, 0, true, 64),
             Gbrp => d("gbrp", PlanarRgb, 3, 3, 8, 0, 0, false, 24),

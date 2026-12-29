@@ -2,8 +2,8 @@
 //!
 //! The histogram is exact (one entry per distinct 24-bit colour). Quantisation is a
 //! variance-driven median cut in OkLab: the box with the largest weighted squared error
-//! is split along its widest-variance axis at the position that minimises the error of
-//! the two halves; each box becomes its weighted mean colour.
+//! along one axis is split along that axis at the median pixel; each box becomes its
+//! weighted mean colour. The rules are ffmpeg's, found with small sets of colours.
 use super::oklab::{self, Lab};
 use super::{check_rgba, layout, RGBA_FMTS};
 use crate::color::Rgba;
@@ -72,7 +72,8 @@ impl ColorTable {
     }
 }
 
-/// Count the colours of one frame (optionally only pixels that differ from `prev`).
+/// Count the colours of one frame, or with `prev` what stood there before where it differs
+/// (that is what ffmpeg counts).
 fn count_frame(f: &VideoFrame, prev: Option<&VideoFrame>, skip_transparent: bool, into: &mut ColorTable) -> Result<()> {
     let (ro, go, bo, ao) = layout(f.format)?;
     let (w, h) = (f.width, f.height);
@@ -95,10 +96,13 @@ fn count_frame(f: &VideoFrame, prev: Option<&VideoFrame>, skip_transparent: bool
                 if skip_transparent && px[ao] < ALPHA_OPAQUE {
                     continue;
                 }
+                let mut px = px;
                 if let Some(pr) = prow {
-                    if pr[x * 4..x * 4 + 4] == *px {
+                    let before = &pr[x * 4..x * 4 + 4];
+                    if before == px {
                         continue;
                     }
+                    px = before;
                 }
                 let rgb = (px[ro] as u32) << 16 | (px[go] as u32) << 8 | px[bo] as u32;
                 if rgb == last {
@@ -132,14 +136,14 @@ fn count_frame(f: &VideoFrame, prev: Option<&VideoFrame>, skip_transparent: bool
 #[derive(Clone, Copy)]
 struct Entry {
     lab: [f32; 3],
-    w: f32,
+    w: u64,
     rgb: u32,
 }
 
 struct Cube {
     start: usize,
     end: usize,
-    /// Weighted squared error of the box (sum over the three axes).
+    /// Weighted squared error of the box along `axis`, where it is largest.
     sse: f64,
     axis: usize,
     mean: [f64; 3],
@@ -176,8 +180,9 @@ fn stats(e: &[Entry]) -> (f64, usize, [f64; 3]) {
         (acc[5] - acc[2] * mean[1]).max(0.0),
         (acc[6] - acc[3] * mean[2]).max(0.0),
     ];
-    let axis = (0..3).max_by(|&a, &b| var[a].total_cmp(&var[b])).unwrap_or(0);
-    (var[0] + var[1] + var[2], axis, mean)
+    // (the first of equals)
+    let axis = (0..3).rev().max_by(|&a, &b| var[a].total_cmp(&var[b])).unwrap_or(0);
+    (var[axis], axis, mean)
 }
 
 fn cube(entries: &[Entry], start: usize, end: usize) -> Cube {
@@ -185,19 +190,14 @@ fn cube(entries: &[Entry], start: usize, end: usize) -> Cube {
     Cube { start, end, sse, axis, mean }
 }
 
-/// Reduce a histogram to at most `n` colours (`0x00RRGGBB`, sorted). Lossless when the
-/// histogram has no more than `n` distinct colours.
+/// Reduce a histogram to at most `n` colours (`0x00RRGGBB`, sorted). A colour that has an
+/// entry for itself can still change by one: like ffmpeg's it goes through [`oklab::to_rgb`].
 pub(crate) fn quantize(hist: &[(u32, u64)], n: usize) -> Vec<u32> {
     if hist.is_empty() || n == 0 {
         return Vec::new();
     }
-    if hist.len() <= n {
-        let mut v: Vec<u32> = hist.iter().map(|e| e.0).collect();
-        v.sort_unstable();
-        return v;
-    }
     let lab = Lab::new();
-    let conv = |&(rgb, c): &(u32, u64)| Entry { lab: lab.from_packed(rgb), w: c as f32, rgb };
+    let conv = |&(rgb, c): &(u32, u64)| Entry { lab: lab.from_packed(rgb), w: c, rgb };
     let mut entries: Vec<Entry> =
         if hist.len() >= 1 << 14 { hist.par_iter().map(conv).collect() } else { hist.iter().map(conv).collect() };
     let mut cubes = vec![cube(&entries, 0, entries.len())];
@@ -205,7 +205,7 @@ pub(crate) fn quantize(hist: &[(u32, u64)], n: usize) -> Vec<u32> {
         // The splittable box with the largest error.
         let mut pick: Option<usize> = None;
         for (i, c) in cubes.iter().enumerate() {
-            if c.end - c.start > 1 && pick.map_or(true, |p| c.sse > cubes[p].sse) {
+            if c.end - c.start > 1 && pick.is_none_or(|p| c.sse > cubes[p].sse) {
                 pick = Some(i);
             }
         }
@@ -217,28 +217,14 @@ pub(crate) fn quantize(hist: &[(u32, u64)], n: usize) -> Vec<u32> {
         } else {
             slice.sort_unstable_by(|a, b| a.lab[axis].total_cmp(&b.lab[axis]).then(a.rgb.cmp(&b.rgb)));
         }
-        // Cut where the two halves have the least squared error along the axis
-        // (maximise S1²/W1 + S2²/W2).
-        let (mut wt, mut st) = (0f64, 0f64);
-        for e in slice.iter() {
-            wt += e.w as f64;
-            st += e.w as f64 * e.lab[axis] as f64;
-        }
-        let (mut w1, mut s1) = (0f64, 0f64);
-        let (mut best, mut cut) = (f64::NEG_INFINITY, slice.len() / 2);
-        for (k, e) in slice[..slice.len() - 1].iter().enumerate() {
-            w1 += e.w as f64;
-            s1 += e.w as f64 * e.lab[axis] as f64;
-            let w2 = wt - w1;
-            if w1 <= 0.0 || w2 <= 0.0 {
-                continue;
-            }
-            let score = s1 * s1 / w1 + (st - s1) * (st - s1) / w2;
-            if score > best {
-                best = score;
-                cut = k + 1;
-            }
-        }
+        // Cut behind the median pixel, but leave something on either side.
+        let half = (slice.iter().map(|e| e.w).sum::<u64>() + 1) / 2;
+        let mut seen = 0;
+        let cut = slice.iter().position(|e| {
+            seen += e.w;
+            seen > half
+        });
+        let cut = cut.map_or(slice.len(), |k| k + 1);
         let cut = cut.clamp(1, slice.len() - 1);
         let a = cube(&entries, start, start + cut);
         let b = cube(&entries, start + cut, end);
@@ -248,12 +234,8 @@ pub(crate) fn quantize(hist: &[(u32, u64)], n: usize) -> Vec<u32> {
     let mut out: Vec<u32> = cubes
         .iter()
         .map(|c| {
-            if c.end - c.start == 1 {
-                entries[c.start].rgb
-            } else {
-                let [r, g, b] = oklab::to_rgb(c.mean);
-                (r as u32) << 16 | (g as u32) << 8 | b as u32
-            }
+            let [r, g, b] = oklab::to_rgb(c.mean);
+            (r as u32) << 16 | (g as u32) << 8 | b as u32
         })
         .collect();
     out.sort_unstable();

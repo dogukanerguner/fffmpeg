@@ -1,19 +1,16 @@
-//! The `libx264` encoder.
-//!
-//! [`configure`] follows `X264_init()` of ffmpeg's `libavcodec/libx264.c` statement by
-//! statement, in the same order, so that the library ends up with exactly the
-//! parameters ffmpeg would give it for the same command line.
+//! The `libx264` encoder: pictures in, packets out. What the options mean for the library
+//! is in [`crate::params`].
 use crate::ffi;
+use crate::params::{configure, csp_of, switched_on, top_field_first, Params};
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::{parse_h264_sps, AvcConfig};
-use fffmpeg_core::options::parse_size;
 use fffmpeg_core::rate_wish::RateWish;
 use fffmpeg_core::{
-    rescale, CodecId, CodecParameters, ColorMatrix, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet,
-    PixelFormat, Rational, Result, VideoFrame,
+    rescale, CodecId, CodecParameters, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational, Result,
+    VideoFrame,
 };
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::Mutex;
 
 pub const PIX_FMTS: &[PixelFormat] = &[
@@ -25,6 +22,7 @@ pub const PIX_FMTS: &[PixelFormat] = &[
     PixelFormat::Yuv422p10le,
     PixelFormat::Yuv444p10le,
     PixelFormat::Gray8,
+    PixelFormat::Gray10le,
 ];
 
 // ---------------------------------------------------------------------------------
@@ -38,7 +36,7 @@ static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 /// Warnings already shown.
 static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn warn_once(line: String) {
+pub(crate) fn warn_once(line: String) {
     let fresh = WARNED.lock().map_or(true, |mut seen| {
         let fresh = seen.len() < 64 && !seen.contains(&line);
         if fresh {
@@ -51,7 +49,12 @@ fn warn_once(line: String) {
     }
 }
 
-unsafe extern "C" fn log_callback(_private: *mut c_void, level: c_int, fmt: *const c_char, args: ffi::VaList) {
+pub(crate) unsafe extern "C" fn log_callback(
+    _private: *mut c_void,
+    level: c_int,
+    fmt: *const c_char,
+    args: ffi::VaList,
+) {
     if level > ffi::X264_LOG_WARNING || level < ffi::X264_LOG_ERROR || fmt.is_null() {
         return;
     }
@@ -90,252 +93,6 @@ fn take_last_error() -> String {
     LAST_ERROR.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------------
-// Parameters
-// ---------------------------------------------------------------------------------
-
-/// `x264_param_t` plus the string setter; releases what `x264_param_parse` allocated.
-struct Params(Box<ffi::x264_param_t>);
-
-impl Drop for Params {
-    fn drop(&mut self) {
-        // SAFETY: the structure was initialised by `x264_param_default*`; cleanup only
-        // frees strings the library itself allocated in it.
-        unsafe { ffi::x264_param_cleanup(&mut *self.0) };
-    }
-}
-
-fn cstring(what: &str, s: &str) -> Result<CString> {
-    CString::new(s).map_err(|_| Error::arg(format!("libx264: invalid {what} '{s}'")))
-}
-
-impl Params {
-    /// `x264_param_default_preset`, which starts from `x264_param_default`.
-    fn new(preset: &str, tune: Option<&str>) -> Result<Params> {
-        // SAFETY: plain C data (integers, floats, nullable pointers and nullable
-        // function pointers): all-zero is a valid value, and the library overwrites it.
-        let mut p = Params(Box::new(unsafe { std::mem::zeroed::<ffi::x264_param_t>() }));
-        // SAFETY: a writable `x264_param_t`.
-        unsafe { ffi::x264_param_default(&mut *p.0) };
-        p.check_layout()?;
-        let c_preset = cstring("preset", preset)?;
-        let c_tune = tune.map(|t| cstring("tune", t)).transpose()?;
-        // SAFETY: NUL-terminated strings that outlive the call; a null tune is allowed.
-        let err = unsafe {
-            ffi::x264_param_default_preset(
-                &mut *p.0,
-                c_preset.as_ptr(),
-                c_tune.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
-            )
-        };
-        if err < 0 {
-            return Err(Error::arg(format!(
-                "libx264: error setting preset/tune {preset}/{} (presets: ultrafast superfast veryfast faster fast \
-                 medium slow slower veryslow placebo; tunes: film animation grain stillimage psnr ssim fastdecode \
-                 zerolatency)",
-                tune.unwrap_or("(none)")
-            )));
-        }
-        Ok(p)
-    }
-
-    /// The mirror of `x264_param_t` is hand-written: before trusting it, make sure the
-    /// library's documented defaults show up where the mirror expects them.
-    fn check_layout(&self) -> Result<()> {
-        let p = &*self.0;
-        let ok = p.i_keyint_max == 250
-            && p.i_bframe == 3
-            && p.i_frame_reference == 3
-            && p.rc.i_rc_method == ffi::X264_RC_CRF
-            && p.rc.f_rf_constant == 23.0
-            && p.rc.i_qp_max > 50
-            && p.analyse.i_me_range == 16
-            && p.b_repeat_headers == 1
-            && p.b_annexb == 1
-            && p.b_vfr_input == 1
-            && (p.i_fps_num, p.i_fps_den) == (25, 1)
-            && (p.i_timebase_num, p.i_timebase_den) == (0, 0)
-            && p.i_slice_count == 0;
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::unsupported(
-                "libx264: the linked library does not have the parameter layout this build was made for",
-            ))
-        }
-    }
-
-    /// `x264_param_parse`. `Err` carries the library's status code.
-    fn try_parse(&mut self, name: &str, value: &str) -> std::result::Result<(), c_int> {
-        let (Ok(c_name), Ok(c_value)) = (CString::new(name), CString::new(value)) else {
-            return Err(ffi::X264_PARAM_BAD_VALUE);
-        };
-        // SAFETY: an initialised parameter set; both strings are NUL-terminated and
-        // outlive the call (the library copies what it keeps).
-        let err = unsafe { ffi::x264_param_parse(&mut *self.0, c_name.as_ptr(), c_value.as_ptr()) };
-        if err < 0 {
-            Err(err)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// ffmpeg's `PARSE_X264_OPT`: a failure is an error.
-    fn parse(&mut self, name: &str, value: &str) -> Result<()> {
-        self.try_parse(name, value)
-            .map_err(|_| Error::arg(format!("libx264: error parsing option '{name}' with value '{value}'")))
-    }
-}
-
-fn opt<'a>(opts: &'a Options, names: &[&str]) -> Option<&'a str> {
-    names.iter().find_map(|n| opts.get(n)).map(str::trim).filter(|v| !v.is_empty())
-}
-
-fn bad(name: &str, v: &str) -> Error {
-    Error::arg(format!("libx264: invalid value '{v}' for option '{name}'"))
-}
-
-/// An integer option; `None` when absent or negative (ffmpeg's "-1 = leave alone").
-fn opt_int(opts: &Options, names: &[&str]) -> Result<Option<c_int>> {
-    match opt(opts, names) {
-        None => Ok(None),
-        Some(v) => v.parse::<c_int>().map(|n| (n >= 0).then_some(n)).map_err(|_| bad(names[0], v)),
-    }
-}
-
-/// An integer option where negative values are meaningful.
-fn opt_signed(opts: &Options, names: &[&str]) -> Result<Option<c_int>> {
-    match opt(opts, names) {
-        None => Ok(None),
-        Some(v) => v.parse::<c_int>().map(Some).map_err(|_| bad(names[0], v)),
-    }
-}
-
-/// A float option; `None` when absent or negative.
-fn opt_float(opts: &Options, names: &[&str]) -> Result<Option<f32>> {
-    match opt(opts, names) {
-        None => Ok(None),
-        // ffmpeg reads the value as a double and stores it in a float.
-        Some(v) => v.parse::<f64>().map(|n| (n >= 0.0).then_some(n as f32)).map_err(|_| bad(names[0], v)),
-    }
-}
-
-/// A boolean option (`1`/`0`/`true`/`false`/...); `None` when absent or `-1` / `auto`.
-fn opt_bool(opts: &Options, names: &[&str]) -> Result<Option<c_int>> {
-    match opt(opts, names) {
-        None => Ok(None),
-        Some(v) => match v.to_ascii_lowercase().as_str() {
-            "1" | "true" | "y" | "yes" | "on" | "enable" | "enabled" => Ok(Some(1)),
-            "0" | "false" | "n" | "no" | "off" | "disable" | "disabled" => Ok(Some(0)),
-            "-1" | "auto" => Ok(None),
-            _ => Err(bad(names[0], v)),
-        },
-    }
-}
-
-/// An integer option that also has named values.
-fn opt_named(opts: &Options, names: &[&str], table: &[(&str, c_int)]) -> Result<Option<c_int>> {
-    match opt(opts, names) {
-        None => Ok(None),
-        Some(v) => {
-            if let Some((_, n)) = table.iter().find(|(name, _)| name.eq_ignore_ascii_case(v)) {
-                return Ok(Some(*n));
-            }
-            v.parse::<c_int>().map(|n| (n >= 0).then_some(n)).map_err(|_| bad(names[0], v))
-        }
-    }
-}
-
-/// A bit rate / size option (`2M`, `500k`); absent = 0.
-fn opt_rate(opts: &Options, names: &[&str]) -> Result<u64> {
-    match opt(opts, names) {
-        None => Ok(0),
-        Some(v) => parse_size(v).ok_or_else(|| bad(names[0], v)),
-    }
-}
-
-/// ffmpeg's codec flags that matter here, starting from libx264's default `+cgop`.
-struct Flags {
-    closed_gop: bool,
-    interlaced_dct: bool,
-    psnr: bool,
-}
-
-fn parse_flags(opts: &Options) -> Flags {
-    let mut f = Flags { closed_gop: true, interlaced_dct: false, psnr: false };
-    let Some(text) = opt(opts, &["flags"]) else {
-        return f;
-    };
-    // `-flags +a-b` edits the defaults, `-flags a` replaces them.
-    if !text.starts_with(['+', '-']) {
-        f = Flags { closed_gop: false, interlaced_dct: false, psnr: false };
-    }
-    let mut on = true;
-    let mut name = String::new();
-    let mut apply = |name: &str, on: bool| match name {
-        "cgop" => f.closed_gop = on,
-        "ildct" => f.interlaced_dct = on,
-        "psnr" => f.psnr = on,
-        _ => {}
-    };
-    for ch in text.chars() {
-        if ch == '+' || ch == '-' {
-            apply(&name, on);
-            name.clear();
-            on = ch == '+';
-        } else {
-            name.push(ch);
-        }
-    }
-    apply(&name, on);
-    f
-}
-
-/// libavutil's `av_reduce`: the best approximation of `num/den` with both terms ≤ `max`.
-fn av_reduce(num: i64, den: i64, max: i64) -> (i64, i64) {
-    fn gcd(a: i64, b: i64) -> i64 {
-        if b == 0 {
-            a
-        } else {
-            gcd(b, a % b)
-        }
-    }
-    let (mut num, mut den) = (num.abs(), den.abs());
-    let g = gcd(num, den);
-    if g != 0 {
-        num /= g;
-        den /= g;
-    }
-    let (mut a0, mut a1) = ((0i64, 1i64), (1i64, 0i64));
-    if num <= max && den <= max {
-        a1 = (num, den);
-        den = 0;
-    }
-    while den != 0 {
-        let mut x = num / den;
-        let next_den = num - den * x;
-        let a2n = x * a1.0 + a0.0;
-        let a2d = x * a1.1 + a0.1;
-        if a2n > max || a2d > max {
-            if a1.0 != 0 {
-                x = (max - a0.0) / a1.0;
-            }
-            if a1.1 != 0 {
-                x = x.min((max - a0.1) / a1.1);
-            }
-            if den * (2 * x * a1.1 + a0.1) > num * a1.1 {
-                a1 = (x * a1.0 + a0.0, x * a1.1 + a0.1);
-            }
-            break;
-        }
-        a0 = a1;
-        a1 = (a2n, a2d);
-        num = den;
-        den = next_den;
-    }
-    a1
-}
-
 /// The frame rate to assume: the declared one, else the inverse of the time base when
 /// that is a plausible frame rate, else 25 fps.
 fn frame_rate_of(cfg: &EncoderConfig) -> Rational {
@@ -351,393 +108,6 @@ fn frame_rate_of(cfg: &EncoderConfig) -> Rational {
         }
     }
     Rational::new(25, 1)
-}
-
-fn matrix_code(m: ColorMatrix) -> Option<c_int> {
-    match m {
-        ColorMatrix::Bt709 => Some(1),
-        ColorMatrix::Bt601 => Some(5),
-        ColorMatrix::Smpte170m => Some(6),
-        ColorMatrix::Bt2020 => Some(9),
-        ColorMatrix::Unspecified => None,
-    }
-}
-
-/// `(colour space, bit depth, planes)` of a pixel format.
-fn csp_of(fmt: PixelFormat) -> Result<(c_int, c_int, usize)> {
-    Ok(match fmt {
-        PixelFormat::Yuv420p => (ffi::X264_CSP_I420, 8, 3),
-        PixelFormat::Yuv422p => (ffi::X264_CSP_I422, 8, 3),
-        PixelFormat::Yuv444p => (ffi::X264_CSP_I444, 8, 3),
-        PixelFormat::Nv12 => (ffi::X264_CSP_NV12, 8, 2),
-        PixelFormat::Yuv420p10le => (ffi::X264_CSP_I420, 10, 3),
-        PixelFormat::Yuv422p10le => (ffi::X264_CSP_I422, 10, 3),
-        PixelFormat::Yuv444p10le => (ffi::X264_CSP_I444, 10, 3),
-        PixelFormat::Gray8 => (ffi::X264_CSP_I400, 8, 1),
-        _ => {
-            return Err(Error::unsupported(format!(
-                "libx264: pixel format {fmt} is not supported (yuv420p, yuv422p, yuv444p, nv12, gray and the \
-                 10-bit yuv formats)"
-            )))
-        }
-    })
-}
-
-/// Fill the parameter set the way ffmpeg's `X264_init()` does. `enc_tb` is the time
-/// base the pictures are stamped in (ffmpeg: the encoder time base, `1 / frame rate`).
-fn configure(cfg: &EncoderConfig, fmt: PixelFormat, fps: Rational, enc_tb: Rational) -> Result<Params> {
-    let o = &cfg.options;
-    let (width, height) = (cfg.params.width, cfg.params.height);
-    let (csp, depth, _) = csp_of(fmt)?;
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(Error::arg(format!("libx264: picture size {width}x{height} is out of range")));
-    }
-    let to_u32 = |v: i64, what: &str| {
-        u32::try_from(v).ok().filter(|v| *v > 0).ok_or_else(|| Error::arg(format!("libx264: {what} is out of range")))
-    };
-    let flags = parse_flags(o);
-    // `-pass 1` writes the statistics of this encode, `-pass 2` reads them, `-pass 3` both.
-    let pass = match opt_int(o, &["pass"])? {
-        None => 0,
-        Some(p @ 1..=3) => p,
-        Some(_) => return Err(Error::arg("libx264: -pass must be between 1 and 3")),
-    };
-
-    let mut params = Params::new(opt(o, &["preset"]).unwrap_or("medium"), opt(o, &["tune"]))?;
-    {
-        let p = &mut *params.0;
-        p.pf_log = Some(log_callback);
-        p.p_log_private = std::ptr::null_mut();
-        p.i_log_level = ffi::X264_LOG_WARNING;
-        p.i_csp = csp;
-        p.i_bitdepth = depth;
-    }
-    if let Some(v) = opt(o, &["wpredp"]) {
-        params.parse("weightp", v)?;
-    }
-
-    // ---- rate control ----
-    let bit_rate = cfg.params.bit_rate;
-    let max_rate = opt_rate(o, &["maxrate", "rc_max_rate"])?;
-    let buf_size = opt_rate(o, &["bufsize", "rc_buffer_size"])?;
-    if bit_rate / 1000 > i32::MAX as u64 || max_rate / 1000 > i32::MAX as u64 || buf_size / 1000 > i32::MAX as u64 {
-        return Err(Error::arg("libx264: bit rate, maxrate and bufsize above 2147483647k are not supported"));
-    }
-    {
-        let p = &mut *params.0;
-        if bit_rate > 0 {
-            p.rc.i_bitrate = (bit_rate / 1000) as c_int;
-            p.rc.i_rc_method = ffi::X264_RC_ABR;
-        }
-        p.rc.i_vbv_buffer_size = (buf_size / 1000) as c_int;
-        p.rc.i_vbv_max_bitrate = (max_rate / 1000) as c_int;
-        p.rc.b_stat_write = pass & 1;
-        if pass & 2 != 0 {
-            // the second pass follows the statistics, not -crf / -qp
-            p.rc.b_stat_read = 1;
-        } else {
-            if let Some(crf) = opt_float(o, &["crf"])? {
-                p.rc.i_rc_method = ffi::X264_RC_CRF;
-                p.rc.f_rf_constant = crf;
-            } else if let Some(qp) = opt_int(o, &["qp"])? {
-                p.rc.i_rc_method = ffi::X264_RC_CQP;
-                p.rc.i_qp_constant = qp;
-            }
-            if let Some(v) = opt_float(o, &["crf_max"])? {
-                p.rc.f_rf_constant_max = v;
-            }
-        }
-        let occupancy = opt_rate(o, &["rc_init_occupancy"]).unwrap_or(0);
-        if buf_size > 0 && occupancy > 0 && occupancy <= buf_size {
-            p.rc.f_vbv_buffer_init = occupancy as f32 / buf_size as f32;
-        }
-    }
-    if let Some(v) = opt(o, &["level"]) {
-        params.parse("level", v)?;
-    }
-    {
-        let p = &mut *params.0;
-        if let Some(v) = opt(o, &["i_qfactor"]) {
-            let f = v.parse::<f32>().map_err(|_| bad("i_qfactor", v))?;
-            if f > 0.0 {
-                p.rc.f_ip_factor = (1.0 / f64::from(f).abs()) as f32;
-            }
-        }
-        if let Some(f) = opt_float(o, &["b_qfactor"])? {
-            if f > 0.0 {
-                p.rc.f_pb_factor = f;
-            }
-        }
-        if let Some(v) = opt_signed(o, &["chromaoffset"])? {
-            if v != 0 {
-                p.analyse.i_chroma_qp_offset = v;
-            }
-        }
-        if let Some(v) = opt_int(o, &["g"])? {
-            p.i_keyint_max = v;
-        }
-        if let Some(v) = opt_int(o, &["bf"])? {
-            p.i_bframe = v;
-        }
-        if let Some(v) = opt_int(o, &["sc_threshold"])? {
-            p.i_scenecut_threshold = v;
-        }
-        if let Some(v) = opt_int(o, &["qmin"])? {
-            p.rc.i_qp_min = v;
-        }
-        if let Some(v) = opt_int(o, &["qmax"])? {
-            p.rc.i_qp_max = v;
-        }
-        if let Some(v) = opt_int(o, &["qdiff"])? {
-            p.rc.i_qp_step = v;
-        }
-        if let Some(v) = opt_float(o, &["qblur"])? {
-            p.rc.f_qblur = v;
-        }
-        if let Some(v) = opt_float(o, &["qcomp"])? {
-            p.rc.f_qcompress = v;
-        }
-        if let Some(v) = opt_int(o, &["refs"])? {
-            p.i_frame_reference = v;
-        } else if p.i_level_idc > 0 {
-            // With a level but no explicit reference count, ffmpeg keeps the count
-            // within what the level's decoded picture buffer holds.
-            let mbn = (width.div_ceil(16) * height.div_ceil(16)) as i64;
-            // SAFETY: `x264_levels` is a static table terminated by `level_idc == 0`;
-            // the walk stops at the terminator.
-            unsafe {
-                let mut level = std::ptr::addr_of!(ffi::x264_levels).cast::<ffi::x264_level_t>();
-                while (*level).level_idc != 0 {
-                    if c_int::from((*level).level_idc) == p.i_level_idc {
-                        let fit = i64::from((*level).dpb) / mbn;
-                        p.i_frame_reference = fit.clamp(1, i64::from(p.i_frame_reference.max(1))) as c_int;
-                    }
-                    level = level.add(1);
-                }
-            }
-        }
-        if let Some(v) = opt_int(o, &["trellis"])? {
-            p.analyse.i_trellis = v;
-        }
-        if let Some(v) = opt_int(o, &["me_range"])? {
-            p.analyse.i_me_range = v;
-        }
-        if let Some(v) = opt_int(o, &["noise_reduction"])? {
-            p.analyse.i_noise_reduction = v;
-        }
-        if let Some(v) = opt_int(o, &["subq"])? {
-            p.analyse.i_subpel_refine = v;
-        }
-        if let Some(v) = opt_int(o, &["keyint_min"])? {
-            p.i_keyint_min = v;
-        }
-        if let Some(v) = opt_named(o, &["cmp"], &[("chroma", 256)])? {
-            p.analyse.b_chroma_me = v & 256;
-        }
-        const AQ: &[(&str, c_int)] = &[("none", 0), ("variance", 1), ("autovariance", 2), ("autovariance-biased", 3)];
-        if let Some(v) = opt_named(o, &["aq-mode", "aq_mode"], AQ)? {
-            p.rc.i_aq_mode = v;
-        }
-        if let Some(v) = opt_float(o, &["aq-strength", "aq_strength"])? {
-            p.rc.f_aq_strength = v;
-        }
-    }
-    for (names, key) in
-        [(&["psy-rd", "psy_rd"][..], "psy-rd"), (&["deblock"][..], "deblock"), (&["partitions"][..], "partitions")]
-    {
-        if let Some(v) = opt(o, names) {
-            params.parse(key, v)?;
-        }
-    }
-    {
-        let p = &mut *params.0;
-        if let Some(v) = opt_bool(o, &["psy"])? {
-            p.analyse.b_psy = v;
-        }
-        if let Some(v) = opt_int(o, &["rc-lookahead", "rc_lookahead"])? {
-            p.rc.i_lookahead = v;
-        }
-        if let Some(v) = opt_named(o, &["weightp"], &[("none", 0), ("simple", 1), ("smart", 2)])? {
-            p.analyse.i_weighted_pred = v;
-        }
-        if let Some(v) = opt_bool(o, &["weightb"])? {
-            p.analyse.b_weighted_bipred = v;
-        }
-        if let Some(v) = opt_float(o, &["cplxblur"])? {
-            p.rc.f_complexity_blur = v;
-        }
-        if let Some(v) = opt_bool(o, &["ssim"])? {
-            p.analyse.b_ssim = v;
-        }
-        if let Some(v) = opt_bool(o, &["intra-refresh", "intra_refresh"])? {
-            p.b_intra_refresh = v;
-        }
-        if let Some(v) = opt_bool(o, &["bluray-compat", "bluray_compat"])? {
-            p.b_bluray_compat = v;
-            p.b_vfr_input = 0;
-        }
-        if let Some(v) = opt_int(o, &["avcintra-class", "avcintra_class"])? {
-            p.i_avcintra_class = v;
-            if v > 200 {
-                p.i_avcintra_flavor = 1; // Sony XAVC, the only flavour with classes 300 / 480
-            }
-        }
-        if let Some(v) = opt_signed(o, &["b-bias", "b_bias"])? {
-            p.i_bframe_bias = v;
-        }
-        if let Some(v) = opt_named(o, &["b-pyramid", "b_pyramid"], &[("none", 0), ("strict", 1), ("normal", 2)])? {
-            p.i_bframe_pyramid = v;
-        }
-        if let Some(v) = opt_bool(o, &["mixed-refs", "mixed_refs"])? {
-            p.analyse.b_mixed_references = v;
-        }
-        if let Some(v) = opt_bool(o, &["8x8dct"])? {
-            p.analyse.b_transform_8x8 = v;
-        }
-        if let Some(v) = opt_bool(o, &["fast-pskip", "fast_pskip"])? {
-            p.analyse.b_fast_pskip = v;
-        }
-        if let Some(v) = opt_bool(o, &["aud"])? {
-            p.b_aud = v;
-        }
-        if let Some(v) = opt_bool(o, &["mbtree"])? {
-            p.rc.b_mb_tree = v;
-        }
-        const DIRECT: &[(&str, c_int)] = &[("none", 0), ("spatial", 1), ("temporal", 2), ("auto", 3)];
-        if let Some(v) = opt_named(o, &["direct-pred", "direct_pred"], DIRECT)? {
-            p.analyse.i_direct_mv_pred = v;
-        }
-        if let Some(v) = opt_int(o, &["slice-max-size", "slice_max_size"])? {
-            p.i_slice_max_size = v;
-        }
-        if let Some(v) = opt_named(o, &["nal-hrd", "nal_hrd"], &[("none", 0), ("vbr", 1), ("cbr", 2)])? {
-            p.i_nal_hrd = v;
-        }
-        const ME: &[(&str, c_int)] = &[("dia", 0), ("hex", 1), ("umh", 2), ("esa", 3), ("tesa", 4)];
-        if let Some(v) = opt_named(o, &["motion-est", "motion_est", "me_method"], ME)? {
-            p.analyse.i_me_method = v;
-        }
-        const CODER: &[(&str, c_int)] = &[("default", -1), ("cavlc", 0), ("cabac", 1), ("vlc", 0), ("ac", 1)];
-        if let Some(v) = opt_named(o, &["coder"], CODER)? {
-            if v >= 0 {
-                p.b_cabac = v;
-            }
-        }
-        if let Some(v) = opt_int(o, &["b_strategy"])? {
-            p.i_bframe_adaptive = v;
-        }
-    }
-    if let Some(profile) = opt(o, &["profile"]) {
-        let c_profile = cstring("profile", profile)?;
-        // SAFETY: an initialised parameter set and a NUL-terminated string.
-        if unsafe { ffi::x264_param_apply_profile(&mut *params.0, c_profile.as_ptr()) } < 0 {
-            let reason = take_last_error();
-            return Err(Error::arg(format!(
-                "libx264: error setting profile {profile}{}{reason} (profiles: baseline main high high10 high422 \
-                 high444)",
-                if reason.is_empty() { "" } else { ": " }
-            )));
-        }
-    }
-
-    {
-        let p = &mut *params.0;
-        p.i_width = width as c_int;
-        p.i_height = height as c_int;
-        let sar = cfg.params.sar;
-        let (sw, sh) = if sar.num > 0 && sar.den > 0 { av_reduce(sar.num, sar.den, 4096) } else { (0, 1) };
-        p.vui.i_sar_width = sw as c_int;
-        p.vui.i_sar_height = sh as c_int;
-        p.i_timebase_num = to_u32(enc_tb.num, "time base")?;
-        p.i_timebase_den = to_u32(enc_tb.den, "time base")?;
-        p.i_fps_num = to_u32(fps.num, "frame rate")?;
-        p.i_fps_den = to_u32(fps.den, "frame rate")?;
-        p.analyse.b_psnr = c_int::from(flags.psnr);
-        // 0 = x264 decides from the core count and the picture height, as with ffmpeg.
-        let threads = match opt(o, &["threads"]) {
-            Some("auto") | None => cfg.threads,
-            Some(v) => v.parse::<usize>().map_err(|_| bad("threads", v))?,
-        };
-        p.i_threads = c_int::try_from(threads).map_err(|_| Error::arg("libx264: too many threads"))?;
-        match opt(o, &["thread_type"]) {
-            Some("slice") | Some("2") => p.b_sliced_threads = 1,
-            Some("frame") | Some("1") | Some("frame+slice") | Some("slice+frame") | Some("3") => p.b_sliced_threads = 0,
-            _ => {}
-        }
-        p.b_interlaced = c_int::from(flags.interlaced_dct);
-        p.b_open_gop = c_int::from(!flags.closed_gop);
-        p.i_slice_count = opt_int(o, &["slices"])?.unwrap_or(0);
-
-        let color = cfg.params.color;
-        match color.range {
-            ColorRange::Full => p.vui.b_fullrange = 1,
-            ColorRange::Limited => p.vui.b_fullrange = 0,
-            ColorRange::Unspecified => {}
-        }
-        // ffmpeg's filter graph labels gray pictures as full range (only "regular" YUV
-        // formats carry a range of their own), so that is what its libx264 signals.
-        if csp == ffi::X264_CSP_I400 {
-            p.vui.b_fullrange = 1;
-        }
-        if let Some(code) = matrix_code(color.matrix) {
-            p.vui.i_colmatrix = code;
-        }
-        if !matches!(color.primaries, 0 | 2) {
-            p.vui.i_colorprim = c_int::from(color.primaries);
-        }
-        if !matches!(color.transfer, 0 | 2) {
-            p.vui.i_transfer = c_int::from(color.transfer);
-        }
-        const CHROMA_LOC: &[(&str, c_int)] =
-            &[("left", 1), ("center", 2), ("topleft", 3), ("top", 4), ("bottomleft", 5), ("bottom", 6)];
-        if let Some(v) = opt_named(o, &["chroma_sample_location"], CHROMA_LOC)? {
-            if v > 0 {
-                p.vui.i_chroma_loc = v - 1;
-            }
-        }
-        if cfg.global_header {
-            p.b_repeat_headers = 0;
-        }
-    }
-
-    // ---- verbatim library parameters, last so that they win ----
-    if let Some(list) = opt(o, &["x264opts"]) {
-        for item in list.split(':').filter(|s| !s.is_empty()) {
-            let (key, value) = item.split_once('=').unwrap_or((item, "1"));
-            params.try_parse(key, value).map_err(|code| {
-                if code == ffi::X264_PARAM_BAD_NAME {
-                    Error::arg(format!("libx264: bad option '{key}': '{value}'"))
-                } else {
-                    Error::arg(format!("libx264: bad value for '{key}': '{value}'"))
-                }
-            })?;
-        }
-    }
-    if pass != 0 || opt(o, &["stats"]).is_some() {
-        // ffmpeg names the file `<passlogfile>-<stream>.log` (the front end fills in `stats`)
-        params.parse("stats", opt(o, &["stats"]).unwrap_or("ffmpeg2pass-0.log"))?;
-    }
-    if opt(o, &["fastfirstpass"]) != Some("0") {
-        // does something for a first pass only: the cheaper settings x264 uses there
-        // SAFETY: the parameter block is valid and exclusively ours.
-        unsafe { ffi::x264_param_apply_fastfirstpass(&mut *params.0) };
-    }
-    if let Some(list) = opt(o, &["x264-params", "x264_params"]) {
-        for item in list.split(':').filter(|s| !s.is_empty()) {
-            let Some((key, value)) = item.split_once('=') else {
-                return Err(Error::arg(format!("libx264: x264-params entry '{item}' is not key=value")));
-            };
-            // Like ffmpeg: a parameter the library rejects is reported and skipped.
-            if params.try_parse(key, value).is_err() {
-                warn_once(format!("[libx264] Error parsing option '{key} = {value}'."));
-            }
-        }
-    }
-
-    // The packet form belongs to the container, whatever the option strings said:
-    // length-prefixed NAL units next to an `avcC` record, or Annex B.
-    params.0.b_annexb = c_int::from(!cfg.global_header);
-    Ok(params)
 }
 
 // ---------------------------------------------------------------------------------
@@ -764,6 +134,10 @@ struct Stamp {
 
 pub struct X264Encoder {
     handle: Handle,
+    /// What the library was told last.
+    x264_params: Params,
+    /// The order of the fields if the user set it.
+    top_first: Option<bool>,
     params: CodecParameters,
     format: PixelFormat,
     csp: c_int,
@@ -772,7 +146,7 @@ pub struct X264Encoder {
     height: usize,
     /// Time base of the packets (the caller's).
     time_base: Rational,
-    /// Time base the library works in: `1 / frame rate`, like ffmpeg's encoder time base.
+    /// Time base the library works in.
     enc_tb: Rational,
     frame_duration: i64,
     next_pts: i64,
@@ -844,7 +218,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     let exact = time_base.reduced();
     let enc_tb = if fits(exact.num) && fits(exact.den) { exact } else { Rational::new(fps.den, fps.num) };
 
-    let mut x264_params = configure(cfg, fmt, fps, enc_tb)?;
+    let (mut x264_params, live) = configure(cfg, fmt, fps, enc_tb)?;
     let annexb = x264_params.0.b_annexb != 0;
     take_last_error();
     // SAFETY: a fully initialised parameter set; the library copies it.
@@ -864,17 +238,6 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     } else {
         0
     };
-    // What can be changed later: only a rate that answers to a buffer.
-    let rc = &x264_params.0.rc;
-    let rates = [rc.i_bitrate, rc.i_vbv_max_bitrate, rc.i_vbv_buffer_size];
-    let hrd = x264_params.0.i_nal_hrd != 0;
-    let full = match rc.i_rc_method {
-        _ if hrd || rates[1] <= 0 || rates[2] <= 0 => 0,
-        ffi::X264_RC_ABR => bit_rate,
-        ffi::X264_RC_CRF => u64::try_from(rates[1]).unwrap_or(0) * 1000,
-        _ => 0,
-    };
-    drop(x264_params);
 
     // ---- stream headers ----
     let mut nal: *mut ffi::x264_nal_t = std::ptr::null_mut();
@@ -920,8 +283,10 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     // otherwise Annex B with the parameter sets repeated in front of every keyframe.
     params.extradata = if cfg.global_header { avc.to_avcc_full() } else { avc.to_annexb() };
 
-    Ok(Box::new(X264Encoder {
+    let mut encoder = X264Encoder {
         handle,
+        x264_params,
+        top_first: top_field_first(&cfg.options)?,
         params,
         format: fmt,
         csp: if depth > 8 { csp | ffi::X264_CSP_HIGH_DEPTH } else { csp },
@@ -936,10 +301,10 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         last_dts: None,
         stamps: VecDeque::new(),
         pending_sei: sei,
-        wish: RateWish::new(&cfg.options, full),
-        rates,
+        wish: RateWish::new(&cfg.options, 0),
+        rates: [0; 3],
         forced: ForcedKeys::parse(&cfg.options, "libx264")?,
-        forced_type: if opt_bool(&cfg.options, &["forced-idr", "forced_idr"])? == Some(1) {
+        forced_type: if switched_on(&cfg.options, "forced-idr")? {
             ffi::X264_TYPE_IDR
         } else {
             ffi::X264_TYPE_KEYFRAME
@@ -947,7 +312,21 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         out: VecDeque::new(),
         scratch: [Vec::new(), Vec::new(), Vec::new()],
         flushing: false,
-    }))
+    };
+    if live.apply(&mut encoder.x264_params.0) {
+        encoder.reconfigure()?;
+    }
+    // What can be changed later: only a rate that answers to a buffer.
+    let p = &encoder.x264_params.0;
+    let rates = [p.rc.i_bitrate, p.rc.i_vbv_max_bitrate, p.rc.i_vbv_buffer_size];
+    let full = match p.rc.i_rc_method {
+        _ if p.i_nal_hrd != 0 || rates[1] <= 0 || rates[2] <= 0 => 0,
+        ffi::X264_RC_ABR => bit_rate,
+        ffi::X264_RC_CRF => u64::try_from(rates[1]).unwrap_or(0) * 1000,
+        _ => 0,
+    };
+    (encoder.rates, encoder.wish) = (rates, RateWish::new(&cfg.options, full));
+    Ok(Box::new(encoder))
 }
 
 /// A plane as the library wants it: a pointer to rows `stride` bytes apart. Planes
@@ -1003,20 +382,25 @@ impl X264Encoder {
 
     /// Go on with this part of the bitrate.
     fn set_rate(&mut self, part: f64) {
-        // SAFETY: all-zero is a valid `x264_param_t`, see `Params::new`.
-        let mut p = unsafe { std::mem::zeroed::<ffi::x264_param_t>() };
-        // SAFETY: a valid handle and a writable structure. The strings in it stay the library's:
-        // they are neither changed nor freed here.
-        unsafe { ffi::x264_encoder_parameters(self.handle.0, &mut p) };
         let [rate, most, buffer] = self.rates.map(|r| ((r as f64 * part) as c_int).max(1));
-        if p.rc.i_rc_method == ffi::X264_RC_ABR {
-            p.rc.i_bitrate = rate;
+        let rc = &mut self.x264_params.0.rc;
+        if rc.i_rc_method == ffi::X264_RC_ABR {
+            rc.i_bitrate = rate;
         }
-        (p.rc.i_vbv_max_bitrate, p.rc.i_vbv_buffer_size) = (most, buffer);
-        // SAFETY: as above; the library copies what it takes.
-        if unsafe { ffi::x264_encoder_reconfig(self.handle.0, &mut p) } < 0 {
-            warn_once(format!("[libx264] the bitrate cannot be changed: {}", take_last_error()));
+        (rc.i_vbv_max_bitrate, rc.i_vbv_buffer_size) = (most, buffer);
+        if let Err(e) = self.reconfigure() {
+            warn_once(format!("[libx264] the bitrate cannot be changed: {e}"));
         }
+    }
+
+    /// Tell the library about changed parameters; they apply from the next picture on.
+    fn reconfigure(&mut self) -> Result<()> {
+        // SAFETY: a valid handle and an initialised parameter set, which the library copies.
+        if unsafe { ffi::x264_encoder_reconfig(self.handle.0, &mut *self.x264_params.0) } < 0 {
+            let reason = take_last_error();
+            return Err(Error::arg(format!("libx264: the library refuses the changed parameters: {reason}")));
+        }
+        Ok(())
     }
 
     /// One `x264_encoder_encode` call: with a picture, or without one to drain.
@@ -1096,6 +480,13 @@ impl Encoder for X264Encoder {
                 self.width, self.height, v.width, v.height
             )));
         }
+        // Which field comes first is a property of the pictures; unmarked ones count as
+        // bottom field first, as in ffmpeg's streams.
+        let top_first = c_int::from(self.top_first.unwrap_or(v.field == 1));
+        if self.x264_params.0.b_interlaced != 0 && self.x264_params.0.b_tff != top_first {
+            self.x264_params.0.b_tff = top_first;
+            self.reconfigure()?;
+        }
         let (pts, duration) = self.stamp(v);
         // (the library needs the times strictly increasing)
         let mut enc_pts = rescale(pts, self.time_base, self.enc_tb);
@@ -1152,36 +543,6 @@ impl Encoder for X264Encoder {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reduce_matches_libavutil() {
-        assert_eq!(av_reduce(1, 1, 4096), (1, 1));
-        assert_eq!(av_reduce(40, 33, 4096), (40, 33));
-        assert_eq!(av_reduce(64, 48, 4096), (4, 3));
-        assert_eq!(av_reduce(0, 1, 4096), (0, 1));
-        // Too large for 4096: what libavutil's av_reduce returns.
-        assert_eq!(av_reduce(100_000, 99_999, 4096), (1, 1));
-        assert_eq!(av_reduce(8192, 5, 4096), (3277, 2));
-        assert_eq!(av_reduce(12345, 6789, 4096), (2473, 1360));
-        assert_eq!(av_reduce(4097, 4096, 4096), (4096, 4095));
-        assert_eq!(av_reduce(1, 5000, 4096), (1, 4096));
-        assert_eq!(av_reduce(30000, 1001, 4096), (2997, 100));
-    }
-
-    #[test]
-    fn flags_edit_or_replace_the_defaults() {
-        let mut o = Options::new();
-        assert!(parse_flags(&o).closed_gop);
-        o.set("flags", "-cgop+ildct");
-        let f = parse_flags(&o);
-        assert!(!f.closed_gop && f.interlaced_dct && !f.psnr);
-        o.set("flags", "+psnr");
-        let f = parse_flags(&o);
-        assert!(f.closed_gop && f.psnr);
-        o.set("flags", "ildct");
-        let f = parse_flags(&o);
-        assert!(!f.closed_gop && f.interlaced_dct);
-    }
-
     /// Sizes and offsets of the mirrored structures on 64-bit targets, as a C compiler
     /// lays out `x264.h` (builds 164 / 165).
     #[cfg(target_pointer_width = "64")]
@@ -1200,11 +561,5 @@ mod tests {
         assert_eq!(offset_of!(ffi::x264_param_t, opaque), 1016);
         assert_eq!(offset_of!(ffi::x264_picture_t, img), 40);
         assert_eq!(offset_of!(ffi::x264_picture_t, opaque), 232);
-    }
-
-    #[test]
-    fn library_defaults_are_where_the_mirror_expects_them() {
-        Params::new("medium", None).expect("default parameters");
-        assert!(Params::new("no-such-preset", None).is_err());
     }
 }

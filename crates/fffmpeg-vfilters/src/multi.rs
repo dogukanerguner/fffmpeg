@@ -174,7 +174,7 @@ impl DualSync {
         let Some(m) = self.main.front() else {
             return if self.eof[0] { self.pop_tail() } else { None };
         };
-        while self.sec.front().map_or(false, |s| cmp_frames(s, m) != Ordering::Greater) {
+        while self.sec.front().is_some_and(|s| cmp_frames(s, m) != Ordering::Greater) {
             self.cur = self.sec.pop_front();
         }
         let sec_over = self.eof[1] && self.sec.is_empty();
@@ -183,7 +183,7 @@ impl DualSync {
                 return None; // the next secondary frame decides
             }
             // The secondary stream is over: is the main frame past its last frame?
-            let past = self.cur.as_ref().map_or(true, |c| cmp_frames(c, m) == Ordering::Less);
+            let past = self.cur.as_ref().is_none_or(|c| cmp_frames(c, m) == Ordering::Less);
             if past {
                 if self.shortest || self.action == EofAction::EndAll {
                     self.done = true;
@@ -821,7 +821,7 @@ impl Filter for Overlay {
             // Whatever arrives, bring it to the alpha format matching the main picture.
             let want = overlay_format_for(self.main_fmt);
             let ok = f.format == want
-                || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).map_or(false, |l| l.3.is_some()));
+                || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).is_some_and(|l| l.3.is_some()));
             if !ok {
                 f = pixconv::convert_owned(f, want)?;
             }
@@ -2096,7 +2096,7 @@ impl Interleave {
             let mut best: Option<usize> = None;
             for i in 0..self.n {
                 let Some(f) = self.queues[i].front() else { continue };
-                if best.map_or(true, |b| cmp_frames(f, self.queues[b].front().unwrap()) == Ordering::Less) {
+                if best.is_none_or(|b| cmp_frames(f, self.queues[b].front().unwrap()) == Ordering::Less) {
                     best = Some(i);
                 }
             }
@@ -2288,7 +2288,7 @@ impl Filter for Tile {
         if !util::byte_formats().contains(&f.format) || self.out.0 == 0 {
             return Err(Error::unsupported(format!("tile: unsupported pixel format {}", f.format)));
         }
-        if self.canvas.as_ref().map_or(false, |c| c.format != f.format) {
+        if self.canvas.as_ref().is_some_and(|c| c.format != f.format) {
             self.finish(out);
         }
         if self.count == 0 && self.overlap > 0 {

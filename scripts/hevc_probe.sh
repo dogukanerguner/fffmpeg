@@ -30,16 +30,20 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
     cargo test --release -p fffmpeg-hevc 2>&1 | grep -E '^test |panicked|^error' | tail -n 40
     echo '```'
 } >>"$rep"
-cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
-bench=target/release/examples/decode_bench
+cargo build --release -p fffmpeg-hevc --example hevc_decode_bench 2>&1 | tail -n 20
+bench=target/release/examples/hevc_decode_bench
 # FULL=1: the command as well
 program=
 [ -n "${FULL:-}" ] && cargo build --release 2>&1 | tail -n 5 && [ -x target/release/fffmpeg ] && program=target/release/fffmpeg
 others=()
 for c in ${BASES:-}; do
-    if git worktree add -q --detach "$out/tree" "$c" &&
-        (cd "$out/tree" && CARGO_TARGET_DIR="$OLDPWD/target/base" cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 5); then
-        cp target/base/release/examples/decode_bench "$out/bench-$c" && others+=("$c")
+    if git worktree add -q --detach "$out/tree" "$c"; then
+        # its name up to 0.6.1 was decode_bench
+        ex=hevc_decode_bench
+        [ -f "$out/tree/crates/fffmpeg-hevc/examples/$ex.rs" ] || ex=decode_bench
+        if (cd "$out/tree" && CARGO_TARGET_DIR="$OLDPWD/target/base" cargo build --release -p fffmpeg-hevc --example "$ex" 2>&1 | tail -n 5); then
+            cp "target/base/release/examples/$ex" "$out/bench-$c" && others+=("$c")
+        fi
     fi
     git worktree remove --force "$out/tree"
 done

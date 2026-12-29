@@ -205,6 +205,7 @@ const RAW_TAGS: &[(PixelFormat, [u8; 4])] = &[
     (PixelFormat::Argb, *b"ARGB"),
     (PixelFormat::Abgr, *b"ABGR"),
     (PixelFormat::Bgr0, tag(b'B', b'G', b'R', 0)),
+    (PixelFormat::Rgb0, tag(b'R', b'G', b'B', 0)),
     (PixelFormat::Rgb48le, tag(b'R', b'G', b'B', 48)),
     (PixelFormat::Rgba64le, tag(b'R', b'B', b'A', 64)),
     (PixelFormat::Rgb8, tag(b'R', b'G', b'B', 8)),
@@ -1056,7 +1057,7 @@ impl NutDemuxer {
                     code,
                     MAIN_STARTCODE | STREAM_STARTCODE | SYNCPOINT_STARTCODE | INDEX_STARTCODE | INFO_STARTCODE
                 );
-                if known && wanted.map_or(true, |w| w == code) {
+                if known && wanted.is_none_or(|w| w == code) {
                     found = Some((i, code));
                     break;
                 }
@@ -1201,7 +1202,7 @@ impl NutDemuxer {
             if count == 0 || count > 256 || i + count as usize > 256 + 1 || stream >= stream_count {
                 return Err(Error::invalid("nut: invalid frame code table"));
             }
-            if mul == 0 || mul > 16384 || size.checked_add(count).map_or(true, |e| e > mul + 256) {
+            if mul == 0 || mul > 16384 || size.checked_add(count).is_none_or(|e| e > mul + 256) {
                 // `mul` only matters for valid codes, but a zero would divide nothing: keep sane.
                 if flags & FLAG_INVALID == 0 {
                     return Err(Error::invalid("nut: invalid frame code table"));
