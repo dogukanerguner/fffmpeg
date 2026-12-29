@@ -1,18 +1,8 @@
 //! Motion search: whole samples from a few likely vectors downhill, then half samples.
-use crate::mc::{predict, Source};
+use crate::mc::Source;
+use crate::simd::sad;
 
 pub(crate) type Block16 = [u8; 256];
-
-/// Sum of absolute differences of two blocks of 16 columns.
-#[inline(always)]
-pub(crate) fn sad(a: &[u8], pitch: usize, b: &[u8], stride: usize, h: usize) -> u32 {
-    let mut sum = 0u32;
-    for (x, y) in a.chunks(pitch).zip(b.chunks(stride)).take(h) {
-        let (x, y): (&[u8; 16], &[u8; 16]) = (x[..16].try_into().expect("16"), y[..16].try_into().expect("16"));
-        sum += x.iter().zip(y).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>();
-    }
-    sum
-}
 
 /// Bits of a vector component `d` away from its prediction, roughly.
 #[inline(always)]
@@ -51,25 +41,37 @@ impl Search<'_> {
         ]
     }
 
-    fn rate(&self, v: [i32; 2]) -> u32 {
+    #[inline(always)]
+    pub fn rate(&self, v: [i32; 2]) -> u32 {
         ((bits(v[0] - self.near[0]) + bits(v[1] - self.near[1])) * self.price) >> 4
     }
 
-    /// The cost at a whole position.
+    /// The cost of a vector; if it is not below `most`, any that is not either.
     #[inline(always)]
-    fn whole(&self, v: [i32; 2]) -> u32 {
+    fn cost(&self, v: [i32; 2], most: u32) -> u32 {
+        let rate = self.rate(v);
+        if rate >= most {
+            return rate;
+        }
         let at = (self.y + (v[1] >> 1)) as usize * self.from.stride + (self.x + (v[0] >> 1)) as usize;
-        sad(self.block, self.pitch, &self.from.data[at..], self.from.stride, self.h)
+        let (a, b, limit) = (self.block, &self.from.data[at..], most - rate);
+        rate + match (v[0] & 1, v[1] & 1) {
+            (0, 0) => sad::<false, false>(a, self.pitch, b, self.from.stride, self.h, limit),
+            (_, 0) => sad::<true, false>(a, self.pitch, b, self.from.stride, self.h, limit),
+            (0, _) => sad::<false, true>(a, self.pitch, b, self.from.stride, self.h, limit),
+            _ => sad::<true, true>(a, self.pitch, b, self.from.stride, self.h, limit),
+        }
     }
 
     /// The best vector and its cost.
+    #[inline(always)]
     pub fn run(&self, candidates: &[[i32; 2]]) -> ([i32; 2], u32) {
         let lim = self.limits();
         // (a picture lower than a macroblock of this height leaves only the zero vector)
         let fit =
             |v: [i32; 2]| [0, 1].map(|t| if lim[t].0 > lim[t].1 { 0 } else { v[t].clamp(lim[t].0, lim[t].1) & !1 });
         let mut best = [0, 0];
-        let mut cost = self.whole(best) + self.rate(best);
+        let mut cost = self.cost(best, u32::MAX);
         let mut seen = [[0i32; 2]; 16];
         let mut n = 1;
         for &c in candidates {
@@ -79,7 +81,7 @@ impl Search<'_> {
             }
             seen[n] = v;
             n += 1;
-            let c = self.whole(v) + self.rate(v);
+            let c = self.cost(v, cost);
             if c < cost {
                 (best, cost) = (v, c);
             }
@@ -93,7 +95,7 @@ impl Search<'_> {
                     if fit(v) != v {
                         continue;
                     }
-                    let c = self.whole(v) + self.rate(v);
+                    let c = self.cost(v, cost);
                     if c < cost {
                         (best, cost) = (v, c);
                     }
@@ -103,7 +105,7 @@ impl Search<'_> {
                     for d in [[-2, -2], [2, -2], [-2, 2], [2, 2]] {
                         let v = [centre[0] + d[0], centre[1] + d[1]];
                         if fit(v) == v {
-                            let c = self.whole(v) + self.rate(v);
+                            let c = self.cost(v, cost);
                             if c < cost {
                                 (best, cost) = (v, c);
                             }
@@ -115,7 +117,6 @@ impl Search<'_> {
                 }
             }
         }
-        let mut patch: Block16 = [0; 256];
         let mut from = [0i32; 2];
         for _ in 0..4 {
             let centre = best;
@@ -126,8 +127,7 @@ impl Search<'_> {
                 if seen || [0, 1].iter().any(|&t| v[t] < lim[t].0 || v[t] > lim[t].1) {
                     continue;
                 }
-                predict(self.from, self.x * 2 + v[0], self.y * 2 + v[1], 16, self.h, &mut patch, 16, false);
-                let c = sad(self.block, self.pitch, &patch, 16, self.h) + self.rate(v);
+                let c = self.cost(v, cost);
                 if c < cost {
                     (best, cost) = (v, c);
                 }
@@ -144,6 +144,7 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mc::predict;
 
     #[test]
     fn finds_where_a_block_comes_from() {
@@ -170,7 +171,7 @@ mod tests {
             let cost = |v: [i32; 2]| {
                 let mut patch: Block16 = [0; 256];
                 predict(s.from, s.x * 2 + v[0], s.y * 2 + v[1], 16, 16, &mut patch, 16, false);
-                sad(s.block, s.pitch, &patch, 16, 16) + s.rate(v)
+                sad::<false, false>(s.block, s.pitch, &patch, 16, 16, u32::MAX) + s.rate(v)
             };
             let around = (-6..7).flat_map(|a| (-6..7).map(move |b| [right[0] + a, right[1] + b]));
             let least = around.map(|v| (cost(v), v)).min().unwrap();

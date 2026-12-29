@@ -2,6 +2,7 @@
 //! `fffmpeg-jpeg`, so that pictures come out as ffmpeg's do.
 //!
 //! Blocks are stored transposed (`column * 8 + row`); a pass works on eight lanes at a time.
+use crate::simd::Cpu;
 
 /// `cos(k * pi / 16) * sqrt(2)` with 14 bits; the fourth is one below 2^14.
 const W1: i32 = 22725;
@@ -326,34 +327,46 @@ const FORWARD: [[f32; 4]; 8] = [
 ];
 
 #[inline(always)]
-fn forward_pass(m: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
-    let mut sum = [[0f32; 8]; 4];
-    let mut dif = [[0f32; 8]; 4];
-    for i in 0..4 {
-        for j in 0..8 {
-            sum[i][j] = m[i][j] + m[7 - i][j];
-            dif[i][j] = m[i][j] - m[7 - i][j];
-        }
-    }
-    std::array::from_fn(|k| {
-        let (from, w) = (if k % 2 == 0 { &sum } else { &dif }, &FORWARD[k]);
-        std::array::from_fn(|j| (from[0][j] * w[0] + from[1][j] * w[1]) + (from[2][j] * w[2] + from[3][j] * w[3]))
-    })
+fn forward_pass<C: Cpu>(m: [C::F; 8]) -> [C::F; 8] {
+    let sum = [C::add(m[0], m[7]), C::add(m[1], m[6]), C::add(m[2], m[5]), C::add(m[3], m[4])];
+    let dif = [C::sub(m[0], m[7]), C::sub(m[1], m[6]), C::sub(m[2], m[5]), C::sub(m[3], m[4])];
+    let of = |from: &[C::F; 4], k: usize| {
+        let p = |i: usize| C::mul(from[i], C::splat(FORWARD[k][i]));
+        C::add(C::add(p(0), p(1)), C::add(p(2), p(3)))
+    };
+    [of(&sum, 0), of(&dif, 1), of(&sum, 2), of(&dif, 3), of(&sum, 4), of(&dif, 5), of(&sum, 6), of(&dif, 7)]
 }
 
 /// The forward DCT of a block given by rows, stored by columns as everywhere here.
 #[inline(always)]
-pub(crate) fn fdct(rows: &[[i16; 8]; 8]) -> [f32; 64] {
-    let m: [[f32; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| f32::from(rows[y][x])));
-    let a = forward_pass(&m);
-    let t: [[f32; 8]; 8] = std::array::from_fn(|x| std::array::from_fn(|v| a[v][x]));
-    let r = forward_pass(&t);
-    std::array::from_fn(|i| r[i >> 3][i & 7])
+pub(crate) fn fdct<C: Cpu>(rows: [C::F; 8]) -> [C::F; 8] {
+    forward_pass::<C>(C::transpose(forward_pass::<C>(rows)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::{Native, Portable};
+
+    #[inline(always)]
+    fn forward<C: Cpu>(x: &[[i16; 8]; 8]) -> [f32; 64] {
+        let rows = x.map(|r| C::load(&r.map(f32::from)));
+        let c = fdct::<C>(rows).map(|c| C::store(c));
+        std::array::from_fn(|i| c[i >> 3][i & 7])
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn forward_wide(x: &[[i16; 8]; 8]) -> [f32; 64] {
+        #[target_feature(enable = "avx2")]
+        fn f(x: &[[i16; 8]; 8]) -> [f32; 64] {
+            forward::<crate::simd::Avx2>(x)
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: only called where the processor has AVX2.
+        unsafe {
+            f(x)
+        }
+    }
 
     fn samples(seed: u32) -> [[i16; 8]; 8] {
         let mut s = seed;
@@ -423,7 +436,12 @@ mod tests {
         use std::f64::consts::PI;
         for seed in 0..50 {
             let x = samples(seed);
-            let c = fdct(&x);
+            let c = forward::<Portable>(&x);
+            assert_eq!(c, forward::<Native>(&x));
+            #[cfg(target_arch = "x86_64")]
+            if crate::wide() {
+                assert_eq!(c, forward_wide(&x));
+            }
             for (u, v) in (0..8).flat_map(|u| (0..8).map(move |v| (u, v))) {
                 let half = |k: usize| if k == 0 { 0.5f64.sqrt() } else { 1.0 };
                 let mut sum = 0.0;

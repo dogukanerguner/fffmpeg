@@ -2,7 +2,98 @@
 //! processor has) on x86-64, an array elsewhere. All of them give the same samples.
 //!
 //! `N` is 8 or 16; of a row of 8 the upper half of the register holds zeros.
+//!
+//! The encoder also needs eight coefficients at a time: [`Cpu`].
 #![allow(unsafe_code)]
+
+/// What the encoder calculates with: eight values at a time. Every implementation gives the
+/// same bits (there are no fused operations, and all of them keep the order).
+///
+/// The functions of [`Avx2`] may only be called where the processor has AVX2.
+pub(crate) trait Cpu: Copy {
+    /// Eight `f32`.
+    type F: Copy;
+    /// Eight `i16`.
+    type I: Copy;
+
+    fn splat(v: f32) -> Self::F;
+    /// Eight samples less eight others.
+    ///
+    /// # Safety
+    /// Eight bytes can be read at each pointer.
+    unsafe fn difference(a: *const u8, b: *const u8) -> Self::F;
+    fn load(v: &[f32; 8]) -> Self::F;
+    fn store(v: Self::F) -> [f32; 8];
+    fn add(a: Self::F, b: Self::F) -> Self::F;
+    fn sub(a: Self::F, b: Self::F) -> Self::F;
+    fn mul(a: Self::F, b: Self::F) -> Self::F;
+    fn transpose(m: [Self::F; 8]) -> [Self::F; 8];
+    /// `min(|c| * recip + bias, most)`, cut off, with the sign of `c`.
+    fn quantise(c: Self::F, recip: Self::F, bias: Self::F, most: Self::F) -> Self::I;
+    fn levels(v: Self::I) -> [i16; 8];
+    /// A bit for each value that is not zero, the first one lowest.
+    fn occupied(m: [Self::I; 8]) -> u64;
+    /// [`crate::dct::reconstruct`]
+    fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) type Native = Neon;
+#[cfg(target_arch = "x86_64")]
+pub(crate) type Native = Sse2;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) type Native = Portable;
+
+/// Sum of absolute differences of `h` (8 or 16) rows of 16 samples from those at `b`, moved by
+/// half a sample to the right (`HX`) and down (`HY`). Any number from `limit` on may be given
+/// for one that is not below it.
+#[inline(always)]
+pub(crate) fn sad<const HX: bool, const HY: bool>(
+    a: &[u8],
+    pitch: usize,
+    b: &[u8],
+    stride: usize,
+    h: usize,
+    limit: u32,
+) -> u32 {
+    let far = pitch.max(stride) < 1 << 24 && (1..=16).contains(&h);
+    let (right, below) = (usize::from(HX), usize::from(HY));
+    assert!(far && a.len() >= (h - 1) * pitch + 16 && b.len() >= (h - 1 + below) * stride + 16 + right);
+    let (a, b) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: `y` is below h (below h + 1 with `HY`), `x` 0 or with `HX` 1, as checked above.
+    let at = |x: usize, y: usize| unsafe { load::<16>(b.add(y * stride + x)) };
+    // SAFETY: `y` is below h, as checked above.
+    let own = |y: usize| unsafe { load::<16>(a.add(y * pitch)) };
+    let mut total = nothing();
+    let mut above = at(0, 0);
+    let mut above2 = if HX && HY { sums(above, at(1, 0)) } else { sums(above, above) };
+    for y in 0..h {
+        let p = match (HX, HY) {
+            (false, false) => at(0, y),
+            (true, false) => mean(at(0, y), at(1, y)),
+            (false, true) => {
+                let next = at(0, y + 1);
+                let p = mean(above, next);
+                above = next;
+                p
+            }
+            (true, true) => {
+                let next = sums(at(0, y + 1), at(1, y + 1));
+                let p = mean4(above2, next);
+                above2 = next;
+                p
+            }
+        };
+        total = differences(total, own(y), p);
+        if y == 7 && h > 8 {
+            let half = total_of(total);
+            if half >= limit {
+                return half;
+            }
+        }
+    }
+    total_of(total)
+}
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arm::*;
@@ -63,6 +154,115 @@ mod arm {
     pub(crate) fn mean4(a: Sums, b: Sums) -> Row {
         unsafe { vrshrn_high_n_u16::<2>(vrshrn_n_u16::<2>(vaddq_u16(a.0, b.0)), vaddq_u16(a.1, b.1)) }
     }
+
+    /// Differences that were added up, of up to 16 rows.
+    pub(crate) type Total = (uint16x8_t, uint16x8_t);
+
+    #[inline(always)]
+    pub(crate) fn nothing() -> Total {
+        unsafe { (vdupq_n_u16(0), vdupq_n_u16(0)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
+        unsafe { (vabal_u8(t.0, vget_low_u8(a), vget_low_u8(b)), vabal_high_u8(t.1, a, b)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn total_of(t: Total) -> u32 {
+        unsafe { vaddlvq_u16(vaddq_u16(t.0, t.1)) }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Neon;
+
+    impl super::Cpu for Neon {
+        type F = [float32x4_t; 2];
+        type I = int16x8_t;
+
+        #[inline(always)]
+        fn splat(v: f32) -> Self::F {
+            unsafe { [vdupq_n_f32(v); 2] }
+        }
+        #[inline(always)]
+        unsafe fn difference(a: *const u8, b: *const u8) -> Self::F {
+            unsafe {
+                let d = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(a), vld1_u8(b)));
+                [vcvtq_f32_s32(vmovl_s16(vget_low_s16(d))), vcvtq_f32_s32(vmovl_high_s16(d))]
+            }
+        }
+        #[inline(always)]
+        fn load(v: &[f32; 8]) -> Self::F {
+            unsafe { [vld1q_f32(v.as_ptr()), vld1q_f32(v.as_ptr().add(4))] }
+        }
+        #[inline(always)]
+        fn store(v: Self::F) -> [f32; 8] {
+            let mut o = [0.0; 8];
+            unsafe {
+                vst1q_f32(o.as_mut_ptr(), v[0]);
+                vst1q_f32(o.as_mut_ptr().add(4), v[1]);
+            }
+            o
+        }
+        #[inline(always)]
+        fn add(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [vaddq_f32(a[0], b[0]), vaddq_f32(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn sub(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [vsubq_f32(a[0], b[0]), vsubq_f32(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn mul(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [vmulq_f32(a[0], b[0]), vmulq_f32(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn transpose(m: [Self::F; 8]) -> [Self::F; 8] {
+            let four = |a: float32x4_t, b, c, d| unsafe {
+                let (p, q) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b));
+                let (r, s) = (vtrn1q_f32(c, d), vtrn2q_f32(c, d));
+                let wide = |v| vreinterpretq_f64_f32(v);
+                let (p, q, r, s) = (wide(p), wide(q), wide(r), wide(s));
+                [vtrn1q_f64(p, r), vtrn1q_f64(q, s), vtrn2q_f64(p, r), vtrn2q_f64(q, s)].map(|v| vreinterpretq_f32_f64(v))
+            };
+            let a = four(m[0][0], m[1][0], m[2][0], m[3][0]);
+            let b = four(m[4][0], m[5][0], m[6][0], m[7][0]);
+            let c = four(m[0][1], m[1][1], m[2][1], m[3][1]);
+            let d = four(m[4][1], m[5][1], m[6][1], m[7][1]);
+            [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [a[3], b[3]], [c[0], d[0]], [c[1], d[1]], [c[2], d[2]], [c[3], d[3]]]
+        }
+        #[inline(always)]
+        fn quantise(c: Self::F, recip: Self::F, bias: Self::F, most: Self::F) -> int16x8_t {
+            let half = |i: usize| unsafe {
+                let l = vaddq_f32(vmulq_f32(vabsq_f32(c[i]), recip[i]), bias[i]);
+                let l = vcvtq_s32_f32(vminq_f32(l, most[i]));
+                let sign = vshrq_n_s32::<31>(vreinterpretq_s32_f32(c[i]));
+                vsubq_s32(veorq_s32(l, sign), sign)
+            };
+            unsafe { vmovn_high_s32(vmovn_s32(half(0)), half(1)) }
+        }
+        #[inline(always)]
+        fn levels(v: int16x8_t) -> [i16; 8] {
+            let mut o = [0; 8];
+            unsafe { vst1q_s16(o.as_mut_ptr(), v) };
+            o
+        }
+        #[inline(always)]
+        fn occupied(m: [int16x8_t; 8]) -> u64 {
+            const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            unsafe {
+                let bits = vld1q_u8(BITS.as_ptr());
+                let two = |a, b| vandq_u8(vmovn_high_u16(vmovn_u16(vtstq_s16(a, a)), vtstq_s16(b, b)), bits);
+                let (a, b) = (vpaddq_u8(two(m[0], m[1]), two(m[2], m[3])), vpaddq_u8(two(m[4], m[5]), two(m[6], m[7])));
+                let c = vpaddq_u8(a, b);
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(c, c)))
+            }
+        }
+        #[inline(always)]
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -121,6 +321,216 @@ mod x86 {
             _mm_sub_epi8(_mm_avg_epu8(a.0, b.0), _mm_and_si128(lost, _mm_set1_epi8(1)))
         }
     }
+
+    /// Differences that were added up.
+    pub(crate) type Total = __m128i;
+
+    #[inline(always)]
+    pub(crate) fn nothing() -> Total {
+        unsafe { _mm_setzero_si128() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
+        unsafe { _mm_add_epi32(t, _mm_sad_epu8(a, b)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn total_of(t: Total) -> u32 {
+        unsafe { _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_unpackhi_epi64(t, t))) as u32 }
+    }
+
+    /// Four rows of four, turned.
+    #[inline(always)]
+    fn four(a: __m128, b: __m128, c: __m128, d: __m128) -> [__m128; 4] {
+        unsafe {
+            let (p, q) = (_mm_unpacklo_ps(a, b), _mm_unpackhi_ps(a, b));
+            let (r, s) = (_mm_unpacklo_ps(c, d), _mm_unpackhi_ps(c, d));
+            [_mm_movelh_ps(p, r), _mm_movehl_ps(r, p), _mm_movelh_ps(q, s), _mm_movehl_ps(s, q)]
+        }
+    }
+
+    #[inline(always)]
+    fn occupied(m: [__m128i; 8]) -> u64 {
+        let mut bits = 0;
+        for i in 0..4 {
+            // (what is not zero is not zero after the saturation)
+            let empty = unsafe {
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(m[i * 2], m[i * 2 + 1]), _mm_setzero_si128()))
+            };
+            bits |= u64::from(!empty as u16) << (i * 16);
+        }
+        bits
+    }
+
+    #[inline(always)]
+    fn eight(v: __m128i) -> [i16; 8] {
+        let mut o = [0; 8];
+        unsafe { _mm_storeu_si128(o.as_mut_ptr().cast(), v) };
+        o
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Sse2;
+
+    impl super::Cpu for Sse2 {
+        type F = [__m128; 2];
+        type I = __m128i;
+
+        #[inline(always)]
+        fn splat(v: f32) -> Self::F {
+            unsafe { [_mm_set1_ps(v); 2] }
+        }
+        #[inline(always)]
+        unsafe fn difference(a: *const u8, b: *const u8) -> Self::F {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                let row = |p: *const u8| _mm_unpacklo_epi8(_mm_loadl_epi64(p.cast()), zero);
+                let d = _mm_sub_epi16(row(a), row(b));
+                let half = |v| _mm_cvtepi32_ps(_mm_srai_epi32::<16>(v));
+                [half(_mm_unpacklo_epi16(d, d)), half(_mm_unpackhi_epi16(d, d))]
+            }
+        }
+        #[inline(always)]
+        fn load(v: &[f32; 8]) -> Self::F {
+            unsafe { [_mm_loadu_ps(v.as_ptr()), _mm_loadu_ps(v.as_ptr().add(4))] }
+        }
+        #[inline(always)]
+        fn store(v: Self::F) -> [f32; 8] {
+            let mut o = [0.0; 8];
+            unsafe {
+                _mm_storeu_ps(o.as_mut_ptr(), v[0]);
+                _mm_storeu_ps(o.as_mut_ptr().add(4), v[1]);
+            }
+            o
+        }
+        #[inline(always)]
+        fn add(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [_mm_add_ps(a[0], b[0]), _mm_add_ps(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn sub(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [_mm_sub_ps(a[0], b[0]), _mm_sub_ps(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn mul(a: Self::F, b: Self::F) -> Self::F {
+            unsafe { [_mm_mul_ps(a[0], b[0]), _mm_mul_ps(a[1], b[1])] }
+        }
+        #[inline(always)]
+        fn transpose(m: [Self::F; 8]) -> [Self::F; 8] {
+            let a = four(m[0][0], m[1][0], m[2][0], m[3][0]);
+            let b = four(m[4][0], m[5][0], m[6][0], m[7][0]);
+            let c = four(m[0][1], m[1][1], m[2][1], m[3][1]);
+            let d = four(m[4][1], m[5][1], m[6][1], m[7][1]);
+            [[a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [a[3], b[3]], [c[0], d[0]], [c[1], d[1]], [c[2], d[2]], [c[3], d[3]]]
+        }
+        #[inline(always)]
+        fn quantise(c: Self::F, recip: Self::F, bias: Self::F, most: Self::F) -> __m128i {
+            let half = |i: usize| unsafe {
+                let size = _mm_andnot_ps(_mm_set1_ps(-0.0), c[i]);
+                let l = _mm_add_ps(_mm_mul_ps(size, recip[i]), bias[i]);
+                let l = _mm_cvttps_epi32(_mm_min_ps(l, most[i]));
+                let sign = _mm_srai_epi32::<31>(_mm_castps_si128(c[i]));
+                _mm_sub_epi32(_mm_xor_si128(l, sign), sign)
+            };
+            unsafe { _mm_packs_epi32(half(0), half(1)) }
+        }
+        #[inline(always)]
+        fn levels(v: __m128i) -> [i16; 8] {
+            eight(v)
+        }
+        #[inline(always)]
+        fn occupied(m: [__m128i; 8]) -> u64 {
+            occupied(m)
+        }
+        #[inline(always)]
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx2;
+
+    impl super::Cpu for Avx2 {
+        type F = __m256;
+        type I = __m128i;
+
+        #[inline(always)]
+        fn splat(v: f32) -> __m256 {
+            unsafe { _mm256_set1_ps(v) }
+        }
+        #[inline(always)]
+        unsafe fn difference(a: *const u8, b: *const u8) -> __m256 {
+            unsafe {
+                let row = |p: *const u8| _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast()));
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(row(a), row(b)))
+            }
+        }
+        #[inline(always)]
+        fn load(v: &[f32; 8]) -> __m256 {
+            unsafe { _mm256_loadu_ps(v.as_ptr()) }
+        }
+        #[inline(always)]
+        fn store(v: __m256) -> [f32; 8] {
+            let mut o = [0.0; 8];
+            unsafe { _mm256_storeu_ps(o.as_mut_ptr(), v) };
+            o
+        }
+        #[inline(always)]
+        fn add(a: __m256, b: __m256) -> __m256 {
+            unsafe { _mm256_add_ps(a, b) }
+        }
+        #[inline(always)]
+        fn sub(a: __m256, b: __m256) -> __m256 {
+            unsafe { _mm256_sub_ps(a, b) }
+        }
+        #[inline(always)]
+        fn mul(a: __m256, b: __m256) -> __m256 {
+            unsafe { _mm256_mul_ps(a, b) }
+        }
+        #[inline(always)]
+        fn transpose(m: [__m256; 8]) -> [__m256; 8] {
+            // as `four`, in both halves
+            let four = |a: __m256, b, c, d| unsafe {
+                let (p, q) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+                let (r, s) = (_mm256_unpacklo_ps(c, d), _mm256_unpackhi_ps(c, d));
+                [
+                    _mm256_shuffle_ps::<0b01_00_01_00>(p, r),
+                    _mm256_shuffle_ps::<0b11_10_11_10>(p, r),
+                    _mm256_shuffle_ps::<0b01_00_01_00>(q, s),
+                    _mm256_shuffle_ps::<0b11_10_11_10>(q, s),
+                ]
+            };
+            let (a, b) = (four(m[0], m[1], m[2], m[3]), four(m[4], m[5], m[6], m[7]));
+            let low = |i: usize| unsafe { _mm256_permute2f128_ps::<0x20>(a[i], b[i]) };
+            let high = |i: usize| unsafe { _mm256_permute2f128_ps::<0x31>(a[i], b[i]) };
+            [low(0), low(1), low(2), low(3), high(0), high(1), high(2), high(3)]
+        }
+        #[inline(always)]
+        fn quantise(c: __m256, recip: __m256, bias: __m256, most: __m256) -> __m128i {
+            unsafe {
+                let size = _mm256_andnot_ps(_mm256_set1_ps(-0.0), c);
+                let l = _mm256_add_ps(_mm256_mul_ps(size, recip), bias);
+                let l = _mm256_cvttps_epi32(_mm256_min_ps(l, most));
+                let sign = _mm256_srai_epi32::<31>(_mm256_castps_si256(c));
+                let l = _mm256_sub_epi32(_mm256_xor_si256(l, sign), sign);
+                _mm_packs_epi32(_mm256_castsi256_si128(l), _mm256_extracti128_si256::<1>(l))
+            }
+        }
+        #[inline(always)]
+        fn levels(v: __m128i) -> [i16; 8] {
+            eight(v)
+        }
+        #[inline(always)]
+        fn occupied(m: [__m128i; 8]) -> u64 {
+            occupied(m)
+        }
+        #[inline(always)]
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct::<true, ADD>(block, out, stride);
+        }
+    }
 }
 
 #[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
@@ -163,7 +573,89 @@ mod portable {
     pub(crate) fn mean4(a: Sums, b: Sums) -> Row {
         std::array::from_fn(|i| ((a[i] + b[i] + 2) >> 2) as u8)
     }
+
+    pub(crate) type Total = u32;
+
+    #[inline(always)]
+    pub(crate) fn nothing() -> Total {
+        0
+    }
+
+    #[inline(always)]
+    pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
+        t + a.iter().zip(&b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn total_of(t: Total) -> u32 {
+        t
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Portable;
+
+    impl super::Cpu for Portable {
+        type F = [f32; 8];
+        type I = [i16; 8];
+
+        #[inline(always)]
+        fn splat(v: f32) -> [f32; 8] {
+            [v; 8]
+        }
+        #[inline(always)]
+        unsafe fn difference(a: *const u8, b: *const u8) -> [f32; 8] {
+            // SAFETY: as promised by the caller.
+            let (a, b) = unsafe { (std::slice::from_raw_parts(a, 8), std::slice::from_raw_parts(b, 8)) };
+            std::array::from_fn(|i| f32::from(i16::from(a[i]) - i16::from(b[i])))
+        }
+        #[inline(always)]
+        fn load(v: &[f32; 8]) -> [f32; 8] {
+            *v
+        }
+        #[inline(always)]
+        fn store(v: [f32; 8]) -> [f32; 8] {
+            v
+        }
+        #[inline(always)]
+        fn add(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+            std::array::from_fn(|i| a[i] + b[i])
+        }
+        #[inline(always)]
+        fn sub(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+            std::array::from_fn(|i| a[i] - b[i])
+        }
+        #[inline(always)]
+        fn mul(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+            std::array::from_fn(|i| a[i] * b[i])
+        }
+        #[inline(always)]
+        fn transpose(m: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
+            std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+        }
+        #[inline(always)]
+        fn quantise(c: [f32; 8], recip: [f32; 8], bias: [f32; 8], most: [f32; 8]) -> [i16; 8] {
+            std::array::from_fn(|i| {
+                let l = (c[i].abs() * recip[i] + bias[i]).min(most[i]) as i16;
+                if c[i] < 0.0 { -l } else { l }
+            })
+        }
+        #[inline(always)]
+        fn levels(v: [i16; 8]) -> [i16; 8] {
+            v
+        }
+        #[inline(always)]
+        fn occupied(m: [[i16; 8]; 8]) -> u64 {
+            m.iter().flatten().enumerate().fold(0, |b, (i, v)| b | u64::from(*v != 0) << i)
+        }
+        #[inline(always)]
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        }
+    }
 }
+
+#[cfg(test)]
+pub(crate) use portable::Portable;
 
 #[cfg(test)]
 mod tests {
