@@ -217,6 +217,12 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   `-queue_size`, `-recovery_wait_streamtime` and `-format_opts`, with ffmpeg's defaults (without
   `-drop_pkts_on_overflow` the source waits, and only what was under way is lost). `-timeshift` is not
   supported.
+* **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
+  copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
+  came back five times of five, sound and picture were never more than 33 ms apart, and the memory hardly grew after the
+  first half hour: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB), at most 0.6 MB more in an hour (SRT); the encoded
+  stream by WHIP took 1.4 and 2.0 MB more in an hour (two runs). In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
 * **User name and password:** `rtmp://user:password@host/app/key` answers the `adobe` and `llnw` challenges as
@@ -326,7 +332,7 @@ fffmpeg -i s.sdp -c copy out.mp4
   RTMP.
 * `rtp://` takes one stream per output, as in ffmpeg. The session description of all of them goes to the file of
   `-sdp_file`, or to standard output. `ttl`, `rtcpport`, `localrtpport`, `localaddr`, `pkt_size` in the URL or as
-  options; `payload_type`, `ssrc`, `seq`, `rtpflags` (`skip_rtcp`, `h264_mode0`, `send_bye`). `-f rtp_mpegts` sends a
+  options; `payload_type`, `ssrc`, `seq`, `rtp_timestamp`, `rtpflags` (`skip_rtcp`, `h264_mode0`, `send_bye`). `-f rtp_mpegts` sends a
   transport stream. An input `rtp://` works for what needs no description: G.711 and MPEG-TS.
 * `.sdp` inputs end with an error after 10 seconds of silence (`-listen_timeout` in seconds), or when the sender says
   goodbye.
@@ -363,8 +369,8 @@ fffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a libopus -f whip -
 
 H.264 and Opus, one stream of each at most; other codecs are refused. WebRTC has no B pictures: libx264 and libfffh264
 get `-bf 0` unless you say otherwise, and a copied stream that has some is refused. A key picture is made when the server
-asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again. Some servers take
-no profile but baseline: `-profile:v baseline`.
+asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again. Some
+servers take no profile but baseline: `-profile:v baseline`.
 
 | option | meaning |
 |---|---|
@@ -373,7 +379,9 @@ no profile but baseline: `-profile:v baseline`.
 | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
 | `pkt_size` | largest packet, default 1200 bytes |
 | `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `rtp_timestamp` | RTP time of time 0, default: random |
 | `reconnect 1` | come back when the server was away, as for `rtmp://` |
 
 and those of `https://` (`ca_file`, `tls_verify`, `headers`, `timeout`).
@@ -388,12 +396,29 @@ and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pi
 arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
 stream and about nine of ten packets of sound. At 4 Mbit/s it often gives up on a missing packet before it can be sent again;
 once losses are reported, packets are therefore sent again two or three times and key pictures are spread out. Of the pictures
-of 5 s, 98 % were right with 2 % lost, 76 % with 5 % and 60 % with 10 % (five runs each, 38 to 100 % in single runs at 5 %). On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+of 10 s, 100 % were right with 2 % lost, 95 % with 5 % and 75 % with 10 % (four runs each, 65 to 79 % in single runs at 10 %).
+On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
 both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
 been tried.
 
+**When the network has less room** the encoder makes fewer bits. The server's reports about arrivals (transport-wide
+congestion control; or its own number, REMB) show that packets wait or get lost, and libx264, libfffh264 and VideoToolbox go
+down to what comes through, never above `-b:v`, and up again afterwards. libx264 can only do that with a buffer: with `-b:v`
+alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself. With
+`-c copy` nothing can be done about it. In the same CI run, 4 Mbit/s of libx264
+through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX, two runs each): 402 and 406 of 420 pictures and 16
+complaints of the decoder, at about 1.0 Mbit/s; without this response 310 and 325 pictures and 674 complaints. Ten seconds after
+the way is free again it sends 3.2 Mbit/s.
+
 **Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
-RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).
+H.265, VP8, VP9 and AV1, and simulcast.
+
+#### WHEP (WebRTC) input
+
+`-f whep -i https://server/path/whep` watches a stream of a WebRTC server (ffmpeg has no such input): H.264 or H.265, and Opus or
+G.711. Missing packets are asked for again and waited for (`-max_delay`, µs, default 400000), and a key picture is asked for at the
+beginning. `authorization`, `handshake_timeout`, `cert_file` and the options of `https://` as for WHIP. Checked in CI
+against MediaMTX with H.264, H.265, Opus, PCMU and PCMA; with 5 % of the packets lost every picture still arrived as in the source.
 
 #### Icecast output
 
@@ -876,7 +901,7 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
-  input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
+  input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and

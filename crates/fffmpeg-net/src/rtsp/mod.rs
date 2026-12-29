@@ -25,14 +25,15 @@ mod listen;
 mod out;
 pub(crate) mod pack;
 mod payload;
-mod rtp;
-mod sdp;
+pub(crate) mod rtp;
+pub(crate) mod sdp;
 pub(crate) mod send;
 mod serve;
 mod session;
 
 pub use out::{open_ts_output, refuse_output, rtp_muxer, rtsp_muxer};
 pub use sdp::join as join_descriptions;
+pub(crate) use session::open_fed;
 pub use session::{open_rtp, open_sdp, probe_rtp, probe_sdp};
 
 use crate::link::LinkOptions;
@@ -334,6 +335,9 @@ impl Drop for Pump {
     }
 }
 
+/// Sends a report.
+type Back = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 struct Track {
     payload: Payload,
     /// The payload type of the description; others (comfort noise, repairs) are left out.
@@ -420,6 +424,8 @@ struct Live {
     failed: Option<Error>,
     /// The first packets have been handed out.
     running: bool,
+    /// Where our reports go, if there is neither a server nor sockets of our own.
+    back: Option<Back>,
 }
 
 /// Seconds between two NTP times.
@@ -649,6 +655,7 @@ impl Live {
             over: false,
             failed: None,
             running: false,
+            back: None,
         }
     }
 
@@ -849,6 +856,10 @@ impl Live {
         for t in &mut self.tracks {
             let last = t.report.map(|(r, at)| (r.ntp, at));
             let r = rtp::receiver_report(self.own, t.ssrc, &mut t.order, last, now);
+            if let Some(back) = &self.back {
+                back(&r);
+                continue;
+            }
             match &t.pair {
                 None => {
                     if let Some(c) = &mut self.client {
@@ -872,6 +883,7 @@ impl Drop for Live {
         let all: u64 = self.tracks.iter().map(|t| t.order.received).sum();
         verbose!("rtsp: {all} packets received, {lost} lost");
         self.pump = None;
+        self.back = None;
         if let Some(c) = &mut self.client {
             c.teardown();
         }

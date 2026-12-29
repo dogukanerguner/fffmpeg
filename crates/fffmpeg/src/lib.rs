@@ -108,6 +108,11 @@ fn rtsp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmp
 }
 
 #[cfg(all(feature = "network", feature = "mpegts"))]
+fn whep_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    fffmpeg_net::whip::demuxer(input, opts, fffmpeg_mpegts::demux::describe_video)
+}
+
+#[cfg(all(feature = "network", feature = "mpegts"))]
 fn sdp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
     fffmpeg_net::rtsp::open_sdp(input, opts, fffmpeg_mpegts::demux::describe_video)
 }
@@ -213,6 +218,12 @@ fn build_registry() -> Registry {
         default_audio: CodecId::Opus,
         no_file: true,
         ..FormatDesc::new("whip", "WebRTC-HTTP ingestion protocol")
+    });
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    reg.add_format(FormatDesc {
+        demuxer: Some(whep_open),
+        no_file: true,
+        ..FormatDesc::new("whep", "WebRTC-HTTP egress protocol")
     });
     #[cfg(all(feature = "network", feature = "mpegts"))]
     reg.add_format(FormatDesc {
