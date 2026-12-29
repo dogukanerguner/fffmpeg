@@ -845,7 +845,7 @@ impl XFade {
             }
             let mut dst: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; w * h]).collect();
             render(self.transition, &pair, &mut dst, progress, self.expr.as_ref());
-            out.planes = dst.into_iter().map(|data| Plane { data, stride: w }).collect();
+            out.planes = dst.into_iter().map(|data| Plane { data: data.into(), stride: w }).collect();
         } else {
             let av: Vec<Vec<u16>> = a.planes.iter().map(|p| u16_plane(p, w, h)).collect();
             let bv: Vec<Vec<u16>> = b.planes.iter().map(|p| u16_plane(p, w, h)).collect();

@@ -907,11 +907,11 @@ mod tests {
                         *v = if *v & 0x30 == 0 { 0 } else { 255 };
                     }
                 }
-                let src = Plane { data, stride: ss };
+                let src = Plane { data: data.into(), stride: ss };
                 let (ch, cv) = (coef(sh, steps), coef(sv, steps));
                 let want = reference(&src, w, h, ch, cv, steps);
                 for k in &kerns {
-                    let mut dst = Plane { data: vec![0xAA; w * h], stride: w };
+                    let mut dst = Plane { data: vec![0xAA; w * h].into(), stride: w };
                     let mut buf = Vec::new();
                     gblur_plane(*k, &src, &mut dst, &mut buf, w, h, ch, cv, steps);
                     assert_eq!(dst.data, want, "{k:?} {w}x{h} sigma {sh}/{sv} steps {steps}");

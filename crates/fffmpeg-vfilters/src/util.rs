@@ -385,11 +385,11 @@ pub fn frame_for_overwrite(format: PixelFormat, width: usize, height: usize, poo
             Some(i) => {
                 let mut b = pool.swap_remove(i);
                 b.truncate(n);
-                b
+                b.into()
             }
             // the rest of the picture may end up behind the first plane
-            None if p == 0 => bytes_for_overwrite_in(n, format.image_size(width, height)),
-            None => bytes_for_overwrite(n),
+            None if p == 0 => bytes_for_overwrite_in(n, format.image_size(width, height)).into(),
+            None => bytes_for_overwrite(n).into(),
         };
         plane.stride = stride;
     }
@@ -409,7 +409,7 @@ pub fn recycle_frame(f: VideoFrame, pool: &mut Vec<Vec<u8>>, wanted: &[usize]) {
     for p in f.planes {
         let useful = wanted.iter().any(|&n| n != 0 && buffer_fits(p.data.len(), p.data.capacity(), n));
         if useful && pool.len() < 2 * wanted.len() {
-            pool.push(p.data);
+            pool.extend(p.data.reclaim());
         }
     }
 }
@@ -435,7 +435,12 @@ pub fn crop_in_place(f: &mut VideoFrame, x: usize, y: usize, w: usize, h: usize)
         let (sx, sy, rb, rows) = geom(p);
         let pl = &mut f.planes[p];
         let stride = pl.stride;
-        if sx != 0 || sy != 0 || stride != rb {
+        if pl.data.is_lent() {
+            // (its rows cannot move: take the ones wanted)
+            let mut own = Vec::with_capacity(rb * rows);
+            (0..rows).for_each(|r| own.extend_from_slice(&pl.data[(sy + r) * stride + sx..][..rb]));
+            pl.data = own.into();
+        } else if sx != 0 || sy != 0 || stride != rb {
             // Row `r` moves towards the start of the buffer, so going top-down never
             // overwrites a row that is still to be moved.
             for r in 0..rows {

@@ -14,7 +14,7 @@ mod vignette;
 /// Move plane `p` out of a frame (leaving an empty plane) so that it can be written
 /// while the other planes are read.
 pub(crate) fn take_plane(f: &mut fffmpeg_core::VideoFrame, p: usize) -> fffmpeg_core::Plane {
-    std::mem::replace(&mut f.planes[p], fffmpeg_core::Plane { data: Vec::new(), stride: 0 })
+    std::mem::replace(&mut f.planes[p], fffmpeg_core::Plane { data: Vec::new().into(), stride: 0 })
 }
 
 pub fn register(reg: &mut Registry) {

@@ -51,7 +51,8 @@ pub fn give(frame: Frame) {
         return;
     }
     let mut shelves = SHELVES.lock().unwrap_or_else(|e| e.into_inner());
-    for Plane { mut data, .. } in v.planes {
+    for Plane { data, .. } in v.planes {
+        let Some(mut data) = data.reclaim() else { continue };
         if let Some(s) = shelves.iter_mut().find(|s| s.size == data.capacity() && s.planes.len() < IDLE) {
             data.clear();
             s.planes.push(data);
@@ -72,7 +73,7 @@ mod tests {
         a.resize(size, 7);
         let at = a.as_ptr();
         let mut f = VideoFrame::new(crate::PixelFormat::Yuv420p, 16, 16);
-        f.planes[0].data = a;
+        f.planes[0].data = a.into();
         give(Frame::Video(f));
         let b = take(size);
         assert!(b.is_empty() && b.as_ptr() == at);
