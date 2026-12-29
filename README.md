@@ -69,7 +69,7 @@ There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`,
 | TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
-| H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
+| H.264 / AVC decoder: Baseline, Main, High, High 10 and High 4:2:2; 4:2:0, 4:2:2 and gray with 8 and 10 bits; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
 | AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
@@ -524,7 +524,11 @@ picture is 0.4 to 1.6 dB better than libx264's in the first three rows and 0.2 t
 some of these pictures at 1 and 2 Mbit/s even with the coarsest quantiser: they are coded without most of their residual, so that none is
 late. The worst one was 2.4 dB lower than libx264's at 1 Mbit/s, where that one's buffer ran empty 52 times.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
+10 bits (High 10, `-pix_fmt yuv420p10le`) work with every preset and option above except `ultrafast`'s Constrained Baseline. As with libx264, a source
+with 10 bits is encoded with 10 bits unless `-pix_fmt yuv420p` asks for 8 (WHIP outputs always get 8), `-crf` means the same as
+with 8 bits, and `-qp` runs from 0 to 63: 12 more than with 8 bits for the same quantiser.
+
+Not there: interlaced coding, 4:2:2 / 4:4:4, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
 are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
@@ -909,8 +913,8 @@ This list is long on purpose.
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
-  no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
-  monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
+  no VP8/VP9 encoder; no 4:4:4 or lossless H.264 decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
+  FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
@@ -1046,7 +1050,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   (131 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
-  does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
+  does not take (4:4:4, lossless, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
   not bit-exact with ffmpeg on B-frames.
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when

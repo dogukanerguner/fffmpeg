@@ -583,3 +583,44 @@ fn default_software_encoder() {
     assert!(want == encode("c.h264", &["-c:v", "libx264"]), "-c:v libx264");
     assert!(want == encode("d.h264", &[]), "no -c:v");
 }
+
+/// 10-bit pictures stay 10-bit (High 10) unless the command asks for something else.
+#[test]
+fn ten_bits() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("ten-bits");
+    let src = d.path("src.mkv");
+    let pattern = format!("testsrc2=s={W}x{H}:r=24");
+    ffmpeg(&["-f", "lavfi", "-i", &pattern, "-frames:v", "24", "-pix_fmt", "yuv420p10le", "-c:v", "ffv1", &src]);
+    let raw = |bin: &str, file: &str| {
+        ok(
+            bin,
+            &["-v", "error", "-nostdin", "-i", file, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"],
+        )
+        .stdout
+    };
+    for (i, (options, profile)) in [
+        (&[][..], "High 10,yuv420p10le"),
+        (&["-preset", "veryfast", "-coder", "cavlc"], "High 10,yuv420p10le"),
+        (&["-profile:v", "high10", "-preset", "ultrafast", "-qp", "30"], "High 10,yuv420p10le"),
+        (&["-pix_fmt", "yuv420p"], "High,yuv420p"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = d.path(&format!("{i}.mp4"));
+        let mut a = vec!["-i", &src, "-c:v", "libfffh264"];
+        a.extend_from_slice(options);
+        a.push(&out);
+        fff(&a);
+        assert_eq!(probe(&out, "stream=profile,pix_fmt"), profile, "{options:?}");
+        let (theirs, ours) = (raw("ffmpeg", &out), raw(FFFMPEG, &out));
+        assert_eq!(theirs.len(), W * H * 3 * 24);
+        assert!(theirs == ours, "{options:?}: decoders disagree");
+    }
+    let high =
+        run(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-c:v", "libfffh264", "-profile:v", "high", &d.path("x.mp4")]);
+    assert!(!high.status.success() && String::from_utf8_lossy(&high.stderr).contains("high10"));
+}

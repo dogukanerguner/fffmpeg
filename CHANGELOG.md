@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
+  every preset. @@NUM@@
+  A source with 10 bits is now encoded with 10 bits, as libx264 does; `-pix_fmt yuv420p` gives 8. WHIP outputs always get 8.
+- **The built-in H.264 decoder takes High 10 and High 4:2:2**, with 4:0:0, 4:2:0 and 4:2:2, progressive and interlaced, on every
+  platform; before, only VideoToolbox on macOS decoded them. Bit-exact with ffmpeg on the conformance streams of these profiles that were tested.
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
   **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times

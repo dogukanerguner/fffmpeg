@@ -6,7 +6,8 @@
 //!
 //! ## What it does
 //!
-//! * 8-bit 4:2:0 progressive video, Constrained Baseline, Main and High profile,
+//! * 4:2:0 progressive video with 8 or 10 bits, Constrained Baseline, Main, High and
+//!   High 10 profile,
 //!   Annex B or length-prefixed output with `avcC` extradata, VUI with timing,
 //!   sample aspect ratio and colour description.
 //! * I, P and B pictures, the middle one of two or more B pictures as a reference
@@ -31,14 +32,21 @@
 //!
 //! ## What it does not do
 //!
-//! Interlaced coding, 4:2:2 / 4:4:4 / high bit depth, partitions below 8x8 in inter macroblocks,
+//! Interlaced coding, 4:2:2 / 4:4:4, partitions below 8x8 in inter macroblocks,
 //! temporal direct prediction, several slices per picture, HRD signalling and filler data
 //! (`nal-hrd`).
+//!
+//! ## Two bit depths
+//!
+//! What touches samples or coefficients is compiled twice from the same files: at the root
+//! of the crate for `u8` samples, and in [`deep`] for `u16` samples of 10 bits. Those files
+//! name their types and limits through `depth` and [`px`] and reach each other through
+//! `super`; everything else exists once.
 //!
 //! ## `unsafe`
 //!
 //! Pixels are reached through raw pointers into padded planes: the SIMD kernels in
-//! `pixel_neon` / `pixel_sse2` / `pixel_avx2` and their scalar references in [`pixel`] take
+//! `pixel_neon` / `pixel_sse2` / `pixel_avx2` / `simd16` and their scalar references in [`pixel`] take
 //! pointers, and so do their callers in the macroblock code. Planes and the
 //! per-picture state are shared between the wavefront's threads through `UnsafeCell`
 //! wrappers in [`frame`] (every element is written by one thread, in an order the

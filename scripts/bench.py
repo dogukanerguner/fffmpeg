@@ -293,9 +293,9 @@ def fetch_start(name, src, w, h, frames, out, opts):
                 os.remove(f)
 
 
-def encoder_inputs(d, cache):
+def encoder_inputs(d, cache, fmt):
     """Uncompressed pictures for the encoder table as (label, path)."""
-    have = []
+    have, as_fmt = [], ["-pix_fmt", fmt, "-strict", "-1"]
     for name, label, src, w, h, _, _ in CLIPS:
         frames = 100 if name == "four" else 60
         kept = os.path.join(cache, "%s-lossless.mkv" % name)
@@ -303,12 +303,12 @@ def encoder_inputs(d, cache):
         try:
             os.makedirs(cache, exist_ok=True)
             fetch_start(name, src, w, h, frames, kept, ["-c:v", "libx264", "-preset", "veryfast", "-qp", "0"])
-            sh([FF, "-v", "error", "-y", "-i", kept, "-pix_fmt", "yuv420p", out])
+            sh([FF, "-v", "error", "-y", "-i", kept, *as_fmt, out])
             have.append((label, out))
         except (RuntimeError, OSError) as e:
             print("no camera clip %s: %s" % (name, str(e).splitlines()[-1]), file=sys.stderr)
     out = os.path.join(d, "pattern.y4m")
-    sh([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=5", "-pix_fmt", "yuv420p", out])
+    sh([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=5", *as_fmt, out])
     return have + [("test pattern 1080p30", out)]
 
 
@@ -316,12 +316,14 @@ def encoder_table(a, d):
     """Time every preset of libfffh264, libx264 and OpenH264; returns (markdown, results)."""
     import math
     presets = [p for p in ENC_PRESETS + ENC_SLOW_PRESETS if (p in a.only.split(",") if a.only else p in ENC_PRESETS)]
-    clips = encoder_inputs(d, a.clips or os.path.join(d, "clips"))
+    clips = encoder_inputs(d, a.clips or os.path.join(d, "clips"), a.pix_fmt)
     base = lambda exe, clip: [exe, "-hide_banner", "-v", "error", "-nostats", "-y", "-i", clip]
     results, geo = [], lambda xs: math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
     for threads, topt in (("one thread", ["-threads", "1"]), ("all threads", [])):
         for label, clip in clips:
             cmds = {("openh264", ""): base(FFF, clip) + ["-c:v", "libopenh264", "-qp", ENC_OPENH264_QP, *topt]}
+            if a.pix_fmt != "yuv420p":
+                cmds = {}  # (OpenH264 has 8 bits only)
             for p in presets:
                 rate = ["-preset", p, "-crf", ENC_CRF, *topt]
                 cmds["x264", p] = base(FF, clip) + ["-c:v", "libx264", *rate]
@@ -355,7 +357,7 @@ def encoder_table(a, d):
           "* Machine: %s, %d logical cores, %s %s" % (cpu_model(), os.cpu_count(), platform.system(), platform.release()),
           "* `%s`" % sh([FFF, "-version"]).stdout.decode().splitlines()[0],
           "* `%s`" % sh([FF, "-version"]).stdout.decode().splitlines()[0]] + (["* Note: " + a.note] if a.note else []) + [
-          "* Clips: %s." % "; ".join(c for c, _ in clips), "",
+          "* Clips: %s, as %s." % ("; ".join(c for c, _ in clips), a.pix_fmt), "",
           "Encoding time of `libfffh264` relative to the other encoder, geometric mean over the clips (range of the clips);",
           "below 1 is faster. CRF %s for `libfffh264` and libx264, QP %s for OpenH264, so the latter is not at equal quality." % (
               ENC_CRF, ENC_OPENH264_QP), "", head, "|---|" + "---:|" * 6]
@@ -642,6 +644,7 @@ def main():
     ap.add_argument("--note", default="", help="extra line for the report header (e.g. machine conditions)")
     ap.add_argument("--encoder", action="store_true",
                     help="time the presets of the native H.264 encoder instead; --only then takes preset names")
+    ap.add_argument("--pix-fmt", default="yuv420p", help="the pictures for --encoder, e.g. yuv420p10le")
     a = ap.parse_args()
     if not os.path.exists(FFF):
         sys.exit("fffmpeg binary not found at %s (cargo build --release)" % FFF)
