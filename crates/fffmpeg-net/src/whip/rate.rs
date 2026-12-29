@@ -240,8 +240,11 @@ impl Rate {
             self.cut(through * 0.95, through, now);
         } else if let Some(l) = &mut self.limit {
             // Slowly where it was too much the last time.
-            let near = (0.8..1.15).contains(&(*l / self.knee));
-            *l *= if near { 1.01 } else { 1.05 };
+            *l *= match *l / self.knee {
+                0.85..1.1 => 1.02,
+                0.0..1.3 => 1.05,
+                _ => 1.08,
+            };
         }
     }
 

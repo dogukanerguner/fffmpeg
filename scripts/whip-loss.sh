@@ -56,7 +56,7 @@ for round in $(seq $(((ROUNDS + 1) / 2))); do
       echo "     $n, $phase ($((SECONDS - s)) s): ${seen:-0} of 420 pictures, $errors complaints of the decoder, $size kbit/s"
     done
     free; stop $t
-    grep -E "the network takes|packets were sent again" tx.log | cut -c1-120 | sed 's/^/       /' | head -12
+    tr '\r' '\n' < tx.log | grep -E "^whip: (the network takes|[0-9]+ packets were)" | cut -c1-120 | sed 's/^/       /' | head -14
   done
 done
 docker logs whip-loss 2>&1 | grep -E "lost" | tail -3

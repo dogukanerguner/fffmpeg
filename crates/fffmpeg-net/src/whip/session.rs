@@ -22,7 +22,7 @@ const KEY_PAUSE: Duration = Duration::from_secs(1);
 /// Neither is a packet sent again, however many reports miss it.
 const REPEAT_PAUSE: Duration = Duration::from_millis(15);
 
-/// Nor more often than this: some servers go on asking for what they have got.
+/// Nor more often than this.
 const MOST_REPEATS: u32 = 5;
 /// Copies of it are this far apart, because losses come in groups.
 const COPY_PAUSE: Duration = Duration::from_millis(5);
@@ -54,8 +54,10 @@ pub const EXTRAS: usize = 14;
 
 struct Sent {
     seq: u16,
-    /// As it was sent; if it is sent again in a stream of its own: as it came.
+    /// As it was sent.
     data: Vec<u8>,
+    /// As it came, if it can be sent again in a stream of its own.
+    plain: Option<Vec<u8>>,
     again: Option<Instant>,
     /// How often that was.
     times: u32,
@@ -437,11 +439,9 @@ impl Session {
         if t.history.len() >= self.keep {
             t.history.pop_front();
         }
-        // (The same number must not be used for other contents, and the numbers in the extension are
-        // others the next time.)
-        let kept = if t.extras.again.is_some() { packet.to_vec() } else { data.clone() };
+        let plain = t.extras.again.map(|_| packet.to_vec());
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
-        t.history.push_back(Sent { seq, data: kept, again: None, times: 0 });
+        t.history.push_back(Sent { seq, data: data.clone(), plain, again: None, times: 0 });
         out.push((to, data));
         self.traffic.sent += 1;
     }
@@ -509,8 +509,11 @@ impl Session {
         self.traffic.lost += p.again.is_none() as u32;
         (p.again, p.times) = (Some(now), p.times + 1);
         self.resent += 1;
-        let copies = self.traffic.copies();
-        let Some((payload, ssrc)) = t.extras.again else {
+        // Some servers (pion) do not notice what comes in the other stream when they make their lists.
+        // They ask again, and then get it in the first one, by which it is off the list.
+        let copies = if p.plain.is_some() && p.times > 1 { 1 } else { self.traffic.copies() };
+        let again = t.extras.again.filter(|_| p.times == 1);
+        let (Some((payload, ssrc)), Some(plain)) = (again, &p.plain) else {
             out.push((to, p.data.clone()));
             for i in 1..copies {
                 self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));
@@ -519,7 +522,7 @@ impl Session {
         };
         let Some((ours, _)) = &self.keys else { return };
         // RFC 4588, 4: the old number is in front of the contents
-        let mut packet = p.data.clone();
+        let mut packet = plain.clone();
         packet.splice(12..12, seq.to_be_bytes());
         packet[1] = packet[1] & 0x80 | payload;
         packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
@@ -775,7 +778,6 @@ mod tests {
         assert_eq!((plain.len(), &plain[12..20]), (62 + 12, &[0xbe, 0xde, 0, 2, 0x31, 0, 5, 0x22][..]));
         assert_eq!((plain[23], &plain[24..]), (0, &[5; 50][..]));
         let nack = [0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 7, 0, 150, 0, 0];
-        let mut last = None;
         for round in 0..10 {
             let back = ask(&mut b, &mut a, now, &nack);
             now += REPEAT_PAUSE;
@@ -784,9 +786,10 @@ mod tests {
                 continue;
             }
             let d = &back[0].1;
-            let seq = u16::from_be_bytes([d[2], d[3]]);
-            assert!(last.is_none_or(|l: u16| seq.wrapping_sub(l) < 3 && seq != l), "always a new number");
-            last = Some(seq);
+            if round > 0 {
+                assert_eq!((back.len(), d), (1, &sent[150].1), "who asks again gets the packet itself");
+                continue;
+            }
             let plain = theirs(&b, d).unwrap();
             assert_eq!((plain[1], &plain[4..12]), (0x80 | 107, &[0, 0, 0, 1, 0, 0, 0, 9][..]));
             assert_eq!(&plain[24..], [&[0, 150][..], &[150; 50]].concat());
