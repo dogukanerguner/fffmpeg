@@ -18,9 +18,12 @@
   those of ffmpeg's `framerate` (up to 4 off).
 - **An H.265 / HEVC decoder in pure Rust** (`hevc`): Main and Main 10, on every platform. Until now H.265 was decoded only
   on macOS, by the system. All 147 streams of the JCT-VC conformance suite for version 1 are bit-exact. It decodes
-  several pictures at a time. Two camera clips in 1080p with 8 and 10 bits, four CPUs: 1.22–1.76 times as fast as ffmpeg
-  6.1 on arm64 (Neoverse-N2), 0.92–0.99 times as fast as ffmpeg 8.0 on x86-64 (EPYC 9V45), where one thread reaches
-  0.81–0.92. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
+  several pictures at a time. Two camera clips in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs:
+  on x86-64 (EPYC 7763 and 9V74) 1.04–1.10 times as fast with 8 bits and 1.05–1.18 times with 10 bits; on arm64
+  (Neoverse-N2) 1.53–1.66 times with 10 bits, and with 8 bits 1.09–1.10 times on all cores and no faster with one thread
+  (0.99–1.00). macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
 - AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
   from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
 - `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
