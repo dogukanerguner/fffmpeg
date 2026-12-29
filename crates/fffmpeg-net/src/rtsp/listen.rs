@@ -1,22 +1,42 @@
 //! The serving side of RTSP, as far as one sender needs it: ANNOUNCE says what comes, RECORD
 //! that it begins (RFC 2326, 10.3 and 10.11).
-use super::client::{Client, Url};
+use super::client::{Client, Guard, Url};
 use super::payload::Payload;
-use super::{bind_pair, number_pair, sdp, transport_field, Live, Lower, Opened, Options, Pair, Pump, Track};
+use super::{bind_pair, choose, number_pair, sdp, transport_field, Live, Lower, Opened, Options, Pair, Pump, Track};
 use crate::link::Link;
 use crate::log::{verbose, warning};
+use fffmpeg_core::io::interrupted;
 use fffmpeg_core::{Error, Result};
 use std::net::SocketAddr;
+use std::time::Instant;
 
 pub(super) fn accept(url: Url, o: &Options) -> Result<Opened> {
-    let link = Link::accept(&o.link, &url.host, url.port, url.tls)?;
-    let mut c = Client::accepted(url, link, o);
+    let start = Instant::now();
+    let mut wait = o.link.clone();
+    loop {
+        let link = Link::accept(&wait, &url.host, url.port, url.tls)?;
+        let mut guard = Guard::new(url.login.clone())?;
+        match receive(Client::accepted(url.clone(), link, o), &mut guard, o) {
+            // Whoever does not know the password does not keep the others out.
+            Err(e) if !guard.passed && !interrupted() => {
+                warning!("{e}; still waiting for a sender");
+                wait.listen_timeout = o.link.listen_timeout.map(|t| t.saturating_sub(start.elapsed()));
+            }
+            r => return r,
+        }
+    }
+}
+
+fn receive(mut c: Client, guard: &mut Guard, o: &Options) -> Result<Opened> {
     let peer = c.link.peer()?.ip();
     let (mut tracks, mut params) = (Vec::new(), Vec::new());
     let mut session: Option<sdp::Session> = None;
     let mut udp = false;
     loop {
         let r = c.asked().map_err(|e| crate::link::context("rtsp: the sender went before it began", e))?;
+        if !guard.lets_in(&mut c, &r).map_err(|e| crate::link::context("rtsp", e))? {
+            continue;
+        }
         match r.method.as_str() {
             "OPTIONS" => {
                 c.reply(&r, "200 OK", "Public: OPTIONS, ANNOUNCE, SETUP, RECORD, TEARDOWN, GET_PARAMETER\r\n")?
@@ -45,14 +65,12 @@ pub(super) fn accept(url: Url, o: &Options) -> Result<Opened> {
                     c.reply(&r, "404 Not Found", "")?;
                     continue;
                 };
-                let wish = r.with.header("Transport").unwrap_or("").to_string();
-                let tcp = wish.contains("/TCP");
-                let wanted = if tcp { Lower::Tcp } else { Lower::Udp };
-                let ports = transport_field(&wish, "client_port").and_then(number_pair);
-                if !o.lower.contains(&wanted) || wish.contains("multicast") || !tcp && ports.is_none() {
+                let Some((lower, wish)) = r.with.header("Transport").and_then(|t| choose(t, &o.lower)) else {
                     c.reply(&r, "461 Unsupported Transport", "")?;
                     continue;
-                }
+                };
+                let (tcp, wish) = (lower == Lower::Tcp, wish.to_string());
+                let ports = transport_field(&wish, "client_port").and_then(number_pair);
                 if c.session.is_none() {
                     c.session = Some(format!("{:08x}{:08x}", super::random(), super::random()));
                 }

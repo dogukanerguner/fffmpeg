@@ -27,6 +27,20 @@
   FLV and AVI is unknown, and the average rate of AVI streams is that of the stream header, all as in ffprobe.
 - The benchmark table for AArch64 is measured against ffmpeg 8.0.1; so far it was 6.1.1. The geometric mean over all jobs is
   2.17× (it was 2.92×).
+- **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
+  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
+  flushes files, too.
+- **RTSP output can serve players itself**: `-rtsp_flags listen -f rtsp rtsp://user:password@0.0.0.0:8554/live`. Several at once, over
+  UDP and TCP, with or without a password.
+- RTSP: a listening input asks for the user and password of its URL. AAC as MP4A-LATM is received, and sent with `-rtpflags latm`.
+- `udp://`, `srt://`, `icecast://` and `-f rtp_mpegts` outputs send every packet at once, as ffmpeg does, instead of waiting for a full
+  datagram: slow streams arrive 20 to 50 ms earlier.
+- RTSP publishing: with B pictures the sound was late at servers that go by the arrival of packets (MediaMTX); pictures now leave with
+  the sound of their time.
+- WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
+- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
+- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
+  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual
@@ -39,12 +53,6 @@
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
-- **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
-  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
-  flushes files, too.
-- `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
-- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
-  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 
 ## 0.6.1 — 2026-12-29
 

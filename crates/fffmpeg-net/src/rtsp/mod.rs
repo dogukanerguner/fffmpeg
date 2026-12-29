@@ -4,7 +4,7 @@
 //! | option | meaning |
 //! |---|---|
 //! | `rtsp_transport` | `udp`, `tcp` (through the control connection) or both, `udp+tcp`; default: UDP, then TCP if the server refuses it or nothing arrives; `udp_multicast`; `http`, `https`: all through an HTTP connection |
-//! | `rtsp_flags` | `prefer_tcp`: TCP first; `listen`: wait for a sender (ANNOUNCE and RECORD) |
+//! | `rtsp_flags` | `prefer_tcp`: TCP first; `listen`: wait for a sender (ANNOUNCE and RECORD); with a name and a password in the URL it has to know them |
 //! | `listen_timeout` | wait for it so many seconds; implies `listen` |
 //! | `allowed_media_types` | `video`, `audio`: only these |
 //! | `timeout`, `rw_timeout` | limit in microseconds for connecting and for every wait |
@@ -14,11 +14,13 @@
 //! | `min_port`, `max_port` | the local UDP ports to choose from (default 5000 to 65000) |
 //! | `user_agent` | what we call ourselves |
 //!
-//! H.264, H.265, AAC, Opus and G.711. Streams of other kinds are left out with a warning.
+//! H.264, H.265, AAC (also as MP4A-LATM), Opus and G.711. Streams of other kinds are left out with a warning.
 //! Not here: SRTP.
 //!
-//! The same without a server is in `session.rs` (`rtp://` and `.sdp`), sending in `out.rs`.
+//! The same without a server is in `session.rs` (`rtp://` and `.sdp`), sending in `out.rs`, serving players
+//! in `serve.rs`.
 mod client;
+mod latm;
 mod listen;
 mod out;
 pub(crate) mod pack;
@@ -26,6 +28,7 @@ mod payload;
 mod rtp;
 mod sdp;
 pub(crate) mod send;
+mod serve;
 mod session;
 
 pub use out::{open_ts_output, refuse_output, rtp_muxer, rtsp_muxer};
@@ -74,6 +77,7 @@ enum Lower {
     Multicast,
 }
 
+#[derive(Clone)]
 pub(crate) struct Options {
     link: LinkOptions,
     agent: String,
@@ -445,6 +449,16 @@ fn number_pair(text: &str) -> Option<(u16, u16)> {
     let (a, b) = text.split_once('-').unwrap_or((text, ""));
     let a = a.trim().parse().ok()?;
     Some((a, b.trim().parse().ok().or_else(|| a.checked_add(1))?))
+}
+
+/// The first of the ways a client can receive or send (`Transport` of its SETUP) that is allowed here.
+fn choose<'a>(wishes: &'a str, allowed: &[Lower]) -> Option<(Lower, &'a str)> {
+    wishes.split(',').map(str::trim).find_map(|w| {
+        let lower = if w.contains("/TCP") { Lower::Tcp } else { Lower::Udp };
+        let has_ports = lower == Lower::Tcp || transport_field(w, "client_port").and_then(number_pair).is_some();
+        let known = w.to_ascii_uppercase().starts_with("RTP/AVP") && !w.contains("multicast");
+        (known && has_ports && allowed.contains(&lower)).then_some((lower, w))
+    })
 }
 
 fn failed(what: &str, a: &client::Answer) -> Error {
@@ -973,7 +987,12 @@ fn look(live: &mut Live, params: &mut [CodecParameters], describe: Describe) -> 
         seen = live.ready.len();
         // The clocks of all streams, if they come soon.
         let mut missing = start.elapsed() < REPORT_SOON && (live.first.is_none() || !live.all_synced());
-        for (i, c) in params.iter_mut().enumerate().filter(|(_, c)| c.media_type == MediaType::Video) {
+        for (i, c) in params.iter_mut().enumerate() {
+            if c.media_type != MediaType::Video {
+                live.tracks[i].payload.learned(c);
+                missing |= c.codec_id == fffmpeg_core::CodecId::Aac && c.extradata.is_empty();
+                continue;
+            }
             missing |= c.width == 0;
             if !c.frame_rate.is_valid() || c.frame_rate.num == 0 {
                 let mut times: Vec<i64> =
@@ -1104,6 +1123,19 @@ mod tests {
             assert!(get(&bad, false).is_err());
         }
         assert!(get(&[("rtsp_transport", "udp")], true).is_err());
+    }
+
+    #[test]
+    fn transports() {
+        let both = [Lower::Udp, Lower::Tcp];
+        let c = |w, allowed: &[Lower]| choose(w, allowed).map(|(l, w)| (l, w.len()));
+        assert_eq!(c("RTP/AVP;unicast;client_port=5000-5001", &both), Some((Lower::Udp, 37)));
+        let two = "RTP/AVP;multicast;client_port=1-2, RTP/AVP/TCP;unicast;interleaved=0-1";
+        assert_eq!(c(two, &both), Some((Lower::Tcp, 35)));
+        assert_eq!(c(two, &both[..1]), None);
+        for bad in ["", "RTP/AVP;unicast", "RTP/SAVP/TCP;unicast", ",,", "client_port=1-2"] {
+            assert_eq!(c(bad, &both), None, "{bad}");
+        }
     }
 
     #[test]

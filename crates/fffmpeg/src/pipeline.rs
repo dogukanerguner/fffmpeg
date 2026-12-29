@@ -1766,7 +1766,11 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
 
 /// An output whose viewers can ask for key pictures.
 fn takes_requests(o: &OutputPlan) -> bool {
-    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
+    let serves = || {
+        let flags = o.fo.get("rtsp_flags").is_some_and(|f| f.contains("listen"));
+        o.format.name == "rtsp" && (flags || o.fo.get("listen_timeout").is_some())
+    };
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip") || serves()
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
