@@ -14,6 +14,7 @@ pub mod hashes;
 pub mod ivf;
 pub mod lrc;
 pub mod mpa;
+pub mod mxf;
 pub mod nalu;
 pub mod nut;
 pub mod srt;
@@ -108,6 +109,16 @@ pub fn register(reg: &mut Registry) {
         default_audio: CodecId::Mp3,
         codecs: nut::CODECS,
         ..FormatDesc::new("nut", "NUT")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["mxf"],
+        probe: Some(mxf::probe),
+        demuxer: Some(mxf::open),
+        muxer: Some(mxf::create),
+        default_video: CodecId::Mpeg2Video,
+        default_audio: CodecId::PcmS16le,
+        codecs: &[CodecId::H264, CodecId::PcmS16le, CodecId::PcmS24le],
+        ..FormatDesc::new("mxf", "MXF (Material eXchange Format)")
     });
     reg.add_format(FormatDesc {
         extensions: &["ivf"],

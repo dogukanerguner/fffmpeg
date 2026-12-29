@@ -36,6 +36,7 @@ pub fn rgb8_layout(fmt: PixelFormat) -> Option<(usize, usize, usize, Option<usiz
         PixelFormat::Argb => (1, 2, 3, Some(0), 4),
         PixelFormat::Abgr => (3, 2, 1, Some(0), 4),
         PixelFormat::Bgr0 => (2, 1, 0, None, 4),
+        PixelFormat::Rgb0 => (0, 1, 2, None, 4),
         _ => return None,
     })
 }
@@ -44,9 +45,13 @@ fn layout(fmt: PixelFormat) -> Option<RgbLayout> {
     rgb8_layout(fmt).map(|(r, g, b, a, bpp)| RgbLayout { r, g, b, a, bpp })
 }
 
-/// The layout to write: the unused byte of `bgr0` is set like an opaque alpha channel.
+/// The layout to write: the unused byte of `bgr0` and `rgb0` is set like an opaque alpha channel.
 fn dst_layout(fmt: PixelFormat) -> Option<RgbLayout> {
-    layout(if fmt == PixelFormat::Bgr0 { PixelFormat::Bgra } else { fmt })
+    layout(match fmt {
+        PixelFormat::Bgr0 => PixelFormat::Bgra,
+        PixelFormat::Rgb0 => PixelFormat::Rgba,
+        fmt => fmt,
+    })
 }
 
 fn is_planar_yuv8(fmt: PixelFormat) -> bool {
@@ -117,6 +122,10 @@ fn doubles_bytes(src: &VideoFrame) -> bool {
 pub fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bool {
     let sf = src.format;
     if !sws::Scaler::supports(sf, dst_fmt) {
+        return false;
+    }
+    // (every byte twice, without the scaler)
+    if (sf, dst_fmt) == (PixelFormat::Gray8, PixelFormat::Gray16le) {
         return false;
     }
     let grid = |f: PixelFormat| (f.desc().log2_cw, f.desc().log2_ch);

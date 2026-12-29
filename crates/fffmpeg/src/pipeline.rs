@@ -5812,6 +5812,15 @@ fn run_plan(
                             options.set("bf", "0");
                         }
                     }
+                    if o.format.name == "mxf"
+                        && st.media == MediaType::Video
+                        && o.fo.get_for("c", st.ident).is_none()
+                        && !options.contains("g")
+                    {
+                        // In place of MPEG-2 (see `find_encoder`), with its distance of key frames:
+                        // the index cannot express more than 128.
+                        options.set("g", "12");
+                    }
                     let bit_rate =
                         o.fo.get_for_default("b", st.ident, MediaType::Video)
                             .map(|v| parse_size(v).ok_or_else(|| Error::arg(format!("invalid bitrate '{v}'"))))

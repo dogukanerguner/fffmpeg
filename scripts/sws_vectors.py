@@ -114,7 +114,7 @@ def main():
             lines += [run(sf, *s, df, *d, k) for j, (s, d) in enumerate(RATIOS) if i == 0 or (i + j) % 2 == 0]
     for sf in DEEP + DEEP_WITH:
         for df in DEEP + DEEP_WITH:
-            if sf == df or sf not in DEEP and df not in DEEP or df.endswith("p16le"):
+            if sf == df or sf not in DEEP and df not in DEEP:
                 continue
             for i, (s, d) in enumerate(DEEP_SIZES):
                 lines.append(run(sf, *s, df, *d, "bicubic" if s != d else "-"))
@@ -127,6 +127,9 @@ def main():
                 lines += [run(sf, *s, df, *d, "bicubic") for s, d in MATRIX_SIZES[i % 2::2]]
     for sf in ("rgb24", "bgra", "gbrp", "rgb48le", "rgba64le"):
         lines += [run(sf, 64, 48, df, 64, 48, "-") for df in ("gray16le", "yuv444p16le")]
+    for sf in ("yuv420p", "yuv420p10le", "yuv444p16le", "gray", "rgb24"):
+        for df in ("gray16le", "yuv422p16le"):
+            lines += [run(sf, 64, 48, df, 64, 48, "-"), run(sf, 320, 180, df, 480, 272, "bicubic")]
     skipped = sum(line is None for line in lines)
     lines = list(dict.fromkeys(line for line in lines if line))
     root = pathlib.Path(__file__).resolve().parent.parent

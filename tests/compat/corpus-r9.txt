@@ -1,0 +1,89 @@
+# Round 9: MXF, GIF options, sources, 16-bit samples.
+
+@r9-mxf-copy [mxf] exact:o.mxf
+ffmpeg -y -v error -i $IN/long.mp4 -c:v copy -c:a pcm_s16le o.mxf
+
+@r9-mxf-24bit [mxf] exact:o.mxf
+ffmpeg -y -v error -i $IN/long.mp4 -t 3 -c:v copy -c:a pcm_s24le o.mxf
+
+@r9-mxf-two-tracks [mxf] exact:o.mxf
+ffmpeg -y -v error -i $IN/long.mp4 -t 3 -map 0:v -map 0:a -map 0:a -c:v copy -c:a pcm_s16le -ac:a:1 1 o.mxf
+
+@r9-mxf-video-only [mxf] exact:o.mxf
+ffmpeg -y -v error -i $IN/long.mp4 -an -c copy o.mxf
+
+@r9-mxf-timecode [mxf] exact:o.mxf stdout
+ffmpeg -y -v error -i $IN/hd.mp4 -t 1 -c:v copy -an -timecode 01:00:00\;02 o.mxf; ffprobe -v error -show_entries format_tags=timecode,operational_pattern_ul -of csv o.mxf
+
+@r9-mxf-to-mp4 [mxf] exact:o.mp4
+ffmpeg -y -v error -i $IN/long.mp4 -t 3 -c:v copy -c:a pcm_s16le o.mxf; ffmpeg -y -v error -i o.mxf -c:v copy -c:a aac o.mp4
+
+@r9-mxf-seek [mxf] stdout
+ffmpeg -y -v error -i $IN/long.mp4 -c:v copy -c:a pcm_s16le o.mxf; ffmpeg -v error -ss 4.5 -i o.mxf -t 1 -map 0:v -f framemd5 - | grep -v '^#software'
+
+@r9-mxf-44100 [mxf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -c:v copy -c:a pcm_s16le o.mxf
+
+@r9-mxf-no-video [mxf] stdout
+ffmpeg -y -v error -i $IN/long.mp4 -vn -c:a pcm_s16le o.mxf
+
+@r9-mxf-aac [mxf] stdout
+ffmpeg -y -v error -i $IN/long.mp4 -c copy o.mxf
+
+@r9-gif-local-palette [gif] exact:o.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf scale=320:-2 -global_palette 0 o.gif
+
+@r9-gif-gifimage [gif] exact:o.gif
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf scale=320:-2 -gifimage 1 o.gif
+
+@r9-gif-palette [gif] near:o.gif:45
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -vf "scale=320:-2,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer" o.gif
+
+@r9-palettegen-32 [gif] near:o.png:45
+ffmpeg -y -v error -i $IN/src2.mp4 -vf palettegen=max_colors=32 -frames:v 1 o.png
+
+@r9-rgbtestsrc-complement [sources] stdout
+ffmpeg -v error -f lavfi -i rgbtestsrc=complement=1:d=0.2 -f framemd5 - | grep -v '^#software'
+
+@r9-source-unknown-option [sources] stdout
+ffmpeg -v error -f lavfi -i testsrc=foo=2:d=0.1 -f null -
+
+@r9-mandelbrot-first [sources] near:o.png:35
+ffmpeg -y -v error -f lavfi -i mandelbrot=s=320x240 -frames:v 1 -pix_fmt rgb24 o.png
+
+@r9-yuv420p16-from-rgb [pixfmt] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=rgb24,format=yuv420p16le -f framemd5 - | grep -v '^#software'
+
+@r9-yuv422p16-from-rgb48 [pixfmt] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=rgb48le,format=yuv422p16le -f framemd5 - | grep -v '^#software'
+
+@r9-yuv420p16-scaled [pixfmt] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf scale=200:150,format=yuv420p16le -f framemd5 - | grep -v '^#software'
+
+@r9-gray16-from-yuv [pixfmt] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv420p,format=gray16le -f framemd5 - | grep -v '^#software'
+
+@r9-vibrance-yuv444p [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p,vibrance=0.4 -f framemd5 - | grep -v '^#software'
+
+@r9-vibrance-yuv444p10le [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p10le,vibrance=0.4 -f framemd5 - | grep -v '^#software'
+
+@r9-cas-yuv444p [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p,cas=0.6 -f framemd5 - | grep -v '^#software'
+
+@r9-cas-yuv444p10le [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p10le,cas=0.6 -f framemd5 - | grep -v '^#software'
+
+@r9-cas-yuv420p16le [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv420p16le,cas=0.6 -f framemd5 - | grep -v '^#software'
+
+@r9-gblur-yuv444p [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p,gblur=2.5 -f framemd5 - | grep -v '^#software'
+
+@r9-gblur-yuv444p10le [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv444p10le,gblur=2.5 -f framemd5 - | grep -v '^#software'
+
+@r9-gblur-yuv420p16le [filters] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:d=0.2 -vf format=yuv420p16le,gblur=2.5 -f framemd5 - | grep -v '^#software'
+

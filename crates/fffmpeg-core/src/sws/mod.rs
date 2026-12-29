@@ -1,5 +1,5 @@
 //! Scaling and conversion of pictures in one pass, sample for sample what swscale produces
-//! with the same options. Sources have 8 to 16 bits per sample, outputs 8 to 12.
+//! with the same options. Samples have 8 to 16 bits.
 //!
 //! Every component of the source is filtered horizontally into rows of 15-bit samples,
 //! those are filtered vertically, and the sums are rounded once into the output. RGB
@@ -126,6 +126,8 @@ struct Component {
     v: Arc<Axis>,
     /// Change of the sample range: (factor, offset).
     range: Option<(i32, i32)>,
+    /// The same for samples of 19 bits, see [`Component::wide_row`].
+    wide_range: Option<(i64, i64)>,
     /// No row has a sample below zero after the horizontal pass, so that the difference of
     /// two fits 16 bits, and the vertical weights of a sample add up to one: they can be
     /// summed up as differences, see [`Rows::around`].
@@ -475,6 +477,9 @@ impl Diffusion {
     }
 }
 
+/// Rows of samples with 19 bits, and where they are in the picture.
+type WideRows = Vec<(u32, Vec<i32>)>;
+
 impl Scaler {
     /// Whether this module converts between the two formats.
     pub fn supports(src: PixelFormat, dst: PixelFormat) -> bool {
@@ -483,9 +488,7 @@ impl Scaler {
             |f: PixelFormat| planar8(f) || rgb8_layout(f).is_some() || matches!(f, Nv12 | Nv21 | Gray8 | Gbrp | Gbrap);
         let any = |f: PixelFormat| common(f) || deep(f) || deep_planar(f).is_some() || matches!(f, Yuyv422 | Uyvy422);
         let wide = |f: PixelFormat| rgb16(f).is_some();
-        (any(src) || wide(src) || src == Ya8)
-            && (any(dst) || wide(dst) || small_rgb(dst).is_some())
-            && !(deep(dst) && deep_bits(dst) == 16)
+        (any(src) || wide(src) || src == Ya8) && (any(dst) || wide(dst) || small_rgb(dst).is_some())
     }
 
     /// Prepare the conversion. `None`: a format this module does not handle, or a
@@ -547,10 +550,11 @@ impl Scaler {
         let (csw, csh, cdw, cdh) = (up(sw, scw), up(sh, sch), up(dw, dcw), up(dh, dch));
 
         let s_deep = deep(sf).then(|| deep_bits(sf));
+        let d_wide = deep(df) && deep_bits(df) == 16;
         let words = match rgb16(sf) {
             Some(_) => Some(16),
             None if s_rgb => Some(14),
-            None if rgb16(df).is_some() => s_deep.or(Some(8)),
+            None if rgb16(df).is_some() || d_wide => s_deep.or(Some(8)),
             None => s_deep,
         };
         let hpass = |sw: usize, dw: usize, pos: (i64, i64), k: Kernel, chroma: bool| -> Option<HPass> {
@@ -583,6 +587,7 @@ impl Scaler {
         let s_full = sc.is_full();
         let d_full = d_gray || dc.is_full();
         let (mut lr, mut cr) = (None, None);
+        let (mut wide_lr, mut wide_cr) = (None, None);
         if !d_rgb && s_full != d_full {
             // (the ranges of the output's samples)
             let bits = deep_bits(df).min(14);
@@ -594,7 +599,19 @@ impl Scaler {
             };
             let more = bits - 8;
             let (tv_y, tv_c, pc) = ((16 << more, 235 << more), (16 << more, 240 << more), (0, (1 << bits) - 1));
-            (lr, cr) = if s_full { (solve(pc, tv_y), solve(pc, tv_c)) } else { (solve(tv_y, pc), solve(tv_c, pc)) };
+            if d_wide {
+                let solve = |s: (i64, i64), d: (i64, i64)| {
+                    let mul = (((d.1 - d.0) << 25) / (s.1 - s.0) + 120) >> 7;
+                    Some((mul, (d.1 << 21) - (s.1 << 3) * mul + (1 << 17)))
+                };
+                let (tv_y, tv_c, pc) = ((4096, 60160), (4096, 61440), (0, 65535));
+                (wide_lr, wide_cr) =
+                    if s_full { (solve(pc, tv_y), solve(pc, tv_c)) } else { (solve(tv_y, pc), solve(tv_c, pc)) };
+            } else if s_full {
+                (lr, cr) = (solve(pc, tv_y), solve(pc, tv_c));
+            } else {
+                (lr, cr) = (solve(tv_y, pc), solve(tv_c, pc));
+            }
         }
 
         let bytes = |plane, step, at| Source::Bytes { plane, step, at };
@@ -669,7 +686,7 @@ impl Scaler {
                 && range.is_none_or(|(_, add)| add >= 0)
                 && adds_up(v, 4096)
         };
-        let luma = |source, range| Component {
+        let luma = |source, range, wide_range| Component {
             source,
             sw,
             sh,
@@ -677,6 +694,7 @@ impl Scaler {
             h: Arc::clone(&lh),
             v: Arc::clone(&lv),
             range,
+            wide_range,
             level: level(&source, &lh, &lv, range),
         };
         let chroma = |source| Component {
@@ -688,13 +706,14 @@ impl Scaler {
             h: Arc::clone(&chh),
             v: Arc::clone(&chv),
             range: cr,
+            wide_range: wide_cr,
         };
-        let mut comps = vec![luma(y, lr), chroma(u), chroma(v)];
-        comps.extend(alpha.map(|a| luma(a, None)));
+        let mut comps = vec![luma(y, lr, wide_lr), chroma(u), chroma(v)];
+        comps.extend(alpha.map(|a| luma(a, None, None)));
 
         let plane = |plane, comp| Sink::Plane { plane, comp };
         let sinks = match df {
-            PixelFormat::Gray8 | PixelFormat::Gray10le | PixelFormat::Gray12le => vec![plane(0, 0)],
+            _ if d_gray => vec![plane(0, 0)],
             PixelFormat::Nv12 | PixelFormat::P010le => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [1, 2] }],
             PixelFormat::Nv21 => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [2, 1] }],
             PixelFormat::Yuyv422 => vec![Sink::Yuv422 { y: 0, u: 1, v: 3 }],
@@ -822,6 +841,9 @@ impl Scaler {
         let up = if self.dst.0 == PixelFormat::P010le { 6 } else { 0 };
         if let Sink::Packed16 { step } = t.sink {
             return self.rgb16_band(src, t, step, words);
+        }
+        if let (Some(16), Sink::Plane { comp, .. }) = (wide, t.sink) {
+            return self.words16_band(src, t, comp, words);
         }
         for r in 0..t.rows {
             let y = t.y0 + r;
@@ -1013,32 +1035,31 @@ impl Scaler {
         }
     }
 
+    /// A plane of samples with 16 bits: 19 bits between the passes.
+    fn words16_band(&self, src: &VideoFrame, t: &mut Task<'_>, comp: usize, words: &mut Vec<i16>) {
+        let Some(c) = self.comps.get(comp) else { return };
+        let (data, stride) = &mut t.out[0];
+        let mut rows = Vec::new();
+        let mut sums = vec![0; c.dw];
+        for r in 0..t.rows {
+            c.wide_sums(src, t.y0 + r, &mut rows, &mut sums, words);
+            for (o, v) in data[r * *stride..].as_chunks_mut::<2>().0.iter_mut().zip(&sums) {
+                *o = (((v + (1 << 14)) >> 15).clamp(0, 65535) as u16).to_le_bytes();
+            }
+        }
+    }
+
     /// RGB with 16 bits: 19 bits between the passes and 17 behind them.
     fn rgb16_band(&self, src: &VideoFrame, t: &mut Task<'_>, step: usize, words: &mut Vec<i16>) {
         let k = &self.to_rgb;
         let dw = self.dst.1;
         let (data, stride) = &mut t.out[0];
-        let mut rows: [Vec<(u32, Vec<i32>)>; 4] = Default::default();
+        let mut rows: [WideRows; 4] = Default::default();
         let mut sums: [Vec<i64>; 4] = std::array::from_fn(|i| vec![0; self.comps.get(i).map_or(0, |c| c.dw)]);
         for r in 0..t.rows {
             let y = t.y0 + r;
             for ((c, rows), sums) in self.comps.iter().zip(&mut rows).zip(&mut sums) {
-                let taps = c.v.taps;
-                let first = c.v.pos[y];
-                rows.retain(|(row, _)| *row >= first);
-                sums.fill(0);
-                for (row, w) in (first..).zip(&c.v.coef[y * taps..][..taps]) {
-                    if *w == 0 {
-                        continue;
-                    }
-                    let at = rows.iter().position(|(r, _)| *r == row).unwrap_or_else(|| {
-                        rows.push((row, c.wide_row(src, row as usize, words)));
-                        rows.len() - 1
-                    });
-                    for (s, v) in sums.iter_mut().zip(&rows[at].1) {
-                        *s += *v as i64 * *w as i64;
-                    }
-                }
+                c.wide_sums(src, y, rows, sums, words);
             }
             let [yy, uu, vv, aa] = &sums;
             let clip = |v: i64| ((v >> 14).clamp(0, 65535) as u16).to_le_bytes();
@@ -1561,6 +1582,31 @@ impl Component {
                         _ => kernels::weigh::<4>(px, [r.1, g.1, b.1], w, half, o),
                     }
                 }
+            }
+        }
+    }
+
+    /// The weighted sum of the rows output row `y` is made of. `rows` keeps them for the
+    /// next one.
+    fn wide_sums(&self, src: &VideoFrame, y: usize, rows: &mut WideRows, sums: &mut [i64], words: &mut Vec<i16>) {
+        let taps = self.v.taps;
+        let first = self.v.pos[y];
+        rows.retain(|(row, _)| *row >= first);
+        sums.fill(0);
+        for (row, w) in (first..).zip(&self.v.coef[y * taps..][..taps]) {
+            if *w == 0 {
+                continue;
+            }
+            let at = rows.iter().position(|(r, _)| *r == row).unwrap_or_else(|| {
+                let mut samples = self.wide_row(src, row as usize, words);
+                if let Some((mul, add)) = self.wide_range {
+                    samples.iter_mut().for_each(|v| *v = ((*v as i64 * mul + add) >> 18) as i32);
+                }
+                rows.push((row, samples));
+                rows.len() - 1
+            });
+            for (s, v) in sums.iter_mut().zip(&rows[at].1) {
+                *s += *v as i64 * *w as i64;
             }
         }
     }

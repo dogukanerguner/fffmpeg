@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **MXF** (`.mxf`, operational pattern 1a) is read and written: H.264 by stream copy with `pcm_s16le` or `pcm_s24le`, frame
+  wrapped, with an index table, timecode and metadata as in ffmpeg's files.
+- GIF: `-global_palette 0` and `-gifimage 1`.
+- `palettegen` chooses ffmpeg's colours (OkLab, the same boxes) and `paletteuse` its dither: pixels without dither and with `bayer` are
+  ffmpeg's but for a few ties. `stats_mode=diff` counts the pixels ffmpeg counts.
+- Conversion and scaling to `yuv420p16le`, `yuv422p16le`, `yuv444p16le` and `gray16le` give swscale's samples (chroma made from RGB was
+  up to a few thousand of 65535 off).
+- `noise`, `gblur` and `cas` work with 16 bits on deep pictures. `vibrance` rounds as ffmpeg's does (up to 38 % of the samples
+  were off by one), and `gblur` and `cas` have its last bit too.
+- `gradients`: the types `circular`, `spiral` and `square` have ffmpeg's shape. `rgbtestsrc=complement=1`. `mandelbrot` colours
+  and scales like ffmpeg's. Sources refuse options they do not know.
 - **Change of default: JPEG and MJPEG come out at ffmpeg's size when no quality is given** (0.97 to 1.03 times on the test clips;
   before, 1.5 times for a picture and 3.4 times for a video, at higher quality). As in ffmpeg the encoder then aims at 200 kbit/s
   or `-b:v`, between `-qmin` and `-qmax`; most videos end at the coarsest quantiser. **Give `-q:v 2` to `-q:v 5` for good

@@ -2,8 +2,8 @@
 //! and `epx`.
 use crate::color::parse_color;
 use crate::common::{
-    add, by_depth, check_known, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range, par_rows, peak,
-    planar, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, RGB8,
+    add, by_depth, check_known, fmts, like, madd, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range,
+    par_rows, peak, planar, wrap, Sample, VideoFilter, DEEPEST, GBR8, GBR_DEEP, RGB8,
 };
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::pixconv::rgb8_layout;
@@ -29,7 +29,7 @@ struct Cas {
 
 impl VideoFilter for Cas {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar())
+        Some(fmts(&[&planar(), DEEPEST]))
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut o = frame.clone();
@@ -54,7 +54,7 @@ impl VideoFilter for Cas {
                     hi += hi2;
                     let amp = (lo.min(2 * max + 1 - hi) as f32 / hi as f32).clamp(0.0, 1.0).sqrt();
                     let k = amp / sharp;
-                    let v = (cross.iter().sum::<i32>() as f32 * k + e as f32) / (1.0 + 4.0 * k);
+                    let v = madd(cross.iter().sum::<i32>() as f32, k, e as f32) / madd(4.0, k, 1.0);
                     row[x] = T::put(v.clamp(0.0, max as f32) as i32);
                 }
             }));
@@ -572,19 +572,17 @@ struct Vibrance {
 }
 
 impl Vibrance {
-    /// `DEEP`: more than eight bits, which are rounded down.
     #[inline(always)]
-    fn change<const DEEP: bool>(&self, c: [f32; 3], max: f32) -> [f32; 3] {
+    fn change(&self, c: [f32; 3], max: f32) -> [f32; 3] {
         let (amount, luma) = (self.amount, self.luma);
-        let c = c.map(|v| v / max);
+        let c = c.map(|v| v * (1.0 / max));
         let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
-        let l = c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
+        let l = madd(c[2], luma[2], madd(c[0], luma[0], c[1] * luma[1]));
         std::array::from_fn(|i| {
             let a = amount[i];
-            let k = 1.0 + a * (1.0 + a.signum() * sat);
-            let v = (l + (c[i] - l) * k) * max;
-            let v = if DEEP { v.trunc() } else { v.round_ties_even() };
-            v.clamp(0.0, max)
+            let k = madd(a, madd(a.signum(), sat, 1.0), 1.0);
+            let v = madd(c[i] - l, k, l) * max;
+            v.trunc().clamp(0.0, max)
         })
     }
 }
@@ -597,11 +595,11 @@ impl VideoFilter for Vibrance {
         let max = peak(frame.format) as f32;
         if max > 255.0 {
             crate::colour::map_rgb_deep(&mut frame, |c| {
-                let v = self.change::<true>([c[0], c[1], c[2]].map(|v| v as f32), max).map(|v| v as i32);
+                let v = self.change([c[0], c[1], c[2]].map(|v| v as f32), max).map(|v| v as i32);
                 [v[0], v[1], v[2], c[3]]
             });
         } else {
-            map_rgb(&mut frame, |c| self.change::<false>(c.map(f32::from), 255.0).map(|v| v as u8));
+            map_rgb(&mut frame, |c| self.change(c.map(f32::from), 255.0).map(|v| v as u8));
         }
         out.push(frame);
         Ok(())

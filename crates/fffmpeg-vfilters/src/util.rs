@@ -268,6 +268,7 @@ pub fn fill_color(fmt: PixelFormat, color: &ColorInfo, rgba: [u8; 4]) -> Fill {
                 PixelFormat::Rgba | PixelFormat::Rgba64le => vec![r, g, b, a],
                 PixelFormat::Bgra => vec![b, g, r, a],
                 PixelFormat::Bgr0 => vec![b, g, r, 255],
+                PixelFormat::Rgb0 => vec![r, g, b, 255],
                 PixelFormat::Argb => vec![a, r, g, b],
                 _ => vec![a, b, g, r],
             };
