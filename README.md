@@ -498,7 +498,7 @@ differ: the standard deviation is 0.28–0.41 dB from `faster` on, 0.5 dB for `v
 0.83 dB for `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
 up to 2 dB lower at CRF 18. The bit rate at the same CRF was 6–16 % lower on average (`ultrafast`
 34 %); with `medium` 0.66–1.11× for single clips. With `-tune psnr` and `-tune ssim` the mean
-is within 0.02–0.17 dB for `veryfast`, `medium` and `slow`, but with the latter single clips spread by 1.0–1.2 dB; with `-tune zerolatency` the match is looser, too.
+is within 0.02–0.23 dB for `veryfast`, `medium` and `slow`, but with the latter single clips spread by 1.0–1.2 dB; with `-tune zerolatency` the match is looser, too.
 
 **Fades and flashes** are coded with explicit weights in P pictures from `superfast` on (not in Baseline streams):
 the look-ahead finds the change of brightness and checks that a weight pays. On five clips with fades, a cross-fade
@@ -525,16 +525,16 @@ Against libx264 at the same settings, on 530 pictures of six 720p clips one afte
 
 | | bits at equal PSNR | filler data, ours / x264 | buffer empty (pictures), ours / x264 |
 |---|---|---|---|
-| `veryfast`, CBR, buffer 1 s | −12 % | 0–6 % / 14–24 % | 0 / 0 |
-| `medium`, CBR, buffer 2 s | −13 % | 0–6 % / 11–13 % | 0 / 0 |
-| `medium`, average at half the maximum rate, buffer 1 s | −10 % | – | 0 / 0 |
-| `veryfast -tune zerolatency`, CBR, buffer 0.5 s | −4 % | 2–11 % / 7–12 % | 0 / 0 |
+| `veryfast`, CBR, buffer 1 s | −28 % | 0–6 % / 14–24 % | 0 / 0 |
+| `medium`, CBR, buffer 2 s | −31 % | 0–5 % / 11–13 % | 0 / 0 |
+| `medium`, average at half the maximum rate, buffer 1 s | −11 % | – | 0 / 0 |
+| `veryfast -tune zerolatency`, CBR, buffer 0.5 s | −5 % | 2–11 % / 7–12 % | 0 / 0 |
 | the same with `-intra-refresh 1`, buffer 0.1 s | −1 % | 3–12 % / 9–14 % | 0 / 0 |
 | `ultrafast`, likewise | −47 % | 2–11 % / 8–12 % | 0 / 0 |
 | `superfast`, likewise, buffer for one picture | −23 % | 15–18 % / 15–22 % | 0 / 55 |
 
-The bit rate is met within 1.2 % (libx264: 1.1 %, and up to 6 % below the average in the third row). At a constant rate with a
-buffer of 0.5 to 2 s the worst single picture is 0.3 to 1.4 dB lower than libx264's. A buffer for one picture is too small for
+The bit rate is met within 1.2 %, 1.8 % in the third row (libx264: 1.1 %, and up to 6 % below the average there). The worst single
+picture is 0.4 to 1.6 dB better than libx264's in the first three rows and 0.2 to 0.6 dB lower in the fourth. A buffer for one picture is too small for
 some of these pictures at 1 and 2 Mbit/s even with the coarsest quantiser: they are coded without most of their residual, so that none is
 late. The worst one was 2.4 dB lower than libx264's at 1 Mbit/s, where that one's buffer ran empty 52 times.
 
@@ -546,14 +546,14 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −4 / −3 % | −9 / −9 % | −12 / −11 % | −13 / −12 % | −13 / −10 % |
+| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −5 / −3 % | −9 / −9 % | −12 / −11 % | −14 / −12 % | −13 / −11 % |
 
 These are the defaults of both, which in libx264 give up some PSNR and SSIM for the look of the picture. With the same `-tune` on both sides
 (`-tune psnr`: PSNR; `-tune ssim`: SSIM):
 
 | | `veryfast` | `medium` | `slow` |
 |---|---|---|---|
-| `-tune psnr` | −4 % | 0 % | +1 % |
+| `-tune psnr` | −4 % | 0 % | 0 % |
 | `-tune ssim` | −4 % | −2 % | −1 % |
 
 From `superfast` on, single clips range from −27 % to +7 % (PSNR), with `medium` from −21 % to +1 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
@@ -564,7 +564,7 @@ quantiser):
 | `ultrafast` | **+10 % / +9 %** | +42 % / +70 % | +55 % / +84 % | +73 % PSNR / +99 % SSIM |
 | `superfast` | −16 % / −28 % | +8 % / +11 % | +19 % / +20 % | +35 % PSNR / +30 % SSIM |
 | `veryfast` | −27 % / −39 % | −6 % / −5 % | +4 % / +3 % | +17 % PSNR / +12 % SSIM |
-| `medium` (default) | −36 % / −46 % | −18 % / −15 % | −9 % / −9 % | +2 % PSNR / −1 % SSIM |
+| `medium` (default) | −36 % / −46 % | −18 % / −16 % | −9 % / −9 % | +2 % PSNR / −1 % SSIM |
 | `slow` | −38 % / −48 % | −21 % / −18 % | −13 % / −12 % | −2 % PSNR / −4 % SSIM |
 
 `ultrafast` stays within Constrained Baseline, as libx264's does (no B pictures, no CABAC, no 8x8 transform), for
@@ -577,38 +577,38 @@ Encoding time relative to libx264 at the same preset and CRF 25 (both through th
 clips and a test pattern, 720p and 1080p, on GitHub's 4 vCPU runners, best of three; ranges are over the runs;
 below 1 is faster; `scripts/bench.py --encoder` measures it):
 
-| | x86-64 (EPYC 9V74), one thread | all threads | arm64 (Neoverse N2 and V3), one thread | all threads |
+| | x86-64 (EPYC 9V74), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
 |---|---|---|---|---|
-| `ultrafast` | 1.69–1.71 | 1.42–1.44 | 1.17–1.18 | 1.06–1.08 |
-| `superfast` | 1.09–1.11 | 1.06–1.07 | 0.84–0.85 | 0.80–0.81 |
-| `veryfast` | 0.80–0.81 | 0.85 | 0.66 | 0.65–0.66 |
-| `faster` | 0.79–0.80 | 0.80–0.81 | 0.60 | 0.57 |
-| `fast` | 0.81 | 0.80–0.81 | 0.57 | 0.54 |
-| `medium` (default) | 0.90 | 0.88–0.89 | 0.63 | 0.58 |
-| `slow` | 0.92 | 0.92 | 0.66–0.67 | 0.59 |
-| `slower` | 0.90 | 0.93 | 0.71 | 0.64 |
-| `veryslow` | 0.71 | 0.67 | 0.59 | 0.49 |
+| `ultrafast` | 1.70 | 1.45 | 1.21 | 1.14–1.15 |
+| `superfast` | 1.10 | 1.07 | 0.88 | 0.88–0.89 |
+| `veryfast` | 0.81 | 0.84 | 0.68–0.69 | 0.70 |
+| `faster` | 0.79 | 0.79 | 0.62 | 0.59–0.60 |
+| `fast` | 0.79 | 0.77 | 0.60–0.61 | 0.57 |
+| `medium` (default) | 0.84 | 0.81 | 0.62 | 0.57–0.58 |
+| `slow` | 0.85 | 0.83 | 0.64–0.65 | 0.55–0.56 |
+| `slower` | 0.88–0.90 | 0.86–0.88 | 0.67 | 0.57 |
+| `veryslow` | 0.68–0.70 | 0.63–0.65 | 0.52 | 0.41 |
 
-From `veryfast` on libx264 takes longer, for more bits. Other x86-64 processors (EPYC 7763, Xeon 6975P-C, 8370C and 8573C) gave 0.91–0.97 for
-`medium`, 0.91–0.97 for `slow` and 0.95–0.99 for `slower` (EPYC 7763, Xeon 8370C) with one thread. Single clips differ: on x86-64 the two clips with much
-motion (a crowd, ducks on water) take up to 1.06 times as long as with libx264 with `fast`, 1.13 to 1.23 times with `medium` and 1.05 to
-1.19 times with `slow`; a video conference takes 0.54 to 0.66 times as long from `fast` to `slow`. `-tune psnr` and `-tune ssim` search
-longer: `medium` then takes 1.37 to 1.43 times as long as libx264 with the same tune on x86-64.
+From `veryfast` on libx264 takes longer, for more bits. An EPYC 9V45 gave 0.89–0.95 from `veryfast` to `slow` with one thread and
+0.78–0.85 with all. Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
+times as long as with libx264 from `veryfast` to `slow`; with one thread up to 1.03 times on the EPYC 9V74 and up to 1.12 times on the 9V45. A video conference takes
+0.52 to 0.68 times as long from `faster` to `slow`. `medium -tune psnr` takes 1.22 to 1.29 times as long as libx264 with the same tune on x86-64
+(one thread; EPYC 7763 and 9V45).
 
 Speed relative to OpenH264 (same clips, machines and runs; CRF 25 against QP 27, so not at equal quality; geometric mean over the
 machines; above 1 is slower), ours / x264:
 
 | | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
 |---|---|---|---|---|
-| `ultrafast` | 0.95 / 0.56 | 0.76 / 0.53 | 0.83 / 0.71 | 0.62 / 0.58 |
-| `superfast` | 1.14 / 1.03 | 0.92 / 0.86 | 0.95 / 1.14 | 0.70 / 0.88 |
-| `veryfast` | 1.49 / 1.84 | 1.21 / 1.43 | 1.31 / 1.99 | 0.95 / 1.46 |
-| `faster` | 2.45 / 3.09 | 1.91 / 2.37 | 2.17 / 3.64 | 1.47 / 2.56 |
-| `fast` | 3.20 / 3.94 | 2.44 / 3.04 | 2.68 / 4.73 | 1.83 / 3.38 |
-| `medium` (default) | 4.19 / 4.67 | 3.21 / 3.64 | 3.59 / 5.74 | 2.42 / 4.17 |
-| `slow` | 6.66 / 7.25 | 5.14 / 5.61 | 5.89 / 8.89 | 3.85 / 6.51 |
-| `slower` | 12.19 / 13.51 | 9.57 / 10.33 | 10.77 / 15.08 | 6.27 / 9.77 |
-| `veryslow` | 16.86 / 23.74 | 12.91 / 19.35 | 15.11 / 25.46 | 8.50 / 17.51 |
+| `ultrafast` | 0.95 / 0.56 | 0.77 / 0.53 | 0.83 / 0.69 | 0.64 / 0.55 |
+| `superfast` | 1.14 / 1.04 | 0.92 / 0.86 | 0.95 / 1.08 | 0.72 / 0.81 |
+| `veryfast` | 1.50 / 1.86 | 1.20 / 1.44 | 1.30 / 1.90 | 0.96 / 1.38 |
+| `faster` | 2.49 / 3.14 | 1.88 / 2.37 | 2.12 / 3.41 | 1.44 / 2.41 |
+| `fast` | 3.17 / 4.01 | 2.36 / 3.06 | 2.68 / 4.46 | 1.80 / 3.17 |
+| `medium` (default) | 3.98 / 4.75 | 2.96 / 3.64 | 3.37 / 5.43 | 2.25 / 3.92 |
+| `slow` | 6.29 / 7.38 | 4.67 / 5.63 | 5.44 / 8.44 | 3.44 / 6.19 |
+| `slower` | 12.03 / 13.54 | 8.63 / 9.91 | 10.30 / 15.39 | 6.11 / 10.72 |
+| `veryslow` | 16.66 / 24.15 | 11.68 / 18.34 | 14.34 / 27.43 | 8.30 / 20.45 |
 
 ### Things ffmpeg does not have
 
@@ -762,6 +762,10 @@ assertions are "every packet has the same timestamps, flags and payload hash as 
 reports", "ffmpeg decodes our file to bit-identical samples" and "ffmpeg reads our file
 without printing a single warning".
 
+On macOS, `tests/blocks.rs` runs the jobs that need the most memory with an allocator that looks for memory errors, and
+`scripts/check-blocks.sh` (nightly toolchain) runs that allocator's own tests with the address and the thread sanitizer and in Miri.
+`FFFMPEG_BLOCKS_CLIPS=<directory>` makes the former read real clips as well.
+
 ### Command-line compatibility corpus
 
 `tests/compat/corpus*.txt` holds command lines as they are found in the wild (shell recipes, and what
@@ -812,24 +816,29 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 66 | 58 | 8 | 0 | 1.89× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 66 | 65 | 1 | 0 | 2.17× |
+| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.59× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.90× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
-Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×.
-Against ffmpeg 8.0.1 nearly every row of audio, remuxing, FFV1 and MJPEG is closer (`EQ + compressor` 1.36×, it was 3.00×;
-resampling 3.95×, it was 20×). 2.17× is the number to go by.
+**The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
+two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
+SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
+1.98× and 2.26×.
+Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
+a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
 
-**The closest jobs on x86-64:**
+**The slowest and the closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| AV1 1080p decode → null (rav1d vs dav1d; 0.97× on AArch64) | 1.113 s | 1.182 s | 0.94× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 9.050 s | 8.782 s | 1.03× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.295 s | 4.120 s | 1.04× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 7.667 s | 7.317 s | 1.05× |
-| H.264 decode → null, camera: ducks 720p50, CRF 23 (all cores) | 2.170 s | 1.948 s | 1.11× |
+| 1080p → MPEG-2 (8 Mbit/s, 2 B pictures) | 0.819 s | 3.081 s | 0.27× |
+| MPEG-2 1080p decode → null | 0.154 s | 0.315 s | 0.49× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.574 s | 1.406 s | 1.12× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 2.064 s | 1.836 s | 1.12× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 2.465 s | 2.192 s | 1.12× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.173 s | 2.796 s | 1.13× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 5.846 s | 5.079 s | 1.15× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -1024,6 +1033,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   file has no times; its Matroska and NUT files get one tick per frame, and MP4 and MPEG-TS fail.
 * **Frame rate guesses**: where no usual rate fits the times, `r_frame_rate` is the clock of the file, as in ffmpeg, but a
   constant-rate output takes the average rate; ffmpeg then writes up to 90000 frames a second.
+* **Cropping of HEIC and AVIF pictures in tiles**: when the file says that the whole picture is to be cropped (`clap`), it is, as
+  the standard (ISO/IEC 23008-12) has it. ffmpeg leaves such a picture uncropped, so ours is the smaller one.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
@@ -1062,6 +1073,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
   not bit-exact with ffmpeg on B-frames.
+* **macOS: blocks of 256 KB and more** (pictures, mostly) come from an allocator of our own, which makes decoding on all cores take
+  less memory. `FFFMPEG_BLOCKS=off` in the environment turns it off, to rule it out when something looks wrong;
+  `FFFMPEG_BLOCKS=check` looks for memory errors in such blocks and ends the program with a message when there is one (slower,
+  and with more memory).
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
@@ -1096,10 +1111,12 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
-  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
-* **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
-  ffmpeg: on x86-64 (EPYC 9V45 and 7763, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.27–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
-  decoding 0.39–0.87, encoding 0.35–0.71.
+  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
+* **MPEG-1 / MPEG-2 speed**: MPEG-2 jobs of `scripts/bench.py` in 1080p on GitHub's runners with four CPUs, times as fast as ffmpeg 8.0.1.
+  AArch64 (Neoverse-N2): decoding 1.48–1.72 on all cores, 1.09–1.13 with one thread; encoding 1.52–1.89 on all cores, 1.19–1.34
+  with one thread. x86-64 (Intel Xeon 6975P-C and Platinum 8370C): decoding 1.14–1.32 on all cores, 1.03–1.17 with one thread;
+  encoding 1.05–1.39 on all cores, 1.00–1.09 with one thread. With `-q:v 4` our files are 2 to 4 % smaller with
+  0.10 to 0.11 dB less PSNR, at 8 Mbit/s 1 % larger with 0.04 to 0.10 dB less.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no

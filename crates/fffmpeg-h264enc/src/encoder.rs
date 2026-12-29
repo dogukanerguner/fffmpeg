@@ -1892,10 +1892,10 @@ mod tests {
             (&[("preset", "veryfast"), ("crf", "26")], 0xbda2_f481_1bb7_837a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x3cd8_8be4_7de1_8aa3,
+                0x2968_f892_4f2f_1b2d,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3eae_a65b_5c99_b959),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xb7e0_4e74_e452_a143),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xb597_b7d5_4f82_577c),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe837_16b8_1896_3800),
         ];
         let got: Vec<u64> = cases
             .iter()

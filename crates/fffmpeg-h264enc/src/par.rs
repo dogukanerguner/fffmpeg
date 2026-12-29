@@ -297,7 +297,7 @@ const LAG: usize = 2;
 /// with threads that lost their processors, and then sleeping is right: a thread that
 /// merely yields goes to the back of the run queue on a busy machine, and one that
 /// keeps spinning takes the processor from the threads it waits for.
-const SPIN_TIME: std::time::Duration = std::time::Duration::from_micros(100);
+const SPIN_TIME: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// The longest a sleeping worker stays asleep: wake-ups are not guaranteed (the
 /// sleeper count is read without the lock), this bounds what a missed one costs.
@@ -306,11 +306,13 @@ const NAP: std::time::Duration = std::time::Duration::from_micros(300);
 /// A row publishes its progress every so many macroblocks (and when its worker lets
 /// go of it): the cache line that holds the counter then stops travelling between
 /// processors all the time.
-const STRIDE: usize = 4;
+const STRIDE: usize = 2;
 
 /// A worker only takes up a row that has this many macroblocks ready (less in narrow
-/// pictures), so that it does not change rows after every macroblock.
-const RUN: usize = 8;
+/// pictures), so that it does not change rows after every macroblock. Not more: where the
+/// costly macroblocks of a picture lie close together hardly any rows can run beside each other as it
+/// is (8 took 8 % more time with four threads on a test pattern).
+const RUN: usize = 2;
 
 /// How many macroblocks a worker does before it gives its row up for reassignment.
 const STRETCH: usize = 16;

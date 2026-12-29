@@ -1,7 +1,7 @@
 //! Prediction units: their syntax, merge candidates, motion vector prediction
 //! (H.265 clauses 7.3.8.6 and 8.5.3.2) and the prediction itself.
 use crate::cabac::*;
-use crate::ctu::{paint, Cu, Part, SliceDecoder, MODE_INTRA};
+use crate::ctu::{paint, Cu, Part, SliceDecoder};
 use crate::inter::{self, Plane, Spare, Target, Weighting};
 use crate::pic::{Motion, Mv, Pixel, DONE};
 use crate::slice::SliceType;
@@ -176,8 +176,10 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         Mv { x: v[0] as i16, y: v[1] as i16 }
     }
 
-    /// The motion at a neighbouring position, if it may be used (6.4.2).
-    fn neighbour(&self, pb: Pb, x: i32, y: i32) -> Option<Motion> {
+    /// The motion at a neighbouring position (6.4.2); that of no list if it may not be used, as
+    /// at an intra block.
+    #[inline]
+    fn neighbour(&self, pb: Pb, x: i32, y: i32) -> Motion {
         let inside = x >= pb.cx && y >= pb.cy && x < pb.cx + pb.cs && y < pb.cy + pb.cs;
         let there = if inside {
             // the second quarter comes before the third
@@ -185,11 +187,46 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         } else {
             self.available(pb.x, pb.y, x, y)
         };
-        if !there || self.mode_at(x as usize, y as usize) == MODE_INTRA {
-            return None;
+        if !there {
+            return Motion::NONE;
         }
+        self.motion_at(x, y)
+    }
+
+    #[inline(always)]
+    fn motion_at(&self, x: i32, y: i32) -> Motion {
         // SAFETY: a block of this picture, which only this thread writes.
-        Some(unsafe { self.pic.motion.at(y as usize / 4 * self.info.unit_w + x as usize / 4) })
+        unsafe { self.pic.motion.at(y as usize / 4 * self.info.unit_w + x as usize / 4) }
+    }
+
+    /// The motion at the lower end of the left edge (A1), at the right end of the upper edge
+    /// (B1), and at the upper left corner (B2): as `neighbour`, but it takes less to find out
+    /// whether they are there.
+    #[inline]
+    fn at_left(&self, pb: Pb) -> Motion {
+        if self.beside(pb.x as usize) {
+            self.motion_at(pb.x - 1, pb.y + pb.h - 1)
+        } else {
+            Motion::NONE
+        }
+    }
+
+    #[inline]
+    fn at_top(&self, pb: Pb) -> Motion {
+        if self.above(pb.y as usize) {
+            self.motion_at(pb.x + pb.w - 1, pb.y - 1)
+        } else {
+            Motion::NONE
+        }
+    }
+
+    #[inline]
+    fn at_corner(&self, pb: Pb) -> Motion {
+        if self.corner(pb.x as usize, pb.y as usize) {
+            self.motion_at(pb.x - 1, pb.y - 1)
+        } else {
+            Motion::NONE
+        }
     }
 
     // ------------------------------------------------------------------ merge mode
@@ -211,39 +248,46 @@ impl<P: Pixel> SliceDecoder<'_, P> {
 
     fn merge_list(&self, part: Part, pb: Pb, wanted: usize) -> Motion {
         let level = self.pps.log2_par_mrg_level;
-        let near = |x: i32, y: i32| {
-            if pb.x >> level == x >> level && pb.y >> level == y >> level {
-                return None;
-            }
-            self.neighbour(pb, x, y)
-        };
+        // blocks that are merged in parallel do not see each other
+        let apart = |x: i32, y: i32| pb.x >> level != x >> level || pb.y >> level != y >> level;
+        macro_rules! near {
+            ($x:expr, $y:expr, $motion:expr) => {
+                if apart($x, $y) {
+                    $motion
+                } else {
+                    Motion::NONE
+                }
+            };
+        }
         let second = pb.index == 1;
         let beside = matches!(part, Part::Columns | Part::ColumnsLeft | Part::ColumnsRight);
         let stacked = matches!(part, Part::Rows | Part::RowsUp | Part::RowsDown);
         let mut list = [Motion::NONE; 6];
         let mut n = 0;
-        // the next candidate, and the end of the search if it is the one
+        // the next candidate if it is none of those before, and the end of the search if it is
+        // the one
         macro_rules! add {
-            ($m:expr) => {
-                if let Some(m) = $m {
+            ($m:expr $(, $but:expr)*) => {{
+                let m = $m;
+                if m.exists() $(&& m != $but)* {
                     if n == wanted {
                         return m;
                     }
                     list[n] = m;
                     n += 1;
                 }
-            };
+            }};
         }
-        let a1 = if second && beside { None } else { near(pb.x - 1, pb.y + pb.h - 1) };
+        let a1 = if second && beside { Motion::NONE } else { near!(pb.x - 1, pb.y + pb.h - 1, self.at_left(pb)) };
         add!(a1);
         // what B0 and B2 are compared with is the motion at B1 even where B1 itself is
         // dropped for being that of A1
-        let b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
-        add!(b1.filter(|m| a1 != Some(*m)));
-        add!(near(pb.x + pb.w, pb.y - 1).filter(|m| b1 != Some(*m)));
-        add!(near(pb.x - 1, pb.y + pb.h).filter(|m| a1 != Some(*m)));
+        let b1 = if second && stacked { Motion::NONE } else { near!(pb.x + pb.w - 1, pb.y - 1, self.at_top(pb)) };
+        add!(b1, a1);
+        add!(near!(pb.x + pb.w, pb.y - 1, self.neighbour(pb, pb.x + pb.w, pb.y - 1)), b1);
+        add!(near!(pb.x - 1, pb.y + pb.h, self.neighbour(pb, pb.x - 1, pb.y + pb.h)), a1);
         if n < 4 {
-            add!(near(pb.x - 1, pb.y - 1).filter(|m| a1 != Some(*m) && b1 != Some(*m)));
+            add!(near!(pb.x - 1, pb.y - 1, self.at_corner(pb)), a1, b1);
         }
         let b_slice = self.h.kind == SliceType::B;
         if self.h.temporal_mvp && n < self.h.max_merge {
@@ -253,7 +297,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                     (m.mv[l], m.ref_idx[l]) = (mv, 0);
                 }
             }
-            if m != Motion::NONE {
+            if m.exists() {
                 list[n] = m;
                 n += 1;
             }
@@ -309,27 +353,22 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 Some(if r.long_term { m.mv[k] } else { scale(m.mv[k], self.poc - r.poc, self.poc - target.poc) })
             })
         };
-        let left = [(pb.x - 1, pb.y + pb.h), (pb.x - 1, pb.y + pb.h - 1)].map(|(x, y)| self.neighbour(pb, x, y));
-        let have_left = left[0].is_some() || left[1].is_some();
-        let [a0, a1] = &left;
-        let a0 = a0.as_ref();
-        let a1 = a1.as_ref();
-        let mut a = a0
-            .and_then(exact)
-            .or_else(|| a1.and_then(exact))
-            .or_else(|| a0.and_then(scaled))
-            .or_else(|| a1.and_then(scaled));
+        let left = [self.neighbour(pb, pb.x - 1, pb.y + pb.h), self.at_left(pb)];
+        let have_left = left[0].exists() || left[1].exists();
+        let mut a = left.iter().find_map(exact);
+        if a.is_none() && have_left {
+            a = left.iter().find_map(scaled);
+        }
         if let (Some(a), 0) = (a, wanted) {
             return a;
         }
-        let above = [(pb.x + pb.w, pb.y - 1), (pb.x + pb.w - 1, pb.y - 1), (pb.x - 1, pb.y - 1)]
-            .map(|(x, y)| self.neighbour(pb, x, y));
-        let mut b = above.iter().flatten().find_map(exact);
+        let above = [self.neighbour(pb, pb.x + pb.w, pb.y - 1), self.at_top(pb), self.at_corner(pb)];
+        let mut b = above.iter().find_map(exact);
         if !have_left {
             if b.is_some() {
                 a = b;
             }
-            b = above.iter().flatten().find_map(scaled);
+            b = above.iter().find_map(scaled);
         }
         let mut list = [Mv::default(); 3];
         let mut n = 0;
@@ -382,6 +421,60 @@ impl<P: Pixel> SliceDecoder<'_, P> {
 
     // ------------------------------------------------------------------ prediction
 
+    /// Prediction without weights of luma (`first` 0), or of both chroma planes (1), which have
+    /// all but the samples in common. `TAPS` of the filter, and fractional bits of the vectors.
+    #[inline(always)]
+    fn predict_plainly<const TAPS: usize, const FRAC: u32>(
+        &mut self,
+        first: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+        m: &Motion,
+        lists: &[usize],
+        there: [usize; 2],
+    ) {
+        let (sub_x, sub_y) = self.sps.sub(first);
+        let depth = if first == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
+        let (px, py, size) = (x >> sub_x, y >> sub_y, (w >> sub_x, h >> sub_y));
+        let (pw, ph) = self.pic.size[first];
+        // (quarters of a sample are two eighths where chroma has all samples)
+        let more = (FRAC - 2 - sub_x, FRAC - 2 - sub_y);
+        let sources = [lists[0], lists[lists.len() - 1]].map(|l| {
+            let vector = ((m.mv[l].x as i32) << more.0, (m.mv[l].y as i32) << more.1);
+            let rows = (there[l] >> sub_y).min(ph);
+            (l, vector, inter::locate::<TAPS, FRAC>((px, py), size, vector, (pw, rows)))
+        });
+        for c in first..=2 * first {
+            // SAFETY: as in `samples`.
+            let dst = unsafe { self.planes[c].get_mut(py * pw + px..(py + size.1) * pw) };
+            let scratch = &mut *self.scratch;
+            let [a, _, spare] = &mut *scratch.blocks;
+            for (n, (l, vector, from)) in sources.iter().take(lists.len()).enumerate() {
+                let samples = &self.ref_planes[*l][m.ref_idx[*l] as usize][c];
+                // the last prediction goes to the picture at once, the other waits in `a`
+                let target = match (n, n + 1 == lists.len()) {
+                    (0, true) => Target::Picture(&mut *dst, pw, None),
+                    (0, false) => Target::Block(&mut *a),
+                    _ => Target::Picture(&mut *dst, pw, Some(&*a)),
+                };
+                let spare = Spare { area: &mut *scratch.area, block: &mut *spare };
+                if let Some(r) = from {
+                    // SAFETY: these rows are published.
+                    let data = unsafe { samples.get(r.clone()) };
+                    inter::fetch_inside::<P, TAPS, FRAC>(data, pw, size, *vector, depth, spare.block, target);
+                    continue;
+                }
+                // the rows the filter takes in, and one more for vectors that read past the block
+                let (first, end) = inter::rows(py as i32, size.1, *vector, c > 0, ph);
+                let end = (end + 1).min(there[*l] >> sub_y).min(ph);
+                // SAFETY: these rows are published.
+                let data = unsafe { samples.get(first * pw..end * pw) };
+                let plane = Plane { data, first, w: pw, h: ph };
+                inter::fetch(plane, px as i32, py as i32, size, *vector, c > 0, depth, spare, target);
+            }
+        }
+    }
+
     fn predict_inter(&mut self, x: usize, y: usize, w: usize, h: usize, m: &Motion) {
         let lists: &[usize] = match m.ref_idx {
             [_, -1] => &[0],
@@ -396,6 +489,13 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             let (_, end) = inter::rows(y as i32, h, (m.mv[l].x as i32, m.mv[l].y as i32), false, height);
             let rows = if end + 1 >= height { DONE } else { end + 1 };
             there[l] = self.refs[l][m.ref_idx[l] as usize].pic.wait(rows);
+        }
+        if self.h.weights.is_none() {
+            self.predict_plainly::<8, 2>(0, (x, y), (w, h), m, lists, there);
+            if self.sps.planes() > 1 {
+                self.predict_plainly::<4, 3>(1, (x, y), (w, h), m, lists, there);
+            }
+            return;
         }
         for c in 0..self.sps.planes() {
             let (chroma, (sub_x, sub_y)) = ((c > 0) as usize, self.sps.sub(c));

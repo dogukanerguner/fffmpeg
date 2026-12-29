@@ -3,19 +3,20 @@ use crate::bits::Writer;
 use crate::dct;
 use crate::header::{Picture, Scan, Sequence, FRAME};
 use crate::motion::{Block16, Search};
+use crate::simd::{sad, Cpu, Native};
 use crate::slice::{bands, saturate, shifts, Band, Job, Mode, Planes};
 use crate::tables::*;
 use rayon::prelude::*;
 use std::sync::LazyLock;
 
-/// Codes by run and level, with a place for the sign: `(code, length)`, length 0 if there is none.
-struct Codes([[(u32, u8); 41]; 32]);
+/// Codes by run and level, with a place for the sign: `code << 8 | length`, 0 if there is none.
+struct Codes([[u32; 64]; 32]);
 
 static CODES: LazyLock<[Codes; 2]> = LazyLock::new(|| {
     [&COEFFICIENTS_ZERO, &COEFFICIENTS_ONE].map(|list| {
-        let mut t = Codes([[(0, 0); 41]; 32]);
+        let mut t = Codes([[0; 64]; 32]);
         for &(code, len, run, level) in list {
-            t.0[usize::from(run)][usize::from(level)] = (u32::from(code) << 1, len + 1);
+            t.0[usize::from(run)][usize::from(level)] = u32::from(code) << 9 | u32::from(len + 1);
         }
         t
     })
@@ -87,7 +88,9 @@ pub(crate) fn plan(
     (rows.into_iter().flat_map(|r| r.0).collect(), left)
 }
 
-/// Code `source` as the picture `pic` says, predicted as [`plan`] found.
+/// Code `source` as the picture `pic` says, predicted as [`plan`] found; `recon` is room for
+/// what a decoder makes of it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame(
     seq: &Sequence,
     pic: &Picture,
@@ -96,13 +99,13 @@ pub(crate) fn frame(
     refs: [Option<&Planes>; 2],
     choices: Vec<Choice>,
     set: &Settings,
+    mut recon: Planes,
 ) -> Coded {
     let (across, down) = seq.blocks();
     let mut pic = *pic;
     let codes = f_codes(seq.mpeg2, pic.kind, &choices);
     pic.f_code = codes;
     let job = Job { seq, pic: &pic, scan: matrices, refs, partner: None, across, down };
-    let mut recon = Planes::new(across, down, seq.chroma);
     let mut done = vec![false; across * down];
     let coder = Coder::new(&job, source, set);
     let one = |mut band: Band| {
@@ -156,6 +159,23 @@ struct Chooser<'a> {
 
 impl Chooser<'_> {
     fn run(&self) -> (Vec<Choice>, f64) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::wide() {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has what `run_wide` is compiled for.
+            return unsafe { self.run_wide() };
+        }
+        self.run_on()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn run_wide(&self) -> (Vec<Choice>, f64) {
+        self.run_on()
+    }
+
+    #[inline(always)]
+    fn run_on(&self) -> (Vec<Choice>, f64) {
         let across = self.job.across;
         let mut out: Vec<Choice> = Vec::with_capacity(across);
         let mut left = [[0; 2]; 2];
@@ -214,6 +234,7 @@ impl Chooser<'_> {
         f64::from(squares) / 256.0 - if c.intra { mean * mean } else { 0.0 }
     }
 
+    #[inline(always)]
     fn choose(&self, x: usize, left: [[i32; 2]; 2], last: Option<&Choice>) -> Choice {
         let (across, down) = (self.job.across, self.job.down);
         let pitch = self.source.stride[0];
@@ -249,10 +270,12 @@ impl Chooser<'_> {
                 near[1] /= 2;
                 reach[1] /= 2;
             }
-            Some(Search { from, block, pitch, x: x as i32 * 16, y: y as i32, h, reach, price, near }.run(more))
+            let search = Search { from, block, pitch, x: x as i32 * 16, y: y as i32, h, reach, price, near };
+            let (v, cost) = search.run(more);
+            Some((v, cost, search.rate(v)))
         };
         let mut best = Choice { intra: true, ..Default::default() };
-        let mut cost = flatness(block, pitch) + ((40 * price) >> 4);
+        let mut cost = u32::MAX;
         let bidirectional = self.job.pic.kind == 3;
         // (a macroblock that goes on like the last one may cost nothing)
         let extra = |dirs: u8| match (bidirectional, last) {
@@ -263,7 +286,7 @@ impl Chooser<'_> {
         let mut found = [None, None];
         for s in 0..1 + usize::from(bidirectional) {
             found[s] = search(s, None, &near[s]);
-            if let Some((v, c)) = found[s] {
+            if let Some((v, c, _)) = found[s] {
                 let dirs = [FORWARD, BACKWARD][s];
                 let c = c + extra(dirs);
                 if c < cost {
@@ -273,7 +296,7 @@ impl Chooser<'_> {
                 }
             }
         }
-        if let [Some((f, cf)), Some((b, cb))] = found {
+        if let [Some((f, _, rf)), Some((b, _, rb))] = found {
             let mut patch: Block16 = [0; 256];
             let (px, py) = (x as i32 * 32, self.row as i32 * 32);
             for (s, v, average) in [(0, f, false), (1, b, true)] {
@@ -283,9 +306,8 @@ impl Chooser<'_> {
             }
             let dirs = FORWARD | BACKWARD;
             // the vectors cost what they cost alone
-            let rates =
-                [(0, f, cf), (1, b, cb)].map(|(s, v, c)| c - self.distance(s, v, x, block, pitch)).iter().sum::<u32>();
-            let c = crate::motion::sad(block, pitch, &patch, 16, 16) + rates + extra(dirs);
+            let rates = rf + rb + extra(dirs);
+            let c = rates + sad::<false, false>(block, pitch, &patch, 16, 16, cost.saturating_sub(rates));
             if c < cost {
                 (best, cost) = (Choice { intra: false, dirs, mv: [[f, b]; 2], ..Default::default() }, c);
             }
@@ -297,7 +319,8 @@ impl Chooser<'_> {
                 let mut sum = extra(0) + ((4 * price) >> 4);
                 for mine in 0..2 {
                     let hint = [[whole[0], whole[1] / 2]];
-                    let tries = [0, 1].map(|other| search(s, Some((mine, other)), &hint).map(|(v, c)| (c, v, other)));
+                    let tries =
+                        [0, 1].map(|other| search(s, Some((mine, other)), &hint).map(|(v, c, _)| (c, v, other)));
                     if let Some((cost, v, other)) = tries.into_iter().flatten().min() {
                         sum += cost;
                         c.mv[mine][s] = v;
@@ -309,37 +332,35 @@ impl Chooser<'_> {
                 }
             }
         }
+        let own = (40 * price) >> 4;
+        if cost >= own && flatness(block, pitch) + own <= cost {
+            best = Choice { intra: true, ..Default::default() };
+        }
         best
-    }
-
-    /// The differences of the prediction from `v` alone.
-    fn distance(&self, s: usize, v: [i32; 2], x: usize, block: &[u8], pitch: usize) -> u32 {
-        let Some(r) = self.job.refs[s] else { return 0 };
-        let mut patch: Block16 = [0; 256];
-        let (px, py) = (x as i32 * 32, self.row as i32 * 32);
-        crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, false);
-        crate::motion::sad(block, pitch, &patch, 16, 16)
     }
 }
 
 /// The differences from the mean of each 8x8 block: what an intra macroblock has to code.
+#[inline(always)]
 fn flatness(block: &[u8], pitch: usize) -> u32 {
     let mut total = 0;
-    for (by, bx) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
-        let rows = || (by..by + 8).map(|y| &block[y * pitch + bx..][..8]);
-        let mean = (rows().flatten().map(|&v| u32::from(v)).sum::<u32>() + 32) >> 6;
-        total += rows().flatten().map(|&v| u32::from(v).abs_diff(mean)).sum::<u32>();
+    for half in [block, &block[pitch * 8..]] {
+        let (left, right) = crate::simd::sums_from(half, pitch, 0, 0);
+        let mean = |sum: u32| ((sum + 32) >> 6) as u8;
+        let (left, right) = crate::simd::sums_from(half, pitch, mean(left), mean(right));
+        total += left + right;
     }
     total
 }
 
 /// A block after the quantisation.
-#[derive(Clone, Copy)]
 struct Levels {
-    /// In the order of the scan.
+    /// The coefficients as [`dct::fdct`] gives them.
+    coef: [[f32; 8]; 8],
+    /// In the order of the scan; what [`Levels::set`] does not name is not valid.
     level: [i16; 64],
-    /// One behind the last that is not zero.
-    end: usize,
+    /// A bit for each level that is not zero, that of the first one lowest.
+    set: u64,
 }
 
 struct Coder<'a> {
@@ -349,8 +370,13 @@ struct Coder<'a> {
     /// quantiser_scale.
     scale: i32,
     /// Levels per unit of a coefficient, by its place in a block.
-    recip: [[f32; 64]; 4],
+    recip: [[[f32; 8]; 8]; 4],
     most: f32,
+    /// Squared differences of a predicted block, luma and chroma, below which every level is
+    /// zero: no coefficient is larger than the root of their sum.
+    empty: [u32; 2],
+    /// The place in the scan by the place in a block.
+    order: [u8; 64],
 }
 
 struct Memory {
@@ -365,16 +391,43 @@ impl<'a> Coder<'a> {
     fn new(job: &'a Job<'a>, source: &'a Planes, set: &'a Settings) -> Coder<'a> {
         let code = usize::from(set.quantiser) & 31;
         let scale = if job.pic.coarse { i32::from(COARSE_SCALE[code]) } else { code as i32 * 2 };
-        let mut recip = [[0f32; 64]; 4];
+        let mut recip = [[[0f32; 8]; 8]; 4];
+        let mut order = [0; 64];
         for (w, r) in recip.iter_mut().enumerate() {
             for n in 0..64 {
-                r[usize::from(job.scan.place[n])] = 16.0 / (f32::from(job.scan.weight[w][n]) * scale as f32);
+                let place = usize::from(job.scan.place[n]);
+                r[place >> 3][place & 7] = 16.0 * dct::scale(place) / (f32::from(job.scan.weight[w][n]) * scale as f32);
+                order[place] = n as u8;
             }
         }
-        Coder { job, source, set, scale, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 } }
+        let empty = [1, 3].map(|w| {
+            let least = job.scan.weight[w].iter().min().map_or(0.0, |&w| f32::from(w));
+            let first = (1.0 - set.rounding[1]).max(0.0) * least * scale as f32 / 16.0;
+            // (a little less, for what the transform's arithmetic adds)
+            (first * first * 0.999) as u32
+        });
+        Coder { job, source, set, scale, empty, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 }, order }
     }
 
     fn row(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::wide() {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has what `row_wide` is compiled for.
+            return unsafe { self.row_wide(band, choices) };
+        }
+        self.row_on::<Native, false>(band, choices)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn row_wide(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+        self.row_on::<crate::simd::Avx2, true>(band, choices)
+    }
+
+    /// (`WIDE` goes with [`crate::simd::Avx2`].)
+    #[inline(always)]
+    fn row_on<C: Cpu, const WIDE: bool>(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
         let row = band.first;
         let mut w = Writer::default();
         if self.job.seq.tall() {
@@ -387,9 +440,10 @@ impl<'a> Coder<'a> {
         w.put(0, 1);
         let mut m = Memory { pmv: Default::default(), dc: [0; 3], skipped: 0, last: None };
         self.reset_dc(&mut m);
+        let mut levels = [const { Levels { coef: [[0.0; 8]; 8], level: [0; 64], set: 0 } }; 12];
         for (x, c) in choices.iter().enumerate() {
             let edge = x == 0 || x + 1 == choices.len();
-            self.macroblock(&mut w, &mut m, band, x, c, edge);
+            self.macroblock::<C, WIDE>(&mut w, &mut m, band, x, c, edge, &mut levels);
         }
         w.finish()
     }
@@ -398,25 +452,36 @@ impl<'a> Coder<'a> {
         m.dc = [128 << self.job.pic.dc_precision; 3];
     }
 
-    fn macroblock(&self, w: &mut Writer, m: &mut Memory, band: &mut Band, x: usize, c: &Choice, edge: bool) {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn macroblock<C: Cpu, const WIDE: bool>(
+        &self,
+        w: &mut Writer,
+        m: &mut Memory,
+        band: &mut Band,
+        x: usize,
+        c: &Choice,
+        edge: bool,
+        levels: &mut [Levels; 12],
+    ) {
         let job = self.job;
-        let at = band.first * job.across + x;
         if !c.intra {
             // the prediction goes where the reconstruction will be
-            let _ = job.predict(band, at, c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
+            let _ = job.predict::<WIDE>(band, (x, band.first), c.dirs, c.mode, &c.mv, &c.select, [0; 2]);
         }
         let blocks = [6, 8, 12][usize::from(job.seq.chroma) - 1];
-        let mut res = [[[0i16; 8]; 8]; 12];
         let split = !job.pic.plain && self.field_lines(band, x, c.intra);
-        for (i, r) in res.iter_mut().enumerate().take(blocks) {
-            self.residual(band, x, i, split, c.intra, r);
-        }
-        let mut levels = [Levels { level: [0; 64], end: 0 }; 12];
         let mut pattern = 0u32;
-        for i in 0..blocks {
-            let coef = dct::fdct(&res[i]);
-            levels[i] = self.quantise(&coef, i, c.intra);
-            if c.intra || levels[i].end > 0 {
+        for (i, l) in levels.iter_mut().enumerate().take(blocks) {
+            let (source, step, pred, pitch) = self.lines(band, x, i, split, c.intra);
+            let chroma = usize::from(i >= 4 && job.seq.chroma > 1);
+            if !c.intra && crate::simd::squares(source, step, pred, pitch) < self.empty[chroma] {
+                l.set = 0;
+                continue;
+            }
+            let rows = Self::residual::<C>(source, step, pred, pitch);
+            self.quantise::<C>(dct::fdct::<C>(rows), i, c.intra, l);
+            if c.intra || l.set != 0 {
                 pattern |= 0x800 >> i;
             }
         }
@@ -499,13 +564,14 @@ impl<'a> Coder<'a> {
         for (i, l) in levels.iter().enumerate().take(blocks) {
             if pattern & (0x800 >> i) != 0 {
                 self.block(w, m, i, l, c.intra);
-                self.rebuild(band, x, i, split, l, c.intra);
+                self.rebuild::<C>(band, x, i, split, l, c.intra);
             }
         }
         m.last = Some(*c);
     }
 
     /// Where block `i` lies in the planes of a band, and the distance of its lines.
+    #[inline(always)]
     fn place(&self, stride: [usize; 3], x: usize, i: usize, split: bool) -> (usize, usize, usize) {
         let (p, bx, lower) = match i {
             0..=3 => (0, (i & 1) * 8, i >> 1),
@@ -517,24 +583,38 @@ impl<'a> Coder<'a> {
         (p, line * stride[p] + (x * 16 >> sx) + bx, if split { stride[p] * 2 } else { stride[p] })
     }
 
-    fn residual(&self, band: &Band, x: usize, i: usize, split: bool, intra: bool, out: &mut [[i16; 8]; 8]) {
+    /// Block `i` in the source and its prediction, with the distances of their lines.
+    #[inline(always)]
+    fn lines<'b>(
+        &'b self,
+        band: &'b Band,
+        x: usize,
+        i: usize,
+        split: bool,
+        intra: bool,
+    ) -> (&'b [u8], usize, &'b [u8], usize) {
         let (p, from, step) = self.place(band.stride, x, i, split);
         let (_, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
         let base = (band.first * 16 >> sy) * band.stride[p];
         let source = &self.source.data[p][base + from..];
-        let pred = &band.planes[p][from..];
-        for (y, row) in out.iter_mut().enumerate() {
-            let s = &source[y * step..y * step + 8];
-            if intra {
-                for (o, &s) in row.iter_mut().zip(s) {
-                    *o = i16::from(s);
-                }
-            } else {
-                for (o, (&s, &q)) in row.iter_mut().zip(s.iter().zip(&pred[y * step..y * step + 8])) {
-                    *o = i16::from(s) - i16::from(q);
-                }
+        let (pred, pitch) = if intra { (&[0; 8][..], 0) } else { (&band.planes[p][from..], step) };
+        (source, step, pred, pitch)
+    }
+
+    /// The rows of a block less their prediction.
+    #[inline(always)]
+    fn residual<C: Cpu>(source: &[u8], step: usize, pred: &[u8], pitch: usize) -> [C::F; 8] {
+        assert!(step < 1 << 24 && source.len() >= step * 7 + 8 && pred.len() >= pitch * 7 + 8);
+        let (source, pred) = (source.as_ptr(), pred.as_ptr());
+        let mut rows = [C::splat(0.0); 8];
+        for (y, row) in rows.iter_mut().enumerate() {
+            #[allow(unsafe_code)]
+            // SAFETY: `y` is up to 7: the lengths are checked above.
+            unsafe {
+                *row = C::difference(source.add(y * step), pred.add(y * pitch));
             }
         }
+        rows
     }
 
     /// Are the lines of a field more alike than those of the frame?
@@ -556,71 +636,84 @@ impl<'a> Coder<'a> {
         change(2) < change(1)
     }
 
-    fn quantise(&self, coef: &[f32; 64], i: usize, intra: bool) -> Levels {
+    #[inline(always)]
+    fn quantise<C: Cpu>(&self, coef: [C::F; 8], i: usize, intra: bool, out: &mut Levels) {
         let chroma = i >= 4 && self.job.seq.chroma > 1;
         let recip = &self.recip[usize::from(!intra) + if chroma { 2 } else { 0 }];
-        let bias = self.set.rounding[usize::from(!intra)];
-        let mut q = [0i16; 64];
-        for ((q, c), r) in q.iter_mut().zip(coef).zip(recip) {
-            let l = (c.abs() * r + bias).min(self.most) as i16;
-            *q = if *c < 0.0 { -l } else { l };
+        let bias = C::splat(self.set.rounding[usize::from(!intra)]);
+        let most = C::splat(self.most);
+        let mut q = [C::quantise(coef[0], C::load(&recip[0]), bias, most); 8];
+        for k in 1..8 {
+            q[k] = C::quantise(coef[k], C::load(&recip[k]), bias, most);
         }
-        let mut out = Levels { level: [0; 64], end: 0 };
-        for (n, (l, &p)) in out.level.iter_mut().zip(&self.job.scan.place).enumerate() {
-            *l = q[usize::from(p)];
-            if *l != 0 {
-                out.end = n + 1;
+        let mut left = C::occupied(q);
+        out.set = 0;
+        if left != 0 {
+            let mut by_place = [[0i16; 8]; 8];
+            for k in 0..8 {
+                by_place[k] = C::levels(q[k]);
             }
-        }
-        if !intra {
-            self.thin(&mut out, coef, recip);
+            while left != 0 {
+                let place = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let n = usize::from(self.order[place]) & 63;
+                out.level[n] = by_place[place >> 3][place & 7];
+                out.set |= 1 << n;
+            }
+            if !intra {
+                for k in 0..8 {
+                    out.coef[k] = C::store(coef[k]);
+                }
+                self.thin(out, recip);
+            }
         }
         if intra {
             let precision = self.job.pic.dc_precision;
             let step = (8 >> precision) as f32;
-            out.level[0] = (coef[0] / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
-            out.end = out.end.max(1);
+            let dc = C::store(coef[0])[0] * dct::scale(0);
+            out.level[0] = (dc / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
+            out.set |= 1;
         }
-        out
     }
 
     /// Leave out the coefficients at the end that cost more than they gain.
-    fn thin(&self, l: &mut Levels, coef: &[f32; 64], recip: &[f32; 64]) {
+    #[inline(always)]
+    fn thin(&self, l: &mut Levels, recip: &[[f32; 8]; 8]) {
         let codes = &CODES[0].0;
         // the price of a bit in squared differences
         let price = (self.scale * self.scale) as f32 * 0.12;
-        let gain = |n: usize, level: i16| {
-            let p = usize::from(self.job.scan.place[n]);
-            let size = f32::from(level.unsigned_abs());
-            let error = coef[p].abs() - (size + 0.5) / recip[p];
-            coef[p] * coef[p] - error * error
-        };
-        while l.end > 0 {
-            let last = l.end - 1;
-            let run = l.level[..last].iter().rev().take_while(|v| **v == 0).count();
-            let first = run == last;
-            let size = usize::from(l.level[last].unsigned_abs());
-            if size > 2 {
+        while l.set != 0 {
+            let last = l.set.ilog2() as usize;
+            let rest = l.set & !(1 << last);
+            let first = rest == 0;
+            let run = if first { last } else { last - 1 - rest.ilog2() as usize };
+            let level = usize::from(l.level[last].unsigned_abs());
+            if level > 2 {
                 return;
             }
-            let bits = match codes[run.min(31)][size].1 {
-                _ if first && run == 0 && size == 1 => 2,
+            let bits = match codes[run.min(31)][level] & 255 {
+                _ if first && run == 0 && level == 1 => 2,
                 0 => 24,
-                n => u32::from(n),
+                n => n,
             };
+            let place = usize::from(self.job.scan.place[last]);
+            let (coef, recip) = (l.coef[place >> 3][place & 7], recip[place >> 3][place & 7]);
+            let scale = dct::scale(place);
+            let (coef, error) = (coef * scale, (coef.abs() - (level as f32 + 0.5) / recip) * scale);
             // (a block that stays empty also saves its end and a part of the pattern)
-            if gain(last, l.level[last]) > price * (bits + if first { 4 } else { 0 }) as f32 {
+            if coef * coef - error * error > price * (bits + if first { 4 } else { 0 }) as f32 {
                 return;
             }
-            l.level[last] = 0;
-            l.end = if first { 0 } else { last - run };
+            l.set = rest;
         }
     }
 
+    #[inline(always)]
     fn block(&self, w: &mut Writer, m: &mut Memory, i: usize, l: &Levels, intra: bool) {
         let one = intra && self.job.pic.intra_vlc;
         let codes = &CODES[usize::from(one)].0;
-        let mut n = 0;
+        // the levels that are left, from the first one that can come
+        let (mut left, mut next) = (l.set, 0);
         if intra {
             let plane = if i < 4 { 0 } else { 1 + (i & 1) };
             let d = i32::from(l.level[0]) - m.dc[plane];
@@ -630,34 +723,32 @@ impl<'a> Coder<'a> {
             if size > 0 {
                 w.put(if d > 0 { d } else { d + (1 << size) - 1 } as u32, size);
             }
-            n = 1;
-        } else if l.level[0].unsigned_abs() == 1 {
+            (left, next) = (left & !1, 1);
+        } else if left & 1 != 0 && l.level[0].unsigned_abs() == 1 {
             // the first coefficient of a block has a code of its own
             w.put(0b10 | u32::from(l.level[0] < 0), 2);
-            n = 1;
+            (left, next) = (left & !1, 1);
         }
-        let mut run = 0;
-        for &v in &l.level[n..l.end.max(n)] {
-            if v == 0 {
-                run += 1;
+        while left != 0 {
+            let n = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let (run, v) = (n - next, l.level[n]);
+            next = n + 1;
+            let (size, sign) = (usize::from(v.unsigned_abs()), u32::from(v < 0));
+            let code = if run < 32 && size < 64 { codes[run][size] } else { 0 };
+            if code != 0 {
+                w.put(code >> 8 | sign, code & 255);
                 continue;
             }
-            let (size, sign) = (usize::from(v.unsigned_abs()), u32::from(v < 0));
-            match codes.get(run).and_then(|r| r.get(size)) {
-                Some(&(code, len)) if len > 0 => w.put(code | sign, u32::from(len)),
-                _ => {
-                    put(w, ESCAPE);
-                    w.put(run as u32, 6);
-                    if self.job.seq.mpeg2 {
-                        w.put(v as u32 & 0xfff, 12);
-                    } else if size < 128 {
-                        w.put(v as u32 & 0xff, 8);
-                    } else {
-                        w.put(u32::from(v < 0) << 15 | (v as u32 & 0xff), 16);
-                    }
-                }
+            put(w, ESCAPE);
+            w.put(run as u32, 6);
+            if self.job.seq.mpeg2 {
+                w.put(v as u32 & 0xfff, 12);
+            } else if size < 128 {
+                w.put(v as u32 & 0xff, 8);
+            } else {
+                w.put(sign << 15 | (v as u32 & 0xff), 16);
             }
-            run = 0;
         }
         put(w, END[usize::from(one)]);
     }
@@ -682,35 +773,38 @@ impl<'a> Coder<'a> {
     }
 
     /// What a decoder makes of the block.
-    fn rebuild(&self, band: &mut Band, x: usize, i: usize, split: bool, l: &Levels, intra: bool) {
+    #[inline(always)]
+    fn rebuild<C: Cpu>(&self, band: &mut Band, x: usize, i: usize, split: bool, l: &Levels, intra: bool) {
         let mpeg2 = self.job.seq.mpeg2;
         let chroma = i >= 4 && self.job.seq.chroma > 1;
         let weight = &self.job.scan.weight[usize::from(!intra) + if chroma { 2 } else { 0 }];
         let mut block = [0i16; 64];
-        let mut sum = 0;
-        for (n, &v) in l.level[..l.end].iter().enumerate() {
-            if v == 0 {
-                continue;
-            }
-            let r = if intra && n == 0 {
-                i32::from(v) << (3 - self.job.pic.dc_precision)
-            } else {
-                let twice = i32::from(v.unsigned_abs()) * 2 + i32::from(!intra);
-                saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v < 0)
-            };
-            block[usize::from(self.job.scan.place[n])] = r as i16;
+        let (mut sum, mut left, mut places) = (0, l.set, 0);
+        if intra {
+            sum = i32::from(l.level[0]) << (3 - self.job.pic.dc_precision);
+            block[0] = sum as i16;
+            left &= !1;
+        }
+        while left != 0 {
+            let n = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let v = i32::from(l.level[n]);
+            let twice = v.abs() * 2 + i32::from(!intra);
+            let r = saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v >> 31);
+            let place = self.job.scan.place[n] & 63;
+            block[usize::from(place)] = r as i16;
+            places |= u32::from(place);
             sum ^= r;
         }
         if mpeg2 && sum & 1 == 0 {
             block[63] ^= 1;
         }
-        let residual = dct::idct(&block);
         let (p, from, step) = self.place(band.stride, x, i, split);
         let out = &mut band.planes[p][from..];
         if intra {
-            dct::put(&residual, out, step);
+            C::reconstruct::<false>(&block, places, out, step);
         } else {
-            dct::add(&residual, out, step);
+            C::reconstruct::<true>(&block, places, out, step);
         }
     }
 }

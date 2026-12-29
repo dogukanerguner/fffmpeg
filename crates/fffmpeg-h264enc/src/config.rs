@@ -99,6 +99,12 @@ pub struct Params {
     pub subme: u8,
     /// SAD per sample of the best starting point above which a block gets a wide search.
     pub me_wide: u32,
+    /// Where it has gained nothing in the blocks around only one macroblock in so many of a
+    /// row gets it.
+    pub me_wide_every: usize,
+    /// A search ends with the whole-sample vectors when their SAD is not within one part in so
+    /// many of the best so far (0: never).
+    pub sad_near: u32,
     pub p8x8: bool,
     pub i4x4: bool,
     pub i8x8: bool,
@@ -111,6 +117,9 @@ pub struct Params {
     pub hpel_sad: bool,
     /// B partitions use a list when its 16x16 cost is within this many 64ths of the better one's.
     pub list_slack: u32,
+    /// The search in the second list ends when its cost is not within one part in so many of the
+    /// first one's (0: never).
+    pub list_near: u32,
     /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost
     /// (0: never).
     pub rect_slack: u32,
@@ -132,6 +141,11 @@ pub struct Params {
     /// Candidates whose SATD cost is within 1/this of the best are compared by
     /// rate-distortion cost.
     pub rd_near: u32,
+    /// From this many lambdas on they have to come much nearer.
+    pub rd_hot: u32,
+    /// The other transform size is tried when the first one's cost is within one part in so many
+    /// of the least.
+    pub t8_near: u64,
     /// Skipping competes by rate-distortion cost when its SATD is within this many 64ths
     /// of the best candidate's cost.
     pub skip_near: u32,
@@ -140,6 +154,14 @@ pub struct Params {
     pub skip_sad: u32,
     /// ... of the macroblock when its decimation score is below this.
     pub skip_score: u32,
+    /// What rounds up in it, in 64ths of a quantiser step: 16 is the plain quantiser.
+    pub skip_bias: u32,
+    /// Without a residual the macroblock is skipped if its error is worth less than so many bits
+    /// (0: whatever it is), ...
+    pub skip_bits: u32,
+    /// ... or if another vector for all of it does not lower the SATD by one part in so many (0:
+    /// it is decided like any other macroblock).
+    pub skip_gain: u32,
     /// It gives up at once when the SAD of an 8x8 block is this many times the one that surely
     /// quantises to zero.
     pub skip_limit: u32,
@@ -562,8 +584,7 @@ impl Params {
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
             me: match pi {
                 0..=2 => MeMethod::Dia,
-                3 | 4 => MeMethod::Hex,
-                5 | 6 if !thorough => MeMethod::Hex,
+                3..=6 => MeMethod::Hex,
                 _ => MeMethod::Umh,
             },
             me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
@@ -583,7 +604,7 @@ impl Params {
             },
             ref_slack: if pi == 6 { 80 } else { 1 << 20 },
             rect_slack: [0, 0, 66, 66, 66, 66, 72, 80, 80, 80][pi],
-            me_wide: [255, 255, 12, 14, 8, 14, 14, 4, 4, 4][pi],
+            me_wide: [255, 255, 12, 14, 5, 5, 8, 5, 5, 5][pi],
             p8x8: true,
             i4x4: true,
             i8x8: true,
@@ -596,12 +617,27 @@ impl Params {
                 5 => [100, 100],
                 _ => [0, 24],
             },
-            rd_near: [8, 8, 8, 8, 8, if thorough { 16 } else { 24 }, 16, if thorough { 8 } else { 16 }, 4, 4][pi],
+            rd_near: [8, 8, 8, 8, 8, 24, 16, if thorough { 8 } else { 16 }, 4, 4][pi],
+            // Where the picture is hard to predict every candidate costs a lot, and libx264 gives up
+            // earlier, too.
+            rd_hot: if !thorough && (pi == 5 || pi == 6) { 250 } else { u32::MAX },
+            t8_near: if pi == 5 || !thorough && pi == 6 { 32 } else { 8 },
+            me_wide_every: if pi >= 3 { 16 } else { 1 },
+            sad_near: [0, 0, 0, 8, 8, 4, 8, 4, 4, 4][pi],
+            list_near: if pi >= 3 { 8 } else { 0 },
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             quick_intra: pi == 0,
             i4_min: if pi > 0 { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
+            // Without psychovisual tuning small residuals count for what they are.
+            skip_bias: if !psy && pi >= 3 { 26 } else { 16 },
+            skip_bits: match pi {
+                0..=2 => 0,
+                3 => 80,
+                _ => 40,
+            },
+            skip_gain: if psy { 16 } else { 32 },
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
@@ -618,8 +654,8 @@ impl Params {
                 5 | 7 if !thorough => 4,
                 _ => 2,
             },
-            second_look: 64,
-            qpel_side: !thorough && pi >= 5,
+            second_look: if (pi == 5 || pi == 6) && !thorough { 0 } else { 64 },
+            qpel_side: pi == 5 || !thorough && pi > 5,
             chroma_me: pi >= 5,
             adapt: pi >= 4,
             threads: 0,

@@ -28,11 +28,24 @@ pub struct MeBlock<'a> {
     pub hpel_sad: bool,
     /// A block that is not near this cost by half-sample vectors is not searched further.
     pub limit: u32,
+    /// The same by SAD and whole-sample vectors.
+    pub limit_sad: u32,
     /// Take the first quarter-sample step only to the side of the cheaper half-sample ones.
     pub qpel_side: bool,
     /// Inclusive motion vector limits in quarter samples.
     pub lo: [i32; 2],
     pub hi: [i32; 2],
+}
+
+/// What a search has found.
+pub struct Found {
+    pub mv: [i16; 2],
+    /// SATD and vector bits.
+    pub cost: u32,
+    /// SAD and vector bits of the whole-sample vector before the steps between the samples.
+    pub sad: u32,
+    /// See [`crate::state::MbState::wide`].
+    pub wide: u8,
 }
 
 /// Motion vector limits (quarter samples) of a `w`x`h` block at (`x`, `y`) in a
@@ -146,7 +159,7 @@ impl MeBlock<'_> {
 
     /// Search starting from the predictor and `cands` (quarter-sample vectors).
     /// Returns the best vector and its cost (SATD + motion vector bits * lambda).
-    pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8) -> ([i16; 2], u32) {
+    pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8) -> Found {
         #[cfg(target_arch = "x86_64")]
         if crate::pixel_avx2::available() {
             // SAFETY: the processor has the features.
@@ -177,7 +190,7 @@ impl MeBlock<'_> {
         range: i32,
         cands: &[[i16; 2]],
         subme: u8,
-    ) -> ([i16; 2], u32) {
+    ) -> Found {
         self.search_with::<crate::pixel_avx2::Avx2, W, H>(method, range, cands, subme)
     }
 
@@ -188,7 +201,7 @@ impl MeBlock<'_> {
         range: i32,
         cands: &[[i16; 2]],
         subme: u8,
-    ) -> ([i16; 2], u32) {
+    ) -> Found {
         debug_assert!(self.w == W && self.h == H);
         let plane = &self.r[0];
         let mut f = Full::<K, W, H> {
@@ -223,6 +236,7 @@ impl MeBlock<'_> {
             _ => {}
         }
         // ---- whole-sample search
+        let mut wide = 0;
         let (method, range) = if self.quick { (MeMethod::Dia, 4) } else { (method, range) };
         match method {
             MeMethod::Dia => {
@@ -237,6 +251,7 @@ impl MeBlock<'_> {
             MeMethod::Hex | MeMethod::Umh => {
                 // Blocks that hardly any starting point predicts are worth a wide search.
                 if method == MeMethod::Umh || f.cost > (W * H) as u32 * self.wide {
+                    let before = f.cost;
                     // Unsymmetrical cross.
                     let c = f.best;
                     let mut d = 1;
@@ -264,6 +279,7 @@ impl MeBlock<'_> {
                             f.around(c, quad.map(|(x, y)| (x * ring, y * ring)));
                         }
                     }
+                    wide = 1 + (f.cost < before - before / 2) as u8;
                 }
                 // The hexagon's points in order around it: after a step to point `k` only
                 // that one and its two neighbours are new.
@@ -308,6 +324,13 @@ impl MeBlock<'_> {
         };
         let (mut mx, mut my) = (f.best.0 * 4, f.best.1 * 4);
         let mut bcost = f.cost;
+        let sad = f.cost;
+        if sad > self.limit_sad {
+            // More than the limit in proportion; costs are added to, so it stays far from overflow.
+            let limit = self.limit.min(u32::MAX / 8) as u64;
+            let cost = (limit * sad as u64 / self.limit_sad.max(1) as u64).min(u32::MAX as u64 / 4) as u32;
+            return Found { mv: [mx as i16, my as i16], cost, sad, wide };
+        }
         // The metric `bcost` is in.
         let mut in_satd = false;
         // Quarter-sample steps worth a try, in the order of `DIAMOND`.
@@ -373,6 +396,6 @@ impl MeBlock<'_> {
         if !in_satd {
             bcost = self.cost_sub::<K, W, H>(mx, my, true);
         }
-        ([mx as i16, my as i16], bcost)
+        Found { mv: [mx as i16, my as i16], cost: bcost, sad, wide }
     }
 }

@@ -1,7 +1,7 @@
-//! MPEG-2 decoding against ffmpeg with its several inverse transforms. The standard leaves the
-//! last bit of the transform open, and ffmpeg's result depends on the processor: this names the
-//! ones that give our pictures, and fails if none of them does. Skipped (passing) without
-//! `ffmpeg`.
+//! MPEG-2 and JPEG decoding against ffmpeg with its several inverse transforms. The standards
+//! leave the last bit of the transform open, and ffmpeg's result depends on the processor: this
+//! names the ones that give our pictures, and fails if none of them does. Skipped (passing)
+//! without `ffmpeg`.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,18 +14,15 @@ fn output(bin: &str, args: &[&str]) -> Option<Vec<u8>> {
     o.status.success().then_some(o.stdout)
 }
 
-#[test]
-fn one_of_ffmpegs_transforms_gives_our_pictures() {
+/// `files`: a name with its extension, and what ffmpeg is to encode it with, from pictures in
+/// `format`.
+fn compare(codec: &str, files: &[(&str, &str, &[&str])]) {
     if output("ffmpeg", &["-version"]).is_none() {
         eprintln!("ffmpeg not found: skipped");
         return;
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mpeg2-idct");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("idct-{codec}"));
     std::fs::create_dir_all(&dir).unwrap();
-    let streams: [(&str, &[&str]); 2] = [
-        ("progressive", &["-q:v", "4", "-bf", "2"]),
-        ("interlaced", &["-q:v", "3", "-bf", "2", "-flags", "+ildct+ilme"]),
-    ];
     let ways: [(&str, &[&str]); 5] = [
         ("default", &[]),
         ("-cpuflags 0", &["-cpuflags", "0"]),
@@ -34,20 +31,21 @@ fn one_of_ffmpegs_transforms_gives_our_pictures() {
         ("-idct int", &["-idct", "int"]),
     ];
     let mut without = Vec::new();
-    for (name, options) in streams {
-        let file = dir.join(format!("{name}.ts")).to_string_lossy().into_owned();
+    for &(name, format, options) in files {
+        let file = dir.join(name).to_string_lossy().into_owned();
         let source = "testsrc2=s=352x288:r=25:d=1,noise=alls=12:allf=t,setfield=tff";
-        let mut args = vec!["-y", "-f", "lavfi", "-i", source, "-c:v", "mpeg2video"];
+        let mut args = vec!["-y", "-f", "lavfi", "-i", source, "-pix_fmt", format, "-c:v", codec];
         args.extend(options);
         args.push(&file);
-        output("ffmpeg", &args).expect("ffmpeg encodes MPEG-2");
+        output("ffmpeg", &args).expect("ffmpeg encodes it");
         let decode = |bin: &str, first: &[&str]| {
             let mut args = first.to_vec();
-            args.extend(["-i", &file, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]);
+            args.extend(["-i", &file, "-f", "rawvideo", "-pix_fmt", format, "-"]);
             output(bin, &args)
         };
-        let ours = decode(env!("CARGO_BIN_EXE_fffmpeg"), &[]).expect("we decode MPEG-2");
-        assert_eq!(ours.len(), 25 * 352 * 288 * 3 / 2, "{name}");
+        let ours = decode(env!("CARGO_BIN_EXE_fffmpeg"), &[]).expect("we decode it");
+        let samples = if format.contains("420") { 3 } else { 6 };
+        assert_eq!(ours.len(), 25 * 352 * 288 * samples / 2, "{name}");
         let mut equal = 0;
         for (way, options) in ways {
             let told = match decode("ffmpeg", options) {
@@ -67,7 +65,7 @@ fn one_of_ffmpegs_transforms_gives_our_pictures() {
                 }
             };
             // (written past the capture of the test harness: the answer is wanted in the log of a pass, too)
-            let line = format!("mpeg2_idct: {}, {name}, ffmpeg {way}: {told}\n", std::env::consts::ARCH);
+            let line = format!("idct: {}, {codec}, {name}, ffmpeg {way}: {told}\n", std::env::consts::ARCH);
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
         if equal == 0 {
@@ -75,4 +73,27 @@ fn one_of_ffmpegs_transforms_gives_our_pictures() {
         }
     }
     assert!(without.is_empty(), "no transform of ffmpeg gives our pictures: {without:?}");
+}
+
+#[test]
+fn mpeg2_as_one_of_ffmpegs_transforms() {
+    compare(
+        "mpeg2video",
+        &[
+            ("progressive.ts", "yuv420p", &["-q:v", "4", "-bf", "2"]),
+            ("interlaced.ts", "yuv420p", &["-q:v", "3", "-bf", "2", "-flags", "+ildct+ilme"]),
+        ],
+    );
+}
+
+#[test]
+fn jpeg_as_one_of_ffmpegs_transforms() {
+    compare(
+        "mjpeg",
+        &[
+            ("fine-420.avi", "yuvj420p", &["-q:v", "2"]),
+            ("coarse-420.avi", "yuvj420p", &["-q:v", "12"]),
+            ("fine-444.avi", "yuvj444p", &["-q:v", "3"]),
+        ],
+    );
 }
