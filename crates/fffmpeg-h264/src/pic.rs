@@ -1,4 +1,5 @@
 //! Decoded pictures: padded sample planes plus the motion data later pictures need.
+use crate::ps::Format;
 use fffmpeg_core::{PictureType, Rational};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 /// apart, the same layout as an output frame, and blocks that reach over the left or
 /// right edge are assembled in a scratch buffer.
 pub const PAD_LUMA: usize = 32;
-/// Rows above and below each chroma plane.
+/// Rows above and below each chroma plane of 4:2:0 video (else as for luma).
 pub const PAD_CHROMA: usize = 16;
 
 /// A motion vector in quarter luma samples.
@@ -68,6 +69,9 @@ impl<T> Drop for RawBuf<T> {
 /// (chroma: half of it) and motion data of macroblock rows that the count covers, after
 /// having observed the count. Published rows are never written again.
 ///
+/// Samples of more than 8 bits take two bytes. Pointers to samples are byte pointers
+/// and strides count bytes in any case; the storage is aligned for both.
+///
 /// There is one count per field parity. A picture coded as a frame advances both
 /// together, in frame rows. A picture coded as two fields has one writer per field
 /// (they write different rows and different table entries), each advancing the count
@@ -78,11 +82,13 @@ impl<T> Drop for RawBuf<T> {
 /// `k` (in a field picture or in a field macroblock pair) is stored at row `2 * k` for
 /// the top field and `2 * k + 1` for the bottom field.
 pub struct PicBuf {
-    buf: RawBuf<u8>,
+    /// In words, for the alignment.
+    words: RawBuf<u64>,
+    pub format: Format,
     off: [usize; 3],
-    /// Luma stride.
+    /// Luma stride in bytes.
     pub ls: usize,
-    /// Chroma stride.
+    /// Chroma stride in bytes.
     pub cs: usize,
     pub mb_w: usize,
     pub mb_h: usize,
@@ -107,17 +113,20 @@ unsafe impl Send for PicBuf {}
 unsafe impl Sync for PicBuf {}
 
 impl PicBuf {
-    pub fn new(mb_w: usize, mb_h: usize) -> PicBuf {
+    pub fn new(mb_w: usize, mb_h: usize, format: Format) -> PicBuf {
         let h = mb_h * 16;
-        let ls = Self::luma_stride(mb_w);
-        let cs = ls / 2;
+        let ls = Self::luma_stride(mb_w) << format.px();
+        let (cw, ch) = format.mb_chroma();
+        let cs = ls * cw / 16;
+        let pad = Self::pad_chroma(format);
         let luma_size = ls * (h + 2 * PAD_LUMA);
-        let chroma_size = cs * (h / 2 + 2 * PAD_CHROMA);
-        let off = [ls * PAD_LUMA, luma_size + cs * PAD_CHROMA, luma_size + chroma_size + cs * PAD_CHROMA];
+        let chroma_size = cs * (mb_h * ch + 2 * pad);
+        let off = [ls * PAD_LUMA, luma_size + cs * pad, luma_size + chroma_size + cs * pad];
         let mbs = mb_w * mb_h;
         PicBuf {
             // A few spare bytes behind the last row.
-            buf: RawBuf::new(0u8, luma_size + 2 * chroma_size + 64),
+            words: RawBuf::new(0u64, (luma_size + 2 * chroma_size).div_ceil(8) + 8),
+            format,
             off,
             ls,
             cs,
@@ -134,17 +143,37 @@ impl PicBuf {
         }
     }
 
-    /// Distance between luma rows: the picture width, except for pictures narrower than
+    /// Rows above and below each chroma plane.
+    fn pad_chroma(format: Format) -> usize {
+        if format.mb_chroma().1 == 8 {
+            PAD_CHROMA
+        } else {
+            PAD_LUMA
+        }
+    }
+
+    /// All samples, as bytes.
+    fn bytes(&self) -> (*mut u8, usize) {
+        (self.words.ptr as *mut u8, self.words.len * 8)
+    }
+
+    /// Width in bytes and height in rows of the samples of plane `p`.
+    fn dims(&self, p: usize) -> (usize, usize) {
+        let (w, h) = if p == 0 { (16, 16) } else { self.format.mb_chroma() };
+        ((self.mb_w * w) << self.format.px(), self.mb_h * h)
+    }
+
+    /// Distance between luma rows in samples: the picture width, except for pictures narrower than
     /// the widest block with filter margins that the edge scratch buffer must hold.
     pub fn luma_stride(mb_w: usize) -> usize {
         (mb_w * 16).max(32)
     }
 
-    /// Pointer to sample (0, 0) of plane `p`.
+    /// Pointer to the first byte of sample (0, 0) of plane `p`.
     #[inline]
     pub fn plane(&self, p: usize) -> *mut u8 {
         // SAFETY: offsets are inside `buf` by construction.
-        unsafe { self.buf.ptr.add(self.off[p]) }
+        unsafe { self.bytes().0.add(self.off[p]) }
     }
 
     #[inline]
@@ -240,7 +269,7 @@ impl PicBuf {
         }
     }
 
-    /// Row `y` of plane `p`, `len` samples starting at column `x`.
+    /// Row `y` of plane `p`, `len` bytes starting at byte `x`.
     ///
     /// # Safety
     /// The row must be final (see the access protocol) and inside the plane.
@@ -250,16 +279,14 @@ impl PicBuf {
         unsafe { std::slice::from_raw_parts(self.plane(p).add(y * stride + x), len) }
     }
 
-    /// Fill all planes with a constant (stand-in for missing references).
+    /// Fill all planes with medium gray (stand-in for missing references).
     ///
     /// # Safety
     /// No other thread may access the picture.
-    pub unsafe fn fill(&self, luma: u8, chroma: u8) {
-        let split = self.ls * (self.mb_h * 16 + 2 * PAD_LUMA);
+    pub unsafe fn fill_gray(&self) {
         // SAFETY: exclusive access; the ranges are the whole allocations.
         unsafe {
-            std::ptr::write_bytes(self.buf.ptr, luma, split);
-            std::ptr::write_bytes(self.buf.ptr.add(split), chroma, self.buf.len - split);
+            std::slice::from_raw_parts_mut(self.words.ptr, self.words.len).fill(self.format.gray());
             std::slice::from_raw_parts_mut(self.mv.ptr, self.mv.len).fill(Mv::ZERO);
             std::slice::from_raw_parts_mut(self.ref_idx.ptr, self.ref_idx.len).fill(-1);
             std::slice::from_raw_parts_mut(self.ref_id.ptr, self.ref_id.len).fill(-1);
@@ -275,8 +302,12 @@ impl PicBuf {
     pub unsafe fn poison(&self, seed: u32) {
         // SAFETY: exclusive access; the ranges are the whole allocations.
         unsafe {
-            for (i, b) in std::slice::from_raw_parts_mut(self.buf.ptr, self.buf.len).iter_mut().enumerate() {
+            let (ptr, len) = self.bytes();
+            let mask = if self.format.depth > 8 { ((1u32 << self.format.depth) - 1) as u16 } else { u16::MAX };
+            let mask = mask.to_ne_bytes();
+            for (i, b) in std::slice::from_raw_parts_mut(ptr, len).iter_mut().enumerate() {
                 *b = (i as u32).wrapping_mul(2654435761).wrapping_add(seed.wrapping_mul(97)).to_le_bytes()[3];
+                *b &= mask[i & 1];
             }
             poison_motion(
                 seed,
@@ -293,10 +324,10 @@ impl PicBuf {
     /// # Safety
     /// No other thread may access `self`, and `src` must be completely decoded.
     pub unsafe fn copy_from(&self, src: &PicBuf) {
-        assert!(self.buf.len == src.buf.len && self.mv.len == src.mv.len);
+        assert!(self.words.len == src.words.len && self.mv.len == src.mv.len && self.format == src.format);
         // SAFETY: exclusive access to `self`, `src` is final, equal sizes checked above.
         unsafe {
-            std::ptr::copy_nonoverlapping(src.buf.ptr, self.buf.ptr, self.buf.len);
+            std::ptr::copy_nonoverlapping(src.words.ptr, self.words.ptr, self.words.len);
             std::ptr::copy_nonoverlapping(src.mv.ptr, self.mv.ptr, self.mv.len);
             std::ptr::copy_nonoverlapping(src.ref_idx.ptr, self.ref_idx.ptr, self.ref_idx.len);
             std::ptr::copy_nonoverlapping(src.ref_id.ptr, self.ref_id.ptr, self.ref_id.len);
@@ -304,15 +335,15 @@ impl PicBuf {
         }
     }
 
-    /// Luma rows `from..to` (chroma: `from / 2..to / 2`) are final: with row 0 the top
+    /// Luma rows `from..to` (4:2:0 chroma: `from / 2..to / 2`) are final: with row 0 the top
     /// border is written, with the last row the bottom border.
     ///
     /// # Safety
     /// Only the writer of the picture may call this, for rows that are not published yet.
     pub unsafe fn extend_rows(&self, from: usize, to: usize) {
-        let h = self.mb_h * 16;
         for p in 0..3 {
-            let (h, a, b) = if p == 0 { (h, from, to) } else { (h / 2, from / 2, to / 2) };
+            let h = self.dims(p).1;
+            let (a, b) = if h == self.mb_h * 16 { (from, to) } else { (from / 2, to / 2) };
             if a >= b {
                 continue;
             }
@@ -331,11 +362,8 @@ impl PicBuf {
     /// Write the border above (`bottom` = false) or below plane `p` from its first or
     /// last row.
     unsafe fn extend_plane(&self, p: usize, bottom: bool) {
-        let (w, h, stride, pad) = if p == 0 {
-            (self.mb_w * 16, self.mb_h * 16, self.ls, PAD_LUMA)
-        } else {
-            (self.mb_w * 8, self.mb_h * 8, self.cs, PAD_CHROMA)
-        };
+        let (w, h) = self.dims(p);
+        let (stride, pad) = if p == 0 { (self.ls, PAD_LUMA) } else { (self.cs, Self::pad_chroma(self.format)) };
         let base = self.plane(p);
         // SAFETY: the border rows are inside the padded plane and never published
         // before this call.
@@ -383,11 +411,8 @@ impl PicBuf {
     /// Field `present` must be final and no thread may be writing the picture.
     pub unsafe fn fill_missing_field(&self, present: usize) {
         for p in 0..3 {
-            let (w, h, stride) = if p == 0 {
-                (self.mb_w * 16, self.mb_h * 16, self.ls)
-            } else {
-                (self.mb_w * 8, self.mb_h * 8, self.cs)
-            };
+            let (w, h) = self.dims(p);
+            let stride = if p == 0 { self.ls } else { self.cs };
             let base = self.plane(p);
             // SAFETY: both rows of each pair are inside the plane; see the contract.
             unsafe {
@@ -443,6 +468,7 @@ pub struct Picture {
     pub planes: Option<Vec<fffmpeg_core::Plane>>,
     pub mb_w: usize,
     pub mb_h: usize,
+    pub format: Format,
     /// The decode job of this picture (frame threading only).
     pub job: Option<Arc<crate::thread::Job>>,
 
@@ -481,12 +507,13 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(mb_w: usize, mb_h: usize) -> Picture {
+    pub fn new(mb_w: usize, mb_h: usize, format: Format) -> Picture {
         Picture {
             buf: None,
             planes: None,
             mb_w,
             mb_h,
+            format,
             job: None,
             id: -1,
             poc: 0,

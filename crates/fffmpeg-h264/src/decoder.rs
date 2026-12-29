@@ -4,12 +4,12 @@ use crate::bits::{BitReader, PADDING};
 use crate::ctx::*;
 use crate::dsp::Dsp;
 use crate::pic::{PicBuf, Picture, DONE, REF_LONG, REF_NONE, REF_SHORT};
-use crate::ps::{parse_pps, parse_sps, Pps, Sps};
+use crate::ps::{parse_pps, parse_sps, Format, Pps, Sps};
 use crate::slice::{parse_slice_header, SliceHeader, SliceTask};
 use crate::thread::{Job, Pool};
 use fffmpeg_core::h26x::is_mp4_extradata;
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorMatrix, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat,
+    CodecParameters, ColorInfo, ColorMatrix, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane,
     Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
@@ -148,6 +148,8 @@ pub struct H264Decoder {
     /// Decoding context of the single-threaded path.
     ctx: Box<Ctx>,
     dsp: Dsp,
+    /// `dsp` with the kernels for the sample format of the active sequence.
+    format_dsp: Dsp,
     /// Number of pictures decoded concurrently; 1 = decode on the calling thread.
     threads: usize,
     pool: Option<Pool>,
@@ -204,6 +206,37 @@ pub struct H264Decoder {
     color: ColorInfo,
 }
 
+/// The pixel format of the frames given out. (The parameter sets of other combinations
+/// are rejected.)
+fn pixel_format(f: Format) -> PixelFormat {
+    match (f.chroma, f.depth) {
+        (2, 8) => PixelFormat::Yuv422p,
+        (2, 10) => PixelFormat::Yuv422p10le,
+        (2, _) => PixelFormat::Yuv422p12le,
+        (_, 8) => PixelFormat::Yuv420p,
+        (_, 10) => PixelFormat::Yuv420p10le,
+        _ => PixelFormat::Yuv420p12le,
+    }
+}
+
+/// The kernels for a sample format.
+fn dsp_for(base: &Dsp, f: Format) -> Option<Dsp> {
+    if f.ext() {
+        crate::deep::table(base, f.depth, f.chroma == 2)
+    } else {
+        Some(*base)
+    }
+}
+
+/// Empty planes for a copy of the picture in `buf`.
+fn output_planes(buf: &PicBuf) -> Vec<Plane> {
+    if buf.format.ext() {
+        Vec::new()
+    } else {
+        alloc_frame_planes(buf.mb_w, buf.mb_h)
+    }
+}
+
 fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + 3 <= data.len() {
@@ -228,6 +261,7 @@ impl H264Decoder {
             active_sps: None,
             ctx: Box::new(Ctx::new(crate::dsp::default_dsp())),
             dsp: crate::dsp::default_dsp(),
+            format_dsp: crate::dsp::default_dsp(),
             supplied: false,
             ahead: AHEAD_SUPPLIED * AHEAD_GROWS,
             threads: 1,
@@ -276,8 +310,12 @@ impl H264Decoder {
 
     /// Replace the pixel kernels used by this decoder.
     pub fn set_dsp(&mut self, dsp: Dsp) {
-        self.ctx.dsp = dsp;
         self.dsp = dsp;
+        self.format_dsp = dsp;
+        if let Some(sps) = &self.active_sps {
+            self.format_dsp = dsp_for(&dsp, sps.format).unwrap_or(dsp);
+        }
+        self.ctx.dsp = self.format_dsp;
     }
 
     /// Create a decoder that decodes up to `threads` pictures concurrently
@@ -527,8 +565,12 @@ impl H264Decoder {
                 return Ok(());
             }
         }
-        let same_geometry =
-            self.active_sps.as_ref().is_some_and(|a| a.mb_width == sps.mb_width && a.mb_height == sps.mb_height);
+        let format_dsp = dsp_for(&self.dsp, sps.format)
+            .ok_or_else(|| Error::unsupported("native H.264 decoder: this bit depth is not supported"))?;
+        let same_geometry = self
+            .active_sps
+            .as_ref()
+            .is_some_and(|a| a.mb_width == sps.mb_width && a.mb_height == sps.mb_height && a.format == sps.format);
         if !same_geometry {
             // A new coded size starts a new sequence: everything decoded so far goes out.
             self.finish_picture();
@@ -567,6 +609,8 @@ impl H264Decoder {
             }
             self.color = c;
         }
+        self.format_dsp = format_dsp;
+        self.ctx.dsp = format_dsp;
         self.active_sps = Some(sps.clone());
         Ok(())
     }
@@ -596,7 +640,7 @@ impl H264Decoder {
             let bufs = self.pics.iter().filter(|p| p.buf.is_some()).count();
             let limit = MAX_PICTURES + 2 * self.threads;
             if (need_buf && bufs < limit) || (!need_buf && self.pics.len() < 2 * limit) {
-                self.pics.push(Picture::new(sps.mb_width, sps.mb_height));
+                self.pics.push(Picture::new(sps.mb_width, sps.mb_height, sps.format));
                 break self.pics.len() - 1;
             }
             if let Some(i) = self.pics.iter().position(free) {
@@ -621,7 +665,7 @@ impl H264Decoder {
         self.next_pic_id = self.next_pic_id.wrapping_add(1) & 0x0fff_ffff;
         let p = &mut self.pics[slot];
         if need_buf && p.buf.is_none() {
-            p.buf = Some(Arc::new(PicBuf::new(p.mb_w, p.mb_h)));
+            p.buf = Some(Arc::new(PicBuf::new(p.mb_w, p.mb_h, p.format)));
         }
         if let Some(b) = &p.buf {
             b.restart();
@@ -713,7 +757,7 @@ impl H264Decoder {
         }
         let slot = self.alloc_picture(true)?;
         // SAFETY: a freshly allocated slot is not shared with any job.
-        unsafe { self.buf(slot).fill(128, 128) };
+        unsafe { self.buf(slot).fill_gray() };
         self.buf(slot).publish(DONE);
         let p = &mut self.pics[slot];
         p.busy = false;
@@ -919,7 +963,7 @@ impl H264Decoder {
                 }
                 _ => {
                     // SAFETY: the new slot is not shared.
-                    unsafe { self.buf(slot).fill(128, 128) };
+                    unsafe { self.buf(slot).fill_gray() };
                     // As for `fallback_ref`: not what the slot held before.
                     let p = &mut self.pics[slot];
                     p.poc = i32::MIN / 2;
@@ -998,7 +1042,7 @@ impl H264Decoder {
         let (fp, poc_msb, frame_num_offset) = self.compute_poc(h, sps);
         let second_field = second.is_some();
         // A picture nothing predicts from is decoded straight into its output frame.
-        let direct = !is_ref && !field && frame_planes_possible(sps.mb_width, sps.crop);
+        let direct = !is_ref && !field && !sps.format.ext() && frame_planes_possible(sps.mb_width, sps.crop);
         // Until a worker is free the picture needs no memory; what the pictures that end
         // meanwhile release is used again.
         if let Some(pool) = &self.pool {
@@ -1047,7 +1091,7 @@ impl H264Decoder {
         };
         let buf = if direct { None } else { p.buf.clone() };
         let (mb_w, mb_h) = (p.mb_w, p.mb_h);
-        let dsp = self.dsp;
+        let dsp = self.format_dsp;
         let poison = self.poison;
         // The cropping of a frame is that of its first field, as in `emit`.
         let crop = p.crop;
@@ -1540,7 +1584,7 @@ impl H264Decoder {
             let Some((buf, crop)) = source.take() else { continue };
             any = true;
             if job.frame_ready() && frame.planes.is_empty() {
-                let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+                let mut planes = output_planes(&buf);
                 copy_planes(&buf, crop, &mut planes, true);
                 frame.planes = planes;
             }
@@ -1559,7 +1603,7 @@ impl H264Decoder {
         }
         let (w, h) = (p.mb_w * 16 - p.crop[0] - p.crop[1], p.mb_h * 16 - p.crop[2] - p.crop[3]);
         let mut frame = VideoFrame {
-            format: PixelFormat::Yuv420p,
+            format: pixel_format(p.format),
             width: w,
             height: h,
             planes: Vec::new(),
@@ -1592,7 +1636,7 @@ impl H264Decoder {
                     (None, Some(buf)) => {
                         // SAFETY: as in `receive_frame`; the picture has been ended.
                         unsafe { lend_planes(buf, p.crop) }.unwrap_or_else(|| {
-                            let mut planes = alloc_frame_planes(p.mb_w, p.mb_h);
+                            let mut planes = output_planes(buf);
                             copy_planes(buf, p.crop, &mut planes, false);
                             planes
                         })
@@ -1712,7 +1756,7 @@ impl Decoder for H264Decoder {
                             // SAFETY: the job has ended, and a buffer is used again only
                             // when nobody else holds it (`Picture::is_free`).
                             f.planes = unsafe { lend_planes(&buf, crop) }.unwrap_or_else(|| {
-                                let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+                                let mut planes = output_planes(&buf);
                                 copy_planes(&buf, crop, &mut planes, true);
                                 planes
                             });

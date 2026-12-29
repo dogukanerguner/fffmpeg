@@ -191,7 +191,7 @@ pub fn parse_slice_header(
         if explicit {
             h.weight_mode = 1;
             h.luma_log2_denom = br.ue() as i32;
-            h.chroma_log2_denom = br.ue() as i32;
+            h.chroma_log2_denom = if sps.format.chroma != 0 { br.ue() as i32 } else { 0 };
             if !(0..=7).contains(&h.luma_log2_denom) || !(0..=7).contains(&h.chroma_log2_denom) {
                 return Err(bad("invalid weight denominator"));
             }
@@ -213,7 +213,7 @@ pub fn parse_slice_header(
                     if w.luma_flag {
                         w.luma = pair(br)?;
                     }
-                    w.chroma_flag = br.read1() != 0;
+                    w.chroma_flag = sps.format.chroma != 0 && br.read1() != 0;
                     if w.chroma_flag {
                         for c in 0..2 {
                             w.chroma[c] = pair(br)?;
@@ -274,7 +274,7 @@ pub fn parse_slice_header(
         h.cabac_init_idc = idc as u8;
     }
     h.qp = pps.init_qp.saturating_add(br.se());
-    if !(0..=51).contains(&h.qp) {
+    if !(-sps.format.qp_offset()..=51).contains(&h.qp) {
         return Err(bad("slice QP out of range"));
     }
     if pps.deblocking_control_present {
@@ -359,7 +359,11 @@ impl Ctx {
         self.first_mb = h.first_mb;
         self.mb_x = h.first_mb % self.mb_w;
         self.last_qp_delta = 0;
-        self.set_qp(h.qp);
+        if self.ext {
+            self.set_qp::<true>(h.qp);
+        } else {
+            self.set_qp::<false>(h.qp);
+        }
         if h.slice_type != SLICE_B {
             // Only B slices maintain the direct flags; P slices must see them cleared.
             self.direct_cache = [0; 40];
@@ -385,16 +389,17 @@ impl Ctx {
         if h.slice_type == SLICE_B && self.mb_y < self.pic_rows {
             self.need_col_row();
         }
-        if self.il {
-            self.decode_slice_mbs::<true>(h)
-        } else {
-            self.decode_slice_mbs::<false>(h)
+        match (self.il, self.ext) {
+            (false, false) => self.decode_slice_mbs::<false, false>(h),
+            (true, false) => self.decode_slice_mbs::<true, false>(h),
+            (false, true) => self.decode_slice_mbs::<false, true>(h),
+            (true, true) => self.decode_slice_mbs::<true, true>(h),
         }
     }
 
     /// The macroblock loop of a frame of frame macroblocks or of a field picture.
-    /// `IL`: the sequence allows field coding.
-    fn decode_slice_mbs<const IL: bool>(&mut self, h: &SliceHeader) -> R<()> {
+    /// `IL`: the sequence allows field coding. `X`: see `Ctx::ext`.
+    fn decode_slice_mbs<const IL: bool, const X: bool>(&mut self, h: &SliceHeader) -> R<()> {
         if self.cabac_mode {
             // The current macroblock is known not to be skipped.
             let mut flag_read = false;
@@ -405,10 +410,10 @@ impl Ctx {
                 }
                 self.find_neighbours();
                 if !flag_read && h.slice_type != SLICE_I && self.cabac_skip_flag() {
-                    self.decode_skip::<IL>();
+                    self.decode_skip::<IL, X>();
                     skipped = true;
                 } else {
-                    self.decode_mb::<true, IL>()?;
+                    self.decode_mb::<true, IL, X>()?;
                     skipped = false;
                 }
                 flag_read = false;
@@ -419,7 +424,7 @@ impl Ctx {
                 if self.cabac.overrun() {
                     return Err("slice data truncated");
                 }
-                if !IL && skipped {
+                if !IL && !X && skipped {
                     match self.skip_run::<true>(usize::MAX).1 {
                         After::Unread => {}
                         After::NotSkipped => flag_read = true,
@@ -438,10 +443,10 @@ impl Ctx {
                     let mut left = run;
                     while left > 0 {
                         self.find_neighbours();
-                        self.decode_skip::<IL>();
+                        self.decode_skip::<IL, X>();
                         self.advance();
                         left -= 1;
-                        if !IL {
+                        if !IL && !X {
                             left -= self.skip_run::<false>(left).0;
                         }
                     }
@@ -457,7 +462,7 @@ impl Ctx {
                     };
                 }
                 self.find_neighbours();
-                self.decode_mb::<false, IL>()?;
+                self.decode_mb::<false, IL, X>()?;
                 self.advance();
                 if self.br.pos() >= self.stop_bit {
                     return if self.br.pos() > self.stop_bit { Err("slice data truncated") } else { Ok(()) };
@@ -518,7 +523,7 @@ impl Ctx {
         if field {
             let p = h.structure as i16 - 1;
             for r in self.refs[0].iter_mut().flatten() {
-                if r.structure != PICT_FRAME {
+                if r.structure != PICT_FRAME && self.mb_ch == 8 {
                     r.cmv_off = 2 * (p - (r.structure as i16 - 1));
                 }
             }
@@ -530,7 +535,7 @@ impl Ctx {
                     for r in 0..(2 * h.num_ref[l]).min(32) {
                         let q = p ^ (r & 1);
                         let mut f = self.refs[0][l][r >> 1].field(q, ls, cs);
-                        f.cmv_off = 2 * (p as i16 - q as i16);
+                        f.cmv_off = if self.mb_ch == 8 { 2 * (p as i16 - q as i16) } else { 0 };
                         self.refs[1 + p][l][r] = f;
                     }
                 }
@@ -543,6 +548,15 @@ impl Ctx {
         self.luma_log2_denom = h.luma_log2_denom;
         self.chroma_log2_denom = h.chroma_log2_denom;
         self.weights = h.weights;
+        if self.ext {
+            // Offsets count steps of 8-bit samples.
+            let up = self.format.depth - 8;
+            for w in self.weights.iter_mut().flatten() {
+                w.luma[1] <<= up;
+                w.chroma[0][1] <<= up;
+                w.chroma[1][1] <<= up;
+            }
+        }
         self.deblock = SliceDeblock {
             idc: h.deblock_idc,
             alpha_offset: h.alpha_offset as i8,

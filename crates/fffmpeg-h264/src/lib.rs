@@ -31,6 +31,7 @@ mod cavlc;
 mod ctx;
 mod deblock;
 mod decoder;
+pub mod deep;
 pub mod dsp;
 pub mod intra;
 mod mb;

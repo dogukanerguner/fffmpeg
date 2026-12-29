@@ -1,6 +1,10 @@
 //! Macroblock reconstruction: intra prediction, motion compensation and residual.
 use crate::ctx::*;
-use crate::intra::{edge4, edge8, pred16, pred_chroma, pred_chroma_dc_split, pred_nxn};
+use crate::deep::{chroma_dc420, chroma_dc422, luma_dc, Px};
+use crate::intra::{
+    edge4, edge8, pred16, pred16_px, pred_chroma, pred_chroma422_px, pred_chroma_dc_split, pred_chroma_dc_split_px,
+    pred_chroma_px, pred_nxn, pred_nxn_px,
+};
 use crate::pic::Mv;
 use crate::tables::{BLK_XY, SCAN8};
 
@@ -37,7 +41,64 @@ fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
     }
 }
 
+/// Evaluates `$body` with `$p` the sample type of the stream.
+macro_rules! with_px {
+    ($self:ident, $p:ident => $body:expr) => {
+        if $self.px == 0 {
+            type $p = u8;
+            $body
+        } else {
+            type $p = u16;
+            $body
+        }
+    };
+}
+
+/// The first coefficient of a block.
+///
+/// # Safety
+/// `b` must point to a coefficient, an `i32` with `X`.
+#[inline(always)]
+unsafe fn first<const X: bool>(b: *const i16) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if X {
+            *(b as *const i32)
+        } else {
+            *b as i32
+        }
+    }
+}
+
+/// Set the `w`x`h` samples at `d` to `v`.
+unsafe fn fill_block<P: Px>(d: *mut u8, stride: isize, w: usize, h: usize, v: i32) {
+    for y in 0..h as isize {
+        // SAFETY: the caller passes a block inside the picture.
+        unsafe { std::slice::from_raw_parts_mut(d.offset(y * stride) as *mut P, w).fill(P::of(v)) };
+    }
+}
+
+/// `n` samples of `row` from column `x` on, which is clamped to 0..=`max`.
+///
+/// # Safety
+/// `row` must have `max + 1` samples and `out` room for `n`.
+unsafe fn copy_clamped<P: Px>(out: *mut u8, row: *const u8, x: i32, n: usize, max: i32) {
+    for i in 0..n {
+        // SAFETY: guaranteed by the caller.
+        unsafe { *(out as *mut P).add(i) = *(row as *const P).offset((x + i as i32).clamp(0, max) as isize) };
+    }
+}
+
 impl Ctx {
+    /// Monochrome video: the chroma planes hold medium gray.
+    fn gray_chroma(&mut self) {
+        let v = 1 << (self.format.depth - 1);
+        for c in 0..2 {
+            // SAFETY: the chroma blocks of the current macroblock.
+            unsafe { with_px!(self, P => fill_block::<P>(self.chroma_at::<true>(c), self.cs, 8, 8, v)) };
+        }
+    }
+
     /// Prefetch the part of the current picture that the macroblocks four to seven
     /// positions further on are written to (macroblocks of one row share cache lines,
     /// so one call in four (luma) or eight (chroma) is enough), and in B slices the
@@ -106,8 +167,88 @@ impl Ctx {
 
     #[inline(always)]
     fn luma_ptr(&self) -> *mut u8 {
+        self.luma_at::<false>()
+    }
+
+    /// `n` samples in bytes.
+    #[inline(always)]
+    fn sx<const X: bool>(&self, n: isize) -> isize {
+        if X {
+            n << self.px
+        } else {
+            n
+        }
+    }
+
+    /// The first sample of the current macroblock.
+    #[inline(always)]
+    fn luma_at<const X: bool>(&self) -> *mut u8 {
+        let at = (self.mb_y * 16) as isize * self.ls + self.sx::<X>((self.mb_x * 16) as isize);
         // SAFETY: the current macroblock lies inside the picture.
-        unsafe { self.cur_planes[0].offset((self.mb_y * 16) as isize * self.ls + (self.mb_x * 16) as isize) }
+        unsafe { self.cur_planes[0].offset(at) }
+    }
+
+    /// The same for chroma plane `c`.
+    #[inline(always)]
+    fn chroma_at<const X: bool>(&self, c: usize) -> *mut u8 {
+        if !X {
+            return self.chroma_ptr(c);
+        }
+        let at = (self.mb_y * self.mb_ch) as isize * self.cs + ((self.mb_x * self.mb_cw) << self.px) as isize;
+        // SAFETY: as in `luma_at`.
+        unsafe { self.cur_planes[1 + c].offset(at) }
+    }
+
+    /// Coefficient block `blk`; `i32` values with `X`.
+    #[inline(always)]
+    fn coef_at<const X: bool>(&mut self, blk: usize) -> *mut i16 {
+        self.coef.0.as_mut_ptr().wrapping_add((16 * blk) << X as usize)
+    }
+
+    /// Add the chroma residual of formats other than 8-bit 4:2:0.
+    unsafe fn add_chroma_residual_ext(&mut self, intra: bool) {
+        if self.cbp & 0x30 == 0 {
+            return;
+        }
+        let Some(pps) = self.pps.clone() else { return };
+        let dsp = self.dsp;
+        let tall = self.format.chroma == 2;
+        let blocks = if tall { 8 } else { 4 };
+        for c in 0..2 {
+            if !self.chroma_dc_nz[c] && self.cbp & 0x20 == 0 {
+                continue;
+            }
+            let dst = self.chroma_at::<true>(c);
+            let mut dc = std::mem::replace(&mut self.chroma_dc32[c], [0; 8]);
+            if self.chroma_dc_nz[c] {
+                let factors = &pps.dequant4[if intra { 1 } else { 4 } + c];
+                if tall {
+                    chroma_dc422(&mut dc, factors[self.qpc[c] as usize + 3][0]);
+                } else {
+                    chroma_dc420(&mut dc, factors[self.qpc[c] as usize][0]);
+                }
+            }
+            for k in 0..blocks {
+                let blk = 16 + blocks * c + k;
+                let coded = if tall {
+                    self.nnzc_cache[c][12 + (k & 1) + 8 * (k >> 1)]
+                } else {
+                    self.nnz_cache[NNZ_IDX[blk] as usize]
+                } != 0;
+                let b = self.coef_at::<true>(blk);
+                // SAFETY: the block is inside the coefficient buffer; the destination is a
+                // block of the current macroblock.
+                unsafe {
+                    let d = dst.offset((k >> 1) as isize * 4 * self.cs + (((k & 1) * 4) << self.px) as isize);
+                    *(b as *mut i32) = dc[k];
+                    if coded {
+                        (dsp.idct4_add_tr)(d, self.cs, b);
+                    } else if dc[k] != 0 {
+                        (dsp.idct4_dc_add)(d, self.cs, b);
+                    }
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -159,13 +300,13 @@ impl Ctx {
 
     /// Add the residual of one luma 4x4 block.
     #[inline(always)]
-    unsafe fn add_luma4(&mut self, blk: usize, dst: *mut u8) {
+    unsafe fn add_luma4<const X: bool>(&mut self, blk: usize, dst: *mut u8) {
         let n = self.nnz_cache[SCAN8[blk] as usize];
         if n != 0 {
             // SAFETY: block `blk < 16` is inside the buffer; the caller vouches for `dst`.
             unsafe {
-                let b = self.coef.0.as_mut_ptr().add(16 * blk);
-                if n == 1 && *b != 0 {
+                let b = self.coef_at::<X>(blk);
+                if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct4_dc_add)(dst, self.ls, b);
                 } else {
                     (self.dsp.idct4_add_tr)(dst, self.ls, b);
@@ -175,13 +316,13 @@ impl Ctx {
     }
 
     #[inline(always)]
-    unsafe fn add_luma8(&mut self, b8: usize, dst: *mut u8) {
+    unsafe fn add_luma8<const X: bool>(&mut self, b8: usize, dst: *mut u8) {
         let n = self.nnz8[b8];
         if n != 0 {
             // SAFETY: as in `add_luma4`.
             unsafe {
-                let b = self.coef.0.as_mut_ptr().add(64 * b8);
-                if n == 1 && *b != 0 {
+                let b = self.coef_at::<X>(4 * b8);
+                if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct8_dc_add)(dst, self.ls, b);
                 } else {
                     (self.dsp.idct8_add_tr)(dst, self.ls, b);
@@ -190,10 +331,11 @@ impl Ctx {
         }
     }
 
-    pub fn recon_intra<const IL: bool>(&mut self) -> R<()> {
+    pub fn recon_intra<const IL: bool, const X: bool>(&mut self) -> R<()> {
         const ERR: &str = "intra prediction from unavailable samples";
-        let y = self.luma_ptr();
+        let y = self.luma_at::<X>();
         let ls = self.ls;
+        let bits = self.format.depth as u32;
         let (top, left, tl, tr) = (self.ia_top, self.ia_left, self.ia_topleft, self.ia_topright);
         // Availability of the left samples next to the upper and the lower half: only
         // different next to a macroblock pair of the other kind (frame / field).
@@ -211,26 +353,34 @@ impl Ctx {
                 if !ok {
                     return Err(ERR);
                 }
-                pred16(y, ls, self.intra16_mode, top, left);
+                if X {
+                    with_px!(self, P => pred16_px::<P>(y as *mut P, ls >> self.px, self.intra16_mode, top, left, bits));
+                } else {
+                    pred16(y, ls, self.intra16_mode, top, left);
+                }
                 if self.luma_dc_nz {
                     let Some(pps) = self.pps.as_ref() else { return Err("no active PPS") };
                     let qmul = pps.dequant4[0][self.qp as usize][0];
-                    (self.dsp.luma_dc_dequant_idct)(self.coef.0.as_mut_ptr(), self.luma_dc.as_mut_ptr(), qmul);
+                    if X {
+                        luma_dc(self.coef.0.as_mut_ptr() as *mut i32, &mut self.luma_dc32, qmul);
+                    } else {
+                        (self.dsp.luma_dc_dequant_idct)(self.coef.0.as_mut_ptr(), self.luma_dc.as_mut_ptr(), qmul);
+                    }
                 }
                 for blk in 0..16 {
                     let (bx, by) = BLK_XY[blk];
-                    let d = y.offset(by as isize * 4 * ls + bx as isize * 4);
-                    let b = self.coef.0.as_mut_ptr().add(16 * blk);
+                    let d = y.offset(by as isize * 4 * ls + self.sx::<X>(bx as isize * 4));
+                    let b = self.coef_at::<X>(blk);
                     if self.nnz_cache[SCAN8[blk] as usize] != 0 {
                         (self.dsp.idct4_add_tr)(d, ls, b);
-                    } else if *b != 0 {
+                    } else if first::<X>(b) != 0 {
                         (self.dsp.idct4_dc_add)(d, ls, b);
                     }
                 }
             } else if self.mb_type & MB_T8X8 != 0 {
                 for b8 in 0..4usize {
                     let (bx, by) = (b8 & 1, b8 >> 1);
-                    let d = y.offset(by as isize * 8 * ls + bx as isize * 8);
+                    let d = y.offset(by as isize * 8 * ls + self.sx::<X>(bx as isize * 8));
                     let has_top = by > 0 || top;
                     let has_left = bx > 0 || lh[by];
                     let has_tl = match (bx, by) {
@@ -247,14 +397,22 @@ impl Ctx {
                     };
                     let mode = self.ipred_cache[SCAN8[4 * b8] as usize] as u8;
                     check_mode(mode, has_top, has_left, has_tl)?;
-                    let e = edge8(d, ls, has_top, has_left, has_tl, has_top && has_tr);
-                    pred_nxn::<8>(d, ls, mode, &e, has_top, has_left);
-                    self.add_luma8(b8, d);
+                    if X {
+                        with_px!(self, P => {
+                            let (d, ls) = (d as *mut P, ls >> self.px);
+                            let e = edge8(d, ls, has_top, has_left, has_tl, has_top && has_tr);
+                            pred_nxn_px::<P, 8>(d, ls, mode, &e, has_top, has_left, bits);
+                        });
+                    } else {
+                        let e = edge8(d, ls, has_top, has_left, has_tl, has_top && has_tr);
+                        pred_nxn::<8>(d, ls, mode, &e, has_top, has_left);
+                    }
+                    self.add_luma8::<X>(b8, d);
                 }
             } else {
                 for blk in 0..16usize {
                     let (bx, by) = BLK_XY[blk];
-                    let d = y.offset(by as isize * 4 * ls + bx as isize * 4);
+                    let d = y.offset(by as isize * 4 * ls + self.sx::<X>(bx as isize * 4));
                     let has_top = by > 0 || top;
                     let has_left = bx > 0 || lh[by as usize >> 1];
                     let has_tl = match (bx > 0, by > 0) {
@@ -274,12 +432,24 @@ impl Ctx {
                     };
                     let mode = self.ipred_cache[SCAN8[blk] as usize] as u8;
                     check_mode(mode, has_top, has_left, has_tl)?;
-                    let e = edge4(d, ls, has_top, has_left, has_tl, has_top && has_tr);
-                    pred_nxn::<4>(d, ls, mode, &e, has_top, has_left);
-                    self.add_luma4(blk, d);
+                    if X {
+                        with_px!(self, P => {
+                            let (d, ls) = (d as *mut P, ls >> self.px);
+                            let e = edge4(d, ls, has_top, has_left, has_tl, has_top && has_tr);
+                            pred_nxn_px::<P, 4>(d, ls, mode, &e, has_top, has_left, bits);
+                        });
+                    } else {
+                        let e = edge4(d, ls, has_top, has_left, has_tl, has_top && has_tr);
+                        pred_nxn::<4>(d, ls, mode, &e, has_top, has_left);
+                    }
+                    self.add_luma4::<X>(blk, d);
                 }
             }
 
+            if X && self.format.chroma == 0 {
+                self.gray_chroma();
+                return Ok(());
+            }
             let ok = match self.chroma_pred_mode {
                 0 => true,
                 1 => left,
@@ -288,6 +458,24 @@ impl Ctx {
             };
             if !ok {
                 return Err(ERR);
+            }
+            if X {
+                let (cs, mode) = (self.cs >> self.px, self.chroma_pred_mode);
+                let split = IL && lh[0] != lh[1] && mode == 0;
+                for c in 0..2 {
+                    with_px!(self, P => {
+                        let d = self.chroma_at::<true>(c) as *mut P;
+                        if self.format.chroma == 2 {
+                            pred_chroma422_px::<P>(d, cs, mode, top, lh, bits);
+                        } else if split {
+                            pred_chroma_dc_split_px::<P>(d, cs, top, lh, bits);
+                        } else {
+                            pred_chroma_px::<P>(d, cs, mode, top, left, bits);
+                        }
+                    });
+                }
+                self.add_chroma_residual_ext(true);
+                return Ok(());
             }
             if IL && lh[0] != lh[1] && self.chroma_pred_mode == 0 {
                 for c in 0..2 {
@@ -306,7 +494,14 @@ impl Ctx {
     /// Motion compensate the rectangle at block position (`x4`, `y4`), `w4`x`h4` blocks,
     /// using the motion found at cache index `idx`.
     #[inline(always)]
-    pub(crate) unsafe fn mc_part<const IL: bool>(&mut self, idx: usize, x4: usize, y4: usize, w4: usize, h4: usize) {
+    pub(crate) unsafe fn mc_part<const IL: bool, const X: bool>(
+        &mut self,
+        idx: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+    ) {
         let (w, h) = (w4 * 4, h4 * 4);
         let px = (self.mb_x * 16 + x4 * 4) as i32;
         let py = (self.mb_y * 16 + y4 * 4) as i32;
@@ -315,6 +510,9 @@ impl Ctx {
         // SAFETY: detached from `self`; the table is not modified while decoding.
         let dsp: &crate::dsp::Dsp = unsafe { &*(&self.dsp as *const _) };
         let (ls, cs) = (self.ls, self.cs);
+        // Log2 of the chroma subsampling.
+        let (sx, sy) = if X { ((self.mb_cw == 8) as i32, (self.mb_ch == 8) as i32) } else { (1, 1) };
+        let ch = h >> sy;
         // The reference list set, and the shift from a reference index to the frame
         // whose explicit weights apply (field macroblocks of a macroblock-adaptive frame).
         let rs = if IL { self.rs } else { 0 };
@@ -322,10 +520,10 @@ impl Ctx {
         // SAFETY: destination pointers are inside the current macroblock; sources are
         // clamped into the padded reference pictures by `mc_luma` / `mc_chroma`.
         unsafe {
-            let dy = self.cur_planes[0].offset(py as isize * ls + px as isize);
+            let dy = self.cur_planes[0].offset(py as isize * ls + self.sx::<X>(px as isize));
             let dc = [
-                self.cur_planes[1].offset((py / 2) as isize * cs + (px / 2) as isize),
-                self.cur_planes[2].offset((py / 2) as isize * cs + (px / 2) as isize),
+                self.cur_planes[1].offset((py >> sy) as isize * cs + self.sx::<X>((px >> sx) as isize)),
+                self.cur_planes[2].offset((py >> sy) as isize * cs + self.sx::<X>((px >> sx) as isize)),
             ];
             let lw = match w {
                 16 => 0,
@@ -338,8 +536,8 @@ impl Ctx {
                 let (mv0, mv1) = (self.mv_cache[0][idx], self.mv_cache[1][idx]);
                 self.need_ref(rs, 0, r0 as usize & 31, py + (mv0.y as i32 >> 2) + h as i32 + 3);
                 self.need_ref(rs, 1, r1 as usize & 31, py + (mv1.y as i32 >> 2) + h as i32 + 3);
-                self.mc_luma::<IL>(false, dy, ref0, px, py, w, h, mv0);
-                self.mc_chroma::<IL>(&dsp.put_chroma, dc, ref0, px, py, w, h, mv0);
+                self.mc_luma::<IL, X>(false, dy, ref0, px, py, w, h, mv0);
+                self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, ref0, px, py, w, h, mv0);
                 let (w0, w1) =
                     (&self.weights[0][(r0 as usize & 31) >> wsh], &self.weights[1][(r1 as usize & 31) >> wsh]);
                 // (log2 denominator, weight 0, weight 1, combined offset) for luma, Cb, Cr.
@@ -375,22 +573,40 @@ impl Ctx {
                     }
                     _ => {}
                 }
-                let tmp = self.tmp.as_mut_ptr();
+                let tmp = self.tmp.as_mut_ptr() as *mut u8;
                 match wl {
-                    None => self.mc_luma::<IL>(true, dy, ref1, px, py, w, h, mv1),
+                    None => self.mc_luma::<IL, X>(true, dy, ref1, px, py, w, h, mv1),
                     Some((d, a, b, o)) => {
-                        self.mc_luma::<IL>(false, tmp, ref1, px, py, w, h, mv1);
+                        self.mc_luma::<IL, X>(false, tmp, ref1, px, py, w, h, mv1);
                         (dsp.biweight[lw])(dy, tmp, ls, h as i32, d, a, b, o);
                     }
                 }
                 match wc {
-                    None => self.mc_chroma::<IL>(&dsp.avg_chroma, dc, ref1, px, py, w, h, mv1),
+                    None => self.mc_chroma::<IL, X>(&dsp.avg_chroma, dc, ref1, px, py, w, h, mv1),
                     Some(p) => {
                         // Both planes go through the scratch buffer: Cb at 0, Cr 8 samples to the right.
-                        self.mc_chroma::<IL>(&dsp.put_chroma, [tmp, tmp.add(8)], ref1, px, py, w, h, mv1);
+                        self.mc_chroma::<IL, X>(
+                            &dsp.put_chroma,
+                            [tmp, tmp.offset(self.sx::<X>(8))],
+                            ref1,
+                            px,
+                            py,
+                            w,
+                            h,
+                            mv1,
+                        );
                         for c in 0..2 {
                             let (d, a, b, o) = p[c];
-                            (dsp.biweight[lw + 1])(dc[c], tmp.add(8 * c), cs, (h / 2) as i32, d, a, b, o);
+                            (dsp.biweight[lw + 1])(
+                                dc[c],
+                                tmp.offset(self.sx::<X>(8 * c as isize)),
+                                cs,
+                                ch as i32,
+                                d,
+                                a,
+                                b,
+                                o,
+                            );
                         }
                     }
                 }
@@ -399,6 +615,16 @@ impl Ctx {
                 if r < 0 {
                     // No reference at all (only possible in a damaged stream): the block
                     // still gets defined contents.
+                    if X {
+                        let v = 1 << (self.format.depth - 1);
+                        with_px!(self, P => {
+                            fill_block::<P>(dy, ls, w, h, v);
+                            for c in dc {
+                                fill_block::<P>(c, cs, w >> sx, ch, v);
+                            }
+                        });
+                        return;
+                    }
                     for y in 0..h {
                         std::ptr::write_bytes(dy.offset(y as isize * ls), 128, w);
                     }
@@ -412,8 +638,8 @@ impl Ctx {
                 let rp = &*(&self.refs[rs][list][r as usize & 31] as *const RefPic);
                 let mv = self.mv_cache[list][idx];
                 self.need_ref(rs, list, r as usize & 31, py + (mv.y as i32 >> 2) + h as i32 + 3);
-                self.mc_luma::<IL>(false, dy, rp, px, py, w, h, mv);
-                self.mc_chroma::<IL>(&dsp.put_chroma, dc, rp, px, py, w, h, mv);
+                self.mc_luma::<IL, X>(false, dy, rp, px, py, w, h, mv);
+                self.mc_chroma::<IL, X>(&dsp.put_chroma, dc, rp, px, py, w, h, mv);
                 if self.weight_mode == 1 {
                     let we = &self.weights[list][(r as usize & 31) >> wsh];
                     if we.luma_flag {
@@ -424,7 +650,7 @@ impl Ctx {
                             (dsp.weight[lw + 1])(
                                 dc[c],
                                 cs,
-                                (h / 2) as i32,
+                                ch as i32,
                                 self.chroma_log2_denom,
                                 we.chroma[c][0] as i32,
                                 we.chroma[c][1] as i32,
@@ -438,7 +664,7 @@ impl Ctx {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn mc_luma<const IL: bool>(
+    unsafe fn mc_luma<const IL: bool, const X: bool>(
         &mut self,
         avg: bool,
         dst: *mut u8,
@@ -487,9 +713,9 @@ impl Ctx {
                 yi < top || yi + h as i32 + bottom > (self.mb_h * 16) as i32
             };
             let src = if xi < left || xi + w as i32 + right > (self.mb_w * 16) as i32 || outside {
-                self.edge_luma(rp.planes[0], xi, yi, w, h, field)
+                self.edge_luma::<X>(rp.planes[0], xi, yi, w, h, field)
             } else {
-                rp.planes[0].offset(yi as isize * ls + xi as isize)
+                rp.planes[0].offset(yi as isize * ls + self.sx::<X>(xi as isize))
             };
             f(dst, src, ls)
         }
@@ -500,29 +726,41 @@ impl Ctx {
     /// Returns the pointer that stands for the block's top-left sample.
     #[cold]
     #[inline(never)]
-    unsafe fn edge_luma(&mut self, plane: *const u8, xi: i32, yi: i32, w: usize, h: usize, field: bool) -> *const u8 {
+    unsafe fn edge_luma<const X: bool>(
+        &mut self,
+        plane: *const u8,
+        xi: i32,
+        yi: i32,
+        w: usize,
+        h: usize,
+        field: bool,
+    ) -> *const u8 {
         let ls = self.ls;
         let max_x = (self.mb_w * 16) as i32 - 1;
         // Rows of a field are clamped into it; a frame has its rows repeated in the padding.
         let (min_y, max_y) = if field { (0, (self.mb_h * 16) as i64 - 1) } else { (i64::MIN, i64::MAX) };
-        let out = self.edge.as_mut_ptr();
+        let out = self.edge.as_mut_ptr() as *mut u8;
         // SAFETY: the scratch buffer holds 21 rows; source rows are inside the vertical
         // padding (or the field) and source columns are clamped into the picture.
         unsafe {
             for j in 0..h + 5 {
                 let row = plane.offset((yi as i64 + j as i64 - 2).clamp(min_y, max_y) as isize * ls);
                 let o = out.add(j * ls as usize);
+                if X {
+                    with_px!(self, P => copy_clamped::<P>(o, row, xi - 2, w + 5, max_x));
+                    continue;
+                }
                 for i in 0..w + 5 {
                     *o.add(i) = *row.offset((xi + i as i32 - 2).clamp(0, max_x) as isize);
                 }
             }
-            out.add(2 * ls as usize + 2)
+            out.offset(2 * ls + self.sx::<X>(2))
         }
     }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn mc_chroma<const IL: bool>(
+    unsafe fn mc_chroma<const IL: bool, const X: bool>(
         &mut self,
         fns: &[crate::dsp::ChromaMcFn; 3],
         dst: [*mut u8; 2],
@@ -533,6 +771,11 @@ impl Ctx {
         h: usize,
         mv: Mv,
     ) {
+        if X && (self.mb_ch != 8 || self.px != 0) {
+            // SAFETY: forwarded.
+            unsafe { self.mc_chroma_ext::<IL>(fns, dst, rp, px, py, w, h, mv) };
+            return;
+        }
         let field = IL && self.mb_field;
         let (mx, my) = (mv.x as i32, if IL { mv.y as i32 + rp.cmv_off as i32 } else { mv.y as i32 });
         let xi = px / 2 + (mx >> 3);
@@ -561,6 +804,65 @@ impl Ctx {
         }
     }
 
+    /// [`Ctx::mc_chroma`] for other formats than 8-bit 4:2:0.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn mc_chroma_ext<const IL: bool>(
+        &mut self,
+        fns: &[crate::dsp::ChromaMcFn; 3],
+        dst: [*mut u8; 2],
+        rp: &RefPic,
+        px: i32,
+        py: i32,
+        w: usize,
+        h: usize,
+        mv: Mv,
+    ) {
+        if self.format.chroma == 0 {
+            // SAFETY: the block lies in the current macroblock.
+            unsafe {
+                let v = 1 << (self.format.depth - 1);
+                with_px!(self, P => dst.iter().for_each(|&d| fill_block::<P>(d, self.cs, w / 2, h / 2, v)));
+            }
+            return;
+        }
+        let field = IL && self.mb_field;
+        let tall = self.mb_ch == 16;
+        // Eighth samples in both directions: vectors of 4:2:2 have quarters vertically.
+        let (mx, my) = (mv.x as i32, if tall { 2 * mv.y as i32 } else { mv.y as i32 + rp.cmv_off as i32 });
+        let (py, h, pic_h) = if tall { (py, h, self.mb_h * 16) } else { (py / 2, h / 2, self.mb_h * 8) };
+        let xi = px / 2 + (mx >> 3);
+        let yi = py + (my >> 3);
+        let yi = if field { yi } else { yi.max(-1 - h as i32).min(pic_h as i32) };
+        let cs = self.cs;
+        let f = fns[match w {
+            16 => 0,
+            8 => 1,
+            _ => 2,
+        }];
+        let extra = (mx & 7 != 0) as i32;
+        // SAFETY: as in `mc_luma`; the padding above and below has at least 16 rows, and
+        // 32 when blocks can be 16 rows high.
+        unsafe {
+            let outside = field && (yi < 0 || yi + h as i32 + (my & 7 != 0) as i32 > pic_h as i32);
+            for c in 0..2 {
+                let src = if xi < 0 || xi + (w / 2) as i32 + extra > (self.mb_w * 8) as i32 || outside {
+                    let (min_y, max_y) = if field { (0, pic_h as i64 - 1) } else { (i64::MIN, i64::MAX) };
+                    let out = self.edge.as_mut_ptr() as *mut u8;
+                    for j in 0..h + 1 {
+                        let row = rp.planes[1 + c].offset((yi as i64 + j as i64).clamp(min_y, max_y) as isize * cs);
+                        let o = out.offset(j as isize * cs);
+                        let max_x = (self.mb_w * 8) as i32 - 1;
+                        with_px!(self, P => copy_clamped::<P>(o, row, xi, w / 2 + 1, max_x));
+                    }
+                    out as *const u8
+                } else {
+                    rp.planes[1 + c].offset(yi as isize * cs + self.sx::<true>(xi as isize))
+                };
+                f(dst[c], src, cs, h as i32, mx & 7, my & 7);
+            }
+        }
+    }
+
     /// Chroma counterpart of [`Ctx::edge_luma`]: the block plus one row and one column.
     #[cold]
     #[inline(never)]
@@ -568,7 +870,7 @@ impl Ctx {
         let cs = self.cs;
         let max_x = (self.mb_w * 8) as i32 - 1;
         let (min_y, max_y) = if field { (0, (self.mb_h * 8) as i64 - 1) } else { (i64::MIN, i64::MAX) };
-        let out = self.edge.as_mut_ptr();
+        let out = self.edge.as_mut_ptr() as *mut u8;
         // SAFETY: as in `edge_luma`; at most 9 rows are written.
         unsafe {
             for j in 0..h + 1 {
@@ -615,44 +917,44 @@ impl Ctx {
 
     /// Motion compensate an 8x8 block whose motion may differ per 4x4 block (direct mode).
     #[inline(always)]
-    unsafe fn mc_direct8<const IL: bool>(&mut self, b8: usize) {
+    unsafe fn mc_direct8<const IL: bool, const X: bool>(&mut self, b8: usize) {
         let idx = SCAN8[4 * b8] as usize;
         let (x4, y4) = ((b8 & 1) * 2, (b8 >> 1) * 2);
         // SAFETY: forwarded.
         unsafe {
             if self.uniform8(idx) {
-                self.mc_part::<IL>(idx, x4, y4, 2, 2);
+                self.mc_part::<IL, X>(idx, x4, y4, 2, 2);
             } else {
                 for k in 0..4 {
-                    self.mc_part::<IL>(idx + (k & 1) + 8 * (k >> 1), x4 + (k & 1), y4 + (k >> 1), 1, 1);
+                    self.mc_part::<IL, X>(idx + (k & 1) + 8 * (k >> 1), x4 + (k & 1), y4 + (k >> 1), 1, 1);
                 }
             }
         }
     }
 
     /// Inter prediction and residual of the current macroblock from the motion caches.
-    pub fn recon_inter<const IL: bool>(&mut self) {
+    pub fn recon_inter<const IL: bool, const X: bool>(&mut self) {
         let t = self.mb_type;
         // SAFETY: reference indices in the caches were validated against the list sizes
         // and every list entry points at a live, padded picture.
         unsafe {
             if t & MB_16X16 != 0 {
                 self.mb_type |= MB_UNIFORM;
-                self.mc_part::<IL>(12, 0, 0, 4, 4);
+                self.mc_part::<IL, X>(12, 0, 0, 4, 4);
             } else if t & MB_16X8 != 0 {
-                self.mc_part::<IL>(12, 0, 0, 4, 2);
-                self.mc_part::<IL>(28, 0, 2, 4, 2);
+                self.mc_part::<IL, X>(12, 0, 0, 4, 2);
+                self.mc_part::<IL, X>(28, 0, 2, 4, 2);
             } else if t & MB_8X16 != 0 {
-                self.mc_part::<IL>(12, 0, 0, 2, 4);
-                self.mc_part::<IL>(14, 2, 0, 2, 4);
+                self.mc_part::<IL, X>(12, 0, 0, 2, 4);
+                self.mc_part::<IL, X>(14, 2, 0, 2, 4);
             } else if t & MB_DIRECT != 0 {
                 let same = self.direct_uniform || self.uniform16();
                 if same {
                     self.mb_type |= MB_UNIFORM;
-                    self.mc_part::<IL>(12, 0, 0, 4, 4);
+                    self.mc_part::<IL, X>(12, 0, 0, 4, 4);
                 } else {
                     for b8 in 0..4 {
-                        self.mc_direct8::<IL>(b8);
+                        self.mc_direct8::<IL, X>(b8);
                     }
                 }
             } else {
@@ -661,18 +963,18 @@ impl Ctx {
                     let (x4, y4) = ((b8 & 1) * 2, (b8 >> 1) * 2);
                     let st = self.sub_type[b8];
                     if st & SUB_DIRECT != 0 {
-                        self.mc_direct8::<IL>(b8);
+                        self.mc_direct8::<IL, X>(b8);
                     } else if st & SUB_8X8 != 0 {
-                        self.mc_part::<IL>(idx, x4, y4, 2, 2);
+                        self.mc_part::<IL, X>(idx, x4, y4, 2, 2);
                     } else if st & SUB_8X4 != 0 {
-                        self.mc_part::<IL>(idx, x4, y4, 2, 1);
-                        self.mc_part::<IL>(idx + 8, x4, y4 + 1, 2, 1);
+                        self.mc_part::<IL, X>(idx, x4, y4, 2, 1);
+                        self.mc_part::<IL, X>(idx + 8, x4, y4 + 1, 2, 1);
                     } else if st & SUB_4X8 != 0 {
-                        self.mc_part::<IL>(idx, x4, y4, 1, 2);
-                        self.mc_part::<IL>(idx + 1, x4 + 1, y4, 1, 2);
+                        self.mc_part::<IL, X>(idx, x4, y4, 1, 2);
+                        self.mc_part::<IL, X>(idx + 1, x4 + 1, y4, 1, 2);
                     } else {
                         for k in 0..4 {
-                            self.mc_part::<IL>(idx + (k & 1) + 8 * (k >> 1), x4 + (k & 1), y4 + (k >> 1), 1, 1);
+                            self.mc_part::<IL, X>(idx + (k & 1) + 8 * (k >> 1), x4 + (k & 1), y4 + (k >> 1), 1, 1);
                         }
                     }
                 }
@@ -682,11 +984,14 @@ impl Ctx {
                 return;
             }
             if self.cbp & 15 != 0 {
-                let y = self.luma_ptr();
+                let y = self.luma_at::<X>();
                 let ls = self.ls;
                 if t & MB_T8X8 != 0 {
                     for b8 in 0..4usize {
-                        self.add_luma8(b8, y.offset((b8 >> 1) as isize * 8 * ls + (b8 & 1) as isize * 8));
+                        self.add_luma8::<X>(
+                            b8,
+                            y.offset((b8 >> 1) as isize * 8 * ls + self.sx::<X>((b8 & 1) as isize * 8)),
+                        );
                     }
                 } else {
                     // Only the blocks with coefficients, not a test per block.
@@ -694,14 +999,18 @@ impl Ctx {
                     while coded != 0 {
                         let at = coded.trailing_zeros() as usize;
                         coded &= coded - 1;
-                        self.add_luma4(
+                        self.add_luma4::<X>(
                             RASTER[at] as usize,
-                            y.offset((at >> 2) as isize * 4 * ls + (at & 3) as isize * 4),
+                            y.offset((at >> 2) as isize * 4 * ls + self.sx::<X>((at & 3) as isize * 4)),
                         );
                     }
                 }
             }
-            self.add_chroma_residual(false);
+            if X {
+                self.add_chroma_residual_ext(false);
+            } else {
+                self.add_chroma_residual(false);
+            }
         }
     }
 }
