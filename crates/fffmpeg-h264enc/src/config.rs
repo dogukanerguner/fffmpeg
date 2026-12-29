@@ -987,6 +987,11 @@ impl Params {
         } else if !psy && p.mbtree {
             p.crf_offset -= 0.45;
         }
+        if mb_cw == 16 {
+            // With as many chroma samples as luma samples their errors show less, and the default is
+            // meant for 4:2:0 (measured; libx264 does the same).
+            p.chroma_qp_offset = (p.chroma_qp_offset + 5).min(12);
+        }
         // Signal the lowest profile that has the tools in use, like libx264.
         if !p.t8x8 && depth == 8 && mb_ch == 8 {
             p.profile = if p.cabac || p.bframes > 0 { Profile::Main } else { Profile::Baseline };

@@ -54,6 +54,47 @@ macro_rules! with_px {
     };
 }
 
+/// How the residual of a lossless macroblock is meant: as it is, or as differences to the row above or
+/// the column to the left, after vertical and horizontal prediction (clause 8.5.15).
+#[derive(Clone, Copy, PartialEq)]
+enum Along {
+    No,
+    Down,
+    Right,
+}
+
+/// By intra prediction mode of luma blocks.
+fn along(mode: u8) -> Along {
+    match mode {
+        0 => Along::Down,
+        1 => Along::Right,
+        _ => Along::No,
+    }
+}
+
+/// Add the residual `r` (rows of `w`) of a lossless block to its prediction.
+///
+/// # Safety
+/// `d` must be valid for `r.len() / w` rows of `w` samples.
+unsafe fn add_raw<P: Px>(d: *mut P, stride: isize, r: &mut [i32], w: usize, along: Along, bits: u32) {
+    let h = r.len() / w;
+    for y in 0..h {
+        for x in 0..w {
+            let before = match along {
+                Along::Down if y > 0 => r[(y - 1) * w + x],
+                Along::Right if x > 0 => r[y * w + x - 1],
+                _ => 0,
+            };
+            r[y * w + x] = r[y * w + x].wrapping_add(before);
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let p = d.offset(y as isize * stride + x as isize);
+                *p = P::of((*p).v().wrapping_add(r[y * w + x]).clamp(0, (1 << bits) - 1));
+            }
+        }
+    }
+}
+
 /// The first coefficient of a block.
 ///
 /// # Safety
@@ -210,6 +251,10 @@ impl Ctx {
         if self.cbp & 0x30 == 0 {
             return;
         }
+        if self.lossless::<true>() {
+            // SAFETY: the current macroblock lies inside the picture.
+            return unsafe { self.add_raw_chroma(intra) };
+        }
         let Some(pps) = self.pps.clone() else { return };
         let dsp = self.dsp;
         let tall = self.format.chroma == 2;
@@ -247,6 +292,70 @@ impl Ctx {
                         (dsp.idct4_dc_add)(d, self.cs, b);
                     }
                 }
+            }
+        }
+    }
+
+    /// The residual of `N`x`N` samples at coefficient block `blk`, which is left empty, goes to column
+    /// `x`, row `y` of `r`, which has rows of `w`.
+    unsafe fn take_raw<const N: usize>(&mut self, blk: usize, r: &mut [i32], w: usize, x: usize, y: usize) {
+        let b = self.coef_at::<true>(blk) as *mut i32;
+        for i in 0..N * N {
+            // (Coefficients are stored by column.)
+            // SAFETY: the block is inside the coefficient buffer.
+            r[(y + i % N) * w + x + i / N] = unsafe { std::mem::take(&mut *b.add(i)) };
+        }
+    }
+
+    /// Add the residual of an `N`x`N` block of a lossless macroblock.
+    unsafe fn add_raw_block<const N: usize>(&mut self, blk: usize, dst: *mut u8, along: Along) {
+        let mut r = [0i32; 64];
+        let r = &mut r[..N * N];
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.take_raw::<N>(blk, r, N, 0, 0);
+            with_px!(self, P => add_raw::<P>(dst as *mut P, self.ls >> self.px, r, N, along, self.format.depth as u32));
+        }
+    }
+
+    /// Add the residual of plane `p` of a lossless Intra16x16 macroblock.
+    unsafe fn add_raw16(&mut self, p: usize, dst: *mut u8) {
+        let dc = if p == 0 { &mut self.luma_dc32 } else { &mut self.plane_dc32[p - 1] };
+        let dc = std::mem::replace(dc, [0; 16]);
+        let mut r = [0i32; 256];
+        // SAFETY: the blocks are inside the coefficient buffer, `dst` is the macroblock.
+        unsafe {
+            for blk in 0..16 {
+                let (x, y) = (BLK_XY[blk].0 as usize, BLK_XY[blk].1 as usize);
+                *(self.coef_at::<true>(16 * p + blk) as *mut i32) = dc[4 * y + x];
+                self.take_raw::<4>(16 * p + blk, &mut r, 16, 4 * x, 4 * y);
+            }
+            let along = along(self.intra16_mode);
+            with_px!(self, P => add_raw::<P>(dst as *mut P, self.ls >> self.px, &mut r, 16, along, self.format.depth as u32));
+        }
+    }
+
+    /// Add the chroma residual of a lossless macroblock (not of 4:4:4).
+    unsafe fn add_raw_chroma(&mut self, intra: bool) {
+        let along = match self.chroma_pred_mode {
+            1 if intra => Along::Right,
+            2 if intra => Along::Down,
+            _ => Along::No,
+        };
+        let blocks = if self.format.chroma == 2 { 8 } else { 4 };
+        for c in 0..2 {
+            let dst = self.chroma_at::<true>(c);
+            let dc = std::mem::replace(&mut self.chroma_dc32[c], [0; 8]);
+            let mut r = [0i32; 128];
+            // SAFETY: as in `add_raw16`.
+            unsafe {
+                for k in 0..blocks {
+                    let blk = 16 + blocks * c + k;
+                    *(self.coef_at::<true>(blk) as *mut i32) = dc[k];
+                    self.take_raw::<4>(blk, &mut r, 8, 4 * (k & 1), 4 * (k >> 1));
+                }
+                let r = &mut r[..16 * blocks];
+                with_px!(self, P => add_raw::<P>(dst as *mut P, self.cs >> self.px, r, 8, along, self.format.depth as u32));
             }
         }
     }
@@ -310,12 +419,15 @@ impl Ctx {
 
     /// Add the residual of one 4x4 block of plane `p`.
     #[inline(always)]
-    unsafe fn add_luma4<const X: bool>(&mut self, p: usize, blk: usize, dst: *mut u8) {
+    unsafe fn add_luma4<const X: bool>(&mut self, p: usize, blk: usize, dst: *mut u8, along: Along) {
         let n = self.counts::<X>(p)[SCAN8[blk] as usize];
         if n != 0 {
             // SAFETY: block `blk < 16` of plane `p` is inside the buffer; the caller vouches
             // for `dst`.
             unsafe {
+                if self.lossless::<X>() {
+                    return self.add_raw_block::<4>(16 * p + blk, dst, along);
+                }
                 let b = self.coef_at::<X>(16 * p + blk);
                 if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct4_dc_add)(dst, self.ls, b);
@@ -327,11 +439,14 @@ impl Ctx {
     }
 
     #[inline(always)]
-    unsafe fn add_luma8<const X: bool>(&mut self, p: usize, b8: usize, dst: *mut u8) {
+    unsafe fn add_luma8<const X: bool>(&mut self, p: usize, b8: usize, dst: *mut u8, along: Along) {
         let n = if X && p > 0 { self.nnzc8[p - 1][b8] } else { self.nnz8[b8] };
         if n != 0 {
             // SAFETY: as in `add_luma4`.
             unsafe {
+                if self.lossless::<X>() {
+                    return self.add_raw_block::<8>(16 * p + 4 * b8, dst, along);
+                }
                 let b = self.coef_at::<X>(16 * p + 4 * b8);
                 if n == 1 && first::<X>(b) != 0 {
                     (self.dsp.idct8_dc_add)(dst, self.ls, b);
@@ -380,6 +495,10 @@ impl Ctx {
                     with_px!(self, P => pred16_px::<P>(y as *mut P, ls >> self.px, self.intra16_mode, top, left, bits));
                 } else {
                     pred16(y, ls, self.intra16_mode, top, left);
+                }
+                if self.lossless::<X>() {
+                    self.add_raw16(p, y);
+                    return Ok(());
                 }
                 if X && p > 0 {
                     if self.chroma_dc_nz[p - 1] {
@@ -437,7 +556,7 @@ impl Ctx {
                         let e = edge8(d, ls, has_top, has_left, has_tl, has_top && has_tr);
                         pred_nxn::<8>(d, ls, mode, &e, has_top, has_left);
                     }
-                    self.add_luma8::<X>(p, b8, d);
+                    self.add_luma8::<X>(p, b8, d, along(mode));
                 }
             } else {
                 for blk in 0..16usize {
@@ -472,7 +591,7 @@ impl Ctx {
                         let e = edge4(d, ls, has_top, has_left, has_tl, has_top && has_tr);
                         pred_nxn::<4>(d, ls, mode, &e, has_top, has_left);
                     }
-                    self.add_luma4::<X>(p, blk, d);
+                    self.add_luma4::<X>(p, blk, d, along(mode));
                 }
             }
         }
@@ -1062,6 +1181,7 @@ impl Ctx {
                             p,
                             b8,
                             y.offset((b8 >> 1) as isize * 8 * ls + self.sx::<X>((b8 & 1) as isize * 8)),
+                            Along::No,
                         );
                     }
                 } else {
@@ -1075,6 +1195,7 @@ impl Ctx {
                             p,
                             RASTER[at] as usize,
                             y.offset((at >> 2) as isize * 4 * ls + self.sx::<X>((at & 3) as isize * 4)),
+                            Along::No,
                         );
                     }
                 }

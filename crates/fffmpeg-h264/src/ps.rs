@@ -29,12 +29,14 @@ pub struct Format {
     pub chroma: u8,
     /// 4:4:4 with green, blue and red instead of luma and chroma.
     pub rgb: bool,
+    /// Macroblocks with the lowest quantiser are lossless: their levels are the residual itself.
+    pub bypass: bool,
 }
 
 impl Format {
-    pub const YUV420P8: Format = Format { depth: 8, chroma: 1, rgb: false };
+    pub const YUV420P8: Format = Format { depth: 8, chroma: 1, rgb: false, bypass: false };
 
-    /// Anything but 8-bit 4:2:0, the format with a decoding path of its own.
+    /// Anything but 8-bit 4:2:0 without lossless macroblocks, the format with a decoding path of its own.
     pub fn ext(&self) -> bool {
         *self != Format::YUV420P8
     }
@@ -252,10 +254,7 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
         if !matches!(depth_luma, 8 | 10 | 12) {
             return Err(unsupported("a bit depth other than 8, 10 or 12"));
         }
-        if bypass != 0 {
-            return Err(unsupported("lossless transform bypass"));
-        }
-        format = Format { depth: depth_luma as u8, chroma: chroma_format_idc as u8, rgb: false };
+        format = Format { depth: depth_luma as u8, chroma: chroma_format_idc as u8, rgb: false, bypass: bypass != 0 };
         scaling_present = br.read1() != 0;
         if scaling_present {
             scaling = parse_scaling_matrix(br, if chroma_format_idc == 3 { 6 } else { 2 }, None);

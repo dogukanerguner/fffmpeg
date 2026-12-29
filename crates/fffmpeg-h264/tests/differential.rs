@@ -205,6 +205,17 @@ cases! {
     high444_mbaff_cavlc: "mp4", I_MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2";
     high444_pcm: "mp4", NOISE, 10, "-pix_fmt yuv444p -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
     high444_rgb: "mp4", MOTION, 40, "-pix_fmt gbrp -c:v libx264rgb -bf 2";
+    lossless: "mp4", MOTION, 30, "-pix_fmt yuv420p -c:v libx264 -qp 0 -bf 3 -refs 3";
+    lossless_intra: "mp4", MOTION, 6, "-pix_fmt yuv420p -c:v libx264 -qp 0 -g 1 -preset veryslow";
+    lossless_ultrafast: "mp4", MOTION, 20, "-pix_fmt yuv420p -c:v libx264 -qp 0 -preset ultrafast";
+    lossless_10bit: "mp4", MOTION, 20, "-pix_fmt yuv420p10le -c:v libx264 -qp 0 -bf 2";
+    lossless_422: "mp4", MOTION, 20, "-pix_fmt yuv422p -c:v libx264 -qp 0 -bf 2 -preset slower";
+    lossless_422_cavlc: "mp4", MOTION, 20, "-pix_fmt yuv422p10le -c:v libx264 -qp 0 -coder 0 -bf 2";
+    lossless_444: "mp4", MOTION, 20, "-pix_fmt yuv444p -c:v libx264 -qp 0 -bf 2 -preset slower";
+    lossless_444_cavlc: "mp4", MOTION, 20, "-pix_fmt yuv444p10le -c:v libx264 -qp 0 -coder 0 -bf 2";
+    lossless_rgb: "mp4", MOTION, 20, "-pix_fmt gbrp -c:v libx264rgb -qp 0 -bf 2";
+    lossless_mbaff: "mp4", I_MOTION, 20, "-pix_fmt yuv420p -c:v libx264 -qp 0 -flags +ildct+ilme -bf 2";
+    lossless_noise: "mp4", NOISE, 6, "-pix_fmt yuv420p -c:v libx264 -qp 0 -bf 2";
     high444_odd_size: "mp4", "testsrc2=s=323x243:r=25", 20, "-pix_fmt yuv444p -c:v libx264 -bf 2";
     high422_odd_height: "mp4", "testsrc2=s=322x243:r=25", 20, "-pix_fmt yuv422p -c:v libx264 -bf 2";
     monochrome: "mp4", MOTION, 40, "-pix_fmt gray -c:v libx264 -bf 2";

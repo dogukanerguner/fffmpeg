@@ -122,6 +122,13 @@ impl Ctx {
         r
     }
 
+    /// Is the macroblock lossless (`TransformBypassModeFlag`)?
+    #[inline(always)]
+    pub(crate) fn lossless<const X: bool>(&self) -> bool {
+        // (`qp` includes the offset of the bit depth.)
+        X && self.format.bypass && self.qp == 0
+    }
+
     fn read_qp_delta<const CABAC: bool, const X: bool>(&mut self) -> R<()> {
         let delta = if CABAC { self.cabac_qp_delta()? } else { self.br.se() };
         self.last_qp_delta = delta;
@@ -833,6 +840,9 @@ impl Ctx {
         let cbp = self.cbp;
         let coef = self.coef.0.as_mut_ptr();
         let (scan4, scan4_dc, scan8, scan8_cavlc) = (self.scan4, self.scan4_dc, self.scan8, self.scan8_cavlc);
+        // The levels of lossless macroblocks stay what they are.
+        let raw = self.lossless::<X>();
+        let factors = |t: *const i32| if raw { std::ptr::null() } else { t };
         let full = X && self.format.chroma == 3;
         if full && CABAC && self.mb_type & MB_T8X8 != 0 {
             self.only_8x8_neighbours();
@@ -865,7 +875,7 @@ impl Ctx {
                 };
                 self.luma_dc_nz = n != 0;
                 if cbp & 15 != 0 {
-                    let qmul = pps.dequant4[0][qp].as_ptr();
+                    let qmul = factors(pps.dequant4[0][qp].as_ptr());
                     for blk in 0..16 {
                         let idx = SCAN8[blk] as usize;
                         let out = coef.add((16 * blk) << X as usize);
@@ -890,7 +900,7 @@ impl Ctx {
                         continue;
                     }
                     if t8 {
-                        let qmul = pps.dequant8[if intra { 0 } else { 1 }][qp].as_ptr();
+                        let qmul = factors(pps.dequant8[if intra { 0 } else { 1 }][qp].as_ptr());
                         let out = coef.add((64 * b8) << X as usize);
                         let idx = SCAN8[4 * b8] as usize;
                         if CABAC {
@@ -920,7 +930,7 @@ impl Ctx {
                             self.nnz8[b8] = total as u8;
                         }
                     } else {
-                        let qmul = pps.dequant4[if intra { 0 } else { 3 }][qp].as_ptr();
+                        let qmul = factors(pps.dequant4[if intra { 0 } else { 3 }][qp].as_ptr());
                         for i4 in 0..4 {
                             let blk = 4 * b8 + i4;
                             let idx = SCAN8[blk] as usize;
@@ -967,7 +977,7 @@ impl Ctx {
                 }
                 if cbp & 0x20 != 0 {
                     for c in 0..2 {
-                        let qmul = pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr();
+                        let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr());
                         for k in 0..4 {
                             let blk = 16 + 4 * c + k;
                             let idx = NNZ_IDX[blk] as usize;
@@ -1007,6 +1017,8 @@ impl Ctx {
         tdc: usize,
     ) -> R<()> {
         let (cbp, qp, cat) = (self.cbp, self.qpc[c] as usize, 6 + 4 * c);
+        let raw = self.lossless::<true>();
+        let factors = |t: *const i32| if raw { std::ptr::null() } else { t };
         let none = std::ptr::null();
         let inc = |s: &Ctx, idx: usize| {
             let nc = &s.nnzc_cache[c];
@@ -1036,7 +1048,7 @@ impl Ctx {
                     continue;
                 }
                 if self.mb_type & MB_T8X8 != 0 {
-                    let qmul = pps.dequant8[2 + 2 * c + !intra as usize][qp].as_ptr();
+                    let qmul = factors(pps.dequant8[2 + 2 * c + !intra as usize][qp].as_ptr());
                     let out = coef.add(64 * b8) as *mut i16;
                     let idx = SCAN8[4 * b8] as usize;
                     if CABAC {
@@ -1061,7 +1073,7 @@ impl Ctx {
                     }
                     continue;
                 }
-                let qmul = pps.dequant4[if intra { 1 } else { 4 } + c][qp].as_ptr();
+                let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][qp].as_ptr());
                 // (The DC levels of Intra16x16 blocks have been read.)
                 let first = i16_mb as usize;
                 let scan = &self.scan4[first..];
@@ -1103,6 +1115,8 @@ impl Ctx {
             return Ok(());
         }
         let none = std::ptr::null();
+        let raw = self.lossless::<true>();
+        let factors = |t: *const i32| if raw { none } else { t };
         let scan = &self.scan4[1..];
         // SAFETY: the DC arrays hold eight coefficients and `coef` 48 blocks of 16; the
         // scans only have positions inside a block.
@@ -1125,7 +1139,7 @@ impl Ctx {
                 return Ok(());
             }
             for c in 0..2 {
-                let qmul = pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr();
+                let qmul = factors(pps.dequant4[if intra { 1 } else { 4 } + c][self.qpc[c] as usize].as_ptr());
                 for k in 0..8 {
                     let idx = 12 + (k & 1) + 8 * (k >> 1);
                     let out = (self.coef.0.as_mut_ptr() as *mut i32).add(16 * (16 + 8 * c + k)) as *mut i16;
