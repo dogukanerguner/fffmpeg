@@ -61,6 +61,15 @@
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
+- **`libfffh264` is faster from `fast` on, for no more bits**, above all with several threads. Encoding a 1080p test pattern with `medium`
+  took longer than with libx264 on x86-64 with four CPUs (0.93 times its speed on a Xeon 6975P-C); it is now 1.18 times
+  as fast there, 1.16 times on a Xeon 8573C, 1.13 to 1.20 times on three EPYC processors and 1.40 to 1.49 times on AArch64. The motion search gives up sooner where nothing is to be gained, and
+  more macroblock rows run beside each other. With one thread `medium` and `slow` take about 7 % less time than before. At equal PSNR `fast` needs 5 % fewer bits than
+  libx264 (4 % before), `slower` 14 % (13 %), `medium` and `slow` as before.
+- `libfffh264 -tune psnr`: `medium` takes about 10 % less time and needs as many bits as libx264 with the same tune; it still takes 1.22 to 1.29 times as long
+  as that one.
+- `libfffh264` with a constant bitrate: after a scene change pictures no longer take bits that later ones in the buffer need. With a
+  buffer of 1 to 2 s it needs 28 to 31 % fewer bits than libx264 at equal PSNR in a test with scene changes, and its worst picture is 0.7 to 1.4 dB better.
 - `xfade=fade` takes about 40 % less processor time on x86-64 with AVX2; `blend` has AVX2 rows, too.
 - The benchmark deletes the output of a run before the next one. Three jobs with raw video wrote over each other's file, and `blend`
   and `xfade` waited most of the time for the disk, for ffmpeg and FFFmpeg alike.
