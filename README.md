@@ -615,16 +615,17 @@ With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at 
 | arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
 
 4:2:2 and 4:4:4 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
-all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that clip needs 10 % (8 bits) and 26 % (10 bits) more than with libx264.
+all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that clip needs 9 % (8 bits) and 27 % (10 bits) more than with libx264.
 
 | | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---|---|---|---|---|---|
-| 4:2:2, 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −5 / −4 / −7 % | −1 / +1 / −2 % | −6 / −2 / 0 % | −10 / −5 / −4 % | −13 / −8 / −6 % |
-| 4:2:2, 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −4 / −2 / −5 % | 0 / +2 / 0 % | −5 / 0 / +3 % | −9 / −4 / 0 % | −12 / −7 / −3 % |
+| 4:2:2, 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −4 / −5 / −7 % | −1 / 0 / −1 % | −5 / −3 / 0 % | −10 / −7 / −4 % | −12 / −10 / −7 % |
+| 4:2:2, 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −3 / −4 / −5 % | 0 / +1 / +1 % | −4 / −2 / +2 % | −8 / −6 / −1 % | −12 / −9 / −4 % |
 | 4:4:4, 8 bits | −35 / −43 / −54 % | −11 / −16 / −11 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
 | 4:4:4, 10 bits | −36 / −45 / −56 % | −11 / −16 / −12 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
 
-Lossless files are 0 to 4 % smaller than libx264's at the same preset (five clips of 640x360 and 960x540, 4:2:0 with 8 bits).
+Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
+with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
 
 ### Things ffmpeg does not have
 

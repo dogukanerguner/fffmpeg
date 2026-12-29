@@ -273,20 +273,54 @@ cases! {
 /// Streams outside the supported scope must be refused when the decoder is created.
 #[test]
 fn unsupported_streams_are_rejected_at_construction() {
-    if !have_ffmpeg() || !have_encoder("libx264") {
-        eprintln!("skipping: ffmpeg / libx264 not found");
-        return;
-    }
-    let tmp = TempDir::new("unsupported");
-    let cases = [("lossless", "-pix_fmt yuv420p -c:v libx264 -qp 0")];
-    for (name, enc) in cases {
-        let file = tmp.path(&format!("{name}.mp4"));
-        if let Err(e) = encode(MOTION, 5, enc, &file) {
-            eprintln!("skipping {name}: {e}");
-            continue;
+    // High 4:4:4 Predictive parameter sets of a 64x48 picture, by hand: no encoder at hand writes these formats.
+    let sps = |separate_planes: bool, luma_depth: u32, chroma_depth: u32| {
+        let mut bits = String::new();
+        let ue = |bits: &mut String, v: u32| {
+            let code = format!("{:b}", v + 1);
+            bits.push_str(&"0".repeat(code.len() - 1));
+            bits.push_str(&code);
+        };
+        ue(&mut bits, 0); // seq_parameter_set_id
+        ue(&mut bits, 3); // chroma_format_idc
+        bits.push(if separate_planes { '1' } else { '0' });
+        ue(&mut bits, luma_depth - 8);
+        ue(&mut bits, chroma_depth - 8);
+        bits.push_str("00"); // neither lossless nor scaling matrices
+        ue(&mut bits, 0); // log2_max_frame_num_minus4
+        ue(&mut bits, 2); // pic_order_cnt_type
+        ue(&mut bits, 1); // max_num_ref_frames
+        bits.push('0');
+        ue(&mut bits, 3); // width and height in macroblocks, minus 1
+        ue(&mut bits, 2);
+        bits.push_str("1100"); // progressive, direct_8x8_inference, no cropping, no VUI
+        bits.push('1');
+        while bits.len() % 8 != 0 {
+            bits.push('0');
         }
-        let (params, _) = read_packets(&file);
-        match H264Decoder::new(&params) {
+        let mut nal = vec![0, 0, 0, 1, 0x67, 244, 0, 30];
+        nal.extend(bits.as_bytes().chunks(8).map(|b| b.iter().fold(0, |v, b| v << 1 | (b - b'0'))));
+        nal
+    };
+    let open = |extradata: Vec<u8>| {
+        let mut params = fffmpeg_core::CodecParameters::video(
+            fffmpeg_core::CodecId::H264,
+            64,
+            48,
+            fffmpeg_core::PixelFormat::Yuv444p,
+        );
+        params.extradata = extradata.into();
+        H264Decoder::new(&params)
+    };
+    // The same header with a format that is supported, so that the errors below are about the format.
+    open(sps(false, 8, 8)).expect("4:4:4 with 8 bits");
+    for (name, nal) in [
+        ("separate colour planes", sps(true, 8, 8)),
+        ("9 bits", sps(false, 9, 9)),
+        ("14 bits", sps(false, 14, 14)),
+        ("two depths", sps(false, 8, 10)),
+    ] {
+        match open(nal) {
             Err(fffmpeg_core::Error::Unsupported(_)) => {}
             Err(e) => panic!("{name}: expected Unsupported, got {e}"),
             Ok(_) => panic!("{name}: expected Unsupported, got a decoder"),
