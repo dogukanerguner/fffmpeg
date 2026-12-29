@@ -224,3 +224,48 @@ fn queue_limit() {
     assert!(!o.status.success() && text.contains("Too many packets buffered for output stream"), "{text}");
     assert!(run("100000").status.success());
 }
+
+/// Pieces in which what is written to a pipe arrives, while the input is read at its own pace.
+fn pieces(d: &Dir, args: &str) -> usize {
+    use std::io::Read;
+    let mut child = Command::new(FFFMPEG)
+        .args(["-nostdin", "-v", "error"])
+        .args(args.split(' '))
+        .current_dir(&d.0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let (mut n, mut buf) = (0, vec![0; 1 << 20]);
+    while out.read(&mut buf).unwrap() > 0 {
+        n += 1;
+    }
+    assert!(child.wait().unwrap().success(), "{args}");
+    n
+}
+
+/// Whoever reads from a pipe gets every packet when it is there, not when a buffer is full.
+#[test]
+fn a_pipe_gets_packets_at_once() {
+    let d = Dir::new("pipe");
+    d.run("-f lavfi -i testsrc2=s=320x240:r=25:d=2 -c:v libx264 -bf 0 -pix_fmt yuv420p v.mp4");
+    for format in ["mpegts", "matroska", "flv", "nut"] {
+        let n = pieces(&d, &format!("-re -i v.mp4 -c copy -f {format} -"));
+        // (50 pictures; a reader that is late gets several at once)
+        assert!(n >= 10, "{format}: {n} pieces");
+        // 256 KB at a time, in pieces of what a pipe holds (64 KB)
+        let n = pieces(&d, &format!("-re -i v.mp4 -c copy -flush_packets 0 -f {format} -"));
+        assert!(n <= 8, "{format} without flushing: {n} pieces");
+    }
+}
+
+/// `-shortest`: no picture past the end of the sound, whatever the encoder still holds.
+#[test]
+fn the_shortest_stream_ends_the_others() {
+    let d = Dir::new("shortest");
+    d.run("-f lavfi -i testsrc2=s=320x240:r=25:d=20 -c:v libx264 -pix_fmt yuv420p v.mp4");
+    d.run("-f lavfi -i sine=d=12 a.wav");
+    d.run("-i v.mp4 -i a.wav -shortest -c:v libx264 -preset medium -c:a aac o.mp4");
+    let pictures = d.packets("o.mp4").iter().filter(|p| p.0 == 0).count();
+    assert_eq!(pictures, 300);
+}

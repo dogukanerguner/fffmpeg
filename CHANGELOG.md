@@ -8,6 +8,12 @@
   wait. All versions up to 0.6.0 do this with inputs of more than about ten seconds; files made from one input are not
   affected. `-map 0 -c copy -max_interleave_delta 0` puts such a file right (MP4, Matroska and FLV; not MPEG-TS, which has
   to be made again).
+- **`-` , named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
+  reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
+  flushes files, too.
+- `-c copy` takes about half the time where the disk is not the limit: packets go to the muxer in groups.
+- `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
+  way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
 - `-max_interleave_delta`, `-max_muxing_queue_size` and `-muxing_queue_data_threshold` work.
 - **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
   ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were

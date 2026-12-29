@@ -419,6 +419,8 @@ def jobs(d, clips=()):
     c = "Container"
     J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c))
     J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c))
+    J.append(Job("two inputs → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-i", p("h264.mkv"), "-map", "0:v", "-map", "1:a", "-c", "copy"],
+                 "o2.mkv", "copy", p("h264.mp4"), group=c))
     J.append(Job("MP4 → MPEG-TS remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.ts", "copy", p("h264.mp4"), group=c))
     v = "Video"
     J.append(Job("H.264 decode → null, synthetic static pattern 1080p (all cores)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
@@ -474,6 +476,9 @@ def jobs(d, clips=()):
     J.append(Job("hstack + crop + hflip (complex graph, 720p)",
                  ["-i", p("v720.y4m"), "-i", p("v720.y4m"), "-filter_complex", "[0:v][1:v]hstack[s];[s]crop=1280:720:640:0,hflip"], "ocx.y4m",
                  "psnr-cross", group=v))
+    for name, graph in [("overlay of two clips (720p)", "[0:v][1:v]overlay=16:16"), ("blend of two clips (720p)", "[0:v][1:v]blend=all_mode=screen"),
+                        ("xfade of two clips (720p)", "[0:v][1:v]xfade=duration=2:offset=0")]:
+        J.append(Job(name, ["-i", p("v720.y4m"), "-i", p("v720.y4m"), "-filter_complex", graph], "otwo.y4m", "psnr-cross", group=v))
     J.append(Job("thumbnail: seek 30 s → 1 JPEG", ["-ss", "30", "-i", p("h264.mp4"), "-frames:v", "1"], "thumb.jpg", "none", group=v,
                  ff_args=["-update", "1"]))
     return J

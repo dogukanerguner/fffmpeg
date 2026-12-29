@@ -836,9 +836,26 @@ impl Write for Below {
     }
 }
 
-type SharedSink = std::sync::Arc<std::sync::Mutex<BufWriter<Below>>>;
+/// The buffer, and whether anything was written since it was last emptied.
+struct Held {
+    to: BufWriter<Below>,
+    fresh: bool,
+}
 
-fn sink(s: &SharedSink) -> std::sync::MutexGuard<'_, BufWriter<Below>> {
+impl Held {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.fresh = true;
+        self.to.write_all(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.fresh = false;
+        self.to.flush()
+    }
+}
+
+type SharedSink = std::sync::Arc<std::sync::Mutex<Held>>;
+
+fn sink(s: &SharedSink) -> std::sync::MutexGuard<'_, Held> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -850,7 +867,7 @@ pub struct Flusher(SharedSink);
 impl Flusher {
     pub fn flush(&self) -> Result<()> {
         let mut s = sink(&self.0);
-        if !s.buffer().is_empty() {
+        if s.fresh {
             s.flush()?;
         }
         Ok(())
@@ -870,7 +887,10 @@ pub struct Output {
 }
 
 fn shared(size: usize, below: Below) -> Sink {
-    Sink::Shared(std::sync::Arc::new(std::sync::Mutex::new(BufWriter::with_capacity(size, below))))
+    Sink::Shared(std::sync::Arc::new(std::sync::Mutex::new(Held {
+        to: BufWriter::with_capacity(size, below),
+        fresh: false,
+    })))
 }
 
 impl Output {
@@ -925,7 +945,7 @@ impl Output {
         }
     }
 
-    /// Writes to `w` in blocks of up to `size` bytes, and what is there when a [`Flusher`] says so.
+    /// Writes to `w` in blocks of up to `size` bytes (0: `w` gathers them itself), and what is there when a [`Flusher`] says so.
     pub fn buffered(w: Box<dyn Write + Send>, size: usize, name: &str) -> Output {
         let sink = shared(size, Below::Stream(w));
         Output { sink, pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
@@ -987,7 +1007,7 @@ impl Output {
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         match &mut self.sink {
             Sink::File(f) => f.write_all(data)?,
-            Sink::Shared(s) => sink(s).write_all(data)?,
+            Sink::Shared(s) => sink(s).write(data)?,
             Sink::Mem(c) => c.write_all(data)?,
             Sink::Stream(s) => s.write_all(data)?,
             Sink::Null => {}
@@ -1043,7 +1063,7 @@ impl Output {
             Sink::Shared(s) if self.seekable => {
                 let mut s = sink(s);
                 s.flush()?;
-                if let Below::File(f) = s.get_mut() {
+                if let Below::File(f) = s.to.get_mut() {
                     f.seek(SeekFrom::Start(pos))?;
                 }
             }
