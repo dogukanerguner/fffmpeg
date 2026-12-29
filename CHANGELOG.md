@@ -44,6 +44,9 @@
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
+- `xfade=fade` takes about 40 % less processor time on x86-64 with AVX2; `blend` has AVX2 rows, too.
+- The benchmark deletes the output of a run before the next one. Three jobs with raw video wrote over each other's file, and `blend`
+  and `xfade` waited most of the time for the disk, for ffmpeg and FFFmpeg alike.
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual
