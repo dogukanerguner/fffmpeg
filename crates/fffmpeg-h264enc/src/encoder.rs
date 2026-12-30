@@ -311,12 +311,8 @@ pub struct H264Encoder {
     /// when rate control can do without the size of the picture).
     stage: Option<par::Stage<Coded>>,
     pending: VecDeque<Pending>,
-    /// B pictures that nothing refers to, ready for the analysis: it runs together with that
-    /// of the next anchor, which does not need them either.
-    held: Vec<Job>,
-    /// Whether pictures overlap in that way, and the in-loop filter with the analysis of its
-    /// picture. Where a macroblock takes next to no time (the fastest presets) handing them out
-    /// one by one costs more than the overlap gains.
+    /// Whether the in-loop filter runs with the analysis of its picture. Where a macroblock takes next
+    /// to no time (the fastest presets) handing them out one by one costs more than that gains.
     overlap: bool,
     /// Position in coding order of the last two reference pictures.
     last_refs: [u64; 2],
@@ -549,7 +545,6 @@ impl H264Encoder {
             decider: Arc::new(std::sync::Mutex::new(decider)),
             decide_stage,
             deciding: 0,
-            held: Vec::new(),
             overlap,
             last_refs: [0; 2],
             ctx_est: [None, None, None],
@@ -806,9 +801,7 @@ impl H264Encoder {
         if self.threads.is_some() && !self.rc.vbv {
             // There will be no second attempt.
             self.set_qp(&mut job);
-            let mut jobs = vec![job];
-            jobs.append(&mut self.held);
-            return self.encode_together(jobs, is_ref && self.overlap);
+            return self.encode_together(vec![job], is_ref && self.overlap);
         }
         let mut tries = 0;
         let slice = loop {
@@ -836,8 +829,7 @@ impl H264Encoder {
     /// Encode pictures that do not depend on each other (the B pictures between two
     /// anchors), all at once when rate control lets them.
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
-        let hold = self.overlap;
-        if self.flow.is_some() || self.rc.needs_bits() || !hold && frames.len() < 2 {
+        if self.flow.is_some() || self.rc.needs_bits() || frames.len() < 2 {
             for (inp, cost) in frames {
                 self.encode(inp, SLICE_B, false, None, cost, false)?;
             }
@@ -849,21 +841,18 @@ impl H264Encoder {
             self.set_qp(&mut job);
             jobs.push(job);
         }
-        if hold {
-            self.held = jobs;
-            return Ok(());
-        }
         self.encode_together(jobs, false)
     }
 
     /// Begin a picture beside those that are under way.
-    fn start(&mut self, job: Job) -> Result<()> {
+    fn start(&mut self, mut job: Job) -> Result<()> {
+        job.base_qp = job.base_qp.min(self.p.qmax as f64);
         let looked_at = self.dump.is_some() || self.verifier.is_some();
         let filtered = looked_at || job.is_ref;
         let flight = Arc::new(Flight::new(&self.p, self.dsp, job, filtered));
         let flow = self.flow.as_ref().expect("checked by the caller");
         flow.add(flight.clone());
-        let most = (flow.threads() / 2 + 3).min(LATE as usize);
+        let most = (flow.threads() / 3 + 3).min(LATE as usize);
         self.store(&flight.job)?;
         self.pending.back_mut().expect("just stored").flight = Some(flight);
         while self.pending.len() > most {
@@ -872,13 +861,10 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Analyse pictures that do not depend on each other and code them. With `anchor` the first
-    /// one is a reference picture that comes last in coding order.
+    /// Analyse pictures that do not depend on each other and code them. With `anchor` the only
+    /// one is a reference picture.
     fn encode_together(&mut self, mut jobs: Vec<Job>, anchor: bool) -> Result<()> {
         self.analyse(&mut jobs, anchor);
-        if anchor {
-            jobs.rotate_left(1);
-        }
         for mut job in jobs {
             let Ok(slice) = self.write(&mut job, false) else { unreachable!("no second attempt was offered") };
             job.base_qp = job.base_qp.min(self.p.qmax as f64);
@@ -996,7 +982,7 @@ impl H264Encoder {
             // Skipped macroblocks take over the QP of the one before them, which makes the average that is
             // known at once a little lower than the one in the end (measured, for equal size).
             let off = off
-                + if !self.early_qps() {
+                + if !self.p.flow {
                     0.0
                 } else if self.p.rd {
                     0.25
@@ -1204,16 +1190,12 @@ impl H264Encoder {
         }
         let mean = sum as f64 / job.qp_mb.len() as f64;
         job.hdr.qp = (mean.round() as i32).clamp(self.p.qmin, self.p.qmax);
-        if self.early_qps() {
+        if self.p.flow {
+            // B pictures follow the QPs their references were given, not the ones they ended up with (skipped
+            // macroblocks have none of their own): then they need not wait for them.
             let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
             job.rec.set_qps([mean - off, job.base_qp - off]);
         }
-    }
-
-    /// B pictures follow the QPs their references were given, not the ones they ended up with (skipped
-    /// macroblocks have none of their own): then they need not wait for them.
-    fn early_qps(&self) -> bool {
-        self.p.flow && !self.rc.vbv
     }
 
     /// Mode decision, prediction, transform and reconstruction of all macroblocks of
@@ -1276,7 +1258,7 @@ impl H264Encoder {
         // In the terms of anchor pictures: the pictures between follow these.
         let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
         let step = job.rows.as_ref().map_or(0.0, |r| r.mean_step());
-        if !self.early_qps() {
+        if !self.p.flow {
             job.rec.set_qps([job.avg_qp - off, job.base_qp + step - off]);
         }
         let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);
@@ -1700,10 +1682,6 @@ impl Encoder for H264Encoder {
                 self.decided()?;
             }
             self.encode_ready(true)?;
-            if !self.held.is_empty() {
-                let held = std::mem::take(&mut self.held);
-                self.encode_together(held, false)?;
-            }
             while !self.pending.is_empty() {
                 self.finish_one()?;
             }
@@ -2202,7 +2180,7 @@ mod tests {
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
                 0x2968_f892_4f2f_1b2d,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xb597_b7d5_4f82_577c),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3820_4ab5_c21b_7ddf),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe837_16b8_1896_3800),
         ];
         let got: Vec<u64> = cases
@@ -2219,7 +2197,7 @@ mod tests {
             0xa13c_23b6_0d80_36cb,
             0xe0d9_4ab6_cdb9_8958,
             0x792c_0e8c_5aa0_2e29,
-            0x1976_a36b_e67b_dc2e,
+            0xc7c0_c744_4f26_d2df,
             0x7a8d_8722_856b_3822,
         ];
         let want: Vec<u64> = if DEPTH == 8 { cases.iter().map(|c| c.1).collect() } else { deep.to_vec() };

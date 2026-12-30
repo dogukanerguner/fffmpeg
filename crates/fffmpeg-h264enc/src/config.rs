@@ -729,7 +729,7 @@ impl Params {
             qpel_side: pi == 5 || !thorough && pi > 5,
             chroma_me: pi >= 5,
             adapt: pi >= 4,
-            flow: pi < 3,
+            flow: false,
             threads: 0,
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
@@ -1236,6 +1236,8 @@ impl Params {
                 l.0
             }
         };
+        // (Where the size of a picture decides about the next one it has to be known.)
+        p.flow = !p.zerolatency && p.vbv_maxrate == 0 && !matches!(p.rc, RateControl::Abr(_));
         Ok(p)
     }
 
