@@ -94,6 +94,8 @@ pub struct FrameEnc<'a> {
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
     pub contexts: &'a Contexts,
+    /// How many macroblock rows below its own a macroblock may look at in the references.
+    pub reach: usize,
     pub env: crate::syntax::SliceEnv,
     /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
     /// `[list 0 index][list 1 index]`; empty: always 32.

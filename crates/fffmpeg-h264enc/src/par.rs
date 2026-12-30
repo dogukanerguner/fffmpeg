@@ -289,6 +289,246 @@ impl<R: Send + 'static> Drop for Stage<R> {
     }
 }
 
+/// Work that several threads can take part in, see [`Flow`].
+pub trait Task: Send + Sync {
+    /// Is there something to do right now that nobody is at? (Without `long`: something short.)
+    fn open(&self, long: bool) -> bool;
+    /// Do what there is to do, for as long as there is something. `nudge` is to be called when
+    /// something else has become possible.
+    fn work(&self, long: bool, nudge: &dyn Fn());
+}
+
+#[derive(Default)]
+struct FlowShared {
+    /// Oldest first: that is the order in which the threads look for work.
+    tasks: Mutex<Vec<Arc<dyn Task>>>,
+    sleepers: AtomicUsize,
+    lock: Mutex<()>,
+    wake: Condvar,
+    shutdown: AtomicBool,
+    failed: AtomicBool,
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+impl FlowShared {
+    fn nudge(&self) {
+        if self.sleepers.load(Ordering::Relaxed) > 0 {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Work until `until` says so. Returns early when a task has panicked.
+    fn serve(&self, long: bool, until: &dyn Fn() -> bool) {
+        let mut since = None;
+        while !until() && !self.failed.load(Ordering::Acquire) {
+            let next = {
+                let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                tasks.iter().find(|t| t.open(long)).cloned()
+            };
+            if let Some(t) = next {
+                if let Err(e) = catch_unwind(AssertUnwindSafe(|| t.work(long, &|| self.nudge()))) {
+                    self.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                    self.failed.store(true, Ordering::Release);
+                    self.wake.notify_all();
+                }
+                since = None;
+                continue;
+            }
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+            if since.get_or_insert_with(std::time::Instant::now).elapsed() < SPIN_TIME {
+                continue;
+            }
+            let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.sleepers.fetch_add(1, Ordering::Relaxed);
+            // (longer with nothing to do at all)
+            let idle = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            drop(self.wake.wait_timeout(guard, if idle { 20 * NAP } else { NAP }).unwrap_or_else(|e| e.into_inner()));
+            self.sleepers.fetch_sub(1, Ordering::Relaxed);
+            since = None;
+        }
+    }
+}
+
+/// Threads for tasks that depend on each other and begin at any time (pictures that refer to
+/// pictures which are still being coded). A thread takes what the oldest task has to offer.
+pub struct Flow {
+    shared: Arc<FlowShared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Flow {
+    /// A flow for `threads` threads in total: the calling one helps while it waits.
+    pub fn new(threads: usize) -> std::io::Result<Flow> {
+        let mut flow = Flow { shared: Default::default(), threads: Vec::new() };
+        for i in 1..threads.max(2) {
+            let sh = flow.shared.clone();
+            let worker = move || sh.serve(true, &|| sh.shutdown.load(Ordering::Acquire));
+            // The threads made so far end through `Drop` if a later one cannot start.
+            flow.threads.push(std::thread::Builder::new().name(format!("fffh264-flow-{i}")).spawn(worker)?);
+        }
+        Ok(flow)
+    }
+
+    /// Threads that work, the calling one included.
+    pub fn threads(&self) -> usize {
+        self.threads.len() + 1
+    }
+
+    pub fn add(&self, t: Arc<dyn Task>) {
+        self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+        self.shared.wake.notify_all();
+    }
+
+    /// Forget the oldest task, which is done.
+    pub fn retire(&self) {
+        self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(0);
+    }
+
+    /// Help until `done`. A panic in a task continues here.
+    pub fn wait(&self, done: &dyn Fn() -> bool) {
+        if done() {
+            return;
+        }
+        self.shared.serve(false, done);
+        if self.shared.failed.load(Ordering::Acquire) {
+            match self.shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(e) => resume_unwind(e),
+                None => panic!("an earlier picture failed"),
+            }
+        }
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.wake.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The rows of a picture as [`wavefront`] runs them, with `follow` where `sections` is 2, for
+/// threads that come and go.
+pub struct Grid {
+    w: usize,
+    section: usize,
+    rows: Vec<Row>,
+    first: [AtomicUsize; 2],
+    left: AtomicUsize,
+}
+
+/// A row must have this many macroblocks ready for a thread to come to its picture.
+const COME: usize = 6;
+
+impl Grid {
+    pub fn new(w: usize, section: usize, sections: usize) -> Grid {
+        let n = section * sections;
+        Grid {
+            w,
+            section,
+            rows: (0..n).map(|_| Row::default()).collect(),
+            first: [AtomicUsize::new(0), AtomicUsize::new(section)],
+            left: AtomicUsize::new(n),
+        }
+    }
+
+    /// One past the last macroblock of row `y` that may run now. `may(y)`: does what is outside of
+    /// the picture allow row `y`?
+    fn ready(&self, y: usize, may: &impl Fn(usize) -> bool) -> usize {
+        let (w, n) = (self.w, self.section);
+        let done = |y: usize| self.rows[y].done.load(Ordering::Acquire);
+        let mut most = w;
+        if y >= n {
+            if done(y - n) < w {
+                return 0;
+            }
+            if y + 1 < 2 * n {
+                let below = done(y + 1 - n);
+                most = if below == w { w } else { below.saturating_sub(1) };
+            }
+        } else if !may(y) {
+            return 0;
+        }
+        if y.is_multiple_of(n) {
+            return most;
+        }
+        let above = done(y - 1);
+        if above == w {
+            most
+        } else {
+            most.min(above.saturating_sub(LAG - 1))
+        }
+    }
+
+    fn find<T>(&self, may: &impl Fn(usize) -> bool, take: impl Fn(usize, &Row) -> Option<T>) -> Option<T> {
+        // What others wait for comes first.
+        for s in (0..self.rows.len() / self.section).rev() {
+            let end = (s + 1) * self.section;
+            let mut top = self.first[s].load(Ordering::Relaxed);
+            while top < end && self.rows[top].done.load(Ordering::Acquire) == self.w {
+                top += 1;
+            }
+            self.first[s].fetch_max(top, Ordering::Relaxed);
+            for y in top..end {
+                let row = &self.rows[y];
+                let x0 = row.done.load(Ordering::Acquire);
+                if x0 == self.w {
+                    continue;
+                }
+                if !row.busy.load(Ordering::Relaxed) && self.ready(y, may) >= (x0 + COME).min(self.w) {
+                    if let Some(t) = take(y, row) {
+                        return Some(t);
+                    }
+                }
+                if x0 == 0 {
+                    // Nothing below a row that has not started can run.
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn open(&self, may: impl Fn(usize) -> bool) -> bool {
+        self.find(&may, |_, _| Some(())).is_some()
+    }
+
+    /// Call `f(x, y)` for the macroblocks that are ready, until there are none. Returns whether
+    /// the last one of all was among them.
+    pub fn work(&self, may: impl Fn(usize) -> bool, nudge: &dyn Fn(), mut f: impl FnMut(usize, usize)) -> bool {
+        let mut last = false;
+        while let Some(y) = self.find(&may, |y, row| (!row.busy.swap(true, Ordering::Acquire)).then_some(y)) {
+            let row = &self.rows[y];
+            // The row is this thread's: nobody else moves `done` now.
+            let mut x = row.done.load(Ordering::Acquire);
+            let mut lim = self.ready(y, &may);
+            while x < lim {
+                f(x, y);
+                x += 1;
+                if x == lim || x.is_multiple_of(STRIDE) {
+                    row.done.store(x, Ordering::Release);
+                    if x == lim {
+                        lim = self.ready(y, &may);
+                    }
+                }
+                if x.is_multiple_of(COME) {
+                    nudge();
+                }
+            }
+            row.busy.store(false, Ordering::Release);
+            nudge();
+            if x == self.w {
+                last |= self.left.fetch_sub(1, Ordering::AcqRel) == 1;
+            }
+        }
+        last
+    }
+}
+
 /// How far a row stays behind the row above: the above-right neighbour must be done.
 const LAG: usize = 2;
 
@@ -576,6 +816,105 @@ mod tests {
             assert!(seen.lock().unwrap().iter().all(|&v| v));
             assert_eq!(contexts.load(Ordering::Relaxed), w * h * sections, "every context is handed back");
         }
+    }
+
+    /// A picture of a flow: every one refers to the one before it, `REACH` rows down.
+    struct Layer {
+        grid: Grid,
+        seen: Vec<AtomicBool>,
+        /// Rows that went through the second section.
+        ready: AtomicUsize,
+        before: Option<Arc<Layer>>,
+        size: (usize, usize),
+        long: AtomicUsize,
+    }
+
+    const REACH: usize = 3;
+
+    impl Layer {
+        fn may(&self, y: usize) -> bool {
+            let rows = (y + 1 + REACH).min(self.size.1);
+            self.before.as_ref().is_none_or(|b| b.ready.load(Ordering::Acquire) >= rows)
+        }
+    }
+
+    impl Task for Layer {
+        fn open(&self, long: bool) -> bool {
+            self.grid.open(|y| self.may(y)) || long && self.long.load(Ordering::Acquire) == 1
+        }
+
+        fn work(&self, long: bool, nudge: &dyn Fn()) {
+            let (w, h) = self.size;
+            let seen = |x: usize, y: usize| self.seen[y * w + x].load(Ordering::Acquire);
+            let last = self.grid.work(
+                |y| self.may(y),
+                nudge,
+                |x, y| {
+                    assert!(x == 0 || seen(x - 1, y));
+                    assert!(y % h == 0 || seen((x + 1).min(w - 1), y - 1));
+                    if y >= h {
+                        assert!(seen(w - 1, y - h) && (y + 1 == 2 * h || seen((x + 1).min(w - 1), y + 1 - h)));
+                    } else {
+                        assert!(self.may(y));
+                    }
+                    assert!(!self.seen[y * w + x].swap(true, Ordering::AcqRel), "({x}, {y}) ran twice");
+                    if y >= h && x + 1 == w {
+                        assert_eq!(self.ready.swap(y - h + 1, Ordering::AcqRel), y - h, "rows end in order");
+                    }
+                },
+            );
+            if last {
+                self.long.store(1, Ordering::Release);
+            }
+            if long && self.long.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                assert!(self.seen.iter().all(|s| s.load(Ordering::Acquire)));
+                self.long.store(3, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn a_flow_respects_dependencies() {
+        for round in 0..20 {
+            let flow = Flow::new(3 + round % 4).unwrap();
+            let size = (9 + round % 7, 8 + round % 5);
+            let mut under_way: std::collections::VecDeque<Arc<Layer>> = Default::default();
+            for _ in 0..30 {
+                let layer = Arc::new(Layer {
+                    grid: Grid::new(size.0, size.1, 2),
+                    seen: (0..size.0 * size.1 * 2).map(|_| AtomicBool::new(false)).collect(),
+                    ready: AtomicUsize::new(0),
+                    before: under_way.back().cloned(),
+                    size,
+                    long: AtomicUsize::new(0),
+                });
+                flow.add(layer.clone());
+                under_way.push_back(layer);
+                if under_way.len() > 5 {
+                    let first = under_way.pop_front().unwrap();
+                    flow.wait(&|| first.long.load(Ordering::Acquire) == 3);
+                    flow.retire();
+                }
+            }
+            // (The rest is dropped with the flow, wherever it is.)
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_flow_reaches_the_caller() {
+        struct Bad;
+        impl Task for Bad {
+            fn open(&self, _: bool) -> bool {
+                true
+            }
+            fn work(&self, _: bool, _: &dyn Fn()) {
+                panic!("boom")
+            }
+        }
+        let flow = Flow::new(3).unwrap();
+        flow.add(Arc::new(Bad));
+        assert!(catch_unwind(AssertUnwindSafe(|| flow.wait(&|| false))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| flow.wait(&|| false))).is_err());
     }
 
     #[test]

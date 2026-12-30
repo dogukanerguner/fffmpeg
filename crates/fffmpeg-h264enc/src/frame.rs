@@ -2,7 +2,9 @@
 //! with their half-sample planes.
 use super::pixel;
 use super::px::*;
+use crate::state::MbState;
 use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Luma padding around every plane, in samples.
 pub const PAD: usize = 48;
@@ -240,14 +242,13 @@ pub fn copy_plane(pool: Option<&crate::par::Pool>, dsp: &Dsp, from: &Plane, to: 
 }
 
 /// Motion data a reference picture keeps for the direct prediction of B pictures.
-#[derive(Default)]
 pub struct ColMotion {
     /// Per 4x4 block: motion vector of list 0 (or of list 1 when list 0 is unused).
-    pub mv: Vec<[i16; 2]>,
+    pub mv: Shared<[i16; 2]>,
     /// Per 8x8 block: reference index belonging to `mv` (-1 = intra).
-    pub ref_idx: Vec<i8>,
+    pub ref_idx: Shared<i8>,
     /// Per 8x8 block: `mv` is of list 1 (only for motion search).
-    pub list1: Vec<bool>,
+    pub list1: Shared<bool>,
     /// Signed display distances to the picture's references by list and index (only for
     /// motion search).
     pub dist: [Vec<i32>; 2],
@@ -257,13 +258,32 @@ impl ColMotion {
     /// The motion of macroblock (`mbx`, `mby`), scaled to a display distance of `d`.
     pub fn scaled(&self, mb_w: usize, mbx: usize, mby: usize, d: i64) -> [i16; 2] {
         let i = mby * mb_w * 4 + mbx * 2;
-        let Ok(r) = usize::try_from(self.ref_idx[i]) else { return [0; 2] };
-        let d0 = self.dist[self.list1[i] as usize].get(r).copied().unwrap_or(0);
+        let Ok(r) = usize::try_from(self.ref_idx.get(i)) else { return [0; 2] };
+        let d0 = self.dist[self.list1.get(i) as usize].get(r).copied().unwrap_or(0);
         if d0 == 0 {
             return [0; 2];
         }
-        let mv = self.mv[(mby * 4 + 1) * mb_w * 4 + mbx * 4 + 1];
+        let mv = self.mv.get((mby * 4 + 1) * mb_w * 4 + mbx * 4 + 1);
         mv.map(|v| (v as i32 * d as i32 / d0).clamp(-8000, 8000) as i16)
+    }
+
+    /// Keep the motion of macroblock row `mby`.
+    fn keep_row(&self, st: &MbState, mby: usize) {
+        let g = st.g;
+        for y in mby * 4..mby * 4 + 4 {
+            for x in 0..g.mb_w * 4 {
+                let l = (st.refi[0].get(g.b8(x / 2, y / 2)) < 0) as usize;
+                self.mv.set(y * g.mb_w * 4 + x, st.mv[l].get(g.b4(x, y)));
+            }
+        }
+        for y in mby * 2..mby * 2 + 2 {
+            for x in 0..g.mb_w * 2 {
+                let i = g.b8(x, y);
+                let r = st.refi[0].get(i);
+                self.list1.set(y * g.mb_w * 2 + x, r < 0);
+                self.ref_idx.set(y * g.mb_w * 2 + x, if r < 0 { st.refi[1].get(i) } else { r });
+            }
+        }
     }
 }
 
@@ -280,10 +300,12 @@ pub struct Recon {
     /// Display index of the picture (for timestamps and ordering).
     pub display: i64,
     pub col: ColMotion,
-    /// Average QP of the picture (for rate control of later pictures).
-    pub avg_qp: f32,
-    /// QP rate control gave the picture, before the adaptive offsets.
-    pub rc_qp: f32,
+    /// Average QP of the picture, and the one that rate control gave it before the adaptive offsets
+    /// (for rate control of later pictures), as the bits of `f32`.
+    qps: [AtomicU32; 2],
+    /// Macroblock rows from the top that later pictures may refer to, with their motion. Their last
+    /// [`Recon::BLUR`] luma rows are not final before the row below is.
+    ready: AtomicUsize,
     pub is_idr: bool,
     /// The refresh the picture belongs to, and the macroblock columns that are right from
     /// here on for a decoder that started with it.
@@ -314,18 +336,44 @@ impl Recon {
             frame_num: 0,
             display: 0,
             col: ColMotion {
-                mv: vec![[0; 2]; mb_w * mb_h * 16],
-                ref_idx: vec![-1; mb_w * mb_h * 4],
-                list1: vec![false; mb_w * mb_h * 4],
+                mv: Shared::new(mb_w * mb_h * 16, [0; 2]),
+                ref_idx: Shared::new(mb_w * mb_h * 4, -1),
+                list1: Shared::new(mb_w * mb_h * 4, false),
                 dist: [Vec::new(), Vec::new()],
             },
-            avg_qp: 0.0,
-            rc_qp: 0.0,
+            qps: Default::default(),
+            ready: AtomicUsize::new(0),
             is_idr: false,
             refresh: (0, 0),
             is_b: false,
             stats: None,
         }
+    }
+
+    /// See [`Recon::ready`]: the deblocking filter changes three rows above an edge, and the half-sample
+    /// filter reads three rows below a sample.
+    pub const BLUR: usize = 6;
+
+    /// Average QP, and the one from rate control.
+    pub fn qps(&self) -> [f64; 2] {
+        [0, 1].map(|i| f32::from_bits(self.qps[i].load(Ordering::Relaxed)) as f64)
+    }
+
+    pub fn set_qps(&self, qps: [f64; 2]) {
+        for (to, q) in self.qps.iter().zip(qps) {
+            to.store((q as f32).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Macroblock rows that later pictures may refer to.
+    #[inline(always)]
+    pub fn ready(&self) -> usize {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Nothing of the picture is there yet.
+    pub fn restart(&mut self) {
+        *self.ready.get_mut() = 0;
     }
 
     /// Plane `s` of `[full, horizontal half, vertical half, centre]` of luma (`pl` 0), Cb or Cr;
@@ -349,8 +397,9 @@ impl Recon {
 
     /// What makes a reference picture of the samples that are final once macroblock row `mby`
     /// went through the deblocking filter (its lowest samples are only when the next row did):
-    /// the borders and, with `hpel`, the half-sample planes. For all rows in order.
-    pub fn finish_row(&self, mby: usize, hpel: bool) {
+    /// the borders and, with `hpel`, the half-sample planes, and the motion. For all rows in order.
+    pub fn finish_row(&self, st: &MbState, mby: usize, hpel: bool) {
+        self.col.keep_row(st, mby);
         let rows = self.luma[0].h / 16;
         let last = mby + 1 == rows;
         // The filter changes three rows of luma samples above an edge, one of chroma.
@@ -369,6 +418,13 @@ impl Recon {
             let (a, b) = self.hpel_range();
             self.hpel_rows(if mby == 0 { a } else { y0 as isize - 3 }, if last { b } else { y1 as isize - 3 });
         }
+        self.ready.store(mby + 1, Ordering::Release);
+    }
+
+    /// The whole picture went through [`Recon::extend_borders`] and [`Recon::hpel_rows`].
+    pub fn finish(&self, st: &MbState) {
+        (0..st.g.mb_h).for_each(|y| self.col.keep_row(st, y));
+        self.ready.store(st.g.mb_h, Ordering::Release);
     }
 
     /// First and one-past-last row of the half-sample planes.

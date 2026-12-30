@@ -1459,8 +1459,8 @@ impl<'a> MbEnc<'a> {
         };
         for b in 0..4 {
             let (cx, cy) = (3 * (b & 1), 3 * (b >> 1));
-            let cmv = col.mv[(self.mby * 4 + cy) * g.mb_w * 4 + self.mbx * 4 + cx];
-            let cref = col.ref_idx[(self.mby * 2 + (b >> 1)) * g.mb_w * 2 + self.mbx * 2 + (b & 1)];
+            let cmv = col.mv.get((self.mby * 4 + cy) * g.mb_w * 4 + self.mbx * 4 + cx);
+            let cref = col.ref_idx.get((self.mby * 2 + (b >> 1)) * g.mb_w * 2 + self.mbx * 2 + (b & 1));
             let col_zero = cref == 0 && cmv[0].abs() <= 1 && cmv[1].abs() <= 1;
             m.pred[b] = pred;
             for l in 0..2 {
@@ -1481,6 +1481,11 @@ impl<'a> MbEnc<'a> {
     fn limits(&self, x: i32, y: i32, w: usize, h: usize, r: usize) -> ([i32; 2], [i32; 2]) {
         let p = self.f.p;
         let (lo, mut hi) = mv_limits(x, y, w, h, p.mb_w * 16, p.mb_h * 16, p.mv_range_v());
+        let rows = (self.mby + 1 + self.f.reach).min(p.mb_h);
+        if rows < p.mb_h {
+            // What is below may not be there yet. (One more row is read between two samples.)
+            hi[1] = hi[1].min((rows as i32 * 16 - super::frame::Recon::BLUR as i32 - 2 - y - h as i32) * 4);
+        }
         if let Some(cols) = self.fresh_cols(r) {
             // Three samples left of the edge are changed by the deblocking filter, and the
             // interpolation reaches three samples to the right.
