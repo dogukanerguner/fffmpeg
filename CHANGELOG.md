@@ -60,6 +60,9 @@
 - `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
 - **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
   same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532).
+- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8
+  to 24 kHz the lower rates had cost quality: a noise-to-mask ratio of +0.5 dB at 16 kHz mono, now −3.4 (ffmpeg, with 18 % more bits: −10.5). From 22 kHz
+  up ours is the better one of the two in that measure, with 4 to 12 % fewer bits.
 - `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
   mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
   stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
