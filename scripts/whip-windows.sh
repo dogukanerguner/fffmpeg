@@ -12,7 +12,7 @@ printf 'logLevel: debug\nrtspTransports: [tcp]\nrtmp: no\nhls: no\nsrt: no\nmoq:
 m/mediamtx.exe c.yml > server.log 2>&1 & m=$!
 sleep 5; grep -m1 MediaMTX server.log
 "$FF" -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=14 -f lavfi -i sine=1000:r=48000:d=14 -c:v libx264 -preset veryfast -b:v 4M -bf 0 -g 30 -c:a libopus s.mkv || exit 2
-for x in "server_begins" "we_begin -whip_flags dtls_active"; do
+for x in "server_begins -whip_flags dtls_actpass" "we_begin"; do
   set -- $x; rm -f got.mkv
   "$FF" -v verbose -nostdin -re -i s.mkv -map 0 -c copy "${@:2}" -f whip "http://127.0.0.1:8889/live/$1/whip" > tx.log 2>&1 & p=$!
   sleep 3

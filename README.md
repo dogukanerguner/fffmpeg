@@ -221,9 +221,11 @@ The protocol is implemented here, in Rust, from the published specifications; TL
 * **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
   came back every time, sound and picture were never more than 33 ms apart, and the memory hardly grew once the heap had found its
-  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). SRT and WHIP, with 15 restarts in 140 minutes, ten of them in the first
-  20: from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded), 0.03 to 0.3 MB by WHIP copied. The encoded stream by WHIP
-  still takes 1.8 to 1.9 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). With 15 restarts
+  in 130 to 140 minutes, ten of them in the first 20, it was from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded) and by WHIP
+  encoded, 0.03 to 0.3 MB by WHIP copied. (libx264 fills 1.1 MB for each of its threads when that one first meets a flash; in ffmpeg, too.
+  That can come late: with 6 threads the last of these steps came after 153 minutes, and nothing in the two hours after it.)
+  In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
@@ -380,7 +382,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
 | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
 | `pkt_size` | largest packet, default 1200 bytes |
-| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `whip_flags dtls_active` | begin the DTLS handshake whatever the server says. Without a flag that is offered, and left to the server if it refuses (RFC 9725) |
+| `whip_flags dtls_actpass` | leave it to the server from the start |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
 | `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
@@ -418,9 +421,9 @@ picture needs, then all up to the next key picture. In the same test about a qua
 seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
 leave nothing out.
 
-**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
-takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
-does not wait for that (5 of 100 above a second), but not every server may allow it.
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections to MediaMTX came about, half of them within 0.11 s,
+9 of 10 within 0.46 s, and one took more than a second (1.23 s). For that FFFmpeg begins the DTLS handshake itself, unless the server
+refuses. With `-whip_flags dtls_actpass`, MediaMTX begins it and sends a lost message again only after a second: then it is one in five.
 
 **Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
 tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP

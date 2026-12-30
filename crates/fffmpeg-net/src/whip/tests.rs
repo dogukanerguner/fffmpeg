@@ -60,7 +60,15 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
     let run = move || {
         let mut heads = Vec::new();
         let (mut s, _) = http.accept().unwrap();
-        let (head, offer) = request(&mut s);
+        let (mut head, mut offer) = request(&mut s);
+        if active {
+            // It wants to begin, and says so.
+            assert!(offer.contains("a=setup:active"));
+            let no = "HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(no.as_bytes()).unwrap();
+            s = http.accept().unwrap().0;
+            (head, offer) = request(&mut s);
+        }
         heads.push(head);
         let theirs = offer::parse(&offer);
         let (login, c) = (Login::new(), cert::generate().unwrap());
@@ -146,7 +154,10 @@ fn a_whole_session() {
             assert!(h.contains("\r\nAuthorization: Bearer not-a-token\r\n"), "{h}");
         }
         assert!(heads[0].to_ascii_lowercase().contains("content-type: application/sdp"));
-        assert!(offer.contains("profile-level-id=42c01e") && offer.contains("a=setup:actpass"));
+        assert!(
+            offer.contains("profile-level-id=42c01e")
+                && offer.contains(if active { "a=setup:actpass" } else { "a=setup:active" })
+        );
         let count = |t: u8| got.iter().filter(|p| p[1] & 0x7f == t).count();
         // (parameter sets apart, then three pieces of each picture)
         assert_eq!((count(VIDEO), count(AUDIO)), (91, 30));

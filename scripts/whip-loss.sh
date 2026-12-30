@@ -29,6 +29,7 @@ docker run -d --name whip-loss --network host bluenviron/mediamtx:latest > /dev/
 docker logs whip-loss 2>&1 | grep -m1 MediaMTX
 
 for round in $(seq "$ROUNDS"); do
+  BUILDS=("${BUILDS[@]:1}" "${BUILDS[0]}") # (nobody is always the first)
   for clip in fast slow; do
     for loss in 2 5 10; do
       for b in "${BUILDS[@]}"; do
