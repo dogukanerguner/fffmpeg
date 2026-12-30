@@ -83,6 +83,7 @@ fn descriptions() {
         (format!("{TWO} -c:a flac -f rtp rtp://127.0.0.1:{a}"), "Unsupported codec flac"),
         (format!("{TWO} -f mpegts rtp://127.0.0.1:{a}"), "-f rtp_mpegts"),
         (format!("{TWO} -f rtp there.rtp"), "rtp://host:port"),
+        (format!("{TWO} -multicast_address 10.0.0.1 -rtsp_transport udp_multicast -rtsp_flags listen -f rtsp rtsp://127.0.0.1:{a}/x"), "multicast_address"),
         (format!("{TWO} -f rtp srtp://127.0.0.1:{a}"), "-srtp_out_suite"),
         (
             format!("{TWO} -srtp_out_suite AES_CM_128_HMAC_SHA1_80 -srtp_out_params {KEY} -f rtp rtp://127.0.0.1:{a}"),

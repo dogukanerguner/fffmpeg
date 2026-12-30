@@ -692,6 +692,7 @@ mpv_flags
 msbc
 mtu
 multi_dim_quant
+multicast_address
 multiple_requests
 muxdelay
 muxers

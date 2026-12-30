@@ -400,8 +400,9 @@ without gaps, and sound and picture as far apart as there.
   MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
   Listening: to ffmpeg (also with a password) and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555.
   Multicast: GStreamer's server and MediaMTX.
-* Serving: ffmpeg, GStreamer and MediaMTX as players, over UDP and TCP, several at once and one after the other. MP4A-LATM
-  with ffmpeg (which needs `-copyinkf` to copy it), GStreamer and MediaMTX. IPv6: ffmpeg and MediaMTX, multicast only between
+* SRTP, both suites and both ways: ffmpeg (`srtp://` and `.sdp`) and GStreamer (`srtpenc`, `srtpdec`).
+* Serving: ffmpeg, GStreamer and MediaMTX as players, over UDP and TCP and by multicast, several at once and one after the other. MP4A-LATM
+  with ffmpeg (which needs `-copyinkf` to copy it), GStreamer and MediaMTX. IPv6: ffmpeg and MediaMTX, multicast only `rtp://` between
   two of ours.
 * H.264 with B pictures: MediaMTX and GStreamer go by the arrival of the packets, not by the sender's reports, and take
   a key picture for one that is shown when it comes. When publishing, pictures therefore leave together with the sound of their
@@ -1051,9 +1052,9 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
+* Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
   input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
-  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
+  SRTP with `rtsp://`, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
   scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or

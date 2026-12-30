@@ -84,16 +84,21 @@ impl Group {
         let interface = wish.interface.or(Some(at).filter(|a| !a.is_unspecified() && a.is_ipv4() == to.is_ipv4()));
         // (the ports are free here, too, so that players on this machine can have them)
         let pairs = (0..streams).map(|_| bind_pair(to, o)).collect::<io::Result<Vec<_>>>()?;
-        let mut ways = Vec::new();
+        let (mut ports, mut ways) = (Vec::new(), Vec::new());
         for p in &pairs {
-            let port = p.media.local_addr()?.port();
-            let open = || -> Result<UdpSocket> {
+            ports.push(p.media.local_addr()?.port());
+        }
+        drop(pairs);
+        for port in ports {
+            // (from the same ports: MediaMTX as a player takes nothing else)
+            let from = interface.unwrap_or(super::any(to));
+            let open = |port: u16| -> Result<UdpSocket> {
                 let s = crate::udp::socket("rtsp", &SocketAddr::new(to, port))?;
-                crate::udp::bind("rtsp", &s, SocketAddr::new(super::any(to), 0), false)?;
+                crate::udp::bind("rtsp", &s, SocketAddr::new(from, port), true)?;
                 crate::udp::to_group("rtsp", &s, to, wish.ttl, interface)?;
                 Ok(s.into())
             };
-            ways.push((port, [open()?, open()?]));
+            ways.push((port, [open(port)?, open(port + 1)?]));
         }
         Ok(Group { to, ttl: wish.ttl, ways, player: Arc::default(), members: Mutex::new(0) })
     }
