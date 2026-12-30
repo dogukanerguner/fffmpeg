@@ -68,8 +68,9 @@ const RUN_NONE: u8 = 192;
 ///
 /// From the lowest bit on: the length of all (8 bits); what follows (8 bits: [`Pair::END`],
 /// [`Pair::OTHER`]); the places of both, counted from the next one in the scan (8 bits each,
-/// [`NOWHERE`] for one that is not there); twice the levels (8 bits each); by how much the next
-/// place moves (8 bits); the signs (4 bits each, 0 or 15).
+/// [`NOWHERE`] for one that is not there); twice the levels with their signs, and with one more
+/// (away from zero) in blocks that are not intra (8 bits each, 0 for none); by how much the
+/// next place moves (8 bits).
 #[derive(Clone, Copy)]
 pub(crate) struct Pair(u64);
 
@@ -83,19 +84,23 @@ impl Pair {
     /// Something that [`Coefficients::peek`] has to tell.
     const OTHER: u8 = 2;
 
-    /// `list`: length with the sign, run, level, sign.
-    fn new(list: &[(u8, u8, u8, bool)], end: Option<u8>) -> Pair {
+    /// The largest level that is found here.
+    pub const MOST: i32 = 15;
+
+    /// `list`: length with the sign, run, level, sign; `more`: 1 in blocks that are not intra.
+    fn new(list: &[(u8, u8, u8, bool)], more: i8, end: Option<u8>) -> Pair {
         let (mut len, mut next) = (end.unwrap_or(0), 0);
-        let (mut places, mut twice, mut signs) = ([NOWHERE; 2], [0; 2], 0);
+        let (mut places, mut twice) = ([NOWHERE; 2], [0; 2]);
         for (i, &(l, run, level, sign)) in list.iter().enumerate() {
             len += l;
             places[i] = next + run;
-            twice[i] = level * 2;
+            debug_assert!(i32::from(level) <= Pair::MOST);
+            let t = level as i8 * 2 + more;
+            twice[i] = (if sign { -t } else { t }) as u8;
             next += run + 1;
-            signs |= if sign { 15 << (4 * i) } else { 0 };
         }
         let what = if end.is_some() { Pair::END } else { 0 };
-        Pair(u64::from_le_bytes([len, what, places[0], places[1], twice[0], twice[1], next, signs]))
+        Pair(u64::from_le_bytes([len, what, places[0], places[1], twice[0], twice[1], next, 0]))
     }
 
     /// Of all together.
@@ -119,18 +124,17 @@ impl Pair {
         (self.0 >> 48 & 255) as usize
     }
 
-    /// The place, twice the level, and the sign (0 or -1) of the first (0) or second one (1).
+    /// The place and twice the level of the first (0) or second one (1).
     #[inline(always)]
-    pub fn coefficient<const I: usize>(self) -> (usize, i32, i32) {
-        let place = self.0 >> (16 + 8 * I) & 255;
-        let twice = self.0 >> (32 + 8 * I) & 255;
-        (place as usize, twice as i32, ((self.0 << (4 - 4 * I)) as i64 >> 63) as i32)
+    pub fn coefficient<const I: usize>(self) -> (usize, i32) {
+        ((self.0 >> (16 + 8 * I) & 255) as usize, i32::from((self.0 >> (32 + 8 * I)) as i8))
     }
 }
 
 /// Codes that begin with seven zeros are looked up in `long`, one or two short ones in `pairs`.
 pub(crate) struct Coefficients {
-    pairs: [Pair; 1 << Pair::BITS],
+    /// For intra blocks and for others.
+    pairs: [[Pair; 1 << Pair::BITS]; 2],
     short: [Entry; 2048],
     long: [Entry; 1024],
 }
@@ -139,7 +143,8 @@ impl Coefficients {
     fn new(list: &[(u16, u8, u8, u8)], end: (u16, u8)) -> Coefficients {
         const NO_CODE: Entry = Entry::new(0, RUN_NONE, 0, 0);
         let other = Pair(u64::from(Pair::OTHER) << 8);
-        let mut t = Coefficients { pairs: [other; 1 << Pair::BITS], short: [NO_CODE; 2048], long: [NO_CODE; 1024] };
+        let mut t =
+            Coefficients { pairs: [[other; 1 << Pair::BITS]; 2], short: [NO_CODE; 2048], long: [NO_CODE; 1024] };
         // (`len` with the sign)
         let mut set = |code: usize, len: u8, e: Entry| {
             let begin = code << (17 - len);
@@ -154,7 +159,7 @@ impl Coefficients {
         }
         set(end.0.into(), end.1, Entry::new(end.1, RUN_END, 0, 0));
         set(ESCAPE.0.into(), ESCAPE.1, Entry::new(ESCAPE.1, RUN_ESCAPE, 0, 0));
-        for (bits, pair) in t.pairs.iter_mut().enumerate() {
+        for bits in 0..1 << Pair::BITS {
             // one code after the other, as long as all their bits are here
             let (mut list, mut end, mut used) = (vec![], None, 0);
             while list.len() < 2 || end.is_none() {
@@ -171,15 +176,17 @@ impl Coefficients {
                 list.push((e.len() as u8, run, e.level() as u8, e.sign() < 0));
             }
             if used > 0 {
-                *pair = Pair::new(&list, end);
+                for more in 0..2 {
+                    t.pairs[more][bits] = Pair::new(&list, more as i8, end);
+                }
             }
         }
         t
     }
 
     #[inline(always)]
-    pub fn two(&self, b: &Bits) -> Pair {
-        self.pairs[b.peek(Pair::BITS) as usize & ((1 << Pair::BITS) - 1)]
+    pub fn two<const OTHER: bool>(&self, b: &Bits) -> Pair {
+        self.pairs[usize::from(OTHER)][b.peek(Pair::BITS) as usize & ((1 << Pair::BITS) - 1)]
     }
 
     #[inline(always)]
@@ -280,12 +287,12 @@ mod tests {
     /// What a look for two gives is what one after the other gives.
     #[test]
     fn two_codes_at_once() {
-        for table in &TABLES.coefficients {
+        for (table, other) in TABLES.coefficients.iter().flat_map(|t| [(t, false), (t, true)]) {
             let mut both = 0;
             for bits in 0..1u32 << 16 {
                 let data = [(bits >> 8) as u8, bits as u8, 0x55, 0x55, 0, 0, 0, 0];
                 let mut b = Bits::new(&data);
-                let two = table.two(&b);
+                let two = if other { table.two::<true>(&b) } else { table.two::<false>(&b) };
                 let first = table.peek(&b);
                 if two.is_other() {
                     // the first one alone is too long for this, or no coefficient
@@ -294,13 +301,14 @@ mod tests {
                     continue;
                 }
                 let (mut n, mut len, mut ends) = (0, 0, false);
-                for (place, twice, sign) in [two.coefficient::<0>(), two.coefficient::<1>()] {
+                for (place, twice) in [two.coefficient::<0>(), two.coefficient::<1>()] {
                     if place == usize::from(NOWHERE) {
-                        assert_eq!((twice, sign), (0, 0));
+                        assert_eq!(twice, 0);
                         continue;
                     }
                     let e = table.peek(&b);
-                    assert_eq!((place, twice, sign), (n + e.run(), e.level() * 2, e.sign()), "{bits:#x}");
+                    let right = (e.level() * 2 + i32::from(other)) * (e.sign() * 2 + 1);
+                    assert_eq!((place, twice), (n + e.run(), right), "{bits:#x}");
                     n = place + 1;
                     len += e.len();
                     both += 1;

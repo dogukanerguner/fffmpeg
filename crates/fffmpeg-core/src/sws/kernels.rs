@@ -1123,6 +1123,7 @@ pub fn v_deep(tier: Tier, taps: &[VTap<'_>], bits: u32, out: &mut [u16]) {
     let _ = tier;
     let n = out.len();
     assert!(taps.iter().all(|(r, _)| r.len() >= n));
+    #[allow(unused_mut)] // (it stays on processors without an implementation of its own)
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if tier >= Tier::Avx2 {
@@ -1148,6 +1149,7 @@ pub fn v_deep(tier: Tier, taps: &[VTap<'_>], bits: u32, out: &mut [u16]) {
 /// Constants of a conversion of pixels that share their chroma in pairs to RGB: a ramp
 /// `i + ((i * frac + add) >> 16)` entered at the luma plus an offset for the chroma.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 pub struct Ramp {
     /// Fraction of the step (its whole part is 1).
     frac: i16,
