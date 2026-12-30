@@ -5,12 +5,13 @@ name: RTMP servers
 # RTSP is pulled from MediaMTX, GStreamer, live555 and a relay of packets that ffmpeg made.
 # "rtp" is all that is sent as RTP (to ffmpeg, GStreamer, MediaMTX), what those send without a
 # server, HTTP tunnels, multicast, and Icecast. WHIP goes to MediaMTX (also on Windows), to
-# GStreamer's webrtcbin and to aiortc, also with packet loss.
+# GStreamer's webrtcbin and to aiortc, also with packet loss. "hls" (only when asked for) is HLS and
+# DASH in hls.js, Shaka and dash.js in Chrome, and the conformance checker of the DASH-IF.
 on:
   workflow_dispatch:
     inputs:
       protocols:
-        description: "Which protocols, as a JSON list (Linux)"
+        description: "Which protocols, as a JSON list (Linux); also hls"
         required: false
         default: '["rtmp", "srt", "rtsp", "rtp", "whip"]'
       srt_parts:
@@ -103,6 +104,20 @@ jobs:
         run: |
           set -o pipefail
           timeout -k 10 3000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
+      # (the checker is built from source, which can fail without our doing)
+      - name: DASH-IF conformance
+        if: always() && matrix.protocol == 'hls'
+        continue-on-error: true
+        timeout-minutes: 50
+        run: |
+          for i in 1 2 3; do sudo apt-get install -y libxml2-utils && break; sleep 30; done
+          timeout -k 10 2800 scripts/dash-conformance.sh target/release/fffmpeg conformance 2>&1 | tee -a servers.txt || true
+      - if: always() && matrix.protocol == 'hls'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dash-conformance
+          path: conformance/*.json
+          if-no-files-found: ignore
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

@@ -1,6 +1,7 @@
 //! The HLS muxer: MPEG-TS or fragmented MP4 segments, media playlists that follow
 //! ffmpeg's `hls` muxer line by line, variant streams and the master playlist.
-use super::fmp4::FragWriter;
+use super::fmp4::{FragWriter, STYP};
+use super::place::{is_url, Place};
 use super::{
     basename, clock, dict, dirname, flags_of, muxer_time_base, packet_in, parse_duration_us, strip_file_url, NegShift,
 };
@@ -31,6 +32,8 @@ struct Flags {
     sls_duration: bool,
     sls_size: bool,
     independent_segments: bool,
+    periodic_rekey: bool,
+    iframes_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +42,14 @@ struct KeyInfo {
     key: [u8; 16],
     /// 32 hexadecimal digits, empty = derived from the first sequence number.
     iv: String,
+}
+
+/// One entry of `-cc_stream_map`: captions inside the pictures.
+#[derive(Debug, PartialEq)]
+struct Captions {
+    group: String,
+    instream_id: String,
+    language: Option<String>,
 }
 
 struct Config {
@@ -61,79 +72,18 @@ struct Config {
     var_stream_map: Option<String>,
     master_pl_name: Option<String>,
     key: Option<KeyInfo>,
-    server: Option<Server>,
-}
-
-fn is_url(path: &str) -> bool {
-    fffmpeg_core::io::protocol_of(path).is_some_and(|p| p != "file")
-}
-
-/// Where playlists and segments go that are not local files: an HTTP server that takes
-/// each of them in a request of its own.
-struct Server {
-    #[cfg(feature = "network")]
-    client: fffmpeg_net::http::HttpClient,
-    #[cfg(feature = "network")]
-    method: String,
-    #[cfg(feature = "network")]
-    ignore_errors: bool,
-}
-
-impl Server {
-    /// `None` when all the names are local files.
-    fn for_urls(urls: &[Option<&String>], opts: &Options) -> Result<Option<Server>> {
-        let Some(url) = urls.iter().flatten().find(|u| is_url(u)) else { return Ok(None) };
-        #[cfg(feature = "network")]
-        if urls.iter().flatten().all(|u| !is_url(u) || u.starts_with("http://") || u.starts_with("https://")) {
-            return Ok(Some(Server {
-                client: fffmpeg_net::http::HttpClient::from_options(opts)?,
-                method: fffmpeg_net::http::upload_method(opts, "PUT")?,
-                ignore_errors: opts.get_bool("ignore_io_errors", false),
-            }));
-        }
-        let _ = opts;
-        Err(Error::unsupported(format!(
-            "hls: writing the playlist and segments to '{url}' is not supported (only local files and HTTP servers)"
-        )))
-    }
-}
-
-/// Write one complete file. Local files that players may be reading (`replace`) appear
-/// under their name only when they are complete.
-fn store(cfg: &Config, path: &str, data: &[u8], replace: bool) -> Result<()> {
-    #[cfg(feature = "network")]
-    if let (Some(s), true) = (&cfg.server, is_url(path)) {
-        return match s.client.send(path, &s.method, Some(data)) {
-            Err(e) if s.ignore_errors => {
-                crate::log_warn!("hls: {e}");
-                Ok(())
-            }
-            r => r.map_err(|e| super::with_context(format!("hls: {e}"), Error::Io(e))),
-        };
-    }
-    let _ = cfg;
-    let tmp = if replace { format!("{path}.tmp") } else { path.to_string() };
-    std::fs::write(&tmp, data).map_err(|e| super::with_context(format!("hls: Failed to open file '{tmp}': {e}"), e))?;
-    if replace {
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            super::with_context(format!("hls: failed to rename file {tmp} to {path}: {e}"), e)
-        })?;
-    }
-    Ok(())
-}
-
-/// Remove a segment that is not in the playlist any more; it may be gone already.
-fn remove(cfg: &Config, path: &str) {
-    #[cfg(feature = "network")]
-    if let (Some(s), true) = (&cfg.server, is_url(path)) {
-        if let Err(e) = s.client.send(path, "DELETE", None) {
-            crate::log_warn!("hls: failed to delete old segment: {e}");
-        }
-        return;
-    }
-    let _ = cfg;
-    let _ = std::fs::remove_file(path);
+    /// `-hls_key_info_file`, which `periodic_rekey` reads again for each segment.
+    key_info_file: Option<String>,
+    /// `-hls_segment_size`: segments share a file until it has so many bytes.
+    segment_size: u64,
+    /// `-hls_part_time`: segments also come in parts of so many microseconds (0: they do not).
+    part_time: i64,
+    init_resend: bool,
+    /// The master playlist is written again after so many segments (0: only at the end).
+    publish_rate: i64,
+    captions: Vec<Captions>,
+    subtitle_path: Option<String>,
+    place: Place,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +98,18 @@ struct Seg {
     size: u64,
     key_uri: String,
     iv: String,
+    /// The subtitles of the same time.
+    vtt: String,
+    parts: Vec<Part>,
+}
+
+/// A piece of a segment that players get before the segment is complete.
+#[derive(Clone, Debug)]
+struct Part {
+    path: String,
+    duration: f64,
+    /// It begins with a key picture.
+    independent: bool,
 }
 
 enum Inner {
@@ -201,6 +163,30 @@ struct Variant {
     codecs: Option<String>,
     channels: u16,
     nominal_bitrate: u64,
+    /// The file that the segments go into, with `-hls_segment_size`.
+    file_number: i64,
+    /// What encrypts now.
+    key: Option<KeyInfo>,
+    captions: Option<String>,
+    subtitles: Option<Subtitles>,
+    /// The parts of the segment under way, and what is in them.
+    parts: Vec<Part>,
+    data: Vec<u8>,
+    /// The part under way: where it began and whether a decoder can start there.
+    part: Option<(i64, bool)>,
+    /// Where the last packet of the reference stream ends.
+    last_end: i64,
+}
+
+/// The subtitles beside a variant: a playlist of WebVTT files that are as long as its segments.
+struct Subtitles {
+    playlist: String,
+    pattern: String,
+    group: Option<String>,
+    codec: CodecId,
+    /// Start and end in milliseconds, and the text.
+    cues: Vec<(i64, i64, String)>,
+    count: u64,
 }
 
 pub struct HlsMuxer {
@@ -291,22 +277,12 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         return Err(Error::arg("hls: the output must be a playlist file name"));
     }
     let segment_filename = opts.get("hls_segment_filename").map(|s| strip_file_url(s).to_string());
-    let server = Server::for_urls(&[Some(&url), segment_filename.as_ref()], opts)?;
+    let place = Place::new("hls", &[Some(&url), segment_filename.as_ref()], opts)?;
     let names = flags_of(opts.get("hls_flags"), &[]);
     if let Some(bad) = names.iter().find(|n| !flag_names().contains(&n.as_str())) {
         return Err(Error::arg(format!("hls: unknown hls_flags value '{bad}'")));
     }
     let has = |n: &str| names.iter().any(|x| x == n);
-    for unsupported in ["periodic_rekey", "iframes_only"] {
-        if has(unsupported) {
-            return Err(Error::unsupported(format!("hls: the hls_flags value '{unsupported}' is not supported")));
-        }
-    }
-    for unsupported in ["hls_segment_size", "cc_stream_map", "hls_subtitle_path", "hls_fmp4_init_resend"] {
-        if opts.get(unsupported).is_some_and(|v| v != "0" && !v.is_empty()) {
-            return Err(Error::unsupported(format!("hls: the option '{unsupported}' is not supported")));
-        }
-    }
     let flags = Flags {
         single_file: has("single_file"),
         temp_file: has("temp_file"),
@@ -321,8 +297,10 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         sls_duration: has("second_level_segment_duration"),
         sls_size: has("second_level_segment_size"),
         independent_segments: has("independent_segments"),
+        periodic_rekey: has("periodic_rekey"),
+        iframes_only: has("iframes_only"),
     };
-    if server.is_some() {
+    if place.is_server() {
         // what needs to read a file back or to write into its middle
         let encrypts = opts.contains("hls_key_info_file") || opts.get_bool("hls_enc", false);
         for (on, name) in [
@@ -370,8 +348,8 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     let start_sequence: i64 = match opts.get("hls_start_number_source") {
         None | Some("generic") | Some("0") => opts.get_parsed::<i64>("start_number")?.unwrap_or(0),
         Some("epoch") | Some("1") => now.unix,
-        Some("epoch_us") | Some("2") => now.unix * 1_000_000 + now.micros as i64,
-        Some("datetime") | Some("3") => clock::strftime("%Y%m%d%H%M%S", &now).and_then(|s| s.parse().ok()).unwrap_or(0),
+        Some("epoch_us") | Some("3") => now.unix * 1_000_000 + now.micros as i64,
+        Some("datetime") | Some("2") => clock::strftime("%Y%m%d%H%M%S", &now).and_then(|s| s.parse().ok()).unwrap_or(0),
         Some(o) => return Err(Error::arg(format!("hls: unknown hls_start_number_source '{o}'"))),
     };
     let mut key = None;
@@ -424,6 +402,34 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         };
         key = Some(KeyInfo { uri, key: key_bytes, iv });
     }
+    let key_info_file =
+        opts.get("hls_key_info_file").filter(|_| flags.periodic_rekey).map(|p| strip_file_url(p).to_string());
+    // (an addition of FFFmpeg: Low-Latency HLS, RFC 8216bis, 4.4.4.9)
+    let part_time = parse_duration_us(opts, "hls_part_time")?.unwrap_or(0).max(0);
+    if part_time > 0 {
+        if !fmp4 {
+            return Err(Error::arg("hls: -hls_part_time needs -hls_segment_type fmp4"));
+        }
+        if flags.single_file || strftime {
+            return Err(Error::unsupported("hls: -hls_part_time with single_file or -strftime is not supported"));
+        }
+        if part_time * 2 > time {
+            return Err(Error::arg("hls: -hls_part_time must be at most half of -hls_time"));
+        }
+    }
+    let segment_size: u64 = opts.get_parsed("hls_segment_size")?.unwrap_or(0);
+    if segment_size > 0 {
+        for (on, name) in [
+            (fmp4, "fmp4 segments"),
+            (key.is_some(), "encryption"),
+            (place.is_server(), "an output to a server"),
+            (strftime, "-strftime"),
+        ] {
+            if on {
+                return Err(Error::unsupported(format!("hls: -hls_segment_size with {name} is not supported")));
+            }
+        }
+    }
     if key.is_some() && fmp4 {
         return Err(Error::unsupported("hls: Encrypted fmp4 not yet supported"));
     }
@@ -469,7 +475,14 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         var_stream_map: opts.get("var_stream_map").map(|s| s.to_string()),
         master_pl_name: opts.get("master_pl_name").map(|s| s.to_string()),
         key,
-        server,
+        key_info_file,
+        segment_size,
+        part_time,
+        init_resend: opts.get_bool("hls_fmp4_init_resend", false),
+        publish_rate: opts.get_parsed::<i64>("master_pl_publish_rate")?.unwrap_or(0).max(0),
+        captions: opts.get("cc_stream_map").map(parse_cc_stream_map).transpose()?.unwrap_or_default(),
+        subtitle_path: opts.get("hls_subtitle_path").map(|s| strip_file_url(s).to_string()),
+        place,
     };
     Ok(Box::new(HlsMuxer {
         cfg,
@@ -489,6 +502,8 @@ struct VarDef {
     name: Option<String>,
     language: Option<String>,
     default: Option<bool>,
+    sgroup: Option<String>,
+    ccgroup: Option<String>,
 }
 
 fn parse_var_stream_map(map: &str) -> Result<Vec<VarDef>> {
@@ -509,18 +524,14 @@ fn parse_var_stream_map(map: &str) -> Result<Vec<VarDef>> {
                         "a" => MediaType::Audio,
                         _ => MediaType::Subtitle,
                     };
-                    if media == MediaType::Subtitle {
-                        return Err(Error::unsupported("hls: subtitle streams (WebVTT segments) are not supported"));
-                    }
                     d.streams.push((media, n));
                 }
                 "agroup" => d.agroup = Some(v.to_string()),
                 "name" => d.name = Some(v.to_string()),
                 "language" => d.language = Some(v.to_string()),
                 "default" => d.default = Some(matches!(v.to_ascii_lowercase().as_str(), "yes" | "1" | "true")),
-                "sgroup" | "ccgroup" => {
-                    return Err(Error::unsupported(format!("hls: '{k}' in var_stream_map is not supported")))
-                }
+                "sgroup" => d.sgroup = Some(v.to_string()),
+                "ccgroup" => d.ccgroup = Some(v.to_string()),
                 _ => return Err(Error::arg(format!("hls: Invalid keyval {key} in var_stream_map"))),
             }
         }
@@ -533,6 +544,32 @@ fn parse_var_stream_map(map: &str) -> Result<Vec<VarDef>> {
         return Err(Error::arg("hls: empty var_stream_map"));
     }
     Ok(defs)
+}
+
+fn parse_cc_stream_map(map: &str) -> Result<Vec<Captions>> {
+    let mut all = Vec::new();
+    for entry in map.split([' ', '\t']).filter(|s| !s.is_empty()) {
+        let (mut group, mut instream_id, mut language) = (String::new(), String::new(), None);
+        for key in entry.split(',').filter(|s| !s.is_empty()) {
+            match key.split_once(':') {
+                Some(("ccgroup", v)) => group = v.to_string(),
+                Some(("instreamid", v)) => instream_id = v.to_string(),
+                Some(("language", v)) => language = Some(v.to_string()),
+                _ => return Err(Error::arg(format!("hls: Invalid keyval {key} in cc_stream_map"))),
+            }
+        }
+        if group.is_empty() || instream_id.is_empty() {
+            return Err(Error::arg("hls: ccgroup or instreamid not specified in cc_stream_map"));
+        }
+        let number = |p: &str, most: u32| {
+            instream_id.strip_prefix(p).and_then(|n| n.parse().ok()).is_some_and(|n: u32| (1..=most).contains(&n))
+        };
+        if !number("CC", 4) && !number("SERVICE", 63) {
+            return Err(Error::arg(format!("hls: Invalid instream ID '{instream_id}' in cc_stream_map")));
+        }
+        all.push(Captions { group, instream_id, language });
+    }
+    Ok(all)
 }
 
 /// Replace `%v` with the variant's name or index.
@@ -639,6 +676,7 @@ impl Variant {
         let local: Vec<Stream> = self
             .streams
             .iter()
+            .filter(|&&si| streams[si].media_type() != MediaType::Subtitle)
             .enumerate()
             .map(|(i, &si)| {
                 let mut s = streams[si].clone();
@@ -679,8 +717,18 @@ impl Variant {
                 mkdir_for(&pattern)?;
             }
         }
-        let path = if cfg.flags.single_file { pattern } else { sequence_name(&pattern, self.sequence, cfg.strftime)? };
-        if let Some(k) = &cfg.key {
+        let path = if cfg.flags.single_file {
+            pattern
+        } else if cfg.segment_size > 0 {
+            sequence_name(&pattern, self.file_number, false)?
+        } else {
+            sequence_name(&pattern, self.sequence, cfg.strftime)?
+        };
+        if let Some(file) = &cfg.key_info_file {
+            self.key = Some(load_key_info(file)?);
+            self.iv.clear();
+        }
+        if let Some(k) = &self.key {
             if self.iv.is_empty() {
                 self.iv = if k.iv.is_empty() { format!("{:032x}", self.sequence.max(0)) } else { k.iv.clone() };
             }
@@ -691,16 +739,16 @@ impl Variant {
             // written in one piece when the fragment is complete
             return Ok(());
         }
-        if cfg.flags.single_file && self.out.is_some() {
+        if (cfg.flags.single_file || cfg.segment_size > 0) && self.out.is_some() {
             #[cfg(feature = "mpegts")]
             if let Some(Inner::Ts(w)) = self.inner.as_mut() {
                 w.request_tables();
             }
             return Ok(());
         }
-        let out = if cfg.key.is_some() || is_url(&path) {
+        let out = if self.key.is_some() || is_url(&path) {
             Output::memory()
-        } else if cfg.flags.temp_file && !cfg.flags.single_file {
+        } else if cfg.flags.temp_file && !cfg.flags.single_file && cfg.segment_size == 0 {
             let tmp = format!("{path}.tmp");
             let o = Output::create(&tmp)
                 .map_err(|e| super::with_context(format!("hls: Failed to open file '{tmp}': {e}"), e))?;
@@ -720,8 +768,9 @@ impl Variant {
         Ok(())
     }
 
-    /// Complete the current segment's data and add it to the playlist.
-    fn finish_segment(&mut self, cfg: &Config, duration: f64) -> Result<()> {
+    /// Complete the current segment's data and add it to the playlist. `until`: where the next
+    /// one begins, in milliseconds.
+    fn finish_segment(&mut self, cfg: &Config, duration: f64, until: Option<i64>) -> Result<()> {
         let mut path = self.cur_path.clone();
         let (pos, size);
         // the segment, when it is written in one piece
@@ -733,14 +782,20 @@ impl Variant {
                 w.flush(out)?;
                 out.flush()?;
                 let end = out.tell();
-                if cfg.flags.single_file {
+                if cfg.flags.single_file || cfg.segment_size > 0 {
                     pos = self.start_pos;
                     size = end - self.start_pos;
                     self.start_pos = end;
+                    if cfg.segment_size > 0 && end >= cfg.segment_size {
+                        // the next one begins a file
+                        self.out = None;
+                        self.start_pos = 0;
+                        self.file_number += 1;
+                    }
                 } else {
                     pos = 0;
                     let out = self.out.take().unwrap();
-                    if let Some(k) = &cfg.key {
+                    if let Some(k) = &self.key {
                         let plain = out.into_memory().unwrap_or_default();
                         let iv = hex16(&self.iv).unwrap_or([0u8; 16]);
                         let data = encrypt(&plain, &k.key, &iv)?;
@@ -753,6 +808,15 @@ impl Variant {
                         }
                     }
                 }
+            }
+            Some(Inner::Fmp4(w)) if cfg.part_time > 0 => {
+                let _ = w;
+                let end = self.last_end.max(self.part.map_or(0, |p| p.0));
+                self.end_part(cfg, end)?;
+                pos = 0;
+                let data = std::mem::take(&mut self.data);
+                size = data.len() as u64;
+                whole = Some(data);
             }
             Some(Inner::Fmp4(w)) => {
                 let frag = w.flush()?;
@@ -775,9 +839,9 @@ impl Variant {
                     size = frag.data.len() as u64;
                     self.start_pos = o.tell();
                 } else {
-                    if !self.init_written {
+                    if !self.init_written || cfg.init_resend {
                         if let Some(init) = init {
-                            store(cfg, &self.init_path, &init, false)?;
+                            cfg.place.store(&self.init_path, &init, false)?;
                             self.init_written = true;
                         }
                     }
@@ -806,18 +870,46 @@ impl Variant {
             }
         }
         if let Some(data) = whole {
-            store(cfg, &path, &data, cfg.flags.temp_file)?;
+            cfg.place.store(&path, &data, cfg.flags.temp_file)?;
         }
-        if let Some(tmp) = self.cur_tmp.take() {
+        if let Some(tmp) = self.cur_tmp.take_if(|_| self.out.is_none()) {
             std::fs::rename(&tmp, &path).map_err(|e| {
                 Error::Io(std::io::Error::new(e.kind(), format!("hls: failed to rename file {tmp} to {path}: {e}")))
             })?;
         }
-        self.append_segment(cfg, &path, duration, pos, size);
+        let vtt = self.write_cues(cfg, until)?;
+        self.append_segment(cfg, &path, duration, pos, size, vtt);
         Ok(())
     }
 
-    fn append_segment(&mut self, cfg: &Config, path: &str, duration: f64, pos: u64, size: u64) {
+    /// The part under way ends at `at` (in the time base of the reference stream).
+    fn end_part(&mut self, cfg: &Config, at: i64) -> Result<()> {
+        let Some((from, independent)) = self.part.take() else { return Ok(()) };
+        let Some(Inner::Fmp4(w)) = self.inner.as_mut() else { return Ok(()) };
+        let data = w.fragment(false, independent)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if !self.init_written || cfg.init_resend && self.parts.is_empty() {
+            cfg.place.store(&self.init_path, w.init_segment().unwrap_or(&[]), false)?;
+            self.init_written = true;
+        }
+        let stem = self.cur_path.strip_suffix(".m4s").unwrap_or(&self.cur_path);
+        let path = format!("{stem}.part{}.m4s", self.parts.len());
+        cfg.place.store(&path, &data, true)?;
+        if self.data.is_empty() {
+            self.data.extend_from_slice(STYP);
+        }
+        self.data.extend_from_slice(&data);
+        let duration = (at - from) as f64 * self.tbs[self.ref_stream].as_f64();
+        self.parts.push(Part { path, duration, independent });
+        Ok(())
+    }
+
+    /// Players need parts only at the end of the playlist: this many segments show them.
+    const PARTS_OF: usize = 3;
+
+    fn append_segment(&mut self, cfg: &Config, path: &str, duration: f64, pos: u64, size: u64, vtt: String) {
         self.total_size += size;
         self.total_duration += duration;
         // the final, possibly very short segment does not count for the peak bit rate
@@ -831,13 +923,25 @@ impl Variant {
             discont: std::mem::take(&mut self.discontinuity),
             pos,
             size,
-            key_uri: cfg.key.as_ref().map(|k| k.uri.clone()).unwrap_or_default(),
+            key_uri: self.key.as_ref().map(|k| k.uri.clone()).unwrap_or_default(),
             iv: self.iv.clone(),
+            vtt,
+            parts: std::mem::take(&mut self.parts),
         };
         self.segments.push_back(seg);
+        // (somebody may still be fetching the parts that have just left the playlist)
+        let old = self.segments.len().saturating_sub(2 * Self::PARTS_OF);
+        for seg in self.segments.iter_mut().take(old) {
+            for part in std::mem::take(&mut seg.parts) {
+                cfg.place.remove(&part.path);
+            }
+        }
         if cfg.list_size > 0 && self.segments.len() > cfg.list_size {
             if let Some(old) = self.segments.pop_front() {
                 self.initial_prog_date_time += old.duration;
+                for part in &old.parts {
+                    cfg.place.remove(&part.path);
+                }
                 self.old_segments.insert(0, old);
                 if cfg.flags.delete_segments {
                     self.delete_old_segments(cfg);
@@ -860,15 +964,22 @@ impl Variant {
             }
         }
         for seg in self.old_segments.split_off(keep) {
-            if !seg.path.is_empty() && !cfg.flags.single_file {
-                remove(cfg, &seg.path);
+            // (with -hls_segment_size others may still be in the same file)
+            let is_used = cfg.segment_size > 0
+                && (self.out.is_some() && self.cur_path == seg.path
+                    || self.segments.iter().chain(&self.old_segments).any(|s| s.path == seg.path));
+            if !seg.path.is_empty() && !cfg.flags.single_file && !is_used {
+                cfg.place.remove(&seg.path);
+            }
+            if !seg.vtt.is_empty() {
+                cfg.place.remove(&seg.vtt);
             }
         }
     }
 
     fn version(&self, cfg: &Config) -> u32 {
         let mut v = if cfg.flags.round_durations { 2 } else { 3 };
-        if cfg.flags.single_file {
+        if cfg.flags.single_file || cfg.segment_size > 0 || cfg.flags.iframes_only {
             v = v.max(4);
         }
         if cfg.flags.independent_segments {
@@ -889,6 +1000,11 @@ impl Variant {
                 target = en.duration.round_ties_even() as i64;
             }
         }
+        let part_time = cfg.part_time as f64 / 1e6;
+        if cfg.part_time > 0 {
+            // known from the start, and the same all the time
+            target = target.max((cfg.time as f64 / 1e6).ceil() as i64);
+        }
         s.push_str("#EXTM3U\n");
         s.push_str(&format!("#EXT-X-VERSION:{}\n", self.version(cfg)));
         if let Some(c) = cfg.allow_cache {
@@ -896,10 +1012,18 @@ impl Variant {
         }
         s.push_str(&format!("#EXT-X-TARGETDURATION:{target}\n"));
         s.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{sequence}\n"));
+        if cfg.part_time > 0 {
+            // (three parts behind is what the specification recommends)
+            s.push_str(&format!("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK={:.5}\n", 3.0 * part_time));
+            s.push_str(&format!("#EXT-X-PART-INF:PART-TARGET={part_time:.5}\n"));
+        }
         match cfg.pl_type {
             PlaylistType::Event => s.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n"),
             PlaylistType::Vod => s.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n"),
             PlaylistType::None => {}
+        }
+        if cfg.flags.iframes_only {
+            s.push_str("#EXT-X-I-FRAMES-ONLY\n");
         }
         if cfg.flags.discont_start && sequence == cfg.start_sequence {
             s.push_str("#EXT-X-DISCONTINUITY\n");
@@ -911,7 +1035,15 @@ impl Variant {
         let mut iv = String::new();
         let mut map_written = false;
         let mut prog_date_time = self.initial_prog_date_time;
-        for en in &self.segments {
+        let show_parts = |s: &mut String, parts: &[Part]| {
+            for p in parts {
+                let uri = format!("{}{}", cfg.base_url, basename(&p.path));
+                let independent = if p.independent { ",INDEPENDENT=YES" } else { "" };
+                s.push_str(&format!("#EXT-X-PART:DURATION={:.5},URI=\"{uri}\"{independent}\n", p.duration));
+            }
+        };
+        let with_parts = self.segments.len().saturating_sub(Self::PARTS_OF);
+        for (i, en) in self.segments.iter().enumerate() {
             if !en.key_uri.is_empty() && (en.key_uri != key_uri || en.iv != iv) {
                 s.push_str(&format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{}\"", en.key_uri));
                 if !en.iv.is_empty() {
@@ -932,12 +1064,15 @@ impl Variant {
             if en.discont {
                 s.push_str("#EXT-X-DISCONTINUITY\n");
             }
+            if i >= with_parts {
+                show_parts(&mut s, &en.parts);
+            }
             if cfg.flags.round_durations {
                 s.push_str(&format!("#EXTINF:{},\n", en.duration.round_ties_even() as i64));
             } else {
                 s.push_str(&format!("#EXTINF:{:.6},\n", en.duration));
             }
-            if cfg.flags.single_file {
+            if cfg.flags.single_file || cfg.segment_size > 0 {
                 s.push_str(&format!("#EXT-X-BYTERANGE:{}@{}\n", en.size, en.pos));
             }
             if cfg.flags.program_date_time {
@@ -952,11 +1087,71 @@ impl Variant {
             }
             s.push_str(&format!("{}{}\n", cfg.base_url, en.filename));
         }
+        if !self.parts.is_empty() && !map_written {
+            s.push_str(&format!("#EXT-X-MAP:URI=\"{}\"\n", self.init_uri));
+        }
+        show_parts(&mut s, &self.parts);
         if last && !cfg.flags.omit_endlist {
             s.push_str("#EXT-X-ENDLIST\n");
         }
         // Replace atomically so that clients never see a partial playlist.
-        store(cfg, &self.playlist, s.as_bytes(), true)
+        cfg.place.store(&self.playlist, s.as_bytes(), true)?;
+        self.write_subtitle_playlist(cfg, last, target, sequence)
+    }
+
+    /// The subtitles that belong to the segment that ends at `until`, as a file; its name.
+    fn write_cues(&mut self, cfg: &Config, until: Option<i64>) -> Result<String> {
+        let mut head = String::from("WEBVTT\n");
+        #[cfg(feature = "mpegts")]
+        if let Some(Inner::Ts(w)) = &self.inner {
+            // MPEG-TS does not begin at zero: players need to know where that is (RFC 8216, 3.5)
+            if let Some(zero) = w.zero() {
+                head += &format!("X-TIMESTAMP-MAP=MPEGTS:{},LOCAL:00:00:00.000\n", zero.rem_euclid(1 << 33));
+            }
+        }
+        let sequence = self.sequence;
+        let Some(t) = &mut self.subtitles else { return Ok(String::new()) };
+        let path = sequence_name(&t.pattern, sequence, false)?;
+        t.cues.sort_by_key(|c| c.0);
+        for (start, _, text) in &t.cues {
+            if until.is_none_or(|u| *start < u) {
+                head += text;
+            }
+        }
+        // (one that goes on into the next segment is in both)
+        t.cues.retain(|c| until.is_some_and(|u| c.1 > u || c.0 >= u));
+        cfg.place.store(&path, head.as_bytes(), cfg.flags.temp_file)?;
+        Ok(path)
+    }
+
+    fn write_subtitle_playlist(&self, cfg: &Config, last: bool, target: i64, sequence: i64) -> Result<()> {
+        let Some(t) = &self.subtitles else { return Ok(()) };
+        let version = if cfg.flags.round_durations { 2 } else { 3 };
+        let mut s = format!("#EXTM3U\n#EXT-X-VERSION:{version}\n");
+        if let Some(c) = cfg.allow_cache {
+            s.push_str(&format!("#EXT-X-ALLOW-CACHE:{}\n", if c { "YES" } else { "NO" }));
+        }
+        s.push_str(&format!("#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n"));
+        match cfg.pl_type {
+            PlaylistType::Event => s.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n"),
+            PlaylistType::Vod => s.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n"),
+            PlaylistType::None => {}
+        }
+        for en in &self.segments {
+            if en.discont {
+                s.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            if cfg.flags.round_durations {
+                s.push_str(&format!("#EXTINF:{},\n", en.duration.round_ties_even() as i64));
+            } else {
+                s.push_str(&format!("#EXTINF:{:.6},\n", en.duration));
+            }
+            s.push_str(&format!("{}{}\n", cfg.base_url, basename(&en.vtt)));
+        }
+        if last && !cfg.flags.omit_endlist {
+            s.push_str("#EXT-X-ENDLIST\n");
+        }
+        cfg.place.store(&t.playlist, s.as_bytes(), true)
     }
 
     /// `append_list`: continue the playlist of an earlier run.
@@ -980,6 +1175,8 @@ impl Variant {
                 size: 0,
                 key_uri: String::new(),
                 iv: String::new(),
+                vtt: String::new(),
+                parts: Vec::new(),
             });
             self.sequence += 1;
         }
@@ -989,6 +1186,16 @@ impl Variant {
     fn write_packet(&mut self, cfg: &Config, local: usize, pkt: &Packet) -> Result<bool> {
         let tb = self.tbs[local];
         let media = self.stream_media(local);
+        if media == MediaType::Subtitle {
+            #[cfg(feature = "formats")]
+            if let Some(t) = &mut self.subtitles {
+                if let Some(c) = fffmpeg_formats::webvtt::cue(t.codec, pkt, t.count)? {
+                    t.count += 1;
+                    t.cues.push(c);
+                }
+            }
+            return Ok(false);
+        }
         let pts = pkt.pts.map(|t| rescale(t, pkt.time_base, tb));
         let dur = rescale(pkt.duration, pkt.time_base, tb);
         let to_secs = |v: i64| v as f64 * tb.num as f64 / tb.den as f64;
@@ -1036,7 +1243,7 @@ impl Variant {
             if (rel as i128 * tb.num as i128 * 1_000_000) >= (end_us as i128 * tb.den as i128) {
                 // a finished segment lasts from its first reference packet to this one
                 let duration = if is_ref { to_secs(p - self.end_pts.unwrap_or(p)) } else { self.duration };
-                self.finish_segment(cfg, duration)?;
+                self.finish_segment(cfg, duration, Some((to_secs(p) * 1000.0).round() as i64))?;
                 self.end_pts = Some(p);
                 self.duration = 0.0;
                 self.start_segment(cfg)?;
@@ -1055,6 +1262,17 @@ impl Variant {
             } else {
                 self.duration = to_secs(p - self.end_pts.unwrap_or(p));
             }
+        }
+        if is_ref && cfg.part_time > 0 {
+            let at = pkt.dts.map_or(p, |t| rescale(t, pkt.time_base, tb));
+            let is_full = |from: i64| rescale(at + dur - from, tb, Rational::MICROS) > cfg.part_time;
+            if self.part.is_some_and(|(from, _)| is_full(from)) {
+                self.end_part(cfg, at)?;
+                self.write_playlist(cfg, false)?;
+            }
+            let independent = pkt.key || media == MediaType::Audio;
+            self.part.get_or_insert((at, independent));
+            self.last_end = at + dur;
         }
         self.packets_written += 1;
         self.feed(local, pkt)?;
@@ -1092,7 +1310,8 @@ impl HlsMuxer {
         for p in ready {
             let Some((vi, local)) = self.map.get(p.stream_index).copied().flatten() else { continue };
             let cut = self.variants[vi].write_packet(&self.cfg, local, &p)?;
-            if cut && !self.master_written {
+            let rate = self.cfg.publish_rate;
+            if cut && (!self.master_written || rate > 0 && (self.variants[vi].number - 1) % rate == 0) {
                 self.write_master(false)?;
             }
         }
@@ -1138,6 +1357,29 @@ impl HlsMuxer {
             }
             s.push_str(&format!("URI=\"{}\"\n", rel(&v.playlist)));
         }
+        for (i, v) in self.variants.iter().enumerate() {
+            let Some(t) = v.subtitles.as_ref().filter(|t| t.group.is_some()) else { continue };
+            let default = if self.has_default_key { v.is_default } else { true };
+            s.push_str(&format!(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"{}\",NAME=\"subtitle_{i}\",DEFAULT={},",
+                t.group.as_deref().unwrap_or(""),
+                if default { "YES" } else { "NO" }
+            ));
+            if let Some(l) = &v.language {
+                s.push_str(&format!("LANGUAGE=\"{l}\","));
+            }
+            s.push_str(&format!("URI=\"{}\"\n", rel(&t.playlist)));
+        }
+        for c in &self.cfg.captions {
+            s.push_str(&format!(
+                "#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"{}\",NAME=\"{}\"",
+                c.group, c.instream_id
+            ));
+            if let Some(l) = &c.language {
+                s.push_str(&format!(",LANGUAGE=\"{l}\""));
+            }
+            s.push_str(&format!(",INSTREAM-ID=\"{}\"\n", c.instream_id));
+        }
         for v in self.variants.iter().filter(|v| !is_rendition(v)) {
             // (the audio group adds its codec, not its bit rate)
             let (bandwidth, average) = rates(v);
@@ -1171,9 +1413,15 @@ impl HlsMuxer {
             if let Some(g) = &v.agroup {
                 s.push_str(&format!(",AUDIO=\"group_{g}\""));
             }
+            if let Some(g) = &v.captions {
+                s.push_str(&format!(",CLOSED-CAPTIONS=\"{g}\""));
+            }
+            if let Some(g) = v.subtitles.as_ref().and_then(|t| t.group.as_ref()) {
+                s.push_str(&format!(",SUBTITLES=\"{g}\""));
+            }
             s.push_str(&format!("\n{}\n\n", rel(&v.playlist)));
         }
-        store(&self.cfg, &path, s.as_bytes(), true)?;
+        self.cfg.place.store(&path, s.as_bytes(), true)?;
         self.master_written = true;
         Ok(())
     }
@@ -1182,9 +1430,6 @@ impl HlsMuxer {
 impl Muxer for HlsMuxer {
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let cfg = &self.cfg;
-        if streams.iter().any(|s| s.media_type() == MediaType::Subtitle) {
-            return Err(Error::unsupported("hls: subtitle streams (WebVTT segments) are not supported"));
-        }
         let defs = match &cfg.var_stream_map {
             Some(m) => parse_var_stream_map(m)?,
             None => vec![VarDef { streams: Vec::new(), ..Default::default() }],
@@ -1197,7 +1442,7 @@ impl Muxer for HlsMuxer {
         let mut variants = Vec::with_capacity(n);
         for (vi, def) in defs.iter().enumerate() {
             let tag = def.name.clone().unwrap_or_else(|| vi.to_string());
-            let idx: Vec<usize> = if cfg.var_stream_map.is_none() {
+            let mut idx: Vec<usize> = if cfg.var_stream_map.is_none() {
                 (0..streams.len()).collect()
             } else {
                 let mut v = Vec::new();
@@ -1205,7 +1450,11 @@ impl Muxer for HlsMuxer {
                     let found = streams.iter().filter(|s| s.media_type() == *media).nth(*nth).ok_or_else(|| {
                         Error::arg(format!(
                             "hls: Unable to map stream at {}:{nth} of var_stream_map",
-                            if *media == MediaType::Video { "v" } else { "a" }
+                            match media {
+                                MediaType::Video => "v",
+                                MediaType::Audio => "a",
+                                _ => "s",
+                            }
                         ))
                     })?;
                     if self.map[found.index].is_some() {
@@ -1218,6 +1467,22 @@ impl Muxer for HlsMuxer {
                 }
                 v
             };
+            // (what goes into the segments comes first)
+            idx.sort_by_key(|&i| streams[i].media_type() == MediaType::Subtitle);
+            let texts: Vec<&Stream> =
+                idx.iter().map(|&i| &streams[i]).filter(|s| s.media_type() == MediaType::Subtitle).collect();
+            if texts.len() > 1 {
+                return Err(Error::unsupported("hls: more than one subtitle stream beside a variant is not supported"));
+            }
+            if texts.len() == idx.len() {
+                return Err(Error::arg("hls: subtitles need a stream of pictures or sound beside them"));
+            }
+            if let Some(g) = def.ccgroup.as_ref().filter(|g| !cfg.captions.iter().any(|c| &c.group == *g)) {
+                return Err(Error::arg(format!("hls: the ccgroup '{g}' is not in cc_stream_map")));
+            }
+            if !texts.is_empty() && !cfg!(feature = "formats") {
+                return Err(Error::unsupported("hls: subtitles need the 'formats' feature of this build"));
+            }
             for (local, &si) in idx.iter().enumerate() {
                 self.map[si] = Some((vi, local));
             }
@@ -1268,7 +1533,7 @@ impl Muxer for HlsMuxer {
             let audio = idx.iter().map(|&i| &streams[i]).find(|s| s.media_type() == MediaType::Audio);
             let inner_name = if cfg.fmp4 { "mp4" } else { "mpegts" };
             let mut codecs: Option<Vec<String>> = Some(Vec::new());
-            for &i in &idx {
+            for &i in idx.iter().filter(|&&i| streams[i].media_type() != MediaType::Subtitle) {
                 match (codec_string(&streams[i]), codecs.as_mut()) {
                     (Some(c), Some(list)) => {
                         if !list.contains(&c) {
@@ -1278,7 +1543,50 @@ impl Muxer for HlsMuxer {
                     _ => codecs = None,
                 }
             }
+            let subtitles = match texts.first() {
+                None => None,
+                Some(t)
+                    if !matches!(
+                        t.params.codec_id,
+                        CodecId::WebVtt | CodecId::Subrip | CodecId::Ass | CodecId::MovText | CodecId::Text
+                    ) =>
+                {
+                    return Err(Error::arg(format!(
+                        "hls: subtitles of the codec '{}' cannot become WebVTT",
+                        t.params.codec_id
+                    )));
+                }
+                Some(t) => {
+                    let (path, has_v) = match &cfg.subtitle_path {
+                        Some(p) => expand_variant(p, &tag),
+                        None => (format!("{stem}_vtt.m3u8"), true),
+                    };
+                    if n > 1 && !has_v {
+                        return Err(Error::arg(format!(
+                            "hls: More than 1 variant streams are present, %v is expected either in the filename or in the sub-directory name of file {path}"
+                        )));
+                    }
+                    let pattern = format!("{}%d.vtt", stem.replace('%', "%%"));
+                    let group = def.sgroup.clone();
+                    Some(Subtitles {
+                        playlist: path,
+                        pattern,
+                        group,
+                        codec: t.params.codec_id,
+                        cues: Vec::new(),
+                        count: 0,
+                    })
+                }
+            };
             let mut v = Variant {
+                file_number: 0,
+                key: cfg.key.clone(),
+                captions: def.ccgroup.clone(),
+                subtitles,
+                parts: Vec::new(),
+                data: Vec::new(),
+                part: None,
+                last_end: 0,
                 playlist,
                 seg_pattern,
                 init_path,
@@ -1337,7 +1645,7 @@ impl Muxer for HlsMuxer {
             .collect();
         let mut shift = NegShift::new(&tbs, false, true);
         for i in 0..streams.len() {
-            if self.map.get(i).copied().flatten().is_none() {
+            if self.map.get(i).copied().flatten().is_none() || streams[i].media_type() == MediaType::Subtitle {
                 shift.ignore(i);
             }
         }
@@ -1368,7 +1676,7 @@ impl Muxer for HlsMuxer {
         for v in &mut self.variants {
             if v.packets_written > 0 {
                 let duration = v.duration + v.dpp;
-                v.finish_segment(cfg, duration)?;
+                v.finish_segment(cfg, duration, None)?;
             } else if !cfg.fmp4 && !cfg.flags.single_file && !is_url(&v.cur_path) {
                 // nothing was ever written: do not leave an empty segment behind
                 v.out = None;
@@ -1398,7 +1706,12 @@ mod tests {
         assert!(parse_var_stream_map("x:0").is_err());
         assert!(parse_var_stream_map("v").is_err());
         assert!(parse_var_stream_map("agroup:a").is_err());
-        assert!(parse_var_stream_map("s:0").is_err());
+        assert_eq!(parse_var_stream_map("v:0,s:0,sgroup:x").unwrap()[0].sgroup.as_deref(), Some("x"));
+        let c = parse_cc_stream_map("ccgroup:cc,instreamid:CC1,language:en ccgroup:cc,instreamid:SERVICE3").unwrap();
+        assert_eq!((c.len(), c[0].language.as_deref(), c[1].instream_id.as_str()), (2, Some("en"), "SERVICE3"));
+        for bad in ["ccgroup:cc", "ccgroup:cc,instreamid:CC5", "instreamid:CC1", "ccgroup"] {
+            assert!(parse_cc_stream_map(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1418,6 +1731,123 @@ mod tests {
         );
         assert_eq!(p.sequence, 4);
         assert_eq!(p.segments, vec![("a4.ts".to_string(), 2.0, false), ("b/a5.ts".to_string(), 1.5, true)]);
+    }
+
+    fn packet(stream: usize, i: i64, key: bool) -> Packet {
+        let time_base = Rational::new(1, 25);
+        let mut data = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        data.resize(500, 7);
+        Packet {
+            data,
+            pts: Some(i),
+            dts: Some(i),
+            duration: 1,
+            key,
+            time_base,
+            stream_index: stream,
+            ..Default::default()
+        }
+    }
+
+    fn pictures() -> Stream {
+        let mut p = fffmpeg_core::CodecParameters::new(CodecId::H264);
+        (p.width, p.height) = (64, 64);
+        p.extradata = vec![
+            1, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0, 9, 0x67, 0x42, 0xc0, 0x1e, 0xda, 0x04, 0x21, 0x6c, 0x04, 1, 0, 4, 0x68,
+            0xce, 0x3c, 0x80,
+        ];
+        Stream::new(0, p, Rational::new(1, 25))
+    }
+
+    /// Six seconds of pictures, a key picture each second, with these options; the directory.
+    fn written(name: &str, options: &[(&str, &str)], subtitles: bool) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fffmpeg-hls-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut o = Options::new();
+        options.iter().for_each(|(k, v)| o.set(*k, *v));
+        let mut m = create(Output::null(dir.join("o.m3u8").to_str().unwrap()), &o).unwrap();
+        let mut all = vec![pictures()];
+        if subtitles {
+            let p = fffmpeg_core::CodecParameters::new(CodecId::WebVtt);
+            all.push(Stream::new(1, p, Rational::new(1, 1000)));
+        }
+        m.write_header(&all, &Metadata::new()).unwrap();
+        for i in 0..150 {
+            if subtitles && i % 25 == 20 {
+                let time_base = Rational::new(1, 1000);
+                let (pts, data) = (Some(i * 40), format!("At {i}").into_bytes());
+                let p = Packet { data, pts, dts: pts, duration: 400, stream_index: 1, time_base, ..Default::default() };
+                m.write_packet(&p).unwrap();
+            }
+            m.write_packet(&packet(0, i, i % 25 == 0)).unwrap();
+        }
+        m.write_trailer().unwrap();
+        dir
+    }
+
+    #[test]
+    fn segments_come_in_parts() {
+        let o = [("hls_segment_type", "fmp4"), ("hls_time", "1"), ("hls_part_time", "0.2"), ("hls_list_size", "0")];
+        let dir = written("parts", &o, false);
+        let text = std::fs::read_to_string(dir.join("o.m3u8")).unwrap();
+        assert!(text.contains("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=0.60000\n#EXT-X-PART-INF:PART-TARGET=0.20000\n"));
+        // (those of the last three segments)
+        assert_eq!(text.matches("#EXT-X-PART:DURATION=0.20000,").count(), 15, "{text}");
+        assert_eq!(text.matches("INDEPENDENT=YES").count(), 3);
+        let mut whole = STYP.to_vec();
+        (0..5).for_each(|k| whole.extend(std::fs::read(dir.join(format!("o5.part{k}.m4s"))).unwrap()));
+        assert_eq!(whole, std::fs::read(dir.join("o5.m4s")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        for bad in [("hls_segment_type", "mpegts"), ("hls_part_time", "0.6"), ("hls_flags", "single_file")] {
+            let mut p = Options::new();
+            o.iter().chain([&bad]).for_each(|(k, v)| p.set(*k, *v));
+            assert!(create(Output::null("x.m3u8"), &p).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(all(feature = "mpegts", feature = "formats"))]
+    #[test]
+    fn subtitles_beside_the_segments() {
+        let dir = written("text", &[("hls_time", "2"), ("hls_list_size", "0")], true);
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        assert_eq!(read("o_vtt.m3u8"), read("o.m3u8").replace(".ts", ".vtt"));
+        // 0.8 s to 1.2 s, and 1.8 s to 2.2 s, which is in both
+        let first = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n00:00.800 --> 00:01.200\nAt 20\n\n\
+                     00:01.800 --> 00:02.200\nAt 45\n";
+        assert_eq!(read("o0.vtt"), first);
+        assert!(
+            read("o1.vtt").contains("At 45") && read("o1.vtt").contains("At 95") && !read("o1.vtt").contains("At 20")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "mpegts")]
+    #[test]
+    fn segments_share_files() {
+        let o = [
+            ("hls_time", "1"),
+            ("hls_segment_size", "30000"),
+            ("hls_list_size", "2"),
+            ("hls_flags", "delete_segments"),
+        ];
+        let dir = written("size", &o, false);
+        let text = std::fs::read_to_string(dir.join("o.m3u8")).unwrap();
+        assert!(text.contains("#EXT-X-VERSION:4\n") && text.contains("#EXT-X-MEDIA-SEQUENCE:4\n"), "{text}");
+        // each piece lies in its file
+        let lines: Vec<&str> = text.lines().collect();
+        let mut pieces = 0;
+        for w in lines.windows(2) {
+            let Some(r) = w[0].strip_prefix("#EXT-X-BYTERANGE:") else { continue };
+            let (n, at) = r.split_once('@').unwrap();
+            let data = std::fs::read(dir.join(w[1])).unwrap();
+            let (n, at): (usize, usize) = (n.parse().unwrap(), at.parse().unwrap());
+            assert!(n % 188 == 0 && data[at] == 0x47 && at + n <= data.len(), "{text}");
+            pieces += 1;
+        }
+        assert_eq!(pieces, 2);
+        assert!(!dir.join("o0.ts").exists(), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -94,7 +94,15 @@ fn put_box(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
 }
 
 /// One `sidx` (version 1) describing a single subsegment.
-fn sidx(track: u32, timescale: u32, earliest: u64, first_offset: u64, size: u32, duration: u32) -> Vec<u8> {
+fn sidx(
+    track: u32,
+    timescale: u32,
+    earliest: u64,
+    first_offset: u64,
+    size: u32,
+    duration: u32,
+    starts: bool,
+) -> Vec<u8> {
     let mut p = Vec::with_capacity(44);
     p.extend_from_slice(&[1, 0, 0, 0]);
     p.extend_from_slice(&track.to_be_bytes());
@@ -104,10 +112,44 @@ fn sidx(track: u32, timescale: u32, earliest: u64, first_offset: u64, size: u32,
     p.extend_from_slice(&[0, 0, 0, 1]);
     p.extend_from_slice(&(size & 0x7FFF_FFFF).to_be_bytes());
     p.extend_from_slice(&duration.to_be_bytes());
-    // starts with a stream access point
-    p.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+    // whether it starts with a stream access point
+    p.extend_from_slice(&(u32::from(starts) << 31).to_be_bytes());
     let mut b = Vec::with_capacity(52);
     put_box(&mut b, b"sidx", &p);
+    b
+}
+
+/// The beginning of a media segment.
+pub(crate) const STYP: &[u8] = b"\0\0\0\x18stypmsdh\0\0\0\0msdhmsix";
+
+/// The index at the beginning of a file with all segments: length in bytes, duration of each.
+pub(crate) fn global_sidx(timescale: u32, earliest: u64, segments: &[(u32, u32)]) -> Vec<u8> {
+    let mut p = vec![1, 0, 0, 0, 0, 0, 0, 1];
+    p.extend_from_slice(&timescale.to_be_bytes());
+    p.extend_from_slice(&earliest.to_be_bytes());
+    p.extend_from_slice(&[0; 10]);
+    p.extend_from_slice(&(segments.len() as u16).to_be_bytes());
+    for (size, duration) in segments {
+        p.extend_from_slice(&(size & 0x7FFF_FFFF).to_be_bytes());
+        p.extend_from_slice(&duration.to_be_bytes());
+        p.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+    }
+    let mut b = Vec::with_capacity(p.len() + 8);
+    put_box(&mut b, b"sidx", &p);
+    b
+}
+
+/// When the picture with the time `media` was there, by the clock (`prft`, ISO 14496-12, 8.16.5).
+pub(crate) fn prft(track: u32, unix_us: i64, media: u64) -> Vec<u8> {
+    let us = unix_us.max(0) as u64;
+    let ntp = ((us / 1_000_000 + 2_208_988_800) << 32) | (((us % 1_000_000) << 32) / 1_000_000);
+    // (24: a time of capture that all fragments mean the same way)
+    let mut p = vec![1, 0, 0, 24];
+    p.extend_from_slice(&track.to_be_bytes());
+    p.extend_from_slice(&ntp.to_be_bytes());
+    p.extend_from_slice(&media.to_be_bytes());
+    let mut b = Vec::with_capacity(32);
+    put_box(&mut b, b"prft", &p);
     b
 }
 
@@ -119,10 +161,12 @@ pub(crate) struct Fragment {
 
 #[cfg(feature = "mp4")]
 pub(crate) struct FragWriter {
+    /// One file with an index of all segments: that has the brand `dash`.
+    pub dash: bool,
     mux: fffmpeg_mp4::mux::Mp4Muxer,
     init: Option<Vec<u8>>,
     timescales: Vec<(u32, u32)>,
-    /// Presentation time of the first packet of each stream since the last flush.
+    /// The earliest presentation time of each stream since the last flush.
     first_pts: Vec<Option<(i64, fffmpeg_core::Rational)>>,
 }
 
@@ -135,13 +179,13 @@ impl FragWriter {
         opts.set("movflags", format!("frag_custom+delay_moov+default_base_moof+skip_trailer+{user}"));
         let mut mux = fffmpeg_mp4::mux::Mp4Muxer::new(Output::memory(), &opts)?;
         mux.write_header(streams, metadata)?;
-        Ok(FragWriter { mux, init: None, timescales: Vec::new(), first_pts: vec![None; streams.len()] })
+        Ok(FragWriter { dash: false, mux, init: None, timescales: Vec::new(), first_pts: vec![None; streams.len()] })
     }
 
     pub fn write_packet(&mut self, pkt: &Packet) -> Result<()> {
         use fffmpeg_core::Muxer;
         if let (Some(slot), Some(pts)) = (self.first_pts.get_mut(pkt.stream_index), pkt.pts_or_dts()) {
-            if slot.is_none() {
+            if slot.is_none_or(|(first, tb)| tb == pkt.time_base && pts < first) {
                 *slot = Some((pts, pkt.time_base));
             }
         }
@@ -153,13 +197,15 @@ impl FragWriter {
         self.init.as_deref()
     }
 
-    /// End the current fragment; the segment goes on with another one.
-    pub fn cut(&mut self) -> Result<()> {
-        self.mux.end_fragment()
-    }
-
     /// End the current fragment and return it as a media segment.
     pub fn flush(&mut self) -> Result<Fragment> {
+        let data = self.fragment(true, true)?;
+        Ok(Fragment { data: if data.is_empty() { data } else { [STYP, &data].concat() } })
+    }
+
+    /// End the current fragment and return it (`moof` + `mdat`), with an index (`sidx`) in front of
+    /// it if asked for. `starts`: a decoder can begin there. Empty when nothing was buffered.
+    pub fn fragment(&mut self, index: bool, starts: bool) -> Result<Vec<u8>> {
         use fffmpeg_core::Output;
         self.mux.end_fragment()?;
         let raw = self.mux.replace_output(Output::memory()).into_memory().unwrap_or_default();
@@ -169,7 +215,9 @@ impl FragWriter {
             match kind {
                 b"moov" if self.init.is_none() => {
                     let mut init = Vec::with_capacity(28 + end - start);
-                    put_box(&mut init, b"ftyp", b"iso5\0\0\x02\0iso5iso6mp41");
+                    let brands: &[u8] =
+                        if self.dash { b"iso5\0\0\x02\0iso5iso6mp41dash" } else { b"iso5\0\0\x02\0iso5iso6mp41" };
+                    put_box(&mut init, b"ftyp", brands);
                     init.extend_from_slice(&raw[*start..*end]);
                     self.timescales = track_timescales(&raw[*payload..*end]);
                     self.init = Some(init);
@@ -184,7 +232,7 @@ impl FragWriter {
         let n_streams = self.first_pts.len();
         let first_pts = std::mem::replace(&mut self.first_pts, vec![None; n_streams]);
         if media_start >= raw.len() {
-            return Ok(Fragment { data: Vec::new() });
+            return Ok(Vec::new());
         }
         if self.init.is_none() {
             return Err(Error::invalid("fmp4: the MP4 muxer produced a fragment without a movie header"));
@@ -198,11 +246,8 @@ impl FragWriter {
         // Track ids are handed out in stream order.
         let mut ids: Vec<u32> = self.timescales.iter().map(|t| t.0).collect();
         ids.sort_unstable();
-        let mut out = Vec::with_capacity(media.len() + 24 + durations.len() * 52);
-        put_box(&mut out, b"styp", b"msdh\0\0\0\0msdhmsix");
-        // several fragments (low latency streaming) go without an index
-        let whole = boxes(media).iter().filter(|b| &b.0 == b"moof").count() == 1;
-        let n = if whole { durations.len() } else { 0 };
+        let mut out = Vec::with_capacity(media.len() + durations.len() * 52);
+        let n = if index { durations.len() } else { 0 };
         for (i, (id, dur)) in durations.iter().take(n).enumerate() {
             let timescale = self.timescales.iter().find(|t| t.0 == *id).map_or(0, |t| t.1);
             let stream = ids.iter().position(|x| x == id).unwrap_or(usize::MAX);
@@ -220,15 +265,18 @@ impl FragWriter {
                 first_offset,
                 media.len() as u32,
                 (*dur).min(u32::MAX as u64) as u32,
+                starts,
             ));
         }
         out.extend_from_slice(media);
-        Ok(Fragment { data: out })
+        Ok(out)
     }
 }
 
 #[cfg(not(feature = "mp4"))]
-pub(crate) struct FragWriter;
+pub(crate) struct FragWriter {
+    pub dash: bool,
+}
 
 #[cfg(not(feature = "mp4"))]
 impl FragWriter {
@@ -241,8 +289,8 @@ impl FragWriter {
     pub fn init_segment(&self) -> Option<&[u8]> {
         None
     }
-    pub fn cut(&mut self) -> Result<()> {
-        Ok(())
+    pub fn fragment(&mut self, _index: bool, _starts: bool) -> Result<Vec<u8>> {
+        Ok(Vec::new())
     }
     pub fn flush(&mut self) -> Result<Fragment> {
         Ok(Fragment { data: Vec::new() })
@@ -270,7 +318,7 @@ mod tests {
 
     #[test]
     fn sidx_layout() {
-        let s = sidx(1, 15360, 328, 52, 212972, 61440);
+        let s = sidx(1, 15360, 328, 52, 212972, 61440, true);
         assert_eq!(s.len(), 52);
         assert_eq!(&s[4..8], b"sidx");
         assert_eq!(&s[44..52], &[0x00, 0x00, 0xF0, 0x00, 0x80, 0, 0, 0]);

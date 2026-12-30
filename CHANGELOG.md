@@ -12,6 +12,15 @@
 - **At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures are larger than libx264's, and better**: see the README.
 - **Correction to the README of 0.7.1**: it said that a synthetic pattern in 4:2:2 and 4:4:4 needs 16 and 43 % more bits than with libx264 at the
   same PSNR. The PSNR was taken from pictures that did not belong together; the larger files were 1.7 and 2.3 dB better.
+- **DASH with low latency and to HTTP servers**: `-f dash https://…/o.mpd` sends segments and manifest (`-method`, `-headers`, …), with
+  `-streaming 1` while they are made. New: `-ldash`, `-target_latency`, `-min_playback_rate`, `-max_playback_rate`, `-write_prft`,
+  `-frag_type duration`, `-global_sidx`, `-mpd_profile dvb_dash`.
+- DASH: with `-window_size` and `-use_timeline 0`, `startNumber` moved with the window, so that players looked for the wrong segments.
+- **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`). ffmpeg has nothing like it.
+- **WebVTT subtitles in HLS** (`sgroup` in `-var_stream_map`, `-hls_subtitle_path`), at the right time in players: ffmpeg's come up to
+  1.4 seconds too early beside MPEG-TS segments.
+- HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
+  `-hls_start_number_source` had `datetime` and `epoch_us` the wrong way round when given as numbers.
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
   prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
   ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.

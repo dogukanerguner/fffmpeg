@@ -348,3 +348,32 @@ ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "[select=a]a.m4a|[select=\'v:0\'
 
 @tee-escaped-pipe [segment] files
 ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "[select=1:f=adts]a.aac|[select=0]with\|pipe.mp4"
+
+# ======================================================================== hls and dash, second round
+@hls-rekey-iframes [hls] files text:out.m3u8
+printf '0123456789abcdef' > k; printf 'http://k/1\nk\n' > ki; ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_key_info_file ki -hls_flags periodic_rekey+iframes_only out.m3u8
+
+@hls-segment-size-each [hls] stdout files
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_size 1000 out.m3u8; sed 's/RANGE:[0-9]*/RANGE:N/' out.m3u8
+
+@hls-start-number-datetime [hls] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_start_number_source 2 out.m3u8; grep SEQUENCE out.m3u8 | sed 's/:20[0-9]*$/:DATE/'
+
+@hls-captions-master [hls] stdout files
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -c copy -hls_time 3 -hls_list_size 0 -master_pl_name m.m3u8 -master_pl_publish_rate 1 -cc_stream_map "ccgroup:cc,instreamid:CC1,language:en ccgroup:cc,instreamid:CC2" -var_stream_map "v:0,a:0,ccgroup:cc" o%v.m3u8; sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' m.m3u8
+
+@hls-init-resend [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_type fmp4 -hls_fmp4_init_resend 1 out.m3u8
+
+# (what is in the .vtt files differs: ours say where zero is, and have a cue in both segments it is shown in)
+@hls-webvtt [hls] stdout files text:o0_vtt.m3u8
+printf '1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:04,000 --> 00:00:05,000\nTwo\n' > s.srt; ffmpeg -y -loglevel error -i $IN/long.mp4 -i s.srt -map 0:v -map 0:a -map 1 -c:v copy -c:a copy -hls_time 3 -hls_list_size 0 -master_pl_name m.m3u8 -var_stream_map "v:0,a:0,s:0,sgroup:subs,language:en" o%v.m3u8; sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' m.m3u8
+
+@dash-ldash [dash] stdout files
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 -ldash 1 -streaming 1 -use_timeline 0 -window_size 3 -utc_timing_url http://t/ -target_latency 2 -min_playback_rate 0.95 -mpd_profile dash+dvb_dash out.mpd; sed 's/bandwidth="[0-9]*"/B/' out.mpd
+
+@dash-streaming-timeline [dash] stdout files
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 -streaming 1 -frag_type duration -frag_duration 0.5 out.mpd; sed 's/bandwidth="[0-9]*"/B/' out.mpd
+
+@dash-global-sidx [dash] stdout files
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 -single_file 1 -global_sidx 1 out.mpd; sed 's/bandwidth="[0-9]*"/B/; s/ange="[0-9-]*"/ange="N"/g' out.mpd; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 out-stream0.mp4

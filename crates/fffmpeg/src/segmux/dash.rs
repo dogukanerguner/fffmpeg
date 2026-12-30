@@ -1,9 +1,12 @@
 //! The MPEG-DASH muxer: one fragmented MP4 representation per stream (initialization
 //! segment + media segments, or one file per stream with `-single_file 1`) and the MPD
-//! manifest, laid out like ffmpeg's `dash` muxer.
-use super::fmp4::FragWriter;
+//! manifest, laid out like ffmpeg's `dash` muxer. With `-streaming 1` a segment goes out while it
+//! is made, one picture after the other: a server that passes on what it has so far (`-ldash 1`)
+//! brings it to the players a fraction of a second later.
+use super::fmp4::{global_sidx, prft, FragWriter, STYP};
 use super::hls_codec_string;
-use super::{clock, dirname, muxer_time_base, parse_duration_us, strip_file_url};
+use super::place::{Growing, Place};
+use super::{clock, dirname, flags_of, muxer_time_base, parse_duration_us, strip_file_url};
 use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
 
 struct Seg {
@@ -29,6 +32,21 @@ struct OutStream {
     init_range: u64,
     single: Option<Output>,
     pos: u64,
+    /// The segment so far, unless it goes out while it is made.
+    data: Vec<u8>,
+    growing: Option<(String, Growing)>,
+    /// Its size.
+    bytes: u64,
+    /// The fragment so far: its packets, where it began, whether a decoder can start there.
+    fragment: Option<(i64, bool)>,
+    /// When its first packet came (microseconds since 1970), and its presentation time.
+    came: (i64, i64),
+    /// The same of the first fragment of all.
+    reference: Option<(i64, i64)>,
+    /// How long a packet is, in microseconds, and the longest group of pictures.
+    frame_us: i64,
+    gop_us: i64,
+    last_key: Option<i64>,
     segments: Vec<Seg>,
     segment_index: i64,
     first_pts: Option<i64>,
@@ -43,6 +61,13 @@ struct OutStream {
     frame_rate: Rational,
     sample_rate: u32,
     channels: u16,
+}
+
+impl OutStream {
+    /// Unix time in microseconds of the first fragment, and its presentation time in microseconds.
+    fn reference_us(&self) -> Option<(i64, i64)> {
+        self.reference.map(|(at, pts)| (at, rescale(pts, self.tb, Rational::MICROS)))
+    }
 }
 
 struct AdaptationSet {
@@ -72,6 +97,20 @@ pub struct DashMuxer {
     utc_timing_url: Option<String>,
     /// `-frag_type every_frame`, `-streaming 1`
     every_frame: bool,
+    /// `-frag_type duration`: the length in microseconds.
+    fragment_us: i64,
+    streaming: bool,
+    ldash: bool,
+    /// `-write_prft`: when each fragment was made is written into it.
+    writes_prft: bool,
+    global_sidx: bool,
+    /// Microseconds.
+    target_latency: i64,
+    playback_rates: (Rational, Rational),
+    profiles: String,
+    place: Place,
+    /// The manifest is there before the first segment is complete.
+    is_announced: bool,
     /// `-hls_playlist 1`: the name of the master playlist.
     hls_master: Option<String>,
     /// Wall clock of the first packet, in seconds.
@@ -91,12 +130,8 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     if url.is_empty() || fffmpeg_core::io::is_pipe_url(&url) {
         return Err(Error::arg("dash: the output must be a manifest file name"));
     }
-    if fffmpeg_core::io::protocol_of(&url).is_some() {
-        return Err(Error::unsupported(format!(
-            "dash: writing the manifest and segments to '{url}' is not supported (only local files)"
-        )));
-    }
-    for unsupported in ["lhls", "ldash", "write_prft", "global_sidx", "index_correction"] {
+    let place = Place::new("dash", &[Some(&url)], opts)?;
+    for unsupported in ["lhls", "index_correction"] {
         if opts.get_bool(unsupported, false) {
             return Err(Error::unsupported(format!("dash: the option '{unsupported}' is not supported")));
         }
@@ -105,19 +140,76 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         None | Some("auto") | Some("mp4") | Some("0") | Some("1") => {}
         Some(o) => return Err(Error::unsupported(format!("dash: segment type '{o}' is not supported (only mp4)"))),
     }
-    let streaming = opts.get_bool("streaming", false);
+    let ldash = opts.get_bool("ldash", false);
+    let mut streaming = opts.get_bool("streaming", false);
+    if ldash && !streaming {
+        crate::log_warn!("dash: Enabling streaming as LDash is enabled");
+        streaming = true;
+    }
+    let mut fragment_us = 0;
     let every_frame = match opts.get("frag_type") {
         // pieces of a frame each is what streaming a segment while it grows is about
         None | Some("none" | "auto" | "0") => streaming,
         Some("every_frame" | "1") => true,
+        Some("duration" | "2") => {
+            fragment_us = parse_duration_us(opts, "frag_duration")?.unwrap_or(0);
+            if fragment_us <= 0 {
+                return Err(Error::arg("dash: -frag_type duration needs a -frag_duration"));
+            }
+            false
+        }
         Some(v) => return Err(Error::unsupported(format!("dash: frag_type '{v}' is not supported"))),
     };
+    let utc = opts.get("utc_timing_url").filter(|u| !u.is_empty());
+    let writes_prft = opts.get_bool("write_prft", ldash);
+    if writes_prft && (utc.is_none() || !streaming) {
+        let why = if streaming { "utc_timing_url is not set" } else { "streaming is not enabled" };
+        crate::log_warn!("dash: Producer Reference Time element option will be ignored as {why}");
+    }
+    let target_latency = parse_duration_us(opts, "target_latency")?.unwrap_or(0).max(0);
+    if target_latency > 0 && !streaming {
+        crate::log_warn!("dash: Target latency option will be ignored as streaming is not enabled");
+    }
+    let rate = |name: &str| -> Result<Rational> {
+        let Some(v) = opts.get(name) else { return Ok(Rational::new(1000, 1000)) };
+        let bad = || Error::arg(format!("dash: invalid value '{v}' for option '{name}' (0.5 to 1.5)"));
+        let n = match v.split_once(['/', ':']) {
+            Some((a, b)) => a.trim().parse::<f64>().ok().zip(b.trim().parse::<f64>().ok()).map(|(a, b)| a / b),
+            None => v.trim().parse::<f64>().ok(),
+        };
+        let n = n.filter(|n| (0.5..=1.5).contains(n)).ok_or_else(bad)?;
+        Ok(Rational::new((n * 1000.0).round() as i64, 1000))
+    };
+    let playback_rates = (rate("min_playback_rate")?, rate("max_playback_rate")?);
+    if playback_rates.0.as_f64() > playback_rates.1.as_f64() {
+        return Err(Error::arg("dash: the lowest playback rate is above the highest"));
+    }
+    let mut profiles = Vec::new();
+    for (name, urn) in
+        [("dash", "urn:mpeg:dash:profile:isoff-live:2011"), ("dvb_dash", "urn:dvb:dash:profile:dvb-dash:2014")]
+    {
+        if flags_of(opts.get("mpd_profile"), &["dash"]).iter().any(|f| f == name) {
+            profiles.push(urn);
+        }
+    }
+    if let Some(f) =
+        flags_of(opts.get("mpd_profile"), &[]).iter().find(|f| !matches!(f.as_str(), "dash" | "dvb_dash" | "0"))
+    {
+        return Err(Error::arg(format!("dash: unknown mpd_profile value '{f}'")));
+    }
     let seg_duration = parse_duration_us(opts, "seg_duration")?.unwrap_or(5_000_000);
     if seg_duration <= 0 {
         return Err(Error::arg("dash: seg_duration must be greater than zero"));
     }
     let single_file_name = opts.get("single_file_name").map(|s| s.to_string());
     let single_file = opts.get_bool("single_file", false) || single_file_name.is_some();
+    if single_file && place.is_server() {
+        return Err(Error::unsupported("dash: -single_file is not supported when writing to a server"));
+    }
+    let global_sidx = opts.get_bool("global_sidx", false);
+    if global_sidx && (!single_file || streaming) {
+        crate::log_warn!("dash: -global_sidx is ignored: it needs -single_file 1, and no -streaming 1");
+    }
     Ok(Box::new(DashMuxer {
         url,
         seg_duration,
@@ -138,6 +230,16 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         update_period: opts.get_parsed::<i64>("update_period")?.unwrap_or(0),
         utc_timing_url: opts.get("utc_timing_url").map(|s| s.to_string()),
         every_frame,
+        fragment_us,
+        streaming,
+        ldash,
+        writes_prft: writes_prft && streaming && utc.is_some(),
+        global_sidx: global_sidx && single_file && !streaming,
+        target_latency: if streaming { target_latency } else { 0 },
+        playback_rates,
+        profiles: profiles.join(","),
+        place,
+        is_announced: false,
         hls_master: opts
             .get_bool("hls_playlist", false)
             .then(|| opts.get("hls_master_name").unwrap_or("master.m3u8").to_string()),
@@ -186,6 +288,12 @@ fn iso_duration(us: i64) -> String {
     }
     s.push_str(&format!("{seconds}.{fraction}S"));
     s
+}
+
+/// `2026-12-30T06:04:54.417Z`
+fn utc_stamp(t: &clock::LocalTime) -> String {
+    let u = clock::broken_down(t.unix, t.micros, 0);
+    format!("{}.{:03}Z", clock::strftime("%Y-%m-%dT%H:%M:%S", &u).unwrap_or_default(), t.micros / 1000)
 }
 
 /// Expand `$RepresentationID$`, `$Number$`, `$Bandwidth$`, `$Time$` (each with an
@@ -360,6 +468,68 @@ impl DashMuxer {
         }
     }
 
+    /// End the fragment of a stream. With `streaming` it goes out at once.
+    fn cut(&mut self, i: usize) -> Result<()> {
+        let dir = dirname(&self.url).to_string();
+        let ext = self.ext();
+        let os = &mut self.streams[i];
+        let Some((_, starts)) = os.fragment.take() else { return Ok(()) };
+        let mut data = os.writer.fragment(!self.streaming && !self.global_sidx, starts)?;
+        if self.writes_prft {
+            os.reference.get_or_insert(os.came);
+            let mut all = prft(1, os.came.0, os.came.1.max(0) as u64);
+            all.append(&mut data);
+            data = all;
+        }
+        if !os.init_written {
+            let init = os.writer.init_segment().unwrap_or(&[]).to_vec();
+            let path = format!("{dir}{}", os.init_name);
+            if self.single_file {
+                let mut o = Output::create(&path)?;
+                o.write(&init)?;
+                os.init_range = init.len() as u64;
+                os.pos = init.len() as u64;
+                os.single = Some(o);
+            } else {
+                self.place.store(&path, &init, false)?;
+            }
+            os.init_written = true;
+        }
+        if let Some(o) = os.single.as_mut() {
+            // inside one file a segment is `sidx` + `moof` + `mdat`, without `styp`
+            o.write(&data)?;
+            if self.streaming {
+                o.flush()?;
+            }
+            os.bytes += data.len() as u64;
+            return Ok(());
+        }
+        if os.bytes == 0 {
+            data = [STYP, &data].concat();
+        }
+        os.bytes += data.len() as u64;
+        if !self.streaming {
+            os.data.append(&mut data);
+            return Ok(());
+        }
+        if os.growing.is_none() {
+            let media = self.media_seg_name.replace("$ext$", ext);
+            let name = fill_template(&media, i, os.segment_index, os.bit_rate, os.start_pts.unwrap_or(0));
+            let file = self.place.open(&format!("{dir}{name}"))?;
+            os.growing = Some((name, file));
+        }
+        if let Some((_, file)) = os.growing.as_mut() {
+            self.place.write(file, &data)?;
+        }
+        let is_ready = |o: &OutStream| o.init_written && o.bit_rate > 0;
+        if self.ldash && !self.use_timeline && !self.is_announced && self.streams.iter().all(is_ready) {
+            // players can begin with the segment that is under way
+            self.is_announced = true;
+            self.write_manifest(false)?;
+        }
+        Ok(())
+    }
+
     /// Finish the segments of `stream` (and of the audio streams that follow it), or of
     /// every stream when `stream` is `None`.
     fn flush(&mut self, last: bool, stream: Option<usize>) -> Result<()> {
@@ -369,7 +539,7 @@ impl DashMuxer {
         let media_template = self.media_seg_name.replace("$ext$", ext);
         for i in 0..self.streams.len() {
             let has_video = self.has_video;
-            let os = &mut self.streams[i];
+            let os = &self.streams[i];
             if os.packets_written == 0 {
                 continue;
             }
@@ -383,47 +553,31 @@ impl DashMuxer {
                     }
                 }
             }
-            let frag = os.writer.flush()?;
+            self.cut(i)?;
+            let os = &mut self.streams[i];
             let start_pts = os.start_pts.unwrap_or(0);
             let max_pts = os.max_pts.unwrap_or(start_pts);
-            let (file, start_pos, range_length, index_length);
-            if self.single_file {
-                if os.single.is_none() {
-                    let path = format!("{dir}{}", os.init_name);
-                    let mut o = Output::create(&path)?;
-                    let init = os.writer.init_segment().unwrap_or(&[]).to_vec();
-                    o.write(&init)?;
-                    os.init_range = init.len() as u64;
-                    os.pos = init.len() as u64;
-                    os.init_written = true;
-                    os.single = Some(o);
-                }
-                // inside one file a segment is `sidx` + `moof` + `mdat`, without `styp`
-                let data = frag.data.get(24..).unwrap_or(&[]);
-                let o = os.single.as_mut().unwrap();
-                o.write(data)?;
+            let range_length = std::mem::take(&mut os.bytes);
+            let (file, start_pos, index_length);
+            if let Some(o) = os.single.as_mut() {
                 o.flush()?;
                 file = String::new();
                 start_pos = os.pos;
-                range_length = data.len() as u64;
-                index_length = 52.min(range_length);
+                index_length = if self.streaming || self.global_sidx { 0 } else { 52.min(range_length) };
                 os.pos += range_length;
             } else {
-                if !os.init_written {
-                    if let Some(init) = os.writer.init_segment() {
-                        std::fs::write(format!("{dir}{}", os.init_name), init)?;
-                        os.init_written = true;
+                (start_pos, index_length) = (0, 0);
+                file = match os.growing.take() {
+                    Some((name, f)) => {
+                        self.place.finish(f)?;
+                        name
                     }
-                }
-                file = fill_template(&media_template, i, os.segment_index, os.bit_rate, start_pts);
-                let path = format!("{dir}{file}");
-                let tmp = format!("{path}.tmp");
-                std::fs::write(&tmp, &frag.data)
-                    .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("dash: {tmp}: {e}"))))?;
-                std::fs::rename(&tmp, &path)?;
-                start_pos = 0;
-                range_length = frag.data.len() as u64;
-                index_length = 0;
+                    None => {
+                        let name = fill_template(&media_template, i, os.segment_index, os.bit_rate, start_pts);
+                        self.place.store(&format!("{dir}{name}"), &std::mem::take(&mut os.data), true)?;
+                        name
+                    }
+                };
             }
             let mut time = start_pts;
             let mut duration = max_pts - start_pts;
@@ -450,7 +604,7 @@ impl DashMuxer {
                 }
                 for seg in os.segments.drain(..remove) {
                     if !seg.file.is_empty() {
-                        let _ = std::fs::remove_file(format!("{dir}{}", seg.file));
+                        self.place.remove(&format!("{dir}{}", seg.file));
                     }
                 }
             }
@@ -465,12 +619,7 @@ impl DashMuxer {
     /// `-hls_playlist 1`: the same segments as HLS, a playlist per stream and one for all.
     fn write_playlists(&self, master: &str, last: bool) -> Result<()> {
         let dir = self.dir();
-        let put = |name: &str, text: String| -> Result<()> {
-            let (path, tmp) = (format!("{dir}{name}"), format!("{dir}{name}.tmp"));
-            std::fs::write(&tmp, text)
-                .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("dash: {tmp}: {e}"))))?;
-            Ok(std::fs::rename(&tmp, &path)?)
-        };
+        let put = |name: &str, text: String| self.place.store(&format!("{dir}{name}"), text.as_bytes(), true);
         for (i, os) in self.streams.iter().enumerate() {
             let seconds = |n: i64| n as f64 * os.tb.as_f64();
             let from = if self.window_size > 0 { os.segments.len().saturating_sub(self.window_size) } else { 0 };
@@ -550,7 +699,7 @@ impl DashMuxer {
         s.push_str("\txmlns=\"urn:mpeg:dash:schema:mpd:2011\"\n");
         s.push_str("\txmlns:xlink=\"http://www.w3.org/1999/xlink\"\n");
         s.push_str("\txsi:schemaLocation=\"urn:mpeg:DASH:schema:MPD:2011 http://standards.iso.org/ittf/PubliclyAvailableStandards/MPEG-DASH_schema_files/DASH-MPD.xsd\"\n");
-        s.push_str("\tprofiles=\"urn:mpeg:dash:profile:isoff-live:2011\"\n");
+        s.push_str(&format!("\tprofiles=\"{}\"\n", self.profiles));
         s.push_str(&format!("\ttype=\"{}\"\n", if last { "static" } else { "dynamic" }));
         if last {
             s.push_str(&format!("\tmediaPresentationDuration=\"{}\"\n", iso_duration(self.total_duration)));
@@ -563,15 +712,13 @@ impl DashMuxer {
                 update = self.update_period;
             }
             s.push_str(&format!("\tminimumUpdatePeriod=\"PT{update}S\"\n"));
-            s.push_str(&format!("\tsuggestedPresentationDelay=\"PT{}S\"\n", self.last_duration / 1_000_000));
-            let utc = |t: &clock::LocalTime| {
-                let u = clock::broken_down(t.unix, t.micros, 0);
-                format!("{}.{:03}Z", clock::strftime("%Y-%m-%dT%H:%M:%S", &u).unwrap_or_default(), t.micros / 1000)
-            };
-            if let Some(t) = &self.availability_start {
-                s.push_str(&format!("\tavailabilityStartTime=\"{}\"\n", utc(t)));
+            if !self.ldash {
+                s.push_str(&format!("\tsuggestedPresentationDelay=\"PT{}S\"\n", self.last_duration / 1_000_000));
             }
-            s.push_str(&format!("\tpublishTime=\"{}\"\n", utc(&clock::now())));
+            if let Some(t) = &self.availability_start {
+                s.push_str(&format!("\tavailabilityStartTime=\"{}\"\n", utc_stamp(t)));
+            }
+            s.push_str(&format!("\tpublishTime=\"{}\"\n", utc_stamp(&clock::now())));
             if self.window_size > 0 && self.use_template {
                 s.push_str(&format!(
                     "\ttimeShiftBufferDepth=\"{}\"\n",
@@ -580,13 +727,23 @@ impl DashMuxer {
             }
         }
         s.push_str(&format!("\tmaxSegmentDuration=\"{}\"\n", iso_duration(self.max_segment_duration)));
-        s.push_str(&format!("\tminBufferTime=\"{}\">\n", iso_duration(self.last_duration * 2)));
+        let gop = self.streams.iter().map(|o| o.gop_us).max().unwrap_or(0);
+        let buffer = if self.ldash { gop } else { self.last_duration * 2 };
+        s.push_str(&format!("\tminBufferTime=\"{}\">\n", iso_duration(buffer)));
         s.push_str("\t<ProgramInformation>\n");
         if let Some(t) = &self.title {
             s.push_str(&format!("\t\t<Title>{}</Title>\n", xml_escape(t)));
         }
         s.push_str("\t</ProgramInformation>\n");
-        s.push_str("\t<ServiceDescription id=\"0\">\n\t</ServiceDescription>\n");
+        s.push_str("\t<ServiceDescription id=\"0\">\n");
+        if self.target_latency > 0 && !last {
+            s.push_str(&format!("\t\t<Latency target=\"{}\" referenceId=\"0\"/>\n", self.target_latency / 1000));
+        }
+        let (least, most) = (self.playback_rates.0.as_f64(), self.playback_rates.1.as_f64());
+        if least != 1.0 || most != 1.0 {
+            s.push_str(&format!("\t\t<PlaybackRate min=\"{least:.2}\" max=\"{most:.2}\"/>\n"));
+        }
+        s.push_str("\t</ServiceDescription>\n");
         s.push_str("\t<Period id=\"0\" start=\"PT0.0S\">\n");
         for set in &self.sets {
             self.write_adaptation_set(&mut s, set, last);
@@ -599,10 +756,7 @@ impl DashMuxer {
             ));
         }
         s.push_str("</MPD>\n");
-        let tmp = format!("{}.tmp", self.url);
-        std::fs::write(&tmp, s).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("dash: {tmp}: {e}"))))?;
-        std::fs::rename(&tmp, &self.url)?;
-        Ok(())
+        self.place.store(&self.url, s.as_bytes(), true)
     }
 
     fn write_adaptation_set(&self, s: &mut String, set: &AdaptationSet, last: bool) {
@@ -651,6 +805,11 @@ impl DashMuxer {
         if let Some(d) = &set.descriptor {
             s.push_str(&format!("\t\t\t{d}\n"));
         }
+        let is_low = self.ldash && !last;
+        if is_low {
+            let longest = reps.iter().map(|o| self.piece_us(o)).max().unwrap_or(0);
+            s.push_str(&format!("\t\t\t<Resync dT=\"{longest}\" type=\"0\"/>\n"));
+        }
         for &i in &set.streams {
             let os = &self.streams[i];
             let bandwidth = if os.bit_rate > 0 { format!(" bandwidth=\"{}\"", os.bit_rate) } else { String::new() };
@@ -676,13 +835,65 @@ impl DashMuxer {
                     os.channels
                 ));
             }
+            if let Some((at, pts)) = os.reference_us().filter(|_| !last && os.media == MediaType::Video) {
+                let t = clock::broken_down(at.div_euclid(1_000_000), at.rem_euclid(1_000_000) as u32, 0);
+                s.push_str(&format!(
+                    "\t\t\t\t<ProducerReferenceTime id=\"0\" inband=\"true\" type=\"captured\" wallClockTime=\"{}\" presentationTime=\"{}\">\n\
+                     \t\t\t\t\t<UTCTiming schemeIdUri=\"urn:mpeg:dash:utc:http-xsdate:2014\" value=\"{}\"/>\n\
+                     \t\t\t\t</ProducerReferenceTime>\n",
+                    utc_stamp(&t),
+                    pts.max(0),
+                    xml_escape(self.utc_timing_url.as_deref().unwrap_or(""))
+                ));
+            }
+            if is_low && os.gop_us > 0 {
+                s.push_str(&format!("\t\t\t\t<Resync dT=\"{}\" type=\"1\"/>\n", os.gop_us));
+            }
             self.write_segments(s, i, os, last);
             s.push_str("\t\t\t</Representation>\n");
         }
         s.push_str("\t\t</AdaptationSet>\n");
     }
 
-    fn write_segments(&self, s: &mut String, rep: usize, os: &OutStream, _last: bool) {
+    /// How long the pieces are that a segment goes out in, in microseconds.
+    fn piece_us(&self, os: &OutStream) -> i64 {
+        if self.fragment_us > 0 {
+            self.fragment_us
+        } else {
+            os.frame_us
+        }
+    }
+
+    /// `-global_sidx 1`: the index goes in front of the segments, which move back.
+    fn write_global_sidx(&mut self) -> Result<()> {
+        let dir = self.dir().to_string();
+        for os in &mut self.streams {
+            let Some(mut o) = os.single.take() else { continue };
+            o.flush()?;
+            drop(o);
+            let (path, tb) = (format!("{dir}{}", os.init_name), os.tb);
+            let sizes: Vec<(u32, u32)> =
+                os.segments.iter().map(|s| (s.range_length as u32, s.duration.max(0) as u32)).collect();
+            let first = os.segments.first().map_or(0, |s| s.time.max(0)) as u64;
+            let index = global_sidx(tb.den as u32, first, &sizes);
+            let mut old = std::fs::File::open(&path)?;
+            let tmp = format!("{path}.tmp");
+            let mut new = std::fs::File::create(&tmp)?;
+            use std::io::{Read, Write};
+            std::io::copy(&mut (&mut old).take(os.init_range), &mut new)?;
+            new.write_all(&index)?;
+            std::io::copy(&mut old, &mut new)?;
+            drop((old, new));
+            std::fs::rename(&tmp, &path)?;
+            os.init_range += index.len() as u64;
+            for s in &mut os.segments {
+                s.start_pos += index.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_segments(&self, s: &mut String, rep: usize, os: &OutStream, last: bool) {
         let start_index = if self.window_size > 0 { os.segments.len().saturating_sub(self.window_size) } else { 0 };
         let start_number = os.segments.get(start_index).map_or(1, |seg| seg.n);
         let ext = self.ext();
@@ -691,12 +902,20 @@ impl DashMuxer {
             s.push_str(&format!("\t\t\t\t<SegmentTemplate timescale=\"{timescale}\" "));
             if !self.use_timeline {
                 s.push_str(&format!("duration=\"{}\" ", os.seg_duration));
+                if self.streaming {
+                    let early = (os.seg_duration - self.piece_us(os)).max(0) as f64 / 1e6;
+                    s.push_str(&format!("availabilityTimeOffset=\"{early:.3}\" "));
+                }
+            }
+            if self.streaming && !last {
+                s.push_str("availabilityTimeComplete=\"false\" ");
             }
             s.push_str(&format!(
                 "initialization=\"{}\" media=\"{}\" startNumber=\"{}\">\n",
                 xml_escape(&self.init_seg_name.replace("$ext$", ext)),
                 xml_escape(&self.media_seg_name.replace("$ext$", ext)),
-                if self.use_timeline { start_number } else { 1.max(start_number) }
+                // (without a timeline the times follow from the numbers, counted from the first one of all)
+                if self.use_timeline { start_number } else { 1 }
             ));
             if self.use_timeline {
                 s.push_str("\t\t\t\t\t<SegmentTimeline>\n");
@@ -808,10 +1027,12 @@ impl Muxer for DashMuxer {
             } else {
                 fill_template(&self.init_seg_name.replace("$ext$", ext), i, 0, bit_rate, 0)
             };
+            let mut writer = FragWriter::new(&[one], &Metadata::new(), &self.format_opts)?;
+            writer.dash = self.global_sidx;
             self.streams.push(OutStream {
                 media: st.media_type(),
                 tb: muxer_time_base("mp4", st),
-                writer: FragWriter::new(&[one], &Metadata::new(), &self.format_opts)?,
+                writer,
                 as_idx,
                 seg_duration,
                 last_duration: 0,
@@ -820,6 +1041,15 @@ impl Muxer for DashMuxer {
                 init_range: 0,
                 single: None,
                 pos: 0,
+                data: Vec::new(),
+                growing: None,
+                bytes: 0,
+                fragment: None,
+                came: (0, 0),
+                reference: None,
+                frame_us: 0,
+                gop_us: 0,
+                last_key: None,
                 segments: Vec::new(),
                 segment_index: 1,
                 first_pts: None,
@@ -879,6 +1109,24 @@ impl Muxer for DashMuxer {
         }
         os.max_pts = Some(os.max_pts.map_or(pts + dur, |m| m.max(pts + dur)));
         os.packets_written += 1;
+        os.frame_us = os.frame_us.max(rescale(dur, tb, Rational::MICROS));
+        if key {
+            if let Some(l) = os.last_key.replace(pts) {
+                os.gop_us = os.gop_us.max(rescale(pts - l, tb, Rational::MICROS));
+            }
+        }
+        let at = packet.dts.map_or(pts, |t| rescale(t, packet.time_base, tb));
+        let long = self.fragment_us;
+        let is_over = |from: i64| long > 0 && rescale(at - from, tb, Rational::MICROS) >= long;
+        if os.fragment.is_some_and(|(from, _)| is_over(from)) {
+            self.cut(i)?;
+        }
+        let os = &mut self.streams[i];
+        if os.fragment.is_none() {
+            os.fragment = Some((at, key));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            os.came = (now.map_or(0, |d| d.as_micros() as i64), pts);
+        }
         if i == 0 {
             os.writer.write_packet(packet)?;
         } else {
@@ -887,7 +1135,7 @@ impl Muxer for DashMuxer {
             os.writer.write_packet(&p)?;
         }
         if self.every_frame {
-            os.writer.cut()?;
+            self.cut(i)?;
         }
         Ok(())
     }
@@ -904,6 +1152,11 @@ impl Muxer for DashMuxer {
             }
             self.total_duration = rescale(max - first, os.tb, Rational::MICROS);
         }
+        if self.global_sidx {
+            // (the last segments belong into the index, and the manifest after it)
+            self.flush(false, None)?;
+            self.write_global_sidx()?;
+        }
         self.flush(true, None)?;
         for os in &mut self.streams {
             os.single = None;
@@ -911,9 +1164,9 @@ impl Muxer for DashMuxer {
         if self.remove_at_exit {
             let dir = self.dir().to_string();
             for os in &self.streams {
-                let _ = std::fs::remove_file(format!("{dir}{}", os.init_name));
+                self.place.remove(&format!("{dir}{}", os.init_name));
             }
-            let _ = std::fs::remove_file(&self.url);
+            self.place.remove(&self.url);
         }
         let _ = self.streams.iter().map(|o| o.as_idx).max();
         Ok(())
@@ -937,6 +1190,69 @@ mod tests {
         );
         assert_eq!(fill_template("c_$RepresentationID$_$Time$.m4s", 1, 1, 0, -1024), "c_1_-1024.m4s");
         assert_eq!(fill_template("lonely$", 1, 1, 0, 0), "lonely$");
+    }
+
+    /// A live manifest without a timeline: the number of the first segment stays when the window moves,
+    /// the pieces of a segment go out one by one, and what is announced early is how long it takes.
+    #[test]
+    fn low_latency() {
+        let dir = std::env::temp_dir().join(format!("fffmpeg-ldash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = dir.join("o.mpd").to_str().unwrap().to_string();
+        let mut o = Options::new();
+        for (k, v) in [
+            ("seg_duration", "1"),
+            ("ldash", "1"),
+            ("use_timeline", "0"),
+            ("window_size", "2"),
+            ("extra_window_size", "0"),
+            ("utc_timing_url", "https://time.example/?a&b"),
+            ("target_latency", "1.5"),
+            ("min_playback_rate", "0.95"),
+        ] {
+            o.set(k, v);
+        }
+        let mut m = create(Output::null(&url), &o).unwrap();
+        let mut p = fffmpeg_core::CodecParameters::new(fffmpeg_core::CodecId::Aac);
+        (p.sample_rate, p.channels, p.bit_rate, p.extradata) = (48_000, 2, 64_000, vec![0x11, 0x90]);
+        let st = Stream::new(0, p, Rational::new(1, 48_000));
+        m.write_header(&[st], &Metadata::new()).unwrap();
+        let first = dir.join("chunk-stream0-00001.m4s.tmp");
+        for i in 0..240 {
+            let time_base = Rational::new(1, 48_000);
+            let pts = Some(i * 1024);
+            m.write_packet(&Packet {
+                data: vec![1; 50],
+                pts,
+                dts: pts,
+                duration: 1024,
+                key: true,
+                time_base,
+                ..Default::default()
+            })
+            .unwrap();
+            if i == 1 {
+                let text = std::fs::read_to_string(&url).unwrap();
+                assert!(text.contains("availabilityTimeOffset=\"0.979\" availabilityTimeComplete=\"false\""), "{text}");
+                let data = std::fs::read(&first).unwrap();
+                assert_eq!(data.windows(4).filter(|w| w == b"prft").count(), 2);
+                assert_eq!(data.windows(4).filter(|w| w == b"moof").count(), 2);
+            }
+        }
+        let text = std::fs::read_to_string(&url).unwrap();
+        for part in [
+            "startNumber=\"1\"",
+            "<Latency target=\"1500\" referenceId=\"0\"/>",
+            "<PlaybackRate min=\"0.95\" max=\"1.00\"/>",
+            "value=\"https://time.example/?a&amp;b\"",
+            "type=\"dynamic\"",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!first.exists() && !dir.join("chunk-stream0-00001.m4s").exists());
+        m.write_trailer().unwrap();
+        assert!(dir.join("chunk-stream0-00006.m4s").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
