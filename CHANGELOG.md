@@ -7,6 +7,9 @@
   cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
   1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
+- **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
+  its side: ffmpeg rounds in a shorter way there, and now so do we (68 to 70 dB PSNR against it before). With `accurate_rnd` or `bitexact`
+  in the flags of `scale` the result is the one of AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
@@ -30,6 +33,8 @@
   that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
   decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
   timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+  Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
+  table needs less than 3 GB of disk at a time.
 - `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
 - `-c:v libdav1d` before `-i` (and any other name of a library) takes the decoder in software; it could end up with VideoToolbox. The
   "Stream mapping" lines name the decoder that is used, `av1 (av1_videotoolbox)`, instead of always `native`.

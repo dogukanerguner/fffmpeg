@@ -243,6 +243,9 @@ pub struct Scale {
     mid: Option<PixelFormat>,
     /// `accurate_rnd`: YUV becomes RGB in the scaler even where there is a direct way.
     accurate: bool,
+    /// Neither `accurate_rnd` nor `bitexact`: 8-bit planes are rounded as in ffmpeg on this
+    /// architecture ([`sws::Params::usual`]).
+    usual_rounding: bool,
     /// Every pixel of an RGB output gets a chroma value of its own (`full_chroma_int`).
     full_chroma: bool,
     /// The scaler for 8-bit pictures and what it was built for.
@@ -306,6 +309,7 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
         want_fmt: None,
         mid: None,
         accurate: flags_text.split(['+', '|']).any(|f| f.trim() == "accurate_rnd"),
+        usual_rounding: !flags_text.split(['+', '|']).any(|f| matches!(f.trim(), "accurate_rnd" | "bitexact")),
         full_chroma: flags_text.split(['+', '|']).any(|f| f.trim() == "full_chroma_int"),
         sws: None,
         key: None,
@@ -431,6 +435,7 @@ impl Scale {
         let usual = sws::Params::default();
         (self.kernel, self.chroma_kernel, self.full_chroma) != (usual.kernel, usual.chroma_kernel, usual.full_chroma)
             || self.accurate
+            || !self.usual_rounding
             || (self.in_chr, self.out_chr) != (usual.src_chroma, usual.dst_chroma)
     }
 
@@ -454,6 +459,7 @@ impl Scale {
                 src_chroma: self.in_chr,
                 dst_chroma: self.out_chr,
                 full_chroma: self.full_chroma,
+                high_halves: self.usual_rounding && sws::Params::usual().high_halves,
             };
             let from = (src.format, src.width, src.height, src.color);
             self.sws = Some((key, sws::Scaler::new(from, (fmt, self.out_w, self.out_h, color), &params)?));
@@ -476,6 +482,7 @@ impl Scale {
             src_chroma: self.in_chr,
             dst_chroma: self.out_chr,
             full_chroma: self.full_chroma,
+            high_halves: self.usual_rounding && sws::Params::usual().high_halves,
         };
         let scaler = sws::Scaler::new((src.format, src.width, src.height, src.color), (fmt, w, h, to), &params)
             .ok_or_else(|| Error::unsupported("scale: this change of colour matrix"))?;

@@ -791,6 +791,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  takes="mjpeg 1920x1080 yuv420p 60f", gives=yuv(hd, 60)))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
                  group=v,
+                 note="it depends on the CPU and the version; ours is that of ffmpeg 8.1 on arm64",
                  takes=yuv(hd, 300), gives="png 1920x1080 rgb24 30f"))
     J.append(Job("PNG sequence decode → raw", ["-i", p("png_in/f_%03d.png"), "-pix_fmt", "yuv420p"], "opng.y4m", "psnr-cross", group=v,
                  takes="png 1920x1080 rgb24 30f", gives=yuv(hd, 30)))
@@ -798,6 +799,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  "ofx.y4m", "psnr-cross", group=v,
                  takes=yuv(hd, 300), gives=yuv(hd, 300)))
     J.append(Job("gblur sigma=3 (1080p)", ["-i", p("v1080.y4m"), "-vf", "gblur=sigma=3"], "oblur.y4m", "psnr-cross", group=v,
+                 note="ffmpeg's vector code for AVX2 and SSE4.1 rounds single samples in another way; ours equals its portable code",
                  takes=yuv(hd, 300), gives=yuv(hd, 300)))
     J.append(Job("H.264 → H.264 720p + AAC (hardware)", ["-i", p("h264.mp4"), "-vf", "scale=1280:720", "-b:v", "4M", "-c:a", "aac", "-b:a", "128k"],
                  "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"],
@@ -1010,7 +1012,8 @@ def run_job(job, d, runs):
                 check = "ffmpeg reports errors ✗"
     except Exception as e:  # verification is best effort
         check = "verify failed: %s" % str(e).splitlines()[0][:80]
-    res["check"] = check + (" (%s)" % job.note if job.note and check else "")
+    # (the note is the reason for a difference)
+    res["check"] = check + (" (%s)" % job.note if job.note and check and "✓" not in check else "")
     return res
 
 

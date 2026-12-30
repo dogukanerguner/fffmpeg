@@ -231,13 +231,15 @@ fn bgr24_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
 }
 
 /// Packed 4:2:2 to 4:2:0: the luma is copied and two rows of chroma are averaged,
-/// rounded down (swscale's own conversion for this pair).
+/// rounded down (swscale's own conversion for this pair). Its x86 kernels, which take 16
+/// pixels at a time, round up.
 fn yuyv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
     let (w, h) = (src.width, src.height);
     let (y0, u0, v0) = if src.format == PixelFormat::Yuyv422 { (0, 1, 3) } else { (1, 0, 2) };
     let sp = &src.planes[0];
     let row_bytes = src.format.plane_row_bytes(0, w);
     let line = |y: usize| &sp.data[y * sp.stride..][..row_bytes];
+    let round_up = if sws::Params::usual().high_halves { w / 16 * 8 } else { 0 };
     let stride = dst.planes[0].stride;
     for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
         for (o, p) in row.iter_mut().zip(line(y).chunks_exact(2)) {
@@ -248,7 +250,12 @@ fn yuyv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
         let stride = dst.planes[p].stride;
         for_bands(&mut dst.planes[p].data, stride, h.div_ceil(2), w * h, |y, row| {
             let (a, b) = (line(2 * y), line((2 * y + 1).min(h - 1)));
-            for ((o, a), b) in row.iter_mut().zip(a.chunks_exact(4)).zip(b.chunks_exact(4)) {
+            let (up, down) = row.split_at_mut(round_up);
+            let (a, b) = (a.split_at(4 * round_up), b.split_at(4 * round_up));
+            for ((o, a), b) in up.iter_mut().zip(a.0.chunks_exact(4)).zip(b.0.chunks_exact(4)) {
+                *o = ((a[at] as u16 + b[at] as u16 + 1) >> 1) as u8;
+            }
+            for ((o, a), b) in down.iter_mut().zip(a.1.chunks_exact(4)).zip(b.1.chunks_exact(4)) {
                 *o = ((a[at] as u16 + b[at] as u16) >> 1) as u8;
             }
         });
