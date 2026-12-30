@@ -173,6 +173,11 @@ pub struct Params {
     /// Intra macroblocks of P pictures are only split where Intra 16x16 costs a good deal,
     /// and plane prediction is left out: hardly any bits, and noticeably less time.
     pub quick_intra: bool,
+    /// Intra 4x4 is a choice in P and B pictures, too.
+    pub i4_inter: bool,
+    /// Intra coding is not tried where the look-ahead's cost of inter coding is below that of intra coding
+    /// by more than 64 to this (0: always tried).
+    pub intra_look: u32,
     /// Candidates whose SATD cost is within 1/this of the best are compared by
     /// rate-distortion cost.
     pub rd_near: u32,
@@ -230,7 +235,7 @@ pub struct Params {
     pub threads: usize,
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
-    /// Look at every other macroblock only, when there is no macroblock tree.
+    /// Look at every other macroblock only, and not as closely, when there is no macroblock tree.
     pub sparse_look: bool,
     pub mbtree: bool,
     /// Strength of the macroblock tree, 1 being the usual one.
@@ -676,14 +681,14 @@ impl Params {
             ref_slack: if pi == 6 { 80 } else { 1 << 20 },
             rect_slack: [0, 0, 66, 66, 66, 66, 72, 80, 80, 80][pi],
             me_wide: [255, 255, 12, 14, 5, 5, 8, 5, 5, 5][pi],
-            p8x8: true,
+            p8x8: pi > 0,
             i4x4: true,
             i8x8: true,
             b8x8: pi >= 2,
             trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
             part_min: match pi {
                 0 => [400, 24],
-                1 => [300, 24],
+                1 => [600, 24],
                 2 => [230, 230],
                 5 => [100, 100],
                 _ => [0, 24],
@@ -698,6 +703,8 @@ impl Params {
             list_near: if pi >= 3 { 8 } else { 0 },
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             quick_intra: pi == 0,
+            i4_inter: pi > 0,
+            intra_look: if pi < 2 { 192 } else { 0 },
             i4_min: if pi > 0 { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
@@ -871,6 +878,7 @@ impl Params {
             p.p8x8 = all || v.contains("p8x8");
             p.b8x8 = all || v.contains("b8x8");
             p.i4x4 = all || v.contains("i4x4");
+            p.i4_inter |= p.i4x4;
             p.i8x8 = all || v.contains("i8x8");
         }
         if let Some(v) = opt(o, &["deblock"]) {
@@ -1238,6 +1246,10 @@ impl Params {
         };
         // (Where the size of a picture decides about the next one it has to be known.)
         p.flow = !p.zerolatency && p.vbv_maxrate == 0 && !matches!(p.rc, RateControl::Abr(_));
+        if p.flow && !p.mbtree && p.sparse_look {
+            // The short look-ahead makes more of what the pictures cost (measured).
+            p.crf_offset -= if pi == 0 { 0.5 } else { 0.25 };
+        }
         Ok(p)
     }
 

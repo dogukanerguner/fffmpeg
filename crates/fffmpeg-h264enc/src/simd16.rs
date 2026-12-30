@@ -1062,6 +1062,33 @@ mod x86 {
         unsafe { sa8d8(a, sa, b, sb) + sa8d8(a.add(8), sa, b.add(8), sb) }
     }
 
+    /// See `pixel::scan4x4`.
+    ///
+    /// # Safety
+    /// AVX2 is available.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub unsafe fn scan4x4(c: &[Coef; 64], out: &mut [i16; 64]) -> (u64, u64) {
+        super::super::pixel::scan4x4_base(c, out)
+    }
+
+    /// See `pixel::add_residual4`.
+    ///
+    /// # Safety
+    /// As there; AVX2 is available.
+    #[inline(always)]
+    pub unsafe fn add_residual4(
+        dsp: &Dsp,
+        dst: *mut Px,
+        stride: usize,
+        c: &mut [Coef; 64],
+        v: &[u8; 16],
+        shift: u32,
+        dc: Option<&[Coef; 4]>,
+    ) {
+        // SAFETY: same contract.
+        unsafe { super::super::pixel::add_residual4_base(dsp, dst, stride, c, v, shift, dc) }
+    }
+
     /// See `pixel::residual4`.
     ///
     /// # Safety
