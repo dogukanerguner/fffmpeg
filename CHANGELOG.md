@@ -11,6 +11,28 @@
   1.4 seconds too early beside MPEG-TS segments.
 - HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
   `-hls_start_number_source` had `datetime` and `epoch_us` the wrong way round when given as numbers.
+- The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
+  prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
+- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
+  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
+  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
+- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
+- **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
+  its side: ffmpeg rounds in a shorter way there, and now so do we (68 to 70 dB PSNR against it before). With `accurate_rnd` or `bitexact`
+  in the flags of `scale` the result is the one of AArch64.
+- **`scripts/bench.py` checks that every job is what its label says**: codec, rate, size, frames and channels of what it reads and of what
+  both tools write, that nothing is copied where a transcode is claimed, and that neither tool uses the system's codecs unasked. A job
+  that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
+  decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
+  timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+  Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
+  table needs less than 3 GB of disk at a time.
+- `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
+  mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
+  stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
 - WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
   more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
 

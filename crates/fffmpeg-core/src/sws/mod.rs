@@ -36,6 +36,17 @@ pub struct Params {
     pub dst_chroma: (i64, i64),
     /// RGB output with a chroma value per pixel even where two pixels usually share one.
     pub full_chroma: bool,
+    /// The vertical pass to 8-bit planes rounds as swscale's x86 kernels do: every product
+    /// loses its low half before the sum. See [`Params::usual`].
+    pub high_halves: bool,
+}
+
+impl Params {
+    /// What ffmpeg does on this architecture when no option says how to round
+    /// (`bitexact`, `accurate_rnd`).
+    pub fn usual() -> Params {
+        Params { high_halves: cfg!(target_arch = "x86_64"), ..Params::default() }
+    }
 }
 
 impl Default for Params {
@@ -46,6 +57,7 @@ impl Default for Params {
             src_chroma: (-513, -513),
             dst_chroma: (-513, -513),
             full_chroma: false,
+            high_halves: false,
         }
     }
 }
@@ -261,6 +273,8 @@ pub struct Scaler {
     to_rgb: ToRgb,
     /// Eight-bit samples are rounded with [`DITHER`].
     dither: bool,
+    /// See [`Params::high_halves`].
+    high: bool,
     /// One byte per pixel from RGB with a chroma sample per pixel.
     diffusion: Option<Box<Diffusion>>,
 }
@@ -285,7 +299,7 @@ pub fn convert(src: &VideoFrame, format: PixelFormat, color: ColorInfo) -> Optio
         Some(s) => s,
         None => {
             let from = (src.format, w, h, src.color);
-            let s = Arc::new(Scaler::new(from, (format, w, h, color), &Params::default())?);
+            let s = Arc::new(Scaler::new(from, (format, w, h, color), &Params::usual())?);
             let mut r = recent();
             r.truncate(7);
             r.insert(0, (key, Arc::clone(&s)));
@@ -531,6 +545,7 @@ impl Scaler {
                 sinks,
                 to_rgb,
                 dither: false,
+                high: false,
                 diffusion,
             });
         }
@@ -733,11 +748,12 @@ impl Scaler {
         }
         // eight bits of more are dithered, except for RGB
         let dither = (words.is_some_and(|b| b != 14) || deep_planar(sf).is_some()) && !deep(df) && !d_rgb;
+        let high = p.high_halves && !d_rgb && !matches!(df, PixelFormat::Nv12 | PixelFormat::Nv21);
         let mut to_rgb = ToRgb::new(&sc, full);
         if small_rgb(df).is_some() {
             to_rgb.ramp = to_rgb.ramp.unshifted(to_rgb.y_offset);
         }
-        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb, dither, diffusion: None })
+        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb, dither, high, diffusion: None })
     }
 
     /// Whether `src` and `dst` have the geometry and the planes this scaler works on.
@@ -802,6 +818,34 @@ impl Scaler {
             crate::par::run_tasks(tasks, job);
         }
         true
+    }
+
+    /// What [`kernels::v8_high`] adds in row `y` of component `comp`, where the vertical pass
+    /// works that way: not in the last two rows of the picture and the chroma that goes with
+    /// them, which the x86 kernels leave to the portable code.
+    fn high_rounding(&self, comp: usize, y: usize) -> Option<[i16; 8]> {
+        let taps = self.comps[comp].v.taps as i16;
+        let line = if matches!(comp, 1 | 2) { y << self.dst.0.desc().log2_ch } else { y };
+        // (with half of what every product but one can lose)
+        (self.high && taps > 1 && line + 2 < self.dst.2)
+            .then(|| self.rounding(comp, y).map(|d| (d as i16 + 8 * (taps - 1)) >> 4))
+    }
+
+    /// Row `y` of component `comp`, filtered and rounded to 8 bits, as a plane of its own.
+    fn plane_row(&self, tier: cpu::Tier, comp: usize, y: usize, ring: &Ring, out: &mut [u8]) {
+        let rows = self.comps[comp].taps(tier, y, ring);
+        match self.high_rounding(comp, y) {
+            Some(add) => rows.v8_high(tier, &add, out),
+            None => rows.v8(tier, &self.rounding(comp, y), out),
+        }
+    }
+
+    /// The chroma of gray in row `y`: 128, or a little less where products lose their low halves.
+    fn neutral(&self, comp: usize, y: usize) -> u8 {
+        let Some(add) = self.high_rounding(comp, y) else { return 128 };
+        let v = &self.comps[comp].v;
+        let sum: i32 = v.coef[y * v.taps..][..v.taps].iter().map(|c| ((*c as i32) << 14) >> 16).sum();
+        ((sum + add[0] as i32) >> 3) as u8
     }
 
     /// What to add to the eight-bit samples of component `comp` in row `y`.
@@ -872,17 +916,17 @@ impl Scaler {
                     } else if let Some((row, picks)) = c.picked_row(src, y) {
                         picks.run(tier, row, out);
                     } else if matches!(c.source, Source::Neutral) {
-                        out.fill(128);
+                        out.fill(self.neutral(comp, y));
                     } else if !c.weighed_row(tier, src, y, out) {
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
-                        c.taps(tier, y, &rings[comp]).v8(tier, &self.rounding(comp, y), out);
+                        self.plane_row(tier, comp, y, &rings[comp], out);
                     }
                 }
                 Sink::Chroma => {
                     let [_, u, v, _] = &mut *rings;
                     self.prepare_chroma(tier, src, id, y, [&mut *u, &mut *v]);
-                    for ((data, stride), (c, ring)) in t.out.iter_mut().zip(self.comps[1..3].iter().zip([u, v])) {
-                        c.taps(tier, y, ring).v8(tier, &[64; 8], &mut data[r * *stride..][..c.dw]);
+                    for (((data, stride), comp), ring) in t.out.iter_mut().zip([1, 2]).zip([u, v]) {
+                        self.plane_row(tier, comp, y, ring, &mut data[r * *stride..][..self.comps[comp].dw]);
                     }
                 }
                 Sink::Pair { comps, .. } if wide.is_some() => {

@@ -73,8 +73,9 @@ pub(crate) struct Settings {
 }
 
 pub(crate) struct Coded {
-    /// The slices.
+    /// The slices, and how many of their bits are for coefficients.
     pub data: Vec<u8>,
+    pub texture: u64,
     pub picture: Picture,
     pub choices: Vec<Choice>,
     pub recon: Planes,
@@ -141,10 +142,12 @@ pub(crate) fn frame(
         coder.row(&mut band, &choices[at..at + across])
     };
     let work = bands(&mut recon, &mut done, across, 1, seq.chroma, FRAME);
-    let slices: Vec<Vec<u8>> =
+    let slices: Vec<(Vec<u8>, u64)> =
         if set.parallel { work.into_par_iter().map(one).collect() } else { work.into_iter().map(one).collect() };
-    let data = slices.concat();
-    Coded { data, picture: pic, choices, recon }
+    let texture = slices.iter().map(|s| s.1).sum();
+    let mut data = Vec::with_capacity(slices.iter().map(|s| s.0.len()).sum());
+    slices.iter().for_each(|s| data.extend_from_slice(&s.0));
+    Coded { data, texture, picture: pic, choices, recon }
 }
 
 /// The smallest f_code that reaches every vector.
@@ -506,6 +509,8 @@ struct Memory {
     /// Macroblocks that were skipped.
     skipped: usize,
     last: Option<Choice>,
+    /// Bits for coefficients.
+    texture: u64,
 }
 
 impl<'a> Coder<'a> {
@@ -530,7 +535,8 @@ impl<'a> Coder<'a> {
         Coder { job, source, set, scale, empty, recip, most: if job.seq.mpeg2 { 2047.0 } else { 255.0 }, order }
     }
 
-    fn row(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+    /// A slice, and how many of its bits are for coefficients.
+    fn row(&self, band: &mut Band, choices: &[Choice]) -> (Vec<u8>, u64) {
         #[cfg(target_arch = "x86_64")]
         if crate::wide() {
             #[allow(unsafe_code)]
@@ -542,13 +548,13 @@ impl<'a> Coder<'a> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    fn row_wide(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+    fn row_wide(&self, band: &mut Band, choices: &[Choice]) -> (Vec<u8>, u64) {
         self.row_on::<crate::simd::Avx2, true>(band, choices)
     }
 
     /// (`WIDE` goes with [`crate::simd::Avx2`].)
     #[inline(always)]
-    fn row_on<C: Cpu, const WIDE: bool>(&self, band: &mut Band, choices: &[Choice]) -> Vec<u8> {
+    fn row_on<C: Cpu, const WIDE: bool>(&self, band: &mut Band, choices: &[Choice]) -> (Vec<u8>, u64) {
         let row = band.first;
         let mut w = Writer::default();
         if self.job.seq.tall() {
@@ -559,14 +565,14 @@ impl<'a> Coder<'a> {
         }
         w.put(u32::from(self.set.quantiser), 5);
         w.put(0, 1);
-        let mut m = Memory { pmv: Default::default(), dc: [0; 3], skipped: 0, last: None };
+        let mut m = Memory { pmv: Default::default(), dc: [0; 3], skipped: 0, last: None, texture: 0 };
         self.reset_dc(&mut m);
         let mut levels = [const { Levels { coef: [[0.0; 8]; 8], level: [[0; 8]; 8], set: 0 } }; 12];
         for (x, c) in choices.iter().enumerate() {
             let edge = x == 0 || x + 1 == choices.len();
             self.macroblock::<C, WIDE>(&mut w, &mut m, band, x, c, edge, &mut levels);
         }
-        w.finish()
+        (w.finish(), m.texture)
     }
 
     fn reset_dc(&self, m: &mut Memory) {
@@ -848,6 +854,7 @@ impl<'a> Coder<'a> {
             (left, next) = (left & !1, 1);
         }
         // (64 of the longest codes, 28 bits, and the end)
+        let before = w.len();
         let (mut pen, out, mut at) = w.lend(240);
         let mpeg2 = self.job.seq.mpeg2;
         while left != 0 {
@@ -874,6 +881,7 @@ impl<'a> Coder<'a> {
         let end = END[usize::from(one)];
         pen.put(out, &mut at, u32::from(end.0), u32::from(end.1));
         w.back(pen, at);
+        m.texture += w.len() - before;
     }
 
     fn vector(&self, w: &mut Writer, m: &mut Memory, r: usize, s: usize, v: [i32; 2], two: bool) {

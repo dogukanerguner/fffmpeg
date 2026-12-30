@@ -1,0 +1,57 @@
+# ASF, two passes for MPEG-1/2, codec tags and creation_time in copies
+
+@r12-asf-h264-aac [asf] exact:o.asf
+ffmpeg -y -v error -i $IN/src.mkv -map 0:v -map 0:a -c copy o.asf
+
+@r12-asf-mjpeg-avi [asf] exact:o.asf
+ffmpeg -y -v error -i $IN/mjpeg.avi -c copy o.asf
+
+@r12-asf-mp3 [asf] exact:o.wma
+ffmpeg -y -v error -i $IN/audio.mp3 -map 0:a -c copy -metadata title=T -metadata artist=A -metadata album=B o.wma
+
+@r12-asf-pcm [asf] exact:o.asf
+ffmpeg -y -v error -i $IN/audio.wav -c copy o.asf
+
+@r12-asf-mpeg2-ac3 [asf] exact:o.asf
+ffmpeg -y -v error -i $IN/m2.vob -map 0:v -map 0:a -c copy o.asf
+
+@r12-asf-packets [asf] stdout
+ffmpeg -y -v error -i $IN/src.mkv -map 0:v -map 0:a -c copy o.asf; PATH="${PATH#*:}" ffprobe -v error -show_entries packet=stream_index,pts,dts,flags,size,pos -of csv=p=0 o.asf
+
+@r12-asf-stream [asf] exact:o.asf
+ffmpeg -y -v error -i $IN/src.mkv -map 0:v -map 0:a -c copy -f asf - > o.asf
+
+@r12-asf-encode [asf] lossy:o.wmv
+ffmpeg -y -v error -i $IN/src.mp4 -t 2 -c:v mpeg2video -q:v 4 -c:a ac3 o.wmv
+
+@r12-asf-opus [asf] stdout
+ffmpeg -y -v error -f lavfi -i sine=d=1 -c:a libopus o.asf
+
+@r12-asf-packet-size [asf] stdout
+ffmpeg -y -v error -i $IN/audio.mp3 -map 0:a -c copy -packet_size 50 o.asf
+
+@r12-two-pass-mpeg2 [two-pass] lossy:o.ts:20 +bitrate
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg2video -b:v 1M -bf 2 -pass 1 -f null -
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg2video -b:v 1M -bf 2 -pass 2 o.ts
+
+@r12-two-pass-mpeg1 [two-pass] lossy:o.mpg:20 +bitrate
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg1video -b:v 1M -passlogfile p -pass 1 -f null -
+ffmpeg -y -v error -i $IN/src.mp4 -an -c:v mpeg1video -b:v 1M -passlogfile p -pass 2 o.mpg
+
+@r12-two-pass-no-log [two-pass] stdout
+ffmpeg -y -v quiet -i $IN/src.mp4 -an -c:v mpeg2video -b:v 1M -passlogfile nosuch -pass 2 o.ts; echo $?
+
+@r12-two-pass-longer [two-pass] stdout
+ffmpeg -y -v quiet -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -pass 1 -f null -
+ffmpeg -y -v quiet -i $IN/src.mp4 -an -t 2 -c:v mpeg2video -b:v 1M -pass 2 o.ts; echo $?
+
+@r12-pass-4 [two-pass] stdout
+ffmpeg -y -v quiet -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -pass 4 o.ts; echo $?; ls *.log 2>/dev/null | wc -l | tr -d ' '
+
+@r12-creation-time [tags] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -c copy -metadata creation_time=2020-01-02T03:04:05Z a.mp4
+for m in "" "-map_metadata 0" "-metadata title=x"; do for e in mp4 mkv; do ffmpeg -y -v error -i a.mp4 $m -c copy o.$e; ffprobe -v error -show_entries format_tags=creation_time:stream_tags=creation_time -of csv o.$e; done; done
+
+@r12-avi-tags [tags] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -t 1 -c copy a.avi; ffprobe -v error -show_entries stream=codec_name,codec_tag_string -of csv=p=0 a.avi
+ffmpeg -y -v error -f lavfi -i testsrc=d=1 -c:v mjpeg b.mov; ffmpeg -y -v error -i b.mov -c copy b.avi; ffprobe -v error -show_entries stream=codec_name,codec_tag_string -of csv=p=0 b.avi

@@ -5,6 +5,8 @@
 //! rises by at most three a picture until the books are in order. The model here is that of
 //! the MJPEG encoder (fitted to what ffmpeg does), with the three kinds of pictures.
 
+use crate::passes::{Plan, Seen};
+
 /// Limits and wishes from the command line.
 #[derive(Clone, Debug)]
 pub(crate) struct Wishes {
@@ -20,6 +22,8 @@ pub(crate) struct Wishes {
     pub buffer: Option<(f64, f64)>,
     /// The buffer fills at a constant rate.
     pub constant: bool,
+    /// The quantisers are whole numbers.
+    pub whole: bool,
 }
 
 /// `q = FIRST * (sum of the variances of the macroblocks)^(1/4)` for the first picture.
@@ -47,6 +51,8 @@ const AHEAD: f64 = 0.1442;
 
 pub(crate) struct Rate {
     w: Wishes,
+    /// What the first of two passes found.
+    plan: Option<Plan>,
     /// Bits in the decoder's buffer when the next picture is taken out.
     full: f64,
     budget: f64,
@@ -69,7 +75,7 @@ fn root(variance: f64) -> f64 {
 }
 
 impl Rate {
-    pub fn new(w: Wishes) -> Rate {
+    pub fn new(w: Wishes, plan: Option<Plan>) -> Rate {
         Rate {
             // (a decoder starts when the buffer is three quarters full)
             full: w.buffer.map_or(0.0, |b| b.1 * 0.75),
@@ -80,6 +86,7 @@ impl Rate {
             last: [None; 4],
             reference: (1, w.qmin),
             root: 1.0,
+            plan,
             w,
         }
     }
@@ -89,8 +96,16 @@ impl Rate {
         self.w.fixed.is_none() || self.w.buffer.is_some()
     }
 
+    pub fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+
     /// The quantiser for a picture of type `kind`, whose macroblocks have `variance` in sum.
-    pub fn quantiser(&self, kind: u8, variance: f64) -> f64 {
+    pub fn quantiser(&self, number: u64, kind: u8, variance: f64) -> f64 {
+        if let Some(p) = &self.plan {
+            let q = p.quantiser(number);
+            return self.fit(kind, variance, if self.w.whole { p.whole(kind, q) } else { q });
+        }
         if let Some(q) = self.w.fixed {
             // the kinds are alike then
             return self.fit(kind, variance, q);
@@ -145,7 +160,10 @@ impl Rate {
     }
 
     /// A guess before the picture is known.
-    pub fn likely(&self, kind: u8) -> f64 {
+    pub fn likely(&self, number: u64, kind: u8) -> f64 {
+        if let Some(p) = &self.plan {
+            return p.quantiser(number);
+        }
         let last = self.last[usize::from(kind)].or(self.last[2]);
         self.w.fixed.or(last.map(|l| l.0)).unwrap_or(self.w.qmin)
     }
@@ -162,7 +180,11 @@ impl Rate {
 
     /// The picture took so many bits; returns how many more have to follow so that the
     /// buffer does not overflow.
-    pub fn coded(&mut self, kind: u8, q: f64, variance: f64, bits: f64) -> f64 {
+    pub fn coded(&mut self, s: &Seen, variance: f64) -> f64 {
+        let (kind, q, bits) = (s.kind, s.quantiser, s.bits);
+        if let Some(p) = &mut self.plan {
+            p.coded(s, p.quantiser(s.number));
+        }
         let root = root(variance);
         self.last[usize::from(kind)] = Some((q, bits * q / root));
         if kind != 3 {
@@ -191,24 +213,28 @@ impl Rate {
 mod tests {
     use super::*;
 
+    fn seen(number: u64, kind: u8, quantiser: f64, bits: f64) -> Seen {
+        Seen { number, kind, quantiser, bits, texture: bits }
+    }
+
     fn wishes() -> Wishes {
         let (bit_rate, frame_rate) = (200_000.0, 25.0);
         let (qmin, qmax) = (2.0, 31.0);
-        Wishes { fixed: None, bit_rate, frame_rate, qmin, qmax, step: 3.0, buffer: None, constant: false }
+        Wishes { fixed: None, bit_rate, frame_rate, qmin, qmax, step: 3.0, buffer: None, constant: false, whole: true }
     }
 
     #[test]
     fn from_the_finest_to_the_coarsest_in_small_steps() {
-        let mut r = Rate::new(wishes());
+        let mut r = Rate::new(wishes(), None);
         let mut before = 2.0;
         for n in 0..60 {
             let (kind, variance) = if n % 12 == 0 { (1, 4e6) } else { (2, 2e6) };
-            let q = r.quantiser(kind, variance);
+            let q = r.quantiser(n, kind, variance);
             if kind == 2 {
                 assert!((before..=before + 3.0).contains(&q), "{before} {q}");
                 before = q;
             }
-            r.coded(kind, q, variance, 1e6 / q);
+            r.coded(&seen(n, kind, q, 1e6 / q), variance);
         }
         assert_eq!(before, 31.0);
     }
@@ -216,19 +242,19 @@ mod tests {
     #[test]
     fn a_constant_rate_keeps_the_buffer_between_its_ends() {
         let (rate, size) = (1e6, 4e5);
-        let mut r = Rate::new(Wishes { bit_rate: rate, buffer: Some((rate, size)), constant: true, ..wishes() });
+        let mut r = Rate::new(Wishes { bit_rate: rate, buffer: Some((rate, size)), constant: true, ..wishes() }, None);
         let mut sum = 0.0;
         for n in 0..500 {
             // now and then hardly anything has to be coded
             let hard = if n % 100 < 40 { 1e3 } else { 6e5 };
             let kind = if n % 12 == 0 { 1 } else { 2 };
-            let mut q = r.quantiser(kind, hard);
+            let mut q = r.quantiser(n, kind, hard);
             let bits = |q: f64| hard / q * if kind == 1 { 2.0 } else { 1.0 };
             while let Some(next) = r.again(q, bits(q)) {
                 q = next;
             }
             assert!(bits(q) <= r.full, "{n}: {} of {}", bits(q), r.full);
-            sum += bits(q) + r.coded(kind, q, hard, bits(q));
+            sum += bits(q) + r.coded(&seen(n, kind, q, bits(q)), hard);
             assert!(r.full <= size && r.full >= 0.0);
         }
         assert!((sum / 500.0 - rate / 25.0).abs() < rate / 25.0 * 0.03);

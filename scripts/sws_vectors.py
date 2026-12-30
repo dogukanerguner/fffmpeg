@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Regenerate crates/fffmpeg-core/tests/data/sws_vectors.txt from the installed ffmpeg.
 
+With --x86, on an x86-64 machine: sws_vectors_x86.txt, the conversions to 8-bit planes whose
+result there is another one than with -cpuflags 0. (Left out: `fast_bilinear`, whose x86
+kernels also filter horizontally in a way of their own.)
+
 Every line is a conversion of a noise picture and the FNV-1a hash of what ffmpeg made of
 it:  <src format> <w> <h> <dst format> <w> <h> <flags> <hash>
 The picture comes from a small generator that tests/sws_vectors.rs repeats, so that the
@@ -9,6 +13,7 @@ slice threads change some pictures (NV12 to RGB, for one).
 """
 import pathlib
 import subprocess
+import sys
 
 SIZES = [((64, 48), (150, 110)), ((64, 48), (33, 21)), ((100, 38), (64, 64)), ((64, 48), (32, 48)),
          ((66, 50), (66, 20)), ((320, 180), (100, 56))]
@@ -42,6 +47,10 @@ BITS = {"yuv420p": 12, "yuv422p": 16, "yuv444p": 24, "gray": 8, "nv12": 12, "yuy
         "bgr24": 24, "rgba": 32, "bgra": 32, "gbrp": 24, "yuva420p": 20, "yuv410p": 9, "yuv411p": 12, "yuv440p": 16}
 # one byte per pixel: dithered in order from halved chroma, by error diffusion from the others
 SMALL_FROM = ["yuv420p", "yuva420p", "yuv422p", "yuv440p", "yuv411p", "nv12", "yuv444p", "rgb24", "bgra", "gray"]
+
+
+X86 = "--x86" in sys.argv
+PLANES = ["yuv420p", "yuv422p", "yuv444p", "yuva420p", "gray"]
 
 
 def depth(fmt):
@@ -82,7 +91,13 @@ def run(sf, sw, sh, df, dw, dh, flags):
         mask = 0xFFC0 if sf == "p010le" else (1 << depth(sf)) - 1
         data = b"".join(((a | b << 8) & mask).to_bytes(2, "little") for a, b in zip(data[::2], data[1::2]))
     out = subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
-    if sf in DEEP or df in DEEP:
+    if X86:
+        if flags == "fast_bilinear" or df not in PLANES:
+            return None
+        cmd[1:1] = ["-cpuflags", "0"]
+        if subprocess.run(cmd, input=data, capture_output=True, check=True).stdout == out:
+            return None
+    elif sf in DEEP or df in DEEP:
         # what ffmpeg's vector code does in another way than its portable code is no reference
         cmd[1:1] = ["-cpuflags", "0"]
         if subprocess.run(cmd, input=data, capture_output=True, check=True).stdout != out:
@@ -130,13 +145,22 @@ def main():
     for sf in ("yuv420p", "yuv420p10le", "yuv444p16le", "gray", "rgb24"):
         for df in ("gray16le", "yuv422p16le"):
             lines += [run(sf, 64, 48, df, 64, 48, "-"), run(sf, 320, 180, df, 480, 272, "bicubic")]
+    if X86:
+        # widths beside the vector loops, and every number of rows a filter can have
+        for k in KERNELS:
+            lines += [run("yuv420p", 64, 48, "yuv420p", 64, h, k) for h in (6, 8, 10, 14, 18, 24, 32, 40, 46, 56, 64, 96)]
+        for w in (2, 6, 14, 16, 18, 30, 34, 50, 62, 66, 98, 130):
+            lines += [run("yuv420p", w, 40, "yuv420p", w, 30, "bicubic"), run("yuv420p", w, 40, "yuv420p", w, 60, "lanczos")]
+        for w in (2, 14, 18, 34, 50, 102, 322):
+            lines += [run(f, w, 20, "yuv420p", w, 20, "-") for f in ("yuyv422", "uyvy422")]
+            lines += [run("yuv420p10le", w, 20, "yuv420p", w, 14, "bicubic"), run("gray", w, 20, "yuv420p", w, 14, "bicubic")]
     skipped = sum(line is None for line in lines)
     lines = list(dict.fromkeys(line for line in lines if line))
     root = pathlib.Path(__file__).resolve().parent.parent
-    out = root / "crates/fffmpeg-core/tests/data/sws_vectors.txt"
+    out = root / ("crates/fffmpeg-core/tests/data/sws_vectors%s.txt" % ("_x86" if X86 else ""))
     out.parent.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split()[2]
-    out.write_text(f"# ffmpeg {version}, scripts/sws_vectors.py\n" + "\n".join(lines) + "\n")
+    out.write_text(f"# ffmpeg {version}, scripts/sws_vectors.py{' --x86' if X86 else ''}\n" + "\n".join(lines) + "\n")
     print(f"{len(lines)} vectors, {skipped} skipped")
 
 

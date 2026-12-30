@@ -268,6 +268,9 @@ impl AacEncoder {
             Some("aac_eld") | Some("eld") | Some("38") => (kAudioFormatMPEG4AAC_ELD, 38),
             Some(other) => return Err(Error::arg(format!("aac_at: unknown profile '{other}'"))),
         };
+        // (parametric stereo of one channel is none: ffmpeg makes HE-AAC, too)
+        let (format_id, profile): (u32, i32) =
+            if (profile, channels) == (28, 1) { (kAudioFormatMPEG4AAC_HE, 4) } else { (format_id, profile) };
         if format_id == kAudioFormatMPEG4AAC_HE_V2 && channels != 2 {
             return Err(Error::arg("aac_at: HE-AAC v2 needs stereo input"));
         }
@@ -333,20 +336,23 @@ impl AacEncoder {
             let quality = (127.0 - q.unwrap_or(4.0) * 9.0).round().clamp(0.0, 127.0) as u32;
             check(conv.set(kAudioCodecPropertySoundQualityForVBR, &quality), "aac_at: VBR quality")?;
         } else {
-            let per_channel = if format_id == kAudioFormatMPEG4AAC_HE {
-                32_000
-            } else if format_id == kAudioFormatMPEG4AAC_HE_V2 {
-                16_000
-            } else {
-                64_000
+            // ffmpeg's default for `aac_at` is 128 kbit/s whatever the rate, the channels and the
+            // profile, or what the encoder accepts next to it. In place of the native encoder
+            // (nobody asked for `aac_at`) it is the default of that one: 69 kbit/s for a single
+            // channel, 128 for a pair and 16 for the LFE channel.
+            let native = match channels {
+                1 => 69_000,
+                2 => 128_000,
+                3 => 197_000,
+                4 => 266_000,
+                5 => 325_000,
+                _ => 341_000,
             };
-            // LFE channels need next to nothing.
-            let coded_channels = if channels >= 6 { channels as u64 - 1 } else { channels as u64 };
-            let mut want = if p.bit_rate > 0 { p.bit_rate } else { per_channel * coded_channels };
-            // Low sample rates cannot use the default budget; scale it down proportionally.
-            if p.bit_rate == 0 && rate < 32000 {
-                want = want * rate as u64 / 44100;
-            }
+            let mut want = match p.bit_rate {
+                0 if o.get_bool("by_default", false) => native,
+                0 => 128_000,
+                asked => asked,
+            };
             // Snap to what the encoder accepts for this rate / layout.
             let raw = conv.get_bytes(kAudioConverterApplicableEncodeBitRates);
             let ranges: Vec<(f64, f64)> = raw

@@ -156,6 +156,11 @@ impl Writer {
         (self.pen, self.at) = (pen, at);
     }
 
+    /// How many bits are written.
+    pub fn len(&self) -> u64 {
+        self.at as u64 * 8 + u64::from(self.pen.have)
+    }
+
     /// Fill the last byte with zeros.
     pub fn align(&mut self) {
         self.put(0, (8 - self.pen.have) % 8);
