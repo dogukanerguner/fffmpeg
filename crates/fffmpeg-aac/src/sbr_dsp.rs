@@ -301,7 +301,9 @@ impl Channel {
                 a0[0] = -(r01[0][k] + a1[0] * r12[0][k] + a1[1] * r12[1][k]) / r11[k];
                 a0[1] = -(r01[1][k] + a1[1] * r12[0][k] - a1[0] * r12[1][k]) / r11[k];
             }
-            if a1[0] * a1[0] + a1[1] * a1[1] >= 16.0 || a0[0] * a0[0] + a0[1] * a0[1] >= 16.0 {
+            // (damaged frames can be so loud that the products above overflow: not a number is no filter)
+            let usable = |a: [f32; 2]| a[0] * a[0] + a[1] * a[1] < 16.0;
+            if !usable(a1) || !usable(a0) {
                 a0 = [0.0; 2];
                 a1 = [0.0; 2];
             }

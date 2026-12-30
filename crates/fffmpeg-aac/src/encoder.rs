@@ -63,6 +63,10 @@ const AVOID_HOLE: f32 = 0.79;
 /// So other thresholds apply, and the noise is shaped in time.
 const LOW_RATE: u32 = 22050;
 
+/// Below 22 kHz the reservoir is never left fuller than this: what does not fit is lost. A stream
+/// begins with it.
+const RESERVOIR_FILL: f64 = 0.85;
+
 /// Where nobody asked for a bit rate, frames are planned to take this much of their limit at most.
 const DEFAULT_FILL: f64 = 0.85;
 
@@ -683,7 +687,7 @@ impl AacEncoder {
             u_min,
             avg_bits,
             max_frame_bits,
-            reservoir: 0.0,
+            reservoir: if low_rate { RESERVOIR_FILL * reservoir_max } else { 0.0 },
             reservoir_max,
             u_prev: 0.0,
             pe_avg: 0.0,
@@ -783,6 +787,13 @@ impl AacEncoder {
             }
         }
         self.mdct_long.forward(z, &mut ch.spec);
+    }
+
+    /// The channels of pairs that need no bits, as the other one has all there is to hear.
+    fn idle_channels(&self) -> usize {
+        let idle = |c: usize, nb: usize| (0..nb).all(|b| self.chans[c].en[b] <= self.chans[c].thr[b]);
+        let pairs = self.elements.iter().zip(&self.layouts).filter(|(el, _)| el.kind == ElemKind::Cpe);
+        pairs.filter(|(el, lay)| lay.ms_mode == 2 && el.ch.iter().any(|&c| idle(c, lay.nb))).count()
     }
 
     /// Analysis of one element: window decision, transform, thresholds, M/S.
@@ -967,6 +978,15 @@ impl AacEncoder {
                     r.en[b] = en_s;
                     l.thr[b] = t;
                     r.thr[b] = t;
+                    if self.u_min == U_MARGIN {
+                        // A channel that stays empty adds no more noise than its own energy. (At a
+                        // given bit rate this gains nothing.)
+                        if en_s <= t {
+                            l.thr[b] = 2.0 * t - en_s;
+                        } else if en_m <= t {
+                            r.thr[b] = 2.0 * t - en_m;
+                        }
+                    }
                 }
             }
             lay.ms_mode = if used == 0 {
@@ -1067,9 +1087,16 @@ impl AacEncoder {
             let limit = (self.avg_bits + self.reservoir).min(hard_max as f64).floor();
             let base = self.avg_bits + 0.2 * (self.reservoir - 0.7 * self.reservoir_max);
             // (at low rates the limit of a frame is near its share, so nothing may be left over)
-            let least = if self.low_rate { self.avg_bits + self.reservoir - 0.85 * self.reservoir_max } else { 0.0 };
+            let least =
+                if self.low_rate { self.avg_bits + self.reservoir - RESERVOIR_FILL * self.reservoir_max } else { 0.0 };
             let least = least.max(0.5 * self.avg_bits).min(limit);
-            let target = ((base * demand as f64).clamp(least, limit).max(64.0) as u32) & !7;
+            let mut target = (base * demand as f64).clamp(least, limit);
+            if self.u_min == U_MARGIN {
+                // nobody asked for these bits: a channel that is the same as another gets none
+                target =
+                    target.min(self.avg_bits * (self.channels - self.idle_channels()) as f64 / self.channels as f64);
+            }
+            let target = (target.max(64.0) as u32) & !7;
             self.search(target, rref)
         };
         let _ = (u, g);

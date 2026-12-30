@@ -525,6 +525,21 @@ fn low_rates_do_not_spend_bits_on_rounding_noise() {
     }
 }
 
+/// Two equal channels need the bits of one where nobody asked for a bit rate.
+#[test]
+fn equal_channels_cost_like_one_at_low_rates() {
+    for sr in [8000u32, 11025, 16000] {
+        let x = mix(&tone_signal(sr, 6.0, 1), &noise_signal(sr, 6.0, 1, 5), 0.3);
+        let one = encode(&x, sr, 0);
+        let two = encode(&[x[0].clone(), x[0].clone()], sr, 0);
+        assert!((two.bits() as f64) < 1.1 * one.bits() as f64, "{sr}: {} and {} bits", one.bits(), two.bits());
+        let (y, _) = decode_frames(&one.params.extradata, &one.frames());
+        let (z, _) = decode_frames(&two.params.extradata, &two.frames());
+        let (mono, stereo) = (snr(&x[0], &y[0], 1024), snr(&x[0], &z[0], 1024));
+        assert!(stereo > mono - 1.0, "{sr}: {stereo:.1} dB, one channel {mono:.1} dB");
+    }
+}
+
 #[test]
 fn bit_rate_is_met_and_frames_respect_the_limit() {
     let sr = 44100;
