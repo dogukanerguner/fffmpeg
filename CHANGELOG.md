@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
+  time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
+  and 1080p took 0.68, 0.59 and 0.53 times the time they took before at `veryfast`, `superfast` and `ultrafast`; that is 0.51, 0.64 and 0.99
+  times libx264's time (best of five runs, ten threads each). The stream is still the same for every number of threads. It is not the one of the version before.
+- **It is faster on x86-64**: the macroblock code has an AVX2 version, and the 8x8 transform is vector code there, too. With one thread, 4:4:4 takes 7 to
+  9 % less CPU time from `veryfast` to `medium` on an EPYC 7763 and an EPYC 9V74, 10 bits 3 to 4 % less on the latter.
+  With four CPUs of an EPYC 9V45, 4:4:4 now takes 0.94, 0.86 and 0.84 times libx264's time at `veryfast`, `faster` and `medium` (1.08, 1.02 and 1.02 before).
+- **At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures are larger than libx264's, and better**: see the README.
+- **Correction to the README of 0.7.1**: it said that a synthetic pattern in 4:2:2 and 4:4:4 needs 16 and 43 % more bits than with libx264 at the
+  same PSNR. The PSNR was taken from pictures that did not belong together; the larger files were 1.7 and 2.3 dB better.
+- **DASH with low latency and to HTTP servers**: `-f dash https://…/o.mpd` sends segments and manifest (`-method`, `-headers`, …), with
+  `-streaming 1` while they are made. New: `-ldash`, `-target_latency`, `-min_playback_rate`, `-max_playback_rate`, `-write_prft`,
+  `-frag_type duration`, `-global_sidx`, `-mpd_profile dvb_dash`.
+- DASH: with `-window_size` and `-use_timeline 0`, `startNumber` moved with the window, so that players looked for the wrong segments.
+- **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`). ffmpeg has nothing like it.
+- **WebVTT subtitles in HLS** (`sgroup` in `-var_stream_map`, `-hls_subtitle_path`), at the right time in players: ffmpeg's come up to
+  1.4 seconds too early beside MPEG-TS segments.
+- HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
+  `-hls_start_number_source` had `datetime` and `epoch_us` the wrong way round when given as numbers.
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
   prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
   ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.

@@ -448,6 +448,7 @@ hls_init_time
 hls_key_info_file
 hls_list_size
 hls_master_name
+hls_part_time
 hls_playlist
 hls_playlist_type
 hls_segment_filename

@@ -403,6 +403,7 @@ pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32
         let z = _mm_setzero_si128();
         let (mut s, mut ss) = (z, z);
         match w {
+            16 if h.is_multiple_of(2) && h <= 16 && pixel_avx2::available() => return pixel_avx2::var_sums16(a, sa, h),
             16 => {
                 for y in 0..h {
                     let x = load16(a.add(y * sa));

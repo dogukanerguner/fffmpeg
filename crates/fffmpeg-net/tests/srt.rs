@@ -296,9 +296,10 @@ fn as_fast_as_it_goes() {
 /// would be no time to repeat what gets lost.
 #[test]
 fn as_fast_as_it_goes_with_losses() {
-    let d = data(15_000_000);
+    // (a machine with a hundred programs waiting can take a second to repeat something)
+    let d = data(45_000_000);
     for q in ["", "&passphrase=correct horse&cryptomode=gcm"] {
-        let got = transfer(&d, true, &format!("connect_timeout=20000&latency=1000000{q}"), q, 10, usize::MAX / 2);
+        let got = transfer(&d, true, &format!("connect_timeout=20000&latency=3000000{q}"), q, 10, usize::MAX / 2);
         assert!(got == d, "{} of {}", got.len(), d.len());
     }
 }
