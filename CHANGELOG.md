@@ -31,9 +31,10 @@
 - The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8
   to 24 kHz the lower rates had cost quality: a noise-to-mask ratio of +0.5 dB at 16 kHz mono, now −3.4 (ffmpeg, with 18 % more bits: −10.5). From 22 kHz
   up ours is the better one of the two in that measure, with 4 to 12 % fewer bits.
-- **H.265 decoding on Ice Lake** (Xeon 8370C) no longer uses 512-bit registers: the processor lowers its clock for them, and the whole
-  decoder took 6 % longer. Later ones keep them: they save up to 2 % on a Xeon 6975P-C and an
-  EPYC 9V45 and up to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
+- **H.265 decoding on Ice Lake** (Xeon 8370C) takes 4 to 7 % less time: it no longer uses 512-bit registers, for which this processor lowers
+  its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
+  cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
+  to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
 
 ## 0.7.1 — 2026-12-30
 
