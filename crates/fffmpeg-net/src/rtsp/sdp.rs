@@ -23,6 +23,10 @@ pub struct Media {
     pub report_port: Option<u16>,
     /// The only addresses it comes from (`a=source-filter`).
     pub sources: Vec<IpAddr>,
+    /// Encrypted (`RTP/SAVP`).
+    pub secure: bool,
+    /// `a=crypto`: the suite, and the parameters of the key.
+    pub crypto: Vec<(String, String)>,
 }
 
 impl Media {
@@ -117,7 +121,8 @@ pub fn parse(text: &str) -> Session {
                 let mut w = value.split_whitespace();
                 let mut m = Media { kind: w.next().unwrap_or("").to_string(), ..Default::default() };
                 m.port = w.next().and_then(|p| p.split('/').next()?.parse().ok()).unwrap_or(0);
-                m.payload = w.nth(1).and_then(|p| p.parse().ok()).unwrap_or(255);
+                m.secure = w.next().is_some_and(|p| p.contains("SAVP"));
+                m.payload = w.next().and_then(|p| p.parse().ok()).unwrap_or(255);
                 if let Some((name, clock, channels)) = fixed(m.payload) {
                     (m.encoding, m.clock, m.channels) = (name.into(), clock, channels);
                 }
@@ -142,6 +147,12 @@ pub fn parse(text: &str) -> Session {
                 match name {
                     "rtcp" => m.report_port = value.split_whitespace().next().and_then(|p| p.parse().ok()),
                     "source-filter" => m.sources = sources(value),
+                    "crypto" => {
+                        let mut w = value.split_whitespace().skip(1).map(str::to_string);
+                        if let (Some(suite), Some(key)) = (w.next(), w.next()) {
+                            m.crypto.push((suite, key));
+                        }
+                    }
                     "control" => m.control = Some(value.to_string()),
                     "framerate" => m.frame_rate = value.parse().ok().filter(|r: &f64| *r > 0.0 && *r < 1000.0),
                     "rtpmap" => {

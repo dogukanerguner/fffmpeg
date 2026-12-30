@@ -436,6 +436,10 @@ pub struct Ctx {
 /// An in-place sample processor (same rate, same channel count, same block length).
 /// Wrap it with [`simple`] to get a [`Filter`].
 pub trait Dsp: Send + 'static {
+    /// The only number of channels it works with, if there is one (see [`Filter::fixed_audio_input`]).
+    fn channels(&self) -> Option<u16> {
+        None
+    }
     /// Called once with the stream parameters.
     fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
         Ok(())
@@ -468,6 +472,9 @@ impl<D: Dsp> Filter for Simple<D> {
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
+    }
+    fn fixed_audio_input(&self) -> (Option<u32>, Option<u16>) {
+        (None, self.dsp.channels())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "audio filter")?;
@@ -523,6 +530,10 @@ pub fn simple<D: Dsp>(dsp: D) -> Result<Box<dyn Filter>> {
 /// widened without loss and the result leaves as `f64`, so that the rounding to the
 /// output format happens once, on the same value as in ffmpeg. Wrap with [`double`].
 pub trait Dsp64: Send + 'static {
+    /// The only number of channels it works with, if there is one (see [`Filter::fixed_audio_input`]).
+    fn channels(&self) -> Option<u16> {
+        None
+    }
     fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
         Ok(())
     }
@@ -572,6 +583,9 @@ impl<D: Dsp64> Filter for Double<D> {
     }
     fn takes_any_sample_format(&self) -> bool {
         true
+    }
+    fn fixed_audio_input(&self) -> (Option<u32>, Option<u16>) {
+        (None, self.dsp.channels())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "audio filter")?;

@@ -543,7 +543,7 @@ fn spiky_residuals_round_trip() {
         seed ^= seed << 5;
         seed
     };
-    for (bits, fmt) in [(16u32, SampleFormat::S16), (24, SampleFormat::S32)] {
+    for (bits, fmt) in [(16u32, SampleFormat::S16), (24, SampleFormat::S32), (32, SampleFormat::S32)] {
         // mostly tiny values with rare full-scale spikes: small Rice parameters and
         // unary runs far beyond the fast path's reach
         let n = 40_000usize;
@@ -586,5 +586,29 @@ fn spiky_residuals_round_trip() {
             }
         }
         assert!(got.unwrap() == data, "{bits} bit");
+    }
+}
+
+/// More than 24 bits only with `-strict -2`, and not for what is known to have fewer.
+#[test]
+fn width_of_the_samples() {
+    for (strict, raw, fmt, bits) in [
+        (false, None, SampleFormat::S32, 24),
+        (false, Some("32"), SampleFormat::S32, 24),
+        (true, None, SampleFormat::S32, 32),
+        (true, None, SampleFormat::F32, 32),
+        (true, Some("32"), SampleFormat::S32, 32),
+        (true, Some("24"), SampleFormat::S32, 24),
+        (true, Some("20"), SampleFormat::S32, 24),
+        (true, Some("32"), SampleFormat::S16, 16),
+    ] {
+        let mut cfg = EncoderConfig::new(CodecParameters::audio(CodecId::Flac, 48000, 1, fmt), Rational::new(1, 48000));
+        if strict {
+            cfg.options.set("strict", "experimental");
+        }
+        if let Some(raw) = raw {
+            cfg.options.set("bits_per_raw_sample", raw);
+        }
+        assert_eq!(FlacEncoder::new(&cfg).unwrap().params().bits_per_sample, bits, "{strict} {raw:?} {fmt:?}");
     }
 }

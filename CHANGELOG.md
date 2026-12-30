@@ -7,6 +7,11 @@
   watch, without TLS and without a password.
 - DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
   that of the first segment.
+- **SRTP**: `srtp://` for `-f rtp` and `-f rtp_mpegts`, and `.sdp` inputs with `a=crypto`, with ffmpeg's options (`-srtp_out_suite`, `-srtp_out_params`, `-srtp_in_…`).
+- **Serving RTSP players by multicast**: `-rtsp_flags listen -rtsp_transport udp_multicast` sends every packet once, however many watch.
+- `rtp://` with B pictures: they leave when they are due to be shown at the earliest, so that receivers that go by the arrival of packets (GStreamer's
+  `sdpdemux`) have the sound in its place. Our multicast input joins on the network where the server is.
+- `extrastereo`, `stereowiden`, `stereotools`, `haas` and `avectorscope` take mono and surround sound, as in ffmpeg: it is converted to stereo for them.
 - **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
   same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
 - **The built-in AAC encoder is better below 22 kHz**, where a block lasts up to 256 ms: it has temporal noise shaping now, keeps its noise out
@@ -25,6 +30,14 @@
   to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
 - **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
   players need: hls.js about half a second and Shaka 0.2 seconds behind.
+  players need: hls.js about half a second and Shaka 0.2 seconds behind. `:8080` is for this machine only; `0.0.0.0:8080` lets others
+  watch, without TLS and without a password.
+- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
+  that of the first segment.
+  With `-hls_playlist 1` the master playlist has the peak as `BANDWIDTH` and the average as `AVERAGE-BANDWIDTH`, as the HLS specification asks.
+- **FLAC with 32 bits** when `-strict -2` is given, as in ffmpeg: from 32-bit, floating-point and filtered sound. What has 24 bits stays at 24.
+- **Encoders with a choice of sample formats get ffmpeg's**: behind a filter that works in floating point (`volume`, `loudnorm`, `acompressor`, …)
+  FLAC, ALAC and TTA have 24 bits and WavPack floating point, also when the input had 16 bits; they had 16. `aformat=sample_fmts=…` counts, too.
 - **`ultrafast` and `superfast` take less time on x86-64.** They look less closely where it seldom pays (partitions, intra modes, the
   look-ahead), and CAVLC, half samples, the scan and the reconstruction of 4x4 blocks are faster. With one thread of a Xeon
   6975P-C they take 14 and 8 % less CPU time than 0.8.0 in 4:2:0, 13 and 8 % in 4:2:2, 11 and 7 % in 4:4:4, 20 and 17 % in 4:2:0 with 10 bits; `veryfast` writes the same

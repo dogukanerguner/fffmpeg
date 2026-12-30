@@ -191,6 +191,8 @@ struct Node {
     adopt_fmt: bool,
     /// The filter goes by ffmpeg's audio frames (`Filter::wants_source_frames`).
     split_blocks: bool,
+    /// The sample formats that ffmpeg's filter takes (nothing: any).
+    sample_fmts: Vec<SampleFormat>,
 }
 
 /// Filters that support timeline editing (`enable=`) in ffmpeg.
@@ -860,6 +862,7 @@ impl Graph {
                     tail: false,
                     adopt_fmt: false,
                     split_blocks: false,
+                    sample_fmts: crate::sampfmt::of_filter(&pf.name, &opts),
                 });
                 g.nodes[idx].split_blocks = g.nodes[idx].filter.wants_source_frames();
                 for (pad, l) in pf.in_labels.iter().enumerate() {
@@ -1069,6 +1072,18 @@ impl Graph {
         }
     }
 
+    /// The sample format that audio output `o` has in ffmpeg when the first input has `src`.
+    pub fn sample_format_at(&self, o: usize, src: SampleFormat) -> SampleFormat {
+        let feeds = |to: Target| self.nodes.iter().position(|n| n.out_links.contains(&to));
+        let mut way = Vec::new();
+        let mut at = feeds(Target::Output(o));
+        while let Some(n) = at.filter(|_| way.len() < self.nodes.len()) {
+            way.push(n);
+            at = feeds(Target::Node(n, 0));
+        }
+        way.iter().rev().fold(src, |f, &n| crate::sampfmt::closest(f, &self.nodes[n].sample_fmts))
+    }
+
     pub fn is_configured(&self) -> bool {
         self.configured
     }
@@ -1082,6 +1097,12 @@ impl Graph {
             && self.outputs[0].accept.is_none()
             && !self.outputs[0].full_range
             && self.nodes.iter().all(|n| n.name == "null")
+    }
+
+    /// Do the samples that come in go out as they are, at most fewer of them or at other times?
+    pub fn keeps_samples(&self) -> bool {
+        let one = self.inputs.len() == 1 && self.outputs.len() == 1;
+        one && self.nodes.iter().all(|n| matches!(n.name.as_str(), "anull" | "atrim" | "asetpts" | "aformat"))
     }
 
     /// Does every picture that comes in go out in its size, at most in another pixel format?
@@ -1599,8 +1620,14 @@ impl Graph {
             // (to a planar integer format swresample goes through floating point, which
             // is what the converter does when it is told nothing)
             let pref = self.nodes[i].filter.audio_format_pref();
-            let keep_fmt = pref == fffmpeg_core::AudioFormatPref::Input;
-            if pref == fffmpeg_core::AudioFormatPref::Float {
+            let only = match self.nodes[i].sample_fmts[..] {
+                [f @ (SampleFormat::F32 | SampleFormat::F64)] => Some(f),
+                _ => None,
+            };
+            let keep_fmt = only.is_none() && pref == fffmpeg_core::AudioFormatPref::Input;
+            if let Some(f) = only {
+                args.push_str(&format!(":osf={}", f.name()));
+            } else if pref == fffmpeg_core::AudioFormatPref::Float {
                 args.push_str(":osf=flt");
             }
             let have = have.clone();
@@ -1667,6 +1694,7 @@ impl Graph {
             tail: false,
             adopt_fmt,
             split_blocks: false,
+            sample_fmts: Vec::new(),
         });
         self.auto_inserted += 1;
         self.nodes[i].in_info[pad] = None;

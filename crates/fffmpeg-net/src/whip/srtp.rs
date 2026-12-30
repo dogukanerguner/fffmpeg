@@ -36,7 +36,7 @@ fn derive(master: &Aes128, salt: &[u8; 14], label: u8, out: &mut [u8]) {
 }
 
 enum Keys {
-    Cm { cipher: Box<Aes128>, salt: [u8; 14], auth: hmac::Key },
+    Cm { cipher: Box<Aes128>, salt: [u8; 14], auth: hmac::Key, tag: usize },
     Gcm { cipher: Box<aead::LessSafeKey>, salt: [u8; 12] },
 }
 
@@ -53,7 +53,7 @@ impl Keys {
             derive(&master, &padded, first + 1, &mut auth);
             derive(&master, &padded, first + 2, &mut salt);
             let auth = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &auth);
-            return Keys::Cm { cipher: Box::new(Aes128::new(&own.into())), salt, auth };
+            return Keys::Cm { cipher: Box::new(Aes128::new(&own.into())), salt, auth, tag: SHA1_TAG };
         }
         let mut salt = [0; 12];
         derive(&master, &padded, first + 2, &mut salt);
@@ -133,12 +133,19 @@ pub struct Received {
     highest: Option<u64>,
     /// Which of the 128 up to it were there.
     mask: u128,
+    /// How often the numbers had begun anew when the first packet came.
+    turns: u32,
 }
 
 impl Received {
+    /// Of a source whose numbers have begun anew so often.
+    pub fn after(turns: u32) -> Received {
+        Received { turns, ..Default::default() }
+    }
+
     /// 3.3.1: the whole number of a packet.
     fn index(&self, seq: u16) -> u64 {
-        let Some(h) = self.highest else { return seq as u64 };
+        let Some(h) = self.highest else { return (self.turns as u64) << 16 | seq as u64 };
         let ahead = seq.wrapping_sub(h as u16) as i16 as i64;
         h.checked_add_signed(ahead).unwrap_or(seq as u64)
     }
@@ -164,6 +171,13 @@ impl Context {
         Context { media: keys(0), reports: keys(3), next: 1, seen: Vec::new() }
     }
 
+    /// Four bytes to check a packet by instead of ten (`AES_CM_128_HMAC_SHA1_32`); reports keep theirs.
+    pub fn shorten(&mut self) {
+        if let Keys::Cm { tag, .. } = &mut self.media {
+            *tag = 4;
+        }
+    }
+
     /// Both directions from what DTLS has agreed on: what we send, what we receive.
     /// `None`: a profile that was not offered.
     pub fn pair(profile: SrtpProfile, material: &[u8], client: bool) -> Option<(Context, Context)> {
@@ -187,12 +201,12 @@ impl Context {
         let index = rollover.index(u16::from_be_bytes([packet[2], packet[3]]));
         let ssrc = four(&packet[8..]);
         match &self.media {
-            Keys::Cm { cipher, salt, auth } => {
+            Keys::Cm { cipher, salt, auth, tag } => {
                 keystream(cipher, counter(salt, ssrc, index), &mut packet[header..]);
                 let mut mac = hmac::Context::with_key(auth);
                 mac.update(packet);
                 mac.update(&((index >> 16) as u32).to_be_bytes());
-                packet.extend_from_slice(&mac.sign().as_ref()[..SHA1_TAG]);
+                packet.extend_from_slice(&mac.sign().as_ref()[..*tag]);
             }
             Keys::Gcm { cipher, salt } => {
                 let (head, body) = packet.split_at_mut(header);
@@ -211,12 +225,12 @@ impl Context {
         let index = seen.index(u16::from_be_bytes([packet[2], packet[3]]));
         let ssrc = four(&packet[8..]);
         let out = match &self.media {
-            Keys::Cm { cipher, salt, auth } => {
-                let (signed, tag) = packet.split_at_checked(packet.len().checked_sub(SHA1_TAG)?)?;
+            Keys::Cm { cipher, salt, auth, tag: size } => {
+                let (signed, tag) = packet.split_at_checked(packet.len().checked_sub(*size)?)?;
                 let mut mac = hmac::Context::with_key(auth);
                 mac.update(signed);
                 mac.update(&((index >> 16) as u32).to_be_bytes());
-                same(&mac.sign().as_ref()[..SHA1_TAG], tag).then_some(())?;
+                same(&mac.sign().as_ref()[..*size], tag).then_some(())?;
                 let mut out = signed.to_vec();
                 keystream(cipher, counter(salt, ssrc, index), out.get_mut(start..)?);
                 out
@@ -240,7 +254,7 @@ impl Context {
         let word = (index | ENCRYPTED).to_be_bytes();
         let ssrc = four(&report[4..]);
         match &self.reports {
-            Keys::Cm { cipher, salt, auth } => {
+            Keys::Cm { cipher, salt, auth, .. } => {
                 keystream(cipher, counter(salt, ssrc, index as u64), &mut report[REPORT_HEADER..]);
                 report.extend_from_slice(&word);
                 let tag = hmac::sign(auth, report);
@@ -265,7 +279,7 @@ impl Context {
         }
         let ssrc = four(&b[4..]);
         let (word, out) = match &self.reports {
-            Keys::Cm { cipher, salt, auth } => {
+            Keys::Cm { cipher, salt, auth, .. } => {
                 let (signed, tag) = b.split_at(b.len() - SHA1_TAG);
                 same(&hmac::sign(auth, signed).as_ref()[..SHA1_TAG], tag).then_some(())?;
                 let (body, word) = signed.split_at(signed.len() - 4);

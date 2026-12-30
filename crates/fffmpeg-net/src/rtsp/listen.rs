@@ -32,6 +32,7 @@ fn receive(mut c: Client, guard: &mut Guard, o: &Options) -> Result<Opened> {
     let (mut tracks, mut params) = (Vec::new(), Vec::new());
     let mut session: Option<sdp::Session> = None;
     let mut udp = false;
+    let lower: Vec<Lower> = o.lower.iter().copied().filter(|l| *l != Lower::Multicast).collect();
     loop {
         let r = c.asked().map_err(|e| crate::link::context("rtsp: the sender went before it began", e))?;
         if !guard.lets_in(&mut c, &r).map_err(|e| crate::link::context("rtsp", e))? {
@@ -65,11 +66,11 @@ fn receive(mut c: Client, guard: &mut Guard, o: &Options) -> Result<Opened> {
                     c.reply(&r, "404 Not Found", "")?;
                     continue;
                 };
-                let Some((lower, wish)) = r.with.header("Transport").and_then(|t| choose(t, &o.lower)) else {
+                let Some((by, wish)) = r.with.header("Transport").and_then(|t| choose(t, &lower)) else {
                     c.reply(&r, "461 Unsupported Transport", "")?;
                     continue;
                 };
-                let (tcp, wish) = (lower == Lower::Tcp, wish.to_string());
+                let (tcp, wish) = (by == Lower::Tcp, wish.to_string());
                 let ports = transport_field(&wish, "client_port").and_then(number_pair);
                 if c.session.is_none() {
                     c.session = Some(format!("{:08x}{:08x}", super::random(), super::random()));
@@ -123,7 +124,7 @@ fn receive(mut c: Client, guard: &mut Guard, o: &Options) -> Result<Opened> {
                         if pairs.len() != tracks.len() {
                             return Err(Error::Unsupported("rtsp: some streams over TCP and some over UDP".into()));
                         }
-                        Some(Pump::start(&pairs, vec![peer.to_canonical()])?)
+                        Some(Pump::start(&pairs, vec![peer.to_canonical()], Vec::new())?)
                     }
                 };
                 c.reply(&r, "200 OK", "")?;

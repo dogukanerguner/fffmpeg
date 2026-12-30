@@ -23,6 +23,7 @@ pub mod pace;
 pub mod pardec;
 pub mod pipeline;
 pub mod probe;
+mod sampfmt;
 pub mod segmux;
 #[cfg(feature = "vfx")]
 pub mod subs;

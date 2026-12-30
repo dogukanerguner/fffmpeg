@@ -459,3 +459,28 @@ fn loudnorm_reports_match_ffmpeg() {
     }
     r.finish();
 }
+
+/// Filters that work with two channels get them, whatever the input has.
+#[test]
+fn stereo_filters_take_any_channels() {
+    let d = dir("stereo");
+    for channels in [1, 6] {
+        let wav = d.join(format!("{channels}.wav"));
+        write_wav(&wav, 48_000, channels, 0.5, 0.4);
+        let wav = wav.to_str().unwrap();
+        for f in ["extrastereo", "stereowiden", "stereotools", "haas", "crossfeed", "compand,extrastereo"] {
+            let args = ["-v", "error", "-nostdin", "-i", wav, "-af", f, "-f", "s16le", "-"];
+            let ours = run(FFFMPEG, &args).unwrap_or_else(|e| panic!("{f}, {channels} channels: {e}"));
+            assert_eq!(ours.len(), 24_000 * 4, "{f}, {channels} channels");
+            if !have_ffmpeg() {
+                continue;
+            }
+            let theirs = run("ffmpeg", &args).unwrap();
+            let samples = |b: &[u8]| b.chunks(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as i32).collect::<Vec<_>>();
+            let off = samples(&ours).iter().zip(samples(&theirs)).map(|(a, b)| (a - b).abs()).max();
+            assert!(ours.len() == theirs.len() && off <= Some(1), "{f}, {channels} channels: off by {off:?}");
+        }
+        let args = ["-v", "error", "-nostdin", "-i", wav, "-filter_complex", "[0:a]avectorscope", "-f", "null", "-"];
+        run(FFFMPEG, &args).unwrap();
+    }
+}

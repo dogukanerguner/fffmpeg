@@ -97,6 +97,7 @@ pub fn register_protocols() {
         register_output_protocol("icecast", icecast::open_output);
         // (an address for `-f rtp`, not a place for bytes)
         register_output_protocol("rtp", rtsp::refuse_output);
+        register_output_protocol("srtp", rtsp::refuse_output);
         register_protocol("srt", srt::open_input);
         register_output_protocol("srt", srt::open_output);
         register_protocol("rtmp", rtmp::open_input);
@@ -227,6 +228,11 @@ pub const OPTION_NAMES: &[&str] = &[
     "seq",
     "cname",
     "rtcp_port",
+    "srtp_out_suite",
+    "srtp_out_params",
+    "srtp_in_suite",
+    "srtp_in_params",
+    "multicast_address",
     "local_rtpport",
     "local_rtcpport",
     "sdp_flags",

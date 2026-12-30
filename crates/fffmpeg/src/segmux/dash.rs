@@ -8,6 +8,7 @@ use super::hls_codec_string;
 use super::place::{Growing, Place};
 use super::{clock, dirname, flags_of, muxer_time_base, parse_duration_us, strip_file_url};
 use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
+use std::collections::VecDeque;
 
 struct Seg {
     file: String,
@@ -17,6 +18,47 @@ struct Seg {
     range_length: u64,
     index_length: u64,
     n: i64,
+}
+
+/// The two bit rates of a stream in an HLS master playlist, over all its segments (RFC 8216bis, 4.4.6.2).
+#[derive(Default)]
+struct Rates {
+    /// The segments at the end, as many as can count together: bytes and seconds.
+    recent: VecDeque<(u64, f64)>,
+    peak: f64,
+    bytes: u64,
+    seconds: f64,
+}
+
+impl Rates {
+    /// The peak is the largest rate of any segments in a row that last half to one and a half times the
+    /// target duration together. (So a short one at the end does not count for itself.)
+    fn add(&mut self, bytes: u64, seconds: f64, target: f64) {
+        if seconds <= 0.0 {
+            return;
+        }
+        self.bytes += bytes;
+        self.seconds += seconds;
+        self.recent.push_back((bytes, seconds));
+        let (mut b, mut t, mut used) = (0, 0.0, 0);
+        for s in self.recent.iter().rev() {
+            (b, t) = (b + s.0, t + s.1);
+            if t > 1.5 * target {
+                break;
+            }
+            used += 1;
+            if t >= 0.5 * target {
+                self.peak = self.peak.max(b as f64 * 8.0 / t);
+            }
+        }
+        self.recent.drain(..self.recent.len() - used);
+    }
+
+    /// `BANDWIDTH` and `AVERAGE-BANDWIDTH`.
+    fn get(&self) -> (u64, u64) {
+        let average = if self.seconds > 0.0 { self.bytes as f64 * 8.0 / self.seconds } else { 0.0 };
+        (self.peak.max(average).ceil() as u64, average.round() as u64)
+    }
 }
 
 struct OutStream {
@@ -58,6 +100,7 @@ struct OutStream {
     is_rate_declared: bool,
     /// What was written of the stream: its init segment and all segments, also those since removed.
     total_bytes: u64,
+    rates: Rates,
     codecs: String,
     width: usize,
     height: usize,
@@ -612,6 +655,8 @@ impl DashMuxer {
                 duration += time;
                 time = 0;
             }
+            let target = (os.last_duration as f64 / 1e6).round_ties_even().max(1.0);
+            os.rates.add(range_length, duration as f64 * os.tb.as_f64(), target);
             os.segments.push(Seg { file, time, duration, start_pos, range_length, index_length, n: os.segment_index });
             os.segment_index += 1;
             os.packets_written = 0;
@@ -674,18 +719,10 @@ impl DashMuxer {
             }
             put(&format!("media_{i}.m3u8"), s)?;
         }
-        let rate = |os: &OutStream| {
-            let bytes: u64 = os.segments.iter().map(|s| s.range_length).sum();
-            let length: f64 = os.segments.iter().map(|s| s.duration as f64 * os.tb.as_f64()).sum();
-            if length > 0.0 {
-                (bytes as f64 * 8.0 / length) as u64
-            } else {
-                os.bit_rate
-            }
-        };
         let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
         let of = |media| self.streams.iter().enumerate().filter(move |(_, o)| o.media == media);
-        let mut sound: Option<(u64, &str)> = None;
+        // (any of the sound can go with any of the pictures: the most of each)
+        let mut sound: Option<((u64, u64), &str)> = None;
         if self.has_video {
             for (i, os) in of(MediaType::Audio) {
                 s.push_str(&format!(
@@ -693,12 +730,18 @@ impl DashMuxer {
                     if sound.is_none() { "YES" } else { "NO" },
                     os.channels
                 ));
-                let most = sound.map_or(0, |s| s.0).max(rate(os));
+                let ((peak, average), so_far) = (os.rates.get(), sound.map_or((0, 0), |s| s.0));
+                let most = (peak.max(so_far.0), average.max(so_far.1));
                 sound = Some((most, sound.map_or(os.codecs.as_str(), |s| s.1)));
             }
         }
         for (i, os) in of(if self.has_video { MediaType::Video } else { MediaType::Audio }) {
-            s.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}", rate(os) + sound.map_or(0, |s| s.0)));
+            let ((peak, average), sound_rate) = (os.rates.get(), sound.map_or((0, 0), |s| s.0));
+            s.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={},AVERAGE-BANDWIDTH={}",
+                peak + sound_rate.0,
+                average + sound_rate.1
+            ));
             if os.media == MediaType::Video {
                 s.push_str(&format!(",RESOLUTION={}x{}", os.width, os.height));
             }
@@ -1082,6 +1125,7 @@ impl Muxer for DashMuxer {
                 bit_rate,
                 is_rate_declared: bit_rate > 0,
                 total_bytes: 0,
+                rates: Rates::default(),
                 codecs,
                 width: st.params.width,
                 height: st.params.height,
@@ -1278,6 +1322,24 @@ mod tests {
         m.write_trailer().unwrap();
         assert!(dir.join("chunk-stream0-00006.m4s").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rates() {
+        let of = |segments: &[(u64, f64)]| {
+            let mut r = Rates::default();
+            segments.iter().for_each(|&(bytes, seconds)| r.add(bytes, seconds, 2.0));
+            r.get()
+        };
+        assert_eq!(of(&[]), (0, 0));
+        assert_eq!(of(&[(1000, 2.0), (3000, 2.0), (2000, 2.0)]), (12_000, 8_000));
+        // a short segment counts with its neighbours only: 0.5 s at 32000, or 2.5 s at 9600
+        assert_eq!(of(&[(1000, 2.0), (2000, 0.5)]), (9_600, 9_600));
+        assert_eq!(of(&[(1000, 2.0), (2000, 0.5), (1000, 2.0)]).0, 9_600);
+        // three in a row that make up one: 0.9 + 0.9 + 0.9 s
+        assert_eq!(of(&[(100, 0.9), (900, 0.9), (900, 0.9), (900, 0.9), (100, 2.0)]).0, 8_000);
+        // nothing but a short one
+        assert_eq!(of(&[(100, 0.1)]), (8_000, 8_000));
     }
 
     /// Without a declared bit rate the last manifest counts all that was written, the init segment too.

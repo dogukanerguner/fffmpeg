@@ -5,6 +5,7 @@
 //! | `listen_timeout`, `timeout` | end after this silence: seconds, or microseconds (default 10 s; 0: never) |
 //! | `localaddr` | the interface for multicast, or the address to receive on |
 //! | `reorder_queue_size`, `max_delay`, `buffer_size`, `allowed_media_types` | as for RTSP |
+use super::keys::{self, Keys};
 use super::payload::Payload;
 use super::{demuxer, look, rtp, sdp, Back, Describe, Live, Options, Pair, Pump, Track};
 use crate::log::{verbose, warning};
@@ -34,7 +35,7 @@ pub fn probe_sdp(p: &ProbeData) -> u32 {
 }
 
 pub fn probe_rtp(p: &ProbeData) -> u32 {
-    if url_scheme(p.filename).as_deref() == Some("rtp") {
+    if matches!(url_scheme(p.filename).as_deref(), Some("rtp" | "srtp")) {
         100
     } else {
         0
@@ -88,6 +89,7 @@ pub fn open_sdp(mut input: Input, options: &fffmpeg_core::Options, describe: Des
     drop(input);
     let session = sdp::parse(&String::from_utf8_lossy(&text));
     let (mut tracks, mut params, mut from) = (Vec::new(), Vec::new(), Vec::new());
+    let mut keys = Vec::new();
     for m in &session.media {
         if o.unwanted.contains(&m.kind.as_str()) || tracks.len() > 100 {
             continue;
@@ -96,6 +98,13 @@ pub fn open_sdp(mut input: Input, options: &fffmpeg_core::Options, describe: Des
             Ok(r) => r,
             Err(e) => {
                 warning!("{e} is left out");
+                continue;
+            }
+        };
+        let key = match keys::of_media(m) {
+            Ok(k) => k,
+            Err(e) => {
+                warning!("{e}: a stream is left out");
                 continue;
             }
         };
@@ -114,12 +123,13 @@ pub fn open_sdp(mut input: Input, options: &fffmpeg_core::Options, describe: Des
         let n = tracks.len() as u8 * 2;
         tracks.push(Track::new(m, payload, &p, (n, n + 1), Some(pair), &o));
         params.push(p);
+        keys.push(key);
     }
     if tracks.is_empty() {
         return Err(Error::invalid("rtp: the description has no stream that we can read"));
     }
     verbose!("rtp: waiting for {} streams", tracks.len());
-    open(tracks, params, from, session.name, &o, describe)
+    open(tracks, params, (from, keys), session.name, &o, describe)
 }
 
 /// Streams that come by another way than sockets of ours: `data` has twice the number of a stream
@@ -156,13 +166,13 @@ pub(crate) fn open_fed(
 fn open(
     tracks: Vec<Track>,
     mut params: Vec<fffmpeg_core::CodecParameters>,
-    from: Vec<IpAddr>,
+    (from, keys): (Vec<IpAddr>, Vec<Option<Keys>>),
     title: String,
     o: &Options,
     describe: Describe,
 ) -> Result<Box<dyn Demuxer>> {
     let pairs: Vec<&Pair> = tracks.iter().filter_map(|t| t.pair.as_ref()).collect();
-    let pump = Pump::start(&pairs, from)?;
+    let pump = Pump::start(&pairs, from, keys)?;
     let mut live = Live::new(None, Some(pump), tracks, o.link.rw_timeout);
     first(&mut live)?;
     look(&mut live, &mut params, describe)?;
@@ -186,6 +196,7 @@ pub fn open_rtp(
 ) -> Result<Box<dyn Demuxer>> {
     let url = input.name().to_string();
     let a = super::out::Address::parse(&url, options)?;
+    let keys = keys::of_url(&url, options, "in")?;
     let mut options = options.clone();
     for (k, v) in &a.query {
         options.set(k.as_str(), v.as_str());
@@ -208,7 +219,7 @@ pub fn open_rtp(
     // An address that is not ours is the one of the sender: the data comes to all of ours.
     let from = if only_from && !to.is_multicast() && !to.is_unspecified() { vec![to] } else { Vec::new() };
     let pair = Pair::at(to, (a.local_port.unwrap_or(a.port), a.report_port()), a.local, &o)?;
-    let pump = Pump::start(&[&pair], from)?;
+    let pump = Pump::start(&[&pair], from, vec![keys])?;
     // The first packet says what it is.
     let start = Instant::now();
     let (h, packet) = loop {

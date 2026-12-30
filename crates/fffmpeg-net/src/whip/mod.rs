@@ -28,7 +28,7 @@ mod play;
 mod rate;
 mod receive;
 mod session;
-mod srtp;
+pub(crate) mod srtp;
 mod through;
 mod turn;
 

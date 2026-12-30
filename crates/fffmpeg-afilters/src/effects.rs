@@ -728,6 +728,9 @@ fn make_stereowiden(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Dsp for StereoWiden {
+    fn channels(&self) -> Option<u16> {
+        Some(2)
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "stereowiden")?;
         let len = ((self.delay_ms * rate as f32 / 1000.0) as usize).max(1);
@@ -774,6 +777,9 @@ fn make_extrastereo(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Dsp for ExtraStereo {
+    fn channels(&self) -> Option<u16> {
+        Some(2)
+    }
     fn setup(&mut self, _rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "extrastereo")
     }
@@ -887,6 +893,9 @@ fn balance_gains(mode: usize, bal: f64) -> (f64, f64) {
 }
 
 impl Dsp64 for StereoTools {
+    fn channels(&self) -> Option<u16> {
+        Some(2)
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "stereotools")?;
         self.rate = rate as f64;
@@ -1236,6 +1245,9 @@ fn make_haas(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Dsp64 for Haas {
+    fn channels(&self) -> Option<u16> {
+        Some(2)
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "haas")?;
         let min = (rate as f64 * 0.051) as usize;
