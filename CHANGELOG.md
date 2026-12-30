@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-30
 
 - **MPEG-4 part 2 video is decoded** (Xvid, DivX, `mpeg4`; in AVI, MP4, Matroska and all other containers): Simple and Advanced Simple profile,
   with packed B pictures. The pictures are ffmpeg's; see the README for the exceptions. `fffprobe` shows profile, level, `quarter_sample`,
