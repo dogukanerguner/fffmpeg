@@ -1,28 +1,20 @@
 //! Motion search: whole samples from a few likely vectors downhill, then half samples.
-use crate::mc::{predict, Source};
+use crate::mc::Source;
+use crate::simd::{sad, sad4, sad_around};
 
 pub(crate) type Block16 = [u8; 256];
 
-/// Sum of absolute differences of two blocks of 16 columns.
-#[inline(always)]
-pub(crate) fn sad(a: &[u8], pitch: usize, b: &[u8], stride: usize, h: usize) -> u32 {
-    let mut sum = 0u32;
-    for (x, y) in a.chunks(pitch).zip(b.chunks(stride)).take(h) {
-        let (x, y): (&[u8; 16], &[u8; 16]) = (x[..16].try_into().expect("16"), y[..16].try_into().expect("16"));
-        sum += x.iter().zip(y).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>();
-    }
-    sum
-}
+/// Costs from which the search looks farther away. (Below it that gives vectors that match
+/// better by chance and cost more than they save.)
+const POOR: u32 = 4096;
+
+/// Costs below which what is unlikely to be better is not tried.
+const GOOD: u32 = 1024;
 
 /// Bits of a vector component `d` away from its prediction, roughly.
 #[inline(always)]
 fn bits(d: i32) -> u32 {
-    let d = d.unsigned_abs();
-    if d == 0 {
-        1
-    } else {
-        2 * (32 - d.leading_zeros()) + 1
-    }
+    2 * (32 - d.unsigned_abs().leading_zeros()) + 1
 }
 
 pub(crate) struct Search<'a> {
@@ -51,91 +43,154 @@ impl Search<'_> {
         ]
     }
 
-    fn rate(&self, v: [i32; 2]) -> u32 {
+    #[inline(always)]
+    pub fn rate(&self, v: [i32; 2]) -> u32 {
         ((bits(v[0] - self.near[0]) + bits(v[1] - self.near[1])) * self.price) >> 4
     }
 
-    /// The cost at a whole position.
+    /// The cost of a vector; if it is not below `most`, any that is not either.
     #[inline(always)]
-    fn whole(&self, v: [i32; 2]) -> u32 {
+    fn cost(&self, v: [i32; 2], most: u32) -> u32 {
+        let rate = self.rate(v);
+        if rate >= most {
+            return rate;
+        }
         let at = (self.y + (v[1] >> 1)) as usize * self.from.stride + (self.x + (v[0] >> 1)) as usize;
-        sad(self.block, self.pitch, &self.from.data[at..], self.from.stride, self.h)
+        let (a, b, limit) = (self.block, &self.from.data[at..], most - rate);
+        rate + match (v[0] & 1, v[1] & 1) {
+            (0, 0) => sad::<false, false>(a, self.pitch, b, self.from.stride, self.h, limit),
+            (_, 0) => sad::<true, false>(a, self.pitch, b, self.from.stride, self.h, limit),
+            (0, _) => sad::<false, true>(a, self.pitch, b, self.from.stride, self.h, limit),
+            _ => sad::<true, true>(a, self.pitch, b, self.from.stride, self.h, limit),
+        }
+    }
+
+    /// Where in the reference the block at the whole position `v` begins.
+    #[inline(always)]
+    fn at(&self, v: [i32; 2]) -> usize {
+        (self.y + (v[1] >> 1)) as usize * self.from.stride + (self.x + (v[0] >> 1)) as usize
+    }
+
+    /// The best of four whole positions, of which some may not be valid, if it is below `cost`.
+    #[inline(always)]
+    fn four(&self, v: [[i32; 2]; 4], valid: [bool; 4], best: &mut [i32; 2], cost: &mut u32) {
+        let Some(any) = (0..4).find(|&i| valid[i]) else { return };
+        let mut at = [self.at(v[any]); 4];
+        for i in 0..4 {
+            if valid[i] {
+                at[i] = self.at(v[i]);
+            }
+        }
+        // (every other line will do here)
+        let sums = sad4(self.block, self.pitch * 2, self.from.data, at, self.from.stride * 2, self.h / 2);
+        for i in 0..4 {
+            let c = sums[i] * 2 + self.rate(v[i]);
+            if valid[i] && c < *cost {
+                (*best, *cost) = (v[i], c);
+            }
+        }
     }
 
     /// The best vector and its cost.
+    #[inline(always)]
     pub fn run(&self, candidates: &[[i32; 2]]) -> ([i32; 2], u32) {
         let lim = self.limits();
         // (a picture lower than a macroblock of this height leaves only the zero vector)
         let fit =
             |v: [i32; 2]| [0, 1].map(|t| if lim[t].0 > lim[t].1 { 0 } else { v[t].clamp(lim[t].0, lim[t].1) & !1 });
+        let inside = |v: [i32; 2]| (0..2).all(|t| (v[t] >= lim[t].0) & (v[t] <= lim[t].1 & !1));
+        let around = |c: [i32; 2], d: [[i32; 2]; 4]| {
+            let v = d.map(|d| [c[0] + d[0], c[1] + d[1]]);
+            (v, v.map(inside))
+        };
         let mut best = [0, 0];
-        let mut cost = self.whole(best) + self.rate(best);
-        let mut seen = [[0i32; 2]; 16];
+        let mut cost = u32::MAX;
+        let mut seen = [[0i32; 2]; 8];
         let mut n = 1;
         for &c in candidates {
             let v = fit(c);
-            if seen[..n].contains(&v) || n == seen.len() {
-                continue;
-            }
-            seen[n] = v;
-            n += 1;
-            let c = self.whole(v) + self.rate(v);
-            if c < cost {
-                (best, cost) = (v, c);
+            if n < seen.len() && !seen[..n].contains(&v) {
+                seen[n] = v;
+                n += 1;
             }
         }
-        // downhill: a wide cross as long as it helps, then a narrow one
+        let mut i = 0;
+        while i < n && (i == 0 || cost >= GOOD) {
+            let v = [0, 1, 2, 3].map(|k| seen[(i + k) & 7]);
+            self.four(v, [0, 1, 2, 3].map(|k| i + k < n), &mut best, &mut cost);
+            i += 4;
+        }
+        // downhill: with a poor match by wide crosses as long as they help, then by a narrow one
         for step in [8, 4, 2] {
+            if step > 2 && cost < POOR {
+                continue;
+            }
             for _ in 0..if step == 2 { 24 } else { 8 } {
                 let centre = best;
-                for d in [[step, 0], [-step, 0], [0, step], [0, -step]] {
-                    let v = [centre[0] + d[0], centre[1] + d[1]];
-                    if fit(v) != v {
-                        continue;
-                    }
-                    let c = self.whole(v) + self.rate(v);
-                    if c < cost {
-                        (best, cost) = (v, c);
-                    }
-                }
-                if best == centre && step == 2 {
+                let (v, valid) = around(centre, [[step, 0], [-step, 0], [0, step], [0, -step]]);
+                self.four(v, valid, &mut best, &mut cost);
+                if best == centre && step == 2 && cost >= GOOD / 2 {
                     // a valley may go down between the arms
-                    for d in [[-2, -2], [2, -2], [-2, 2], [2, 2]] {
-                        let v = [centre[0] + d[0], centre[1] + d[1]];
-                        if fit(v) == v {
-                            let c = self.whole(v) + self.rate(v);
-                            if c < cost {
-                                (best, cost) = (v, c);
-                            }
-                        }
-                    }
+                    let (v, valid) = around(centre, [[-2, -2], [2, -2], [-2, 2], [2, 2]]);
+                    self.four(v, valid, &mut best, &mut cost);
                 }
                 if best == centre {
                     break;
                 }
             }
         }
-        let mut patch: Block16 = [0; 256];
-        let mut from = [0i32; 2];
-        for _ in 0..4 {
-            let centre = best;
-            for d in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]] {
-                // (not again what the step before has seen)
-                let seen = from != [0, 0] && (from[0] + d[0]).abs() <= 1 && (from[1] + d[1]).abs() <= 1;
-                let v = [centre[0] + d[0], centre[1] + d[1]];
-                if seen || [0, 1].iter().any(|&t| v[t] < lim[t].0 || v[t] > lim[t].1) {
-                    continue;
+        // half samples: beside, above and below, then between these, the better ones first
+        let whole = best;
+        cost = self.cost(whole, u32::MAX);
+        let v = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|d: [i32; 2]| [whole[0] + d[0], whole[1] + d[1]]);
+        let mut costs = [u32::MAX; 4];
+        if (0..2).all(|t| whole[t] - 2 >= lim[t].0 && whole[t] + 2 <= lim[t].1) {
+            let s = sad_around(self.block, self.pitch, self.from.data, self.at(whole), self.from.stride, self.h);
+            for i in 0..4 {
+                costs[i] = s[i] + self.rate(v[i]);
+            }
+        } else {
+            for i in 0..4 {
+                if (0..2).all(|t| v[i][t] >= lim[t].0 && v[i][t] <= lim[t].1) {
+                    costs[i] = self.cost(v[i], u32::MAX);
                 }
-                predict(self.from, self.x * 2 + v[0], self.y * 2 + v[1], 16, self.h, &mut patch, 16, false);
-                let c = sad(self.block, self.pitch, &patch, 16, self.h) + self.rate(v);
+            }
+        }
+        for i in 0..4 {
+            if costs[i] < cost {
+                (best, cost) = (v[i], costs[i]);
+            }
+        }
+        let side = if costs[1] < costs[0] { 1 } else { -1 };
+        let line = if costs[3] < costs[2] { 1 } else { -1 };
+        // (the second one beside the better of the two arms)
+        let next = if costs[0].min(costs[1]) < costs[2].min(costs[3]) { [side, -line] } else { [-side, line] };
+        let corners = [[side, line], next];
+        for d in corners {
+            let v = [whole[0] + d[0], whole[1] + d[1]];
+            if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
+                let c = self.cost(v, cost);
                 if c < cost {
                     (best, cost) = (v, c);
+                }
+            }
+        }
+        // a corner that is better may lead on through a valley
+        let ahead = [best[0] - whole[0], best[1] - whole[1]];
+        for _ in 0..if ahead[0] != 0 && ahead[1] != 0 { 3 } else { 0 } {
+            let centre = best;
+            for d in [ahead, [ahead[0], 0], [0, ahead[1]]] {
+                let v = [centre[0] + d[0], centre[1] + d[1]];
+                if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
+                    let c = self.cost(v, cost);
+                    if c < cost {
+                        (best, cost) = (v, c);
+                    }
                 }
             }
             if best == centre {
                 break;
             }
-            from = [best[0] - centre[0], best[1] - centre[1]];
         }
         (best, cost)
     }
@@ -144,6 +199,7 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mc::predict;
 
     #[test]
     fn finds_where_a_block_comes_from() {
@@ -170,7 +226,7 @@ mod tests {
             let cost = |v: [i32; 2]| {
                 let mut patch: Block16 = [0; 256];
                 predict(s.from, s.x * 2 + v[0], s.y * 2 + v[1], 16, 16, &mut patch, 16, false);
-                sad(s.block, s.pitch, &patch, 16, 16) + s.rate(v)
+                sad::<false, false>(s.block, s.pitch, &patch, 16, 16, u32::MAX) + s.rate(v)
             };
             let around = (-6..7).flat_map(|a| (-6..7).map(move |b| [right[0] + a, right[1] + b]));
             let least = around.map(|v| (cost(v), v)).min().unwrap();

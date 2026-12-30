@@ -19,6 +19,11 @@
 - `libfffh264` with many threads codes more of the pictures at the same time from `faster` on: B pictures together with the picture
   after them, and the in-loop filter while the rest of the picture is still being decided. With ten threads (Apple M5, busy with other work)
   that took 2 to 9 % less time from `faster` to `slow`; with four it made no difference. The streams are the same as before.
+- **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
+  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all
+  cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
+  1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
+- JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
@@ -89,6 +94,9 @@
 - WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
 - **WHIP: when the network has less room, the encoder makes fewer bits** (libx264, libfffh264, VideoToolbox), and goes up again
   afterwards. `-whip_flags rtx` sends lost packets again in a stream of their own.
+  With `-c copy`, pictures are left out instead: those that no other one needs, or all up to the next key picture.
+- **WHIP and WHEP through TURN servers** (UDP, TCP, TLS), for networks that let no UDP through: `-ice_server`, or those that the server
+  names; `-ice_transport_policy relay` uses nothing else. Candidates that are found later are sent on (trickle ICE).
 - **`-f whep -i https://server/live/whep`** watches a stream of a WebRTC server.
 - FLV and RTMP input: streams that run for longer than 49.7 days, or 24.9 days when ffmpeg sends them, go on in the right order
   where their times begin anew; before, everything after that point was squeezed together.
