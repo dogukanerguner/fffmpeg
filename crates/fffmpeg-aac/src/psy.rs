@@ -19,12 +19,6 @@ const RPELEV: f32 = 2.0;
 const RPMIN: f32 = 0.01;
 /// Level (dB SPL) assigned to a full-scale sine; positions the hearing threshold.
 const FULL_SCALE_SPL: f32 = 100.0;
-/// The hearing threshold formula explodes towards 20 kHz; it is capped here so that
-/// high frequency content is still coded when the bit rate allows.
-const ATH_CAP_SPL: f32 = 40.0;
-/// The cap below 22 kHz: noise in the lowest bands that only the hearing threshold would hide costs
-/// few bits to avoid. (Not less: that would be the level of 16-bit rounding noise.)
-const LOW_RATE_ATH_CAP_SPL: f32 = 0.0;
 /// Post-echo control: a threshold may be this many times that of the next block ...
 const POST_ELEV: f32 = 2.0;
 /// ... and is never pushed below this fraction of its own value.
@@ -47,19 +41,18 @@ pub struct PsyTable {
     mask_hi: Vec<f32>,
     /// Spreading factor from band `b+1` down into band `b`.
     mask_lo: Vec<f32>,
-    /// Factor on the masking threshold where the bands do not all get the same signal-to-mask
-    /// ratio. A decibel less noise costs a wide critical band many times the bits it costs a
+    /// Factor on the masking threshold: not all bands get the same signal-to-mask ratio. A decibel less noise costs a wide critical band many times the bits it costs a
     /// narrow one, so the least noise above the mask on the whole is had with thresholds in
     /// proportion to the lines per Bark.
-    share: Option<Vec<f32>>,
+    share: Vec<f32>,
     /// Threshold in quiet as band energy.
     ath: Vec<f32>,
 }
 
 impl PsyTable {
     /// `m` = number of MDCT coefficients of the window (1024 or 128).
-    /// `low_rate`: with the thresholds for sample rates below 22 kHz.
-    pub fn new(off: &'static [u16], sample_rate: u32, m: usize, low_rate: bool) -> PsyTable {
+    /// `ath_cap`: the most that the hearing threshold is taken to be, in dB SPL.
+    pub fn new(off: &'static [u16], sample_rate: u32, m: usize, ath_cap: f32) -> PsyTable {
         let nb = off.len() - 1;
         let hz_per_line = sample_rate as f32 / (2.0 * m as f32);
         let centre: Vec<f32> = (0..nb).map(|b| bark((off[b] + off[b + 1]) as f32 * 0.5 * hz_per_line)).collect();
@@ -84,17 +77,14 @@ impl PsyTable {
                 for i in 0..=lines {
                     db = db.min(ath_db((off[b] as f32 + i as f32) * hz_per_line));
                 }
-                let cap = if low_rate { LOW_RATE_ATH_CAP_SPL } else { ATH_CAP_SPL };
-                let p = fs_power * 10f32.powf((db.min(cap) - FULL_SCALE_SPL) / 10.0);
+                let p = fs_power * 10f32.powf((db.min(ath_cap) - FULL_SCALE_SPL) / 10.0);
                 2.0 * (m * m) as f32 * p
             })
             .collect();
         // (1 at 1 kHz)
         let lines_per_bark = |f: f32| 10.0 / (hz_per_line * (bark(f + 5.0) - bark(f - 5.0)));
-        let share = low_rate.then(|| {
-            let middle = |b: usize| (off[b] + off[b + 1]) as f32 * 0.5 * hz_per_line;
-            (0..nb).map(|b| lines_per_bark(middle(b)) / lines_per_bark(1000.0)).collect()
-        });
+        let middle = |b: usize| (off[b] + off[b + 1]) as f32 * 0.5 * hz_per_line;
+        let share = (0..nb).map(|b| lines_per_bark(middle(b)) / lines_per_bark(1000.0)).collect();
         PsyTable { off, mask_hi, mask_lo, share, ath }
     }
 }
@@ -111,6 +101,14 @@ pub struct PsyState {
 impl Default for PsyState {
     fn default() -> Self {
         PsyState { prev_long: [0.0; MAX_SFB], prev_long_valid: false, prev_short: [0.0; 16], prev_short_valid: false }
+    }
+}
+
+impl PsyState {
+    /// More bands will be analysed than before: nothing is known of those from `long` and `short` on.
+    pub fn widen(&mut self, long: usize, short: usize) {
+        self.prev_long[long..].fill(f32::INFINITY);
+        self.prev_short[short..].fill(f32::INFINITY);
     }
 }
 
@@ -139,10 +137,8 @@ fn window_thresholds(tab: &PsyTable, coef: &[f32], nb: usize, en: &mut [f32], th
             thr[b] = s;
         }
     }
-    if let Some(share) = &tab.share {
-        for (t, s) in thr[..nb].iter_mut().zip(share) {
-            *t *= s;
-        }
+    for (t, s) in thr[..nb].iter_mut().zip(&tab.share) {
+        *t *= s;
     }
     for b in 0..nb {
         if thr[b] < tab.ath[b] {

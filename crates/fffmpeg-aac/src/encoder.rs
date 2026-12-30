@@ -3,7 +3,7 @@
 //! Signal path per 1024-sample frame and channel:
 //! transient detection on a one-frame look-ahead → window sequence (long / start /
 //! eight-short / stop, sine shape) → MDCT → psychoacoustic thresholds →
-//! temporal noise shaping (long blocks, sample rates below 22 kHz) → optional
+//! temporal noise shaping (long blocks) → optional
 //! M/S per band → rate-distortion loop → Huffman coding.
 //!
 //! Rate-distortion loop ("two loops"): the inner part allocates noise per
@@ -60,8 +60,39 @@ const AVOID_HOLE: f32 = 0.79;
 
 /// Below this sample rate a block lasts so long (128 ms at 16 kHz, 256 ms at 8 kHz) that its noise is
 /// heard before and after the sound that hides it. The bits usually suffice for all bands there.
-/// So other thresholds apply, and the noise is shaped in time.
+/// So other settings apply.
 const LOW_RATE: u32 = 22050;
+
+/// What depends on how long a block lasts.
+#[derive(Clone, Copy)]
+struct Tuning {
+    /// A sub-block with this many times the energy of those before is an attack.
+    attack: f32,
+    /// The most and the memory of a frame's demand for bits: its perceptual entropy over the average.
+    demand_max: f32,
+    entropy_memory: f32,
+    /// The rate loop is done within this part of the target, or this near to the finest thresholds
+    /// that fit it.
+    accept: u32,
+    close: f32,
+    /// The hearing threshold is taken to be this at most (dB SPL). Its formula explodes towards
+    /// 20 kHz, where sounds are to be coded if the bit rate allows, and noise in the lowest bands
+    /// that only this threshold would hide costs few bits to avoid. Much less would be the level
+    /// of 16-bit rounding noise.
+    ath_cap: f32,
+}
+
+const LOW_RATE_TUNING: Tuning =
+    Tuning { attack: 4.0, demand_max: 2.5, entropy_memory: 0.9, accept: 50, close: 0.1, ath_cap: 0.0 };
+const TUNING: Tuning =
+    Tuning { attack: 10.0, demand_max: 10.0, entropy_memory: 0.98, accept: 14, close: 0.3, ath_cap: 5.0 };
+
+/// The reservoir is never left fuller than this: what does not fit is lost. A stream begins with it.
+const RESERVOIR_FILL: f64 = 0.85;
+
+/// A block with more than this part of its energy above the bandwidth for the bit rate is coded
+/// with all its bands.
+const WIDE: f32 = 0.02;
 
 /// Where nobody asked for a bit rate, frames are planned to take this much of their limit at most.
 const DEFAULT_FILL: f64 = 0.85;
@@ -285,10 +316,10 @@ struct Chan {
 }
 
 impl Chan {
-    fn new(low_rate: bool) -> Chan {
+    fn new(attack: f32) -> Chan {
         Chan {
             hist: vec![0.0; 3 * FRAME],
-            trans: Transient::new(if low_rate { 4.0 } else { 10.0 }),
+            trans: Transient::new(attack),
             psy: PsyState::default(),
             spec: vec![0.0; FRAME],
             coef: vec![0.0; FRAME],
@@ -565,7 +596,10 @@ pub struct AacEncoder {
     max_sfb_long: usize,
     max_sfb_short: usize,
     max_sfb_lfe: usize,
-    low_rate: bool,
+    tuning: Tuning,
+    /// Per element: the block before was coded with all its bands; whether blocks may be at all.
+    wide: Vec<bool>,
+    all_bands: bool,
     /// Bands with temporal noise shaping.
     tns_bands: usize,
     z: Vec<f32>,
@@ -606,6 +640,7 @@ impl AacEncoder {
         }
         let elements = element_layout(channels);
         let low_rate = sample_rate < LOW_RATE;
+        let tuning = if low_rate { LOW_RATE_TUNING } else { TUNING };
         let max_frame_bits = 6144 * channels as u32;
         let max_rate = (max_frame_bits as f64 * sample_rate as f64 / FRAME as f64).floor();
         let vbr_q: Option<f32> =
@@ -656,6 +691,7 @@ impl AacEncoder {
         let avg_bits = bit_rate * FRAME as f64 / sample_rate as f64;
         let reservoir_max = (max_frame_bits as f64 - avg_bits).max(0.0);
         let n_el = elements.len();
+        let ath_cap = tuning.ath_cap;
         Ok(AacEncoder {
             params,
             time_base: cfg.time_base,
@@ -664,26 +700,28 @@ impl AacEncoder {
             elements,
             layouts: vec![Layout::new(); n_el],
             prev_seq: vec![SEQ_LONG; n_el],
-            chans: (0..channels).map(|_| Chan::new(low_rate)).collect(),
+            chans: (0..channels).map(|_| Chan::new(tuning.attack)).collect(),
             mdct_long: Mdct::new(1024),
             mdct_short: Mdct::new(128),
             win_long: sine_window(1024),
             win_short: sine_window(128),
-            psy_long: PsyTable::new(swb_long, sample_rate, 1024, low_rate),
-            psy_short: PsyTable::new(swb_short, sample_rate, 128, low_rate),
+            psy_long: PsyTable::new(swb_long, sample_rate, 1024, ath_cap),
+            psy_short: PsyTable::new(swb_short, sample_rate, 128, ath_cap),
             swb_long,
             swb_short,
             max_sfb_long,
             max_sfb_short,
             max_sfb_lfe,
-            low_rate,
+            tuning,
+            wide: vec![false; n_el],
+            all_bands: !low_rate,
             tns_bands: max_sfb_long.min(TNS_MAX_BANDS_LONG[sr_idx]),
             z: vec![0.0; 2 * FRAME],
             vbr_u,
             u_min,
             avg_bits,
             max_frame_bits,
-            reservoir: 0.0,
+            reservoir: RESERVOIR_FILL * reservoir_max,
             reservoir_max,
             u_prev: 0.0,
             pe_avg: 0.0,
@@ -785,6 +823,31 @@ impl AacEncoder {
         self.mdct_long.forward(z, &mut ch.spec);
     }
 
+    /// Whether the block has a sound above the bandwidth for the bit rate.
+    fn is_wide(&self, el: &Element, seq: u8) -> bool {
+        let (window, cut) = if seq == SEQ_SHORT {
+            (FRAME / 8, self.swb_short[self.max_sfb_short])
+        } else {
+            (FRAME, self.swb_long[self.max_sfb_long])
+        };
+        let energy = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>();
+        let (mut above, mut all) = (0.0, 0.0);
+        for i in 0..el.nch() {
+            for w in self.chans[el.ch[i]].spec.chunks_exact(window) {
+                above += energy(&w[cut as usize..]);
+                all += energy(w);
+            }
+        }
+        above > WIDE * all
+    }
+
+    /// The channels of pairs that need no bits, as the other one has all there is to hear.
+    fn idle_channels(&self) -> usize {
+        let idle = |c: usize, nb: usize| (0..nb).all(|b| self.chans[c].en[b] <= self.chans[c].thr[b]);
+        let pairs = self.elements.iter().zip(&self.layouts).filter(|(el, _)| el.kind == ElemKind::Cpe);
+        pairs.filter(|(el, lay)| lay.ms_mode == 2 && el.ch.iter().any(|&c| idle(c, lay.nb))).count()
+    }
+
     /// Analysis of one element: window decision, transform, thresholds, M/S.
     fn analyse_element(&mut self, ei: usize) {
         let el = self.elements[ei];
@@ -815,12 +878,19 @@ impl AacEncoder {
             self.chans[el.ch[i]].tns = tns::Filter::default();
             self.transform(el.ch[i], seq);
         }
+        let wide = self.all_bands && el.kind != ElemKind::Lfe && self.is_wide(&el, seq);
+        if wide && !self.wide[ei] {
+            for i in 0..nch {
+                self.chans[el.ch[i]].psy.widen(self.max_sfb_long, self.max_sfb_short);
+            }
+        }
+        self.wide[ei] = wide;
         let lay = &mut self.layouts[ei];
         lay.win_seq = seq;
         lay.ms_mode = 0;
         if seq == SEQ_SHORT {
             self.short_blocks += 1;
-            let max_sfb = self.max_sfb_short;
+            let max_sfb = if wide { (self.swb_short.len() - 1).min(15) } else { self.max_sfb_short };
             let swb = self.swb_short;
             // window energies decide the grouping
             let mut e_w = [0.0f32; 8];
@@ -894,7 +964,13 @@ impl AacEncoder {
                 }
             }
         } else {
-            let max_sfb = if el.kind == ElemKind::Lfe { self.max_sfb_lfe } else { self.max_sfb_long };
+            let max_sfb = if el.kind == ElemKind::Lfe {
+                self.max_sfb_lfe
+            } else if wide {
+                (self.swb_long.len() - 1).min(MAX_SFB - 1)
+            } else {
+                self.max_sfb_long
+            };
             let swb = self.swb_long;
             lay.num_groups = 1;
             lay.group_len = [1, 0, 0, 0, 0, 0, 0, 0];
@@ -910,7 +986,7 @@ impl AacEncoder {
             for i in 0..nch {
                 let ch = &mut self.chans[el.ch[i]];
                 psy_long(&self.psy_long, &mut ch.psy, &ch.spec, max_sfb, &mut ch.en, &mut ch.thr);
-                if self.low_rate && el.kind != ElemKind::Lfe {
+                if el.kind != ElemKind::Lfe {
                     let (win, z) = (&self.win_long, &mut self.z);
                     for n in 0..FRAME {
                         z[n] = ch.hist[FRAME + n] * win[n];
@@ -967,6 +1043,15 @@ impl AacEncoder {
                     r.en[b] = en_s;
                     l.thr[b] = t;
                     r.thr[b] = t;
+                    if self.u_min == U_MARGIN {
+                        // A channel that stays empty adds no more noise than its own energy. (At a
+                        // given bit rate this gains nothing.)
+                        if en_s <= t {
+                            l.thr[b] = 2.0 * t - en_s;
+                        } else if en_m <= t {
+                            r.thr[b] = 2.0 * t - en_m;
+                        }
+                    }
                 }
             }
             lay.ms_mode = if used == 0 {
@@ -1062,14 +1147,21 @@ impl AacEncoder {
             if self.pe_avg <= 0.0 {
                 self.pe_avg = pe;
             }
-            let demand = if self.pe_avg > 0.0 { (pe / self.pe_avg).clamp(0.5, 2.5).powf(0.6) } else { 1.0 };
-            self.pe_avg = 0.9 * self.pe_avg + 0.1 * pe;
+            let demand =
+                if self.pe_avg > 0.0 { (pe / self.pe_avg).clamp(0.5, self.tuning.demand_max).powf(0.6) } else { 1.0 };
+            let memory = self.tuning.entropy_memory;
+            self.pe_avg = memory * self.pe_avg + (1.0 - memory) * pe;
             let limit = (self.avg_bits + self.reservoir).min(hard_max as f64).floor();
             let base = self.avg_bits + 0.2 * (self.reservoir - 0.7 * self.reservoir_max);
-            // (at low rates the limit of a frame is near its share, so nothing may be left over)
-            let least = if self.low_rate { self.avg_bits + self.reservoir - 0.85 * self.reservoir_max } else { 0.0 };
+            let least = self.avg_bits + self.reservoir - RESERVOIR_FILL * self.reservoir_max;
             let least = least.max(0.5 * self.avg_bits).min(limit);
-            let target = ((base * demand as f64).clamp(least, limit).max(64.0) as u32) & !7;
+            let mut target = (base * demand as f64).clamp(least, limit);
+            if self.u_min == U_MARGIN {
+                // nobody asked for these bits: a channel that is the same as another gets none
+                target =
+                    target.min(self.avg_bits * (self.channels - self.idle_channels()) as f64 / self.channels as f64);
+            }
+            let target = (target.max(64.0) as u32) & !7;
             self.search(target, rref)
         };
         let _ = (u, g);
@@ -1083,7 +1175,7 @@ impl AacEncoder {
     /// Find the threshold scaling that meets `target` bits; leaves the channels
     /// quantised accordingly.
     fn search(&mut self, target: u32, rref: f32) -> (f32, i32) {
-        let (accept, close) = if self.low_rate { (target - target / 50, 0.1) } else { (target - target / 14, 0.3) };
+        let (accept, close) = (target - target / self.tuning.accept, self.tuning.close);
         let mut evals = 1;
         let u0 = self.u_prev.clamp(self.u_min, U_MAX);
         let mut last = u0;

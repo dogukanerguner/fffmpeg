@@ -439,6 +439,9 @@ fn same_error(e: &Error) -> Error {
     }
 }
 
+/// No line of a real spectrum gets near this after noise shaping (full scale is about 2^25).
+const TNS_LIMIT: f32 = 1e12;
+
 const NOISE_SEED: u32 = 0x1f2e3d4c;
 
 /// The spectrum is in 16 bit sample units; the IMDCT scales the output to ±1.0 (a
@@ -1966,6 +1969,8 @@ impl AacDecoder {
                     for k in (1..order).rev() {
                         state[k] = state[k - 1];
                     }
+                    // (damaged coefficients can make a filter that grows beyond every number)
+                    let y = y.clamp(-TNS_LIMIT, TNS_LIMIT);
                     state[0] = y;
                     *x = y;
                 };
