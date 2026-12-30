@@ -6,6 +6,7 @@
   `-streaming 1` while they are made. New: `-ldash`, `-target_latency`, `-min_playback_rate`, `-max_playback_rate`, `-write_prft`,
   `-frag_type duration`, `-global_sidx`, `-mpd_profile dvb_dash`.
 - DASH: with `-window_size` and `-use_timeline 0`, `startNumber` moved with the window, so that players looked for the wrong segments.
+  `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was that of the first segment.
 - **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`), and `-hls_serve :8080` gives
   them out with the blocking reload that players need: hls.js about half a second and Shaka 0.2 seconds behind. ffmpeg has nothing like it.
 - **WebVTT subtitles in HLS** (`sgroup` in `-var_stream_map`, `-hls_subtitle_path`), at the right time in players: ffmpeg's come up to
