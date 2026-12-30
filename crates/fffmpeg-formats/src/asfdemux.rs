@@ -103,6 +103,7 @@ struct Order {
     held: Option<Vec<Packet>>,
     /// The header of such a stream.
     config: Vec<u8>,
+    b_pictures: bool,
     /// The largest number of pictures one was moved by.
     depth: i64,
     done: bool,
@@ -138,6 +139,7 @@ impl Order {
         if let Some(mut g) = PtsGenerator::with_header(CodecId::Mpeg4, &header, b) {
             g.keep_key = true;
             self.pictures = g;
+            self.b_pictures = b;
         }
         held.into_iter().for_each(|p| self.add(p));
     }
@@ -294,7 +296,7 @@ impl AsfDemuxer {
                 EXTENDED_STREAM => drop(self.extended_stream(b, h)),
                 CONTENT_DESCRIPTION => {
                     let mut at = 10;
-                    for (i, name) in ["title", "artist", "copyright", "comment", "rating"].iter().enumerate() {
+                    for (i, name) in ["title", "artist", "copyright", "comment"].iter().enumerate() {
                         let Some(s) = part(b, &mut at, le16(b, i * 2).into()) else { break };
                         let s = text(s);
                         if !s.is_empty() {
@@ -634,6 +636,7 @@ impl AsfDemuxer {
                     p.duration = t.period;
                 }
             }
+            s.params.b_pictures = t.order.as_ref().is_some_and(|o| o.b_pictures);
             if let Some(info) = t.order.as_ref().and_then(|o| o.pictures.info()) {
                 let p = &mut s.params;
                 if p.extradata.is_empty() {
@@ -708,7 +711,7 @@ fn video(b: &[u8], params: &mut CodecParameters, track: &mut Track) {
         let (times, waiting) = (VecDeque::new(), VecDeque::new());
         let held = (params.codec_id == CodecId::Mpeg4).then(Vec::new);
         let config = if held.is_some() { params.extradata.clone() } else { Vec::new() };
-        Order { pictures, times, first: 0, next: 0, waiting, held, config, depth: 0, done: false }
+        Order { pictures, times, first: 0, next: 0, waiting, held, config, b_pictures: false, depth: 0, done: false }
     });
 }
 

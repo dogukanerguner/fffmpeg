@@ -1219,7 +1219,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the audio visualisers, `noise` and `anoisesrc` (statistically alike; the generator starts elsewhere) are
   independent implementations with the same options, not clones.
 * **Sources**: `color`, `testsrc`, `testsrc2`, `rgbtestsrc`, `yuvtestsrc`, `smptebars`, `smptehdbars`, `pal75bars`, `pal100bars`,
-  `nullsrc`, `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum`, `zoneplate`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
+  `nullsrc`, `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum`, `zoneplate`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples
+  (`colorspectrum` as RGB with 8 bits; it has 16 bits here and floating point there, so up to a quarter of the samples of a YUV picture are off by one). `gradients` does when colours and points are given (a few
   samples in 100,000 off by one); chosen by `seed` they are others. `mandelbrot`: the first picture is ffmpeg's but for 0.3 % of
   the pixels; every later one is computed exactly here and approximated by ffmpeg (21 to 22 dB apart), and `convergence` and the
   `morph` options are refused. Not there: `cellauto`, `life`, `mptestsrc`, `perlin`, `sierpinski`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.

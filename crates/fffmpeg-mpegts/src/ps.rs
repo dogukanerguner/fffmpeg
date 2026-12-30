@@ -61,8 +61,8 @@ struct Joined {
     packing: Option<Packing>,
 }
 
-/// How PCM with more than 16 bits lies in a program stream: the upper 16 bits of all
-/// channels at two moments, then the lower bits in the same order.
+/// How PCM with more than 16 bits lies in a program stream: the upper 16 bits of four samples
+/// (of two with one channel), then their lower bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Packing {
     Bits20,
@@ -70,17 +70,27 @@ enum Packing {
 }
 
 impl Packing {
-    /// Bytes of a group with this many channels.
-    fn group(self, channels: usize) -> usize {
-        channels * if self == Packing::Bits20 { 5 } else { 6 }
+    /// Samples of a channel until a group ends together with the last channel.
+    fn moments(channels: usize) -> usize {
+        if channels > 1 && channels % 2 == 1 {
+            4
+        } else {
+            2
+        }
     }
 
-    /// Whole groups as samples of 24 bits, one after the other.
+    /// Bytes of as many samples.
+    fn block(self, channels: usize) -> usize {
+        Packing::moments(channels) * channels * if self == Packing::Bits20 { 5 } else { 6 } / 2
+    }
+
+    /// Whole blocks as samples of 24 bits, one after the other.
     fn unpack(self, data: &[u8], channels: usize) -> Vec<u8> {
-        let group = self.group(channels);
-        let mut out = Vec::with_capacity(data.len() / group * channels * 6);
+        let values = if channels == 1 { 2 } else { 4 };
+        let group = values * if self == Packing::Bits20 { 5 } else { 6 } / 2;
+        let mut out = Vec::with_capacity(data.len() / group * values * 3);
         for g in data.chunks_exact(group) {
-            let (high, low) = g.split_at(channels * 4);
+            let (high, low) = g.split_at(values * 2);
             for (i, h) in high.chunks_exact(2).enumerate() {
                 let l = match self {
                     Packing::Bits24 => low[i],
@@ -356,11 +366,12 @@ impl PsDemuxer {
                 None => (channels * 2, data[..data.len() - data.len() % (channels * 2)].to_vec()),
                 Some(packing) => {
                     let rest = &mut self.joined[index].data;
-                    let group = packing.group(channels);
-                    let early = (rest.len() * 2 / group) as i64 * 90_000 / i64::from(cx.st.params.sample_rate.max(1));
+                    let block = packing.block(channels);
+                    let early = (rest.len() * Packing::moments(channels) / block) as i64 * 90_000
+                        / i64::from(cx.st.params.sample_rate.max(1));
                     pts = pts.map(|t| t - early);
                     rest.extend_from_slice(data);
-                    let whole = rest.len() - rest.len() % group;
+                    let whole = rest.len() - rest.len() % block;
                     let samples = packing.unpack(&rest[..whole], channels);
                     rest.drain(..whole);
                     (channels * 3, samples)
@@ -680,12 +691,15 @@ mod tests {
 
     #[test]
     fn deep_pcm() {
-        // two channels at two moments: the upper 16 bits of all, then the lower ones
+        // four samples: the upper 16 bits of all, then the lower ones
         let b = [1, 2, 3, 4, 5, 6, 7, 8, 0xa1, 0xb2, 0xc3, 0xd4];
         let all = Packing::Bits24.unpack(&b, 2);
         assert_eq!(all, [1, 2, 0xa1, 3, 4, 0xb2, 5, 6, 0xc3, 7, 8, 0xd4]);
         let all = Packing::Bits20.unpack(&b[..10], 2);
         assert_eq!(all, [1, 2, 0xa0, 3, 4, 0x10, 5, 6, 0xb0, 7, 8, 0x20]);
-        assert_eq!((Packing::Bits24.group(2), Packing::Bits20.group(2)), (12, 10));
+        assert_eq!((Packing::Bits24.block(2), Packing::Bits20.block(2)), (12, 10));
+        // one channel: groups of two; three channels: they end together after four moments
+        assert_eq!(Packing::Bits24.unpack(&[0, 1, 2, 3, 4, 5], 1), [0, 1, 4, 2, 3, 5]);
+        assert_eq!((Packing::Bits24.block(1), Packing::Bits20.block(3), Packing::Bits24.block(6)), (6, 30, 36));
     }
 }

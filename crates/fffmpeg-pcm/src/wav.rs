@@ -537,11 +537,6 @@ fn finish_open(
     };
     let mut ck = Chunker::new(input, data_start, data_end, &params);
     ck.keep_tail = true;
-    if let (Mode::Raw, true) = (&mode, params.bit_rate > 0) {
-        // the largest power of two of blocks that lasts a tenth of a second at most
-        let most = params.bit_rate / 80 / ck.block as u64;
-        ck.packet_blocks = 1 << most.clamp(1, 1 << 16).ilog2();
-    }
     let total = match mode {
         Mode::Blocks => {
             let t = ck.total_samples();
@@ -559,10 +554,14 @@ fn finish_open(
             }
         }
         _ => {
-            // Compressed payload: byte granular, packets of about 4 KiB in whole blocks.
+            // Compressed payload: byte granular, packets of whole blocks: the largest power of
+            // two of them that lasts a tenth of a second at most (without a rate about 4 KiB).
             let ba = ck.block;
             ck.block = 1;
-            ck.packet_blocks = if ba >= 4096 { ba } else { 4096 / ba * ba };
+            ck.packet_blocks = match params.bit_rate / 80 / ba as u64 {
+                _ if params.bit_rate == 0 || ba == 1 => (4096 / ba).max(1) * ba,
+                most => ba << most.clamp(1, 1 << 16).ilog2(),
+            };
             if fact > 0 && fact != 0xFFFF_FFFF {
                 Some(fact)
             } else {
@@ -746,7 +745,10 @@ impl Demuxer for WavDemuxer {
                     return Err(Error::unsupported("wav: cannot seek without a bit rate"));
                 }
                 let ts = ts_us.max(0) as u64;
-                let block = self.ck.block as u64;
+                let block = match self.mode {
+                    Mode::Raw => u64::from(p.block_align.max(1)),
+                    _ => self.ck.block as u64,
+                };
                 let mut off = (ts as u128 * p.bit_rate as u128 / 8_000_000) as u64 / block * block;
                 if let Some(e) = self.ck.end.or(self.ck.input.size()) {
                     off = off.min(e.saturating_sub(self.ck.start));
