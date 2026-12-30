@@ -328,11 +328,9 @@ pub fn quant(coef: &mut [Coef], mf: &[u16], bias: u32, shift: u32) -> u32 {
 pub fn quant_dc(v: i32, mf: u32, bias: u32, shift: u32) -> i32 {
     // (The sums of the DC values of a macroblock with 10 bits are below 2^17, factors below 2^14.)
     let a = ((v.unsigned_abs() * mf + 2 * bias) >> (shift + 1)).min(MAX_LEVEL as u32) as i32;
-    if v < 0 {
-        -a
-    } else {
-        a
-    }
+    // (The sign without a branch, which would be guessed wrong half of the time.)
+    let s = v >> 31;
+    (a ^ s) - s
 }
 
 /// Inverse quantisation of a 4x4 block (flat matrix): `c * V << (qp / 6)`.

@@ -98,9 +98,28 @@ fn nc_of(a: u8, b: u8) -> i32 {
     }
 }
 
+/// Up to 64 bits of a block, on their way to the writer.
+struct Codes<'a> {
+    w: &'a mut BitWriter,
+    v: u64,
+    n: u32,
+}
+
+impl Codes<'_> {
+    #[inline(always)]
+    fn put(&mut self, n: u32, v: u32) {
+        if self.n + n > 64 {
+            self.w.put_long(self.n, self.v);
+            (self.n, self.v) = (0, 0);
+        }
+        self.v = self.v << n | v as u64;
+        self.n += n;
+    }
+}
+
 /// `level_prefix` 15 and more: what is left of a level code after the shorter ones.
-#[inline(always)]
-fn escape(w: &mut crate::bits::Bits, rest: u32) {
+#[cold]
+fn escape(w: &mut Codes, rest: u32) {
     if rest < 1 << 12 {
         return w.put(28, 1 << 12 | rest);
     }
@@ -114,109 +133,114 @@ fn escape(w: &mut crate::bits::Bits, rest: u32) {
     w.put(4 + len, 1 << len | (rest - from));
 }
 
+/// Tables of lengths and codes as one, with rows of the same length.
+const fn joined<const N: usize>(len: &[&[u8]], bits: &[&[u8]], first: usize) -> [[(u8, u8); 16]; N] {
+    let mut t = [[(0, 0); 16]; N];
+    let mut i = 0;
+    while i < len.len() {
+        let mut k = 0;
+        while k < len[i].len() {
+            t[i + first][k] = (len[i][k], bits[i][k]);
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+/// `run_before` by the zeros that are left, 7 for more; nothing is written when there are none.
+static RUNS: [[(u8, u8); 16]; 8] = joined(&RUN_LEN, &RUN_BITS, 1);
+/// `total_zeros` by the number of coefficients.
+static ZEROS: [[(u8, u8); 16]; 16] = joined(&TOTAL_ZEROS_LEN, &TOTAL_ZEROS_BITS, 1);
+
 /// Write one residual block: the levels from `first` on, of `max`, in scan order (those
 /// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC
 /// (`max` is 4, or 8 with 4:2:2).
 #[inline(always)]
 fn cavlc_block_any(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
     debug_assert!(first + max <= 16);
+    static TAB: [u8; 9] = [0, 0, 1, 1, 2, 2, 2, 2, 3];
     let mut mask = (crate::pixel::nonzero16(levels) >> first) & ((1 << max) - 1);
     let n = mask.count_ones() as usize;
-    let tab = match nc {
-        i32::MIN..=1 => 0,
-        2..=3 => 1,
-        4..=7 => 2,
-        _ => 3,
-    };
+    let tab = TAB[nc.clamp(0, 8) as usize] as usize;
     if n == 0 && nc >= 0 {
         return w.put(COEFF_TOKEN_LEN[tab][0] as u32, COEFF_TOKEN_BITS[tab][0] as u32);
     }
-    // The levels from the highest frequency down, and the zeros before each of them.
+    // The levels from the highest frequency down, and the codes of the zeros before each of them.
     let mut lv = [0i32; 16];
-    let mut runs = [0u8; 16];
     let mut last = 31 - (mask | 1).leading_zeros();
     let tz = last as usize + 1 - n.max(1);
-    for i in 0..n {
-        lv[i & 15] = levels[(first + last as usize) & 15] as i32;
+    let mut left = tz;
+    let (mut run_len, mut run_bits) = (0u32, 0u64);
+    for l in &mut lv[..n] {
+        *l = levels[(first + last as usize) & 15] as i32;
         mask &= !(1 << last);
+        // (No zeros are left before the last one, or they need no code.)
         let next = 31 - (mask | 1).leading_zeros();
-        runs[i & 15] = (last - next).wrapping_sub(1) as u8;
+        let run = last.wrapping_sub(next + 1) as usize;
+        let (len, bits) = if mask == 0 { (0, 0) } else { RUNS[left.min(7)][run & 15] };
+        run_len += len as u32;
+        run_bits = run_bits << len | bits as u64;
+        left = left.wrapping_sub(run);
         last = next;
     }
-    let mut t1 = 0usize;
-    let mut signs = 0;
-    while t1 < n.min(3) && lv[t1].abs() == 1 {
-        signs = signs << 1 | (lv[t1] < 0) as u32;
-        t1 += 1;
-    }
+    // Ones at the end, up to three, and their signs.
+    let one = |i: usize| (lv[i].unsigned_abs() == 1) as usize;
+    let (a, b, c) = (one(0), one(0) & one(1), one(0) & one(1) & one(2));
+    let t1 = a + b + c;
+    let minus = |i: usize| (lv[i] as u32) >> 31;
+    let signs = (minus(0) << 2 | minus(1) << 1 | minus(2)) >> (3 - t1);
     let ti = 4 * n + t1;
-    let (len, bits) = if nc < 0 && max == 8 {
-        (CHROMA422_DC_TOKEN_LEN[ti], CHROMA422_DC_TOKEN_BITS[ti])
-    } else if nc < 0 {
-        (CHROMA_DC_TOKEN_LEN[ti], CHROMA_DC_TOKEN_BITS[ti])
-    } else {
+    let (len, bits) = if nc >= 0 {
         (COEFF_TOKEN_LEN[tab][ti], COEFF_TOKEN_BITS[tab][ti])
+    } else if max == 8 {
+        (CHROMA422_DC_TOKEN_LEN[ti], CHROMA422_DC_TOKEN_BITS[ti])
+    } else {
+        (CHROMA_DC_TOKEN_LEN[ti], CHROMA_DC_TOKEN_BITS[ti])
     };
-    let mut w = w.bits();
-    w.put(len as u32 + t1 as u32, (bits as u32) << t1 | signs);
-    if n == 0 {
-        return w.done();
-    }
-    let mut suffix_len = if n > 10 && t1 < 3 { 1u32 } else { 0 };
-    for (i, &l) in lv[..n].iter().enumerate().skip(t1) {
-        let mut code = if l > 0 { 2 * l - 2 } else { -2 * l - 1 } as u32;
-        if i == t1 && t1 < 3 {
-            code -= 2;
-        }
-        if suffix_len == 0 {
-            if code < 14 {
-                w.put(code + 1, 1);
-            } else if code < 30 {
-                w.put(19, 1 << 4 | (code - 14));
+    let mut w = Codes { w, v: (bits as u64) << t1 | signs as u64, n: len as u32 + t1 as u32 };
+    if n > t1 {
+        let mut suffix_len = (n > 10 && t1 < 3) as u32;
+        // The first cannot be a one unless there are three before it.
+        let mut less = if t1 < 3 { 2 } else { 0 };
+        for &l in &lv[t1..n] {
+            let code = 2 * l.unsigned_abs() - 2 + (l < 0) as u32 - less;
+            less = 0;
+            if suffix_len == 0 {
+                if code < 14 {
+                    w.put(code + 1, 1);
+                } else if code < 30 {
+                    w.put(19, 1 << 4 | (code - 14));
+                } else {
+                    escape(&mut w, code - 30);
+                }
+                suffix_len = 1;
+            } else if (code >> suffix_len) < 15 {
+                w.put((code >> suffix_len) + 1 + suffix_len, 1 << suffix_len | (code & ((1 << suffix_len) - 1)));
             } else {
-                escape(&mut w, code - 30);
+                escape(&mut w, code - (15 << suffix_len));
             }
-            suffix_len = 1;
-        } else if (code >> suffix_len) < 15 {
-            w.put((code >> suffix_len) + 1 + suffix_len, 1 << suffix_len | (code & ((1 << suffix_len) - 1)));
+            suffix_len += (l.unsigned_abs() > (3 << (suffix_len - 1)) && suffix_len < 6) as u32;
+        }
+    }
+    if n < max && n > 0 {
+        let (len, bits) = if nc >= 0 {
+            ZEROS[n][tz]
+        } else if max == 8 {
+            (CHROMA422_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA422_DC_TOTAL_ZEROS_BITS[n - 1][tz])
         } else {
-            escape(&mut w, code - (15 << suffix_len));
-        }
-        if l.unsigned_abs() > (3 << (suffix_len - 1)) && suffix_len < 6 {
-            suffix_len += 1;
-        }
+            (CHROMA_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA_DC_TOTAL_ZEROS_BITS[n - 1][tz])
+        };
+        run_len += len as u32;
+        // (All the zeros fit: at most 9 bits for their number, 3 for each run, and 8 more for long ones.)
+        run_bits |= (bits as u64) << (run_len - len as u32);
     }
-    // All the zeros fit: at most 9 bits for their number, 3 for each run, and 8 more for
-    // long ones.
-    let (mut len, mut bits) = (0u32, 0u64);
-    let mut add = |n: u8, v: u8| {
-        len += n as u32;
-        bits = bits << n | v as u64;
-    };
-    if n < max {
-        if nc < 0 && max == 8 {
-            add(CHROMA422_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA422_DC_TOTAL_ZEROS_BITS[n - 1][tz]);
-        } else if nc < 0 {
-            add(CHROMA_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA_DC_TOTAL_ZEROS_BITS[n - 1][tz]);
-        } else {
-            add(TOTAL_ZEROS_LEN[n - 1][tz], TOTAL_ZEROS_BITS[n - 1][tz]);
-        }
+    if w.n + run_len > 64 {
+        w.w.put_long(w.n, w.v);
+        return w.w.put_long(run_len, run_bits);
     }
-    let mut left = tz;
-    for &run in &runs[..n - 1] {
-        if left == 0 {
-            break;
-        }
-        let (t, run) = (left.min(7) - 1, run as usize);
-        add(RUN_LEN[t][run], RUN_BITS[t][run]);
-        left -= run;
-    }
-    if len > 32 {
-        w.put(len - 32, (bits >> 32) as u32);
-        len = 32;
-    }
-    w.put(len, bits as u32);
-    w.done();
+    // (There is a token at least.)
+    w.w.put_long(w.n + run_len, w.v << (run_len & 63) | run_bits);
 }
 
 /// [`cavlc_block_any`] for every processor.

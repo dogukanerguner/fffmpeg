@@ -644,9 +644,13 @@ impl<'a> MbEnc<'a> {
         let g = st.g;
         let mbi = g.mb(self.mbx, self.mby);
         st.class.set(mbi, md.class);
-        st.cbp.set(mbi, md.cbp);
+        // What only the contexts of CABAC look at is not needed without them.
+        let ctx = self.f.p.cabac || self.f.p.rd;
+        if ctx {
+            st.cbp.set(mbi, md.cbp);
+            st.chroma_mode.set(mbi, 0);
+        }
         st.qp.set(mbi, md.qp);
-        st.chroma_mode.set(mbi, 0);
         st.t8x8.set(mbi, md.t8x8 as u8);
         st.uni.set(mbi, (m.part == PART_16X16) as u8);
         if md.class == SKIP {
@@ -661,13 +665,15 @@ impl<'a> MbEnc<'a> {
         for y in 0..4 {
             let idx = g.b4(self.mbx * 4, self.mby * 4 + y);
             st.i4mode.set_run::<4>(idx, 2);
-            st.mvd[0].set_run::<4>(idx, [0; 2]);
-            st.mvd[1].set_run::<4>(idx, [0; 2]);
+            if ctx {
+                st.mvd[0].set_run::<4>(idx, [0; 2]);
+                st.mvd[1].set_run::<4>(idx, [0; 2]);
+            }
             if skip {
                 st.nnz.set_run::<4>(idx, 0);
             }
         }
-        for y in 0..2 {
+        for y in 0..if ctx { 2 } else { 0 } {
             let idx = g.b8(self.mbx * 2, self.mby * 2 + y);
             for x in 0..2 {
                 st.direct8.set(idx + x, (direct || m.pred[2 * y + x] == PRED_DIRECT) as u8);
@@ -704,6 +710,9 @@ impl<'a> MbEnc<'a> {
                     }
                     let d = [m.mv[list][i][0] - m.mvp[list][i][0], m.mv[list][i][1] - m.mvp[list][i][1]];
                     md.mvd[list][i] = d;
+                    if !ctx {
+                        continue;
+                    }
                     let a = [d[0].unsigned_abs().min(66) as u8, d[1].unsigned_abs().min(66) as u8];
                     for y in y4..y4 + h4 {
                         let idx = g.b4(self.mbx * 4 + x4, self.mby * 4 + y);
@@ -881,10 +890,14 @@ impl<'a> MbEnc<'a> {
 
         // ---- early skip: the prediction at the skip vector leaves no residual
         let mut skip_cost = 0;
+        // Is the prediction at the skip vector still in the reconstruction plane? (With `quick_intra`,
+        // choosing the intra mode does not write there.)
+        let mut kept = false;
         // What another vector has to beat for the macroblock not to be skipped after all.
         let mut doubt = 0;
         if p.fast_pskip && pskip_ok {
             self.mc_planes::<LUMA>(&skip_motion);
+            kept = p.quick_intra && !p.lossless;
             if self.rd {
                 // SAFETY: the macroblock is inside both planes.
                 skip_cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) };
@@ -1039,6 +1052,7 @@ impl<'a> MbEnc<'a> {
         // ---- intra
         let i16 = if self.intra_rivals() { self.i16_decide() } else { (0, u32::MAX) };
         if i16.1 < best.cost + best.cost / 4 {
+            kept = false;
             if let Some(c) = self.encode_intra(md, i16, best.cost) {
                 self.cost_sum += c as u64;
                 self.n_intra += 1;
@@ -1047,7 +1061,14 @@ impl<'a> MbEnc<'a> {
         }
         // ---- encode the inter winner
         self.cost_sum += best.cost as u64;
-        self.enc_inter(md, &best, INTER, None, pskip);
+        self.set_motion_all(&best);
+        if kept && best.part == PART_16X16 && best.refi[0][0] == 0 && best.mv[0][0] == pskip {
+            self.mc_planes::<CHROMA>(&best);
+        } else {
+            self.mc_motion(&best);
+        }
+        self.enc_inter_residual(md, None);
+        self.settle_inter(md, &best, INTER, pskip);
         if md.class == SKIP {
             self.n_skip += 1;
         }
