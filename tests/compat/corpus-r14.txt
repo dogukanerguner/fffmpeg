@@ -1,0 +1,31 @@
+# MPEG-4 part 2 video, made by ffmpeg's encoder (make_inputs.sh). ffmpeg decodes with one thread where pictures are
+# interlaced: with more, its B pictures there depend on the number of threads.
+
+@r14-m4-avi [mpeg4] stdout
+ffmpeg -v error -i $IN/m4.avi -f framemd5 - | grep -v '^#'
+
+@r14-m4-mp4-quarter [mpeg4] stdout
+ffmpeg -v error -i $IN/m4q.mp4 -f framemd5 - | grep -v '^#'
+
+@r14-m4-mkv-interlaced [mpeg4] stdout
+ffmpeg -v error -threads 1 -i $IN/m4i.mkv -f framemd5 - | grep -v '^#'
+
+@r14-m4-avi-xvid [mpeg4] stdout
+ffmpeg -v error -i $IN/m4x.avi -f framemd5 - | grep -v '^#'
+
+@r14-m4-seek [mpeg4] stdout
+ffmpeg -v error -ss 1 -i $IN/m4q.mp4 -frames:v 5 -f framemd5 - | grep -v '^#'
+
+@r14-m4-showinfo [mpeg4] stdout
+ffmpeg -v info -i $IN/m4.avi -vf showinfo -f null - 2>&1 | grep -o 'pts: *[0-9]* .*type:[IPBS]' | sed 's/duration.*fmt/fmt/'
+
+@r14-m4-probe-avi [mpeg4] stdout
+ffprobe -v error -show_entries stream=codec_name,profile,level,has_b_frames,pix_fmt,chroma_location,quarter_sample,divx_packed,sample_aspect_ratio,display_aspect_ratio $IN/m4.avi
+ffprobe -v error -show_entries frame=pts,pkt_dts,best_effort_timestamp,pict_type,key_frame -of csv=p=0 $IN/m4.avi
+
+@r14-m4-probe-mp4 [mpeg4] stdout
+ffprobe -v error -show_streams $IN/m4q.mp4 | grep -v -e bit_rate -e DISPOSITION
+ffprobe -v error -show_entries frame=pts,pict_type,interlaced_frame -of csv=p=0 $IN/m4q.mp4
+
+@r14-m4-to-h264 [mpeg4] lossy:o.mp4
+ffmpeg -y -v error -i $IN/m4.avi -c:v libx264 -crf 23 o.mp4

@@ -128,7 +128,15 @@ impl PacketState {
                 p.pts = None;
                 p.dts = None;
             }
-            "avi" => p.pos = p.pos.map(|x| x + 8),
+            "avi" => {
+                p.pos = p.pos.map(|x| x + 8);
+                // ffmpeg knows the time of B pictures only, as the others may be shown later
+                let first = p.data.windows(5).find(|w| w[..4] == [0, 0, 1, 0xb6]).map(|w| w[4] >> 6);
+                if s.codec_id == CodecId::Mpeg4 && s.has_b_frames == 1 && first != Some(2) {
+                    side.order = p.pts;
+                    p.pts = None;
+                }
+            }
             "yuv4mpegpipe" => p.pos = p.pos.map(|x| x + 6),
             "png_pipe" | "jpeg_pipe" | "bmp_pipe" | "webp_pipe" | "tiff_pipe" | "ppm_pipe" | "pgm_pipe"
             | "pbm_pipe" | "pam_pipe" | "qoi_pipe" => p.pos = p.pos.or(Some(0)),
@@ -269,6 +277,11 @@ pub struct FrameMaker {
     hevc_user_data: bool,
     /// MPEG-2: the sequence has no interlaced pictures.
     progressive_sequence: bool,
+    #[cfg(feature = "mpeg12")]
+    mpeg4: fffmpeg_mpeg12::Mpeg4Pictures,
+    /// B pictures are in the packets of others; how many packets there were.
+    packed: bool,
+    sent: i64,
 }
 
 impl FrameMaker {
@@ -303,7 +316,15 @@ impl FrameMaker {
             hevc_pps: Default::default(),
             hevc_user_data: false,
             progressive_sequence: false,
+            #[cfg(feature = "mpeg12")]
+            mpeg4: Default::default(),
+            packed: s.private.iter().any(|(k, v)| *k == "divx_packed" && v == "true"),
+            sent: 0,
         };
+        #[cfg(feature = "mpeg12")]
+        if s.codec_id == CodecId::Mpeg4 {
+            maker.mpeg4.next(&s.extradata);
+        }
         if s.codec_id == CodecId::Hevc {
             use super::hevc;
             match hevc::Config::parse(&s.extradata) {
@@ -464,6 +485,20 @@ impl FrameMaker {
                     }
                 }
             }
+            #[cfg(feature = "mpeg12")]
+            CodecId::Mpeg4 => {
+                use fffmpeg_core::PictureType;
+                if let Some((kind, interlaced, top)) = self.mpeg4.next(&p.data) {
+                    f.pict_type = match kind {
+                        PictureType::I => 'I',
+                        PictureType::B => 'B',
+                        PictureType::S => 'S',
+                        _ => 'P',
+                    };
+                    f.key = f.pict_type == 'I';
+                    (f.interlaced, f.top_field_first) = (interlaced, top);
+                }
+            }
             CodecId::Vp9 => {
                 // frame marker, profile, show_existing_frame, frame_type
                 if let Some(b) = p.data.first() {
@@ -504,12 +539,20 @@ impl FrameMaker {
                     return Vec::new();
                 }
                 f.order = p.pts.or(side.order);
+                if self.packed {
+                    // (packets of packed B pictures have times that say nothing about the order)
+                    self.sent += 1;
+                    f.order = Some(if f.pict_type == 'B' { i64::MIN } else { self.sent });
+                }
                 // keep the frames ordered by presentation time; the earliest leaves first
                 let at = self.pending.iter().position(|q| q.order > f.order).unwrap_or(self.pending.len());
                 self.pending.insert(at, f);
                 if self.pending.len() > self.delay {
                     let mut out = self.pending.remove(0);
                     out.pkt_dts = p.dts;
+                    if out.pts.is_none() && s.codec_id == CodecId::Mpeg4 {
+                        out.best_effort = p.dts;
+                    }
                     vec![out]
                 } else {
                     Vec::new()
@@ -582,8 +625,13 @@ impl FrameMaker {
     }
 
     /// The frames left in the decoder at the end of the stream.
-    pub fn flush(&mut self, _s: &StreamInfo) -> Vec<FrameOut> {
-        std::mem::take(&mut self.pending)
+    pub fn flush(&mut self, s: &StreamInfo) -> Vec<FrameOut> {
+        let mut left = std::mem::take(&mut self.pending);
+        if s.codec_id == CodecId::Mpeg4 {
+            // (no packet brings these out whose time could stand for theirs)
+            left.iter_mut().filter(|f| f.pts.is_none()).for_each(|f| f.best_effort = None);
+        }
+        left
     }
 }
 

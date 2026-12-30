@@ -712,6 +712,7 @@ impl Filter for Select {
             PictureType::I => 1.0,
             PictureType::P => 2.0,
             PictureType::B => 3.0,
+            PictureType::S => 4.0,
             PictureType::Unknown => 0.0,
         };
         v[31] = f.key as u8 as f64;

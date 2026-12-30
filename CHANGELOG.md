@@ -12,6 +12,9 @@
 - `rtp://` with B pictures: they leave when they are due to be shown at the earliest, so that receivers that go by the arrival of packets (GStreamer's
   `sdpdemux`) have the sound in its place. Our multicast input joins on the network where the server is.
 - `extrastereo`, `stereowiden`, `stereotools`, `haas` and `avectorscope` take mono and surround sound, as in ffmpeg: it is converted to stereo for them.
+- **MPEG-4 part 2 video is decoded** (Xvid, DivX, `mpeg4`; in AVI, MP4, Matroska and all other containers): Simple and Advanced Simple profile,
+  with packed B pictures. The pictures are ffmpeg's; see the README for the exceptions. `fffprobe` shows profile, level, `quarter_sample`,
+  `divx_packed` and the type of each picture.
 - **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
   same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
 - HE-AAC decoding: a damaged frame can no longer turn the samples after it into something that is not a number.

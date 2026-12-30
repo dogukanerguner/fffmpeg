@@ -253,6 +253,7 @@ impl VideoFilter for DrawText {
             PictureType::I => 'I',
             PictureType::P => 'P',
             PictureType::B => 'B',
+            PictureType::S => 'S',
             PictureType::Unknown => '?',
         };
         set(&mut self.vals, &["w", "W", "main_w"], frame.width as f64);

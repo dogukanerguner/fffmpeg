@@ -207,6 +207,7 @@ pub fn pict_char(t: PictureType) -> char {
         PictureType::I => 'I',
         PictureType::P => 'P',
         PictureType::B => 'B',
+        PictureType::S => 'S',
         PictureType::Unknown => '?',
     }
 }

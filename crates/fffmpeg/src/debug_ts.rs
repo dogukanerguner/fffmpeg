@@ -74,6 +74,7 @@ pub fn decoded(label: &str, f: &Frame) {
                 PictureType::I => 1,
                 PictureType::P => 2,
                 PictureType::B => 3,
+                PictureType::S => 4,
             };
             (v.duration, format!(" keyframe:{} frame_type:{kind}", u8::from(v.key)))
         }

@@ -578,7 +578,8 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         #[cfg(feature = "mp4")]
         CodecId::Av1 => av1_details(info, s, data),
         CodecId::Mpeg1Video | CodecId::Mpeg2Video => mpeg12_details(info, s, data),
-        CodecId::Mpeg4 if s.params.b_pictures => info.has_b_frames = 1,
+        #[cfg(feature = "mpeg12")]
+        CodecId::Mpeg4 => mpeg4_details(info, s, data),
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
         #[cfg(feature = "image")]
@@ -828,6 +829,48 @@ fn mpeg12_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
         if !mpeg2 {
             info.bit_rate = Some(rate * 400);
         }
+    }
+}
+
+/// MPEG-4 part 2: the headers are in the configuration of the container, in the first packet, or
+/// in both.
+#[cfg(feature = "mpeg12")]
+fn mpeg4_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
+    let Some(h) = fffmpeg_mpeg12::mpeg4_headers(&[&s.params.extradata, first]) else {
+        info.has_b_frames = i64::from(s.params.b_pictures);
+        return;
+    };
+    info.has_b_frames = i64::from(h.reorders || s.params.b_pictures);
+    info.pix_fmt = info.pix_fmt.take().or(Some("yuv420p".into()));
+    info.chroma_location = Some("left");
+    if info.codec_sar.is_none() {
+        info.codec_sar = Some(h.sar.map_or((1, 1), |r| (r.num, r.den)));
+    }
+    info.private.push(("quarter_sample", h.quarter.to_string()));
+    info.private.push(("divx_packed", h.packed.to_string()));
+    const PROFILES: [&str; 16] = [
+        "Simple Profile",
+        "Simple Scalable Profile",
+        "Core Profile",
+        "Main Profile",
+        "N-bit Profile",
+        "Scalable Texture Profile",
+        "Simple Face Animation Profile",
+        "Basic Animated Texture Profile",
+        "Hybrid Profile",
+        "Advanced Real Time Simple Profile",
+        "Code Scalable Profile",
+        "Advanced Coding Profile",
+        "Advanced Core Profile",
+        "Advanced Scalable Texture Profile",
+        "Simple Studio Profile",
+        "Advanced Simple Profile",
+    ];
+    // (two numbers that are not given to any level)
+    if let Some(v) = h.profile.filter(|v| !matches!(v, 0x20 | 0x48)) {
+        info.profile = Some(PROFILES[usize::from(v >> 4)].into());
+        info.level = if v == 8 { 0 } else { i64::from(v & 15) };
+        info.mime = Some("mp4v.20".into());
     }
 }
 
