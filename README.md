@@ -673,6 +673,8 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
 | 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
 
+**On synthetic and screen-like pictures 4:2:2 and 4:4:4 need more bits than libx264**: a test pattern in 1080p at `medium`, CRF 23 came out 16 % (4:2:2) and 43 % (4:4:4) larger at the same PSNR, where 4:2:0 was level and 10-bit 4:2:0 was 20 % smaller. The figures above are of camera pictures.
+
 So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
@@ -884,29 +886,34 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.58× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.88× |
+| Intel Xeon Platinum 8370C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 71 | 9 | 0 | 1.81× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 80 | 0 | 0 | 2.17× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
-(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
-**The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
-two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
-SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
-1.97× and 2.24×.
-Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
-a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs. The two Linux tables
+are of the code of 0.7.1, measured just before the version number changed.)
+**The nine ties on x86-64 are seven H.265 decoding jobs and the native H.264 encoder at `veryfast` and `medium`** (0.97–1.08×). H.265
+decoding on x86-64 depends on the processor: on this Xeon 8370C it is level with ffmpeg, on the AMD EPYC runners that
+other runs got it was 1.12–1.17×. MPEG-2, which took two to four times as long as ffmpeg's in 0.7.0, is ahead in every
+row now (1.1–1.6× on x86-64 in this run, 1.2–2.0× on AArch64).
+**Corrections in 0.7.1:** the row "WAV 44.1k → 48k resample" of earlier tables did not resample (its input was 48 kHz
+already); the real job is 1.85× on x86-64 and 2.66× on AArch64. The PSNR figures of the MJPEG and SVT-AV1 rows were
+computed against the wrong pictures. Every job is now checked for doing what its label says, and one that does not gets
+no ratio.
 
-**The slowest and the closest jobs on x86-64:**
+**The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 1080p → MPEG-2 (8 Mbit/s, 2 B pictures) | 0.819 s | 3.081 s | 0.27× |
-| MPEG-2 1080p decode → null | 0.154 s | 0.315 s | 0.49× |
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.574 s | 1.406 s | 1.12× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 2.064 s | 1.836 s | 1.12× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 2.465 s | 2.192 s | 1.12× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.173 s | 2.796 s | 1.13× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 5.846 s | 5.079 s | 1.15× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 10.075 s | 10.404 s | 0.97× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (one thread) | 11.709 s | 11.922 s | 0.98× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 9.066 s | 8.904 s | 1.02× |
+| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (one thread) | 11.471 s | 11.223 s | 1.02× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (all cores) | 5.148 s | 4.991 s | 1.03× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 2.720 s | 2.591 s | 1.05× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.786 s | 4.537 s | 1.05× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 3.987 s | 3.715 s | 1.07× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 5.648 s | 5.244 s | 1.08× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,

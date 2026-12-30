@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-12-30
 
+- WHIP: when the server begins the DTLS handshake, the first pictures could overtake our last message of it and were lost.
 - **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
   at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
