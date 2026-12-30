@@ -3,9 +3,10 @@
 #
 #   scripts/rtp-servers.sh path/to/fffmpeg [ffmpeg] [gstreamer] [mediamtx] [live555] [icecast]
 #
-# ffmpeg      rtp:// with a session description, RTP/MPEG-TS and RTSP publishing, both ways
+# ffmpeg      rtp:// and srtp:// with a session description, RTP/MPEG-TS and RTSP publishing, both ways
 # gstreamer   the same with its elements; its RTSP server through an HTTP tunnel and by multicast
-# mediamtx    publishing over TCP, UDP and TLS, with passwords; pulling by multicast; it as a player of ours
+# mediamtx    publishing over TCP, UDP and TLS, with passwords; pulling by multicast; it as a player of ours, also
+#             by multicast
 # live555     an HTTP tunnel
 # icecast     a source for it, also encrypted, and what a listener gets
 #
@@ -56,13 +57,16 @@ apart() {
 }
 
 port=21000
+KEY=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd; KEYHEX=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d
 # session NAME SENDER RECEIVER SOURCE: two rtp:// outputs, and the description of both. LATE=1:
-# the receiver comes when the sender is running already. AT: another address; WITH: options for the sound.
+# the receiver comes when the sender is running already. AT: another address; WITH: options for the sound;
+# SUITE: encrypted, with a dummy key.
 session() {
-  local s r; port=$((port + 10)); rm -f s.sdp got.mkv
-  local out=(-map 0:v -c copy -f rtp "rtp://${AT:-127.0.0.1}:$port" -map 0:a -c copy ${WITH:-} -f rtp "rtp://${AT:-127.0.0.1}:$((port + 4))" -sdp_file s.sdp)
+  local s r u; port=$((port + 10)); rm -f s.sdp got.mkv
+  local k=; u="rtp://${AT:-127.0.0.1}"; [ -n "${SUITE:-}" ] && k="-srtp_out_suite $SUITE -srtp_out_params $KEY" && u="s$u"
+  local out=(-map 0:v -c copy $k -f rtp "$u:$port" -map 0:a -c copy ${WITH:-} $k -f rtp "$u:$((port + 4))" -sdp_file s.sdp)
   [ -z "${LATE:-}" ] && "$2" -v error -nostdin -y -t 0.1 -i "$4" "${out[@]}" > /dev/null 2>&1
-  timeout -k 5 60 "$3" -v error -nostdin -y -protocol_whitelist file,udp,rtp -i "$([ -n "${LATE:-}" ] && while [ ! -s s.sdp ]; do sleep 0.1; done; echo s.sdp)" -t 5 -map 0 -c copy ${GET:-} got.mkv > rx.log 2>&1 & r=$!
+  timeout -k 5 60 "$3" -v error -nostdin -y -protocol_whitelist file,udp,rtp,srtp -i "$([ -n "${LATE:-}" ] && while [ ! -s s.sdp ]; do sleep 0.1; done; echo s.sdp)" -t 5 -map 0 -c copy ${GET:-} got.mkv > rx.log 2>&1 & r=$!
   [ -z "${LATE:-}" ] && sleep 1.5
   "$2" -v error -nostdin -re -i "$4" "${out[@]}" > tx.log 2>&1 & s=$!
   wait $r; r=$?
@@ -144,6 +148,16 @@ for s in $PEERS; do
       LOGIN=camera:dummypassword publish "rtsp, a password, $t, ffmpeg to ours" ffmpeg "$FF" h264-aac.mkv $t
       LOGIN=camera:dummypassword publish "rtsp, a password, $t, ours to ours" "$FF" "$FF" h264-aac.mkv $t
     done
+    for x in AES_CM_128_HMAC_SHA1_80 AES_CM_128_HMAC_SHA1_32; do
+      SUITE=$x session "srtp, $x, ours to ffmpeg" "$FF" ffmpeg h264-opus.mkv
+      SUITE=$x SHOWN=1 session "srtp, $x, ffmpeg to ffmpeg" ffmpeg ffmpeg h264-opus.mkv
+      SUITE=$x session "srtp, $x, ffmpeg to ours" ffmpeg "$FF" h264-opus.mkv anysync
+      SUITE=$x LATE=1 session "srtp, $x, ours to ours, late" "$FF" "$FF" bframes-aac.mkv
+    done
+    # by multicast, all of them the same packets
+    apart true; IN="sudo ip netns exec rtpc"
+    AT=10.77.0.1 WITH="-rtsp_transport udp_multicast+tcp" serve "serving by multicast" h264-opus.mkv "$IN $(plays ffmpeg udp_multicast)" "$IN $(plays "$FF" udp_multicast)" "$IN $(plays ffmpeg tcp)"
+    AT=10.77.0.1 LATE=1 WITH="-rtsp_transport udp_multicast -multicast_address 239.9.9.9 -ttl 2" serve "serving by multicast, one after the other" h264-aac.mkv "$IN $(plays ffmpeg udp_multicast)" "$IN $(plays "$FF" udp_multicast)"
     # AAC in its other packets (ffmpeg does not mark the ones it gets as keys, and copies none without -copyinkf)
     GET="-copyinkf:a"
     WITH="-rtpflags latm" session "rtp, LATM, ours to ffmpeg" "$FF" ffmpeg h264-aac.mkv
@@ -180,10 +194,10 @@ for s in $PEERS; do
         timeout -s INT -k 5 8 gst-launch-1.0 -e filesrc location=s.sdp ! sdpdemux name=d latency=200 \
           d.stream_0 ! queue ! ${2//!/ ! } ! matroskamux name=m ! filesink location=got.mkv d.stream_1 ! queue ! ${3//!/ ! } ! m. > rx.log 2>&1
         stop $p
-        # (B pictures: it shifts them against the sound; that ours are in step on the wire is checked by rtp-reports.py)
-        set -- "$1" $([ "$1" = bframes-aac ] && echo anysync hole)
+        # (B pictures: it goes by when packets arrive, and ours leave so that this fits)
+        set -- "$1" $([ "$1" = bframes-aac ] && echo hole)
         if [ "$tx" = ffmpeg ]; then SHOWN=1 judge "the same by ffmpeg" "$1.mkv" 5 0 rx.log
-        else judge "rtp, $1, ours to gstreamer${2:+ (sound: $2)}" "$1.mkv" 5 0 rx.log "${@:2}"; fi
+        else judge "rtp, $1, ours to gstreamer" "$1.mkv" 5 0 rx.log "${@:2}"; fi
       done
     done
     for x in "h264-aac h264parse!rtph264pay mpeg4 aacparse!rtpmp4gpay" "h264-opus h264parse!rtph264pay opus opusparse!rtpopuspay" "h265-opus h265parse!rtph265pay opus opusparse!rtpopuspay"; do
@@ -204,6 +218,32 @@ for s in $PEERS; do
       stop $p
       judge "rtp, $1, gstreamer to ours" "$1.mkv" 5 $r rx.log
     done
+    # SRTP by its elements, which know no descriptions: ours to it, and it to ours
+    for a in 80 32; do
+      suite=AES_CM_128_HMAC_SHA1_$a; port=$((port + 10)); rm -f got.mkv
+      caps() { echo "application/x-srtp,media=$1,clock-rate=$2,encoding-name=$3,payload=$4,ssrc=(uint)$5,srtp-key=(buffer)$KEYHEX,srtp-cipher=aes-128-icm,srtp-auth=hmac-sha1-$a,srtcp-cipher=aes-128-icm,srtcp-auth=hmac-sha1-80"; }
+      timeout -s INT -k 5 9 gst-launch-1.0 -e udpsrc port=$port caps="$(caps video 90000 H264 96 77)" ! srtpdec ! rtph264depay ! h264parse ! queue ! matroskamux name=m ! filesink location=got.mkv \
+        udpsrc port=$((port + 4)) caps="$(caps audio 48000 OPUS 97 78)" ! srtpdec ! rtpopusdepay ! opusparse ! queue ! m. > rx.log 2>&1 & r=$!
+      sleep 1; k="-srtp_out_suite $suite -srtp_out_params $KEY"
+      timeout 30 "$FF" -v error -nostdin -re -i h264-opus.mkv -t 7 -map 0:v -c copy -ssrc 77 $k -f rtp "srtp://127.0.0.1:$port" -t 7 -map 0:a -c copy -ssrc 78 $k -f rtp "srtp://127.0.0.1:$((port + 4))" -sdp_file s.sdp > tx.log 2>&1
+      wait $r
+      # (without the reports: it takes the times of arrival)
+      judge "srtp, $suite, ours to gstreamer" h264-opus.mkv 4 0 rx.log anysync times
+      port=$((port + 10)); rm -f got.mkv
+      printf 'v=0\no=- 0 0 IN IP4 127.0.0.1\ns=G\nc=IN IP4 127.0.0.1\nt=0 0\nm=video %d RTP/SAVP 96\na=rtpmap:96 H264/90000\na=crypto:1 %s inline:%s\nm=audio %d RTP/SAVP 97\na=rtpmap:97 OPUS/48000/2\na=fmtp:97 sprop-stereo=0\na=crypto:1 %s inline:%s|2^31\n' \
+        $port $suite $KEY $((port + 2)) $suite $KEY > s.sdp
+      timeout -k 5 40 "$FF" -v error -nostdin -y -i s.sdp -t 5 -map 0 -c copy got.mkv > rx.log 2>&1 & r=$!
+      sleep 1
+      e="srtpenc key=$KEYHEX rtp-cipher=aes-128-icm rtp-auth=hmac-sha1-$a rtcp-cipher=aes-128-icm rtcp-auth=hmac-sha1-80"
+      gst-launch-1.0 rtpbin name=b filesrc location=h264-opus.mkv ! matroskademux name=d \
+        d. ! queue ! h264parse ! rtph264pay config-interval=-1 pt=96 ! b.send_rtp_sink_0 b.send_rtp_src_0 ! $e name=e0 e0.rtp_src_0 ! udpsink host=127.0.0.1 port=$port \
+        b.send_rtcp_src_0 ! e0.rtcp_sink_0 e0.rtcp_src_0 ! udpsink host=127.0.0.1 port=$((port + 1)) sync=false async=false \
+        d. ! queue ! opusparse ! rtpopuspay pt=97 ! b.send_rtp_sink_1 b.send_rtp_src_1 ! $e name=e1 e1.rtp_src_0 ! udpsink host=127.0.0.1 port=$((port + 2)) \
+        b.send_rtcp_src_1 ! e1.rtcp_sink_0 e1.rtcp_src_0 ! udpsink host=127.0.0.1 port=$((port + 3)) sync=false async=false > tx.log 2>&1 & p=$!
+      wait $r; r=$?
+      stop $p; [ $r = 0 ] || tail -3 tx.log
+      judge "srtp, $suite, gstreamer to ours" h264-opus.mkv 5 $r rx.log
+    done
     for t in tcp udp; do
       port=$((port + 10)); rm -f got.mkv
       timeout -k 5 40 "$FF" -v error -nostdin -y -listen_timeout 20 -i "rtsp://127.0.0.1:$port/live" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1 & r=$!
@@ -223,6 +263,8 @@ for s in $PEERS; do
       # (over UDP it gives pictures times by when they arrive)
       CHECK="anysync times" serve "serving bframes-aac, $t (sound: anysync)" bframes-aac.mkv "$(gst $t rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse)"
     done
+    apart true
+    AT=10.77.0.1 WITH="-rtsp_transport udp_multicast" serve "serving h264-opus by multicast" h264-opus.mkv "sudo ip netns exec rtpc $(gst udp-mcast rtph264depay!h264parse rtpopusdepay!opusparse)" "sudo ip netns exec rtpc $(plays "$FF" udp_multicast)"
     WITH="-rtpflags latm" serve "serving h264-aac as LATM" h264-aac.mkv "$(gst tcp rtph264depay!h264parse rtpmp4adepay!aacparse)"
     cat > gst.py <<P
 import gi
@@ -289,6 +331,10 @@ paths:
     source: rtsp://camera:dummypassword@127.0.0.1:18555/live
     rtspTransport: udp
     sourceOnDemand: yes
+  pulledgroup:
+    source: rtsp://camera:dummypassword@10.77.0.1:18556/live
+    rtspTransport: multicast
+    sourceOnDemand: yes
   ~^live/absolute:
     useAbsoluteTimestamp: yes
   all_others:
@@ -314,9 +360,10 @@ Y
     to "publishing to mediamtx, IPv6, tcp" "$FF" h264-opus.mkv "rtsp://[::1]:8554" live/six -rtsp_transport tcp
     to "publishing to mediamtx, IPv6, udp" "$FF" h264-opus.mkv "rtsp://[::1]:8554" live/sixu -rtsp_transport udp
     # it as a player of ours
-    for x in "tcp 18554 pulled" "udp 18555 pulledudp"; do
+    apart true
+    for x in "tcp 18554 pulled 127.0.0.1 udp+tcp" "udp 18555 pulledudp 127.0.0.1 udp+tcp" "multicast 18556 pulledgroup 10.77.0.1 udp_multicast"; do
       set -- $x; rm -f got.mkv
-      "$FF" -v error -nostdin -re -readrate_initial_burst 0 -stream_loop 2 -i h264-opus.mkv -t 25 -map 0 -c copy -rtsp_flags listen -listen_timeout 30 -f rtsp "rtsp://camera:dummypassword@127.0.0.1:$2/live" > tx.log 2>&1 & p=$!
+      "$FF" -v error -nostdin -re -readrate_initial_burst 0 -stream_loop 2 -i h264-opus.mkv -t 25 -map 0 -c copy -rtsp_flags listen -rtsp_transport "$5" -listen_timeout 30 -f rtsp "rtsp://camera:dummypassword@$4:$2/live" > tx.log 2>&1 & p=$!
       sleep 2
       timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport tcp -i "$u/$3" -t 4 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
       judge "mediamtx pulls from us, $1" h264-opus.mkv 4 $r rx.log anysync times

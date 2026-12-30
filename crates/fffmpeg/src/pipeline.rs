@@ -4534,7 +4534,7 @@ fn source_kind(i: &InputFile) -> crate::balance::Kind {
         #[cfg(not(unix))]
         false
     };
-    if ["udp", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "tcp", "unix"].contains(&scheme)
+    if ["udp", "rtp", "srtp", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "tcp", "unix"].contains(&scheme)
         || ["sdp", "whep"].contains(&i.format.name)
     {
         Kind::Live

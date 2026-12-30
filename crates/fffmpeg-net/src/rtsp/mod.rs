@@ -20,6 +20,7 @@
 //! The same without a server is in `session.rs` (`rtp://` and `.sdp`), sending in `out.rs`, serving players
 //! in `serve.rs`.
 mod client;
+mod keys;
 mod latm;
 mod listen;
 mod out;
@@ -43,6 +44,7 @@ use fffmpeg_core::io::{interrupted, url_scheme};
 use fffmpeg_core::{
     CodecParameters, Demuxer, Error, Input, MediaType, Metadata, Packet, ProbeData, Rational, Result, Stream,
 };
+use keys::Keys;
 use payload::{Payload, Unit};
 use std::collections::VecDeque;
 use std::io;
@@ -288,18 +290,28 @@ struct Pump {
 impl Pump {
     /// Channels are numbered like the interleaved ones: twice the number of the stream, plus
     /// one for reports. Only what comes from `from` counts; empty: from anywhere.
-    fn start(pairs: &[&Pair], from: Vec<IpAddr>) -> io::Result<Pump> {
+    /// `keys`: of the streams that are encrypted.
+    fn start(pairs: &[&Pair], from: Vec<IpAddr>, mut keys: Vec<Option<Keys>>) -> io::Result<Pump> {
+        keys.resize_with(pairs.len(), || None);
         let sockets: Vec<Arc<UdpSocket>> = pairs.iter().flat_map(|p| [p.media.clone(), p.reports.clone()]).collect();
         let stop = Arc::new(AtomicBool::new(false));
         let (send, data) = std::sync::mpsc::sync_channel(QUEUE);
         let stopped = stop.clone();
-        let thread =
-            std::thread::Builder::new().name("rtsp".into()).spawn(move || pump(&sockets, &from, &send, &stopped))?;
+        let thread = std::thread::Builder::new()
+            .name("rtsp".into())
+            .spawn(move || pump(&sockets, &from, &mut keys, &send, &stopped))?;
         Ok(Pump { data, stop, thread: Some(thread) })
     }
 }
 
-fn pump(sockets: &[Arc<UdpSocket>], from: &[IpAddr], send: &SyncSender<(u8, Vec<u8>)>, stop: &AtomicBool) {
+fn pump(
+    sockets: &[Arc<UdpSocket>],
+    from: &[IpAddr],
+    keys: &mut [Option<Keys>],
+    send: &SyncSender<(u8, Vec<u8>)>,
+    stop: &AtomicBool,
+) {
+    let mut strange = false;
     let mut buf = vec![0; 65536];
     let mut full = false;
     while !stop.load(Ordering::Relaxed) {
@@ -314,7 +326,21 @@ fn pump(sockets: &[Arc<UdpSocket>], from: &[IpAddr], send: &SyncSender<(u8, Vec<
                 if !from.is_empty() && !from.contains(&a.ip().to_canonical()) {
                     continue;
                 }
-                if send.try_send((i as u8, buf[..n].to_vec())).is_err() && !full {
+                let data = match &mut keys[i / 2] {
+                    None => buf[..n].to_vec(),
+                    Some(k) => {
+                        // (both may come to the same port)
+                        let report = i % 2 == 1 || buf.get(1).is_some_and(|t| (200..=207).contains(t));
+                        let Some(plain) = k.open(report, &buf[..n]) else {
+                            if !std::mem::replace(&mut strange, true) {
+                                warning!("srtp: packets that do not fit the key, or came twice, are left out");
+                            }
+                            continue;
+                        };
+                        plain
+                    }
+                };
+                if send.try_send((i as u8, data)).is_err() && !full {
                     full = true;
                     warning!("rtsp: reading is too slow, data is lost");
                 }
@@ -458,11 +484,17 @@ fn number_pair(text: &str) -> Option<(u16, u16)> {
 }
 
 /// The first of the ways a client can receive or send (`Transport` of its SETUP) that is allowed here.
+/// (By multicast only a server can send: `allowed` of a listener does not have it.)
 fn choose<'a>(wishes: &'a str, allowed: &[Lower]) -> Option<(Lower, &'a str)> {
     wishes.split(',').map(str::trim).find_map(|w| {
-        let lower = if w.contains("/TCP") { Lower::Tcp } else { Lower::Udp };
-        let has_ports = lower == Lower::Tcp || transport_field(w, "client_port").and_then(number_pair).is_some();
-        let known = w.to_ascii_uppercase().starts_with("RTP/AVP") && !w.contains("multicast");
+        let group = w.split(';').any(|f| f.trim().eq_ignore_ascii_case("multicast"));
+        let lower = match w.contains("/TCP") {
+            true => Lower::Tcp,
+            false if group => Lower::Multicast,
+            false => Lower::Udp,
+        };
+        let has_ports = lower != Lower::Udp || transport_field(w, "client_port").and_then(number_pair).is_some();
+        let known = w.to_ascii_uppercase().starts_with("RTP/AVP") && !(group && lower == Lower::Tcp);
         (known && has_ports && allowed.contains(&lower)).then_some((lower, w))
     })
 }
@@ -574,7 +606,15 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
                 return Err(Error::invalid(format!("rtsp: the server names no group: '{t}'")).into());
             };
             verbose!("rtsp: stream {} comes to {group}, port {}", n / 2, ports.0);
-            pair = Some(Pair::at(group, ports, None, o)?);
+            // (on the network where the server is)
+            let own = client.link.local()?.ip().to_canonical();
+            let p = pair.insert(Pair::at(group, ports, Some(own), o)?);
+            if let (true, IpAddr::V4(g)) = (own.is_loopback(), group) {
+                // It is this machine: servers may send into the network and not to themselves.
+                for s in [&p.media, &p.reports] {
+                    let _ = s.join_multicast_v4(&g, &std::net::Ipv4Addr::UNSPECIFIED);
+                }
+            }
             // It sends to a group from any of its addresses, not only from the one we know.
             if transport_field(&t, "source").and_then(|s| s.parse::<IpAddr>().ok()).is_none_or(|s| s.is_unspecified()) {
                 from_anywhere = true;
@@ -614,7 +654,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         Lower::Udp | Lower::Multicast => {
             // (what arrives by UDP is numbered by our sockets, whatever the server says)
             let pairs: Vec<&Pair> = tracks.iter().filter_map(|t| t.pair.as_ref()).collect();
-            Some(Pump::start(&pairs, if from_anywhere { Vec::new() } else { from })?)
+            Some(Pump::start(&pairs, if from_anywhere { Vec::new() } else { from }, Vec::new())?)
         }
     };
     let uri = client.control.clone();
@@ -1125,6 +1165,13 @@ mod tests {
         assert_eq!(get(&[("rtsp_transport", "udp_multicast")], false).unwrap(), [Multicast]);
         assert_eq!(get(&[("rtsp_transport", "http")], false).unwrap(), [Tcp]);
         assert_eq!(get(&[("allowed_media_types", "video")], false).unwrap(), [Udp, Tcp]);
+        let wish = |t, lower: &[Lower]| choose(t, lower).map(|(l, _)| l);
+        let group = "RTP/AVP/UDP;multicast, RTP/AVP/TCP;unicast;interleaved=0-1";
+        assert_eq!(wish(group, &[Udp, Tcp]), Some(Tcp));
+        assert_eq!(wish(group, &[Tcp, Multicast]), Some(Multicast));
+        assert_eq!(wish("RTP/AVP;multicast;client_port=1-2", &[Udp, Tcp]), None);
+        assert_eq!(wish("RTP/AVP;unicast;client_port=1-2", &[Udp, Multicast]), Some(Udp));
+        assert_eq!(wish("RTP/AVP;unicast;client_port=1-2", &[Multicast]), None);
         for bad in [
             [("rtsp_transport", "carrier_pigeon")],
             [("rtsp_transport", "http+tcp")],

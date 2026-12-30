@@ -318,6 +318,11 @@ impl Link {
         self.sock.tcp().s.peer_addr()
     }
 
+    /// Our own address of the connection.
+    pub fn local(&mut self) -> io::Result<std::net::SocketAddr> {
+        self.sock.tcp().s.local_addr()
+    }
+
     /// The timeout the user gave.
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout

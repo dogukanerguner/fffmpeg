@@ -83,20 +83,34 @@ fn descriptions() {
         (format!("{TWO} -c:a flac -f rtp rtp://127.0.0.1:{a}"), "Unsupported codec flac"),
         (format!("{TWO} -f mpegts rtp://127.0.0.1:{a}"), "-f rtp_mpegts"),
         (format!("{TWO} -f rtp there.rtp"), "rtp://host:port"),
+        (format!("{TWO} -f rtp srtp://127.0.0.1:{a}"), "-srtp_out_suite"),
+        (
+            format!("{TWO} -srtp_out_suite AES_CM_128_HMAC_SHA1_80 -srtp_out_params {KEY} -f rtp rtp://127.0.0.1:{a}"),
+            "srtp://",
+        ),
     ] {
         let o = finish(spawn(FFFMPEG, &args));
         assert!(!o.status.success() && text(&o.stderr).contains(want), "{args}: {}", text(&o.stderr));
     }
 }
 
-/// Both streams, whole, from one program to another.
-fn transfer(tx: &str, rx: &str) {
-    let d = Dir::new(&format!("{}{}", tx.len(), rx.len()));
+/// Of a key and a salt that everybody knows.
+const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd";
+
+/// Both streams, whole, from one program to another. `suite`: encrypted.
+fn transfer(tx: &str, rx: &str, suite: Option<&str>) {
+    let d = Dir::new(&format!("{}{}{}", tx.len(), rx.len(), suite.map_or(0, |s| s.len())));
     let (sdp, got): (_, PathBuf) = (d.0.join("x.sdp"), d.0.join("got.mkv"));
-    let out = format!("-sdp_file {} {}", sdp.display(), outputs(free_pair(), free_pair()));
+    let mut outputs = outputs(free_pair(), free_pair());
+    if let Some(s) = suite {
+        let with = format!("-srtp_out_suite {s} -srtp_out_params {KEY} -f rtp srtp://");
+        outputs = outputs.replace("-f rtp rtp://", &with);
+    }
+    let out = format!("-sdp_file {} {outputs}", sdp.display());
     // once for the description, and then for the receiver that has it
     assert!(finish(spawn(tx, &format!("-t 0.1 {TWO} {out}"))).status.success());
-    let args = format!("-protocol_whitelist file,udp,rtp -i {} -map 0 -c copy -t 1.5 {}", sdp.display(), got.display());
+    let args =
+        format!("-protocol_whitelist file,udp,rtp,srtp -i {} -map 0 -c copy -t 1.5 {}", sdp.display(), got.display());
     let receiver = spawn(rx, &args);
     std::thread::sleep(Duration::from_millis(1500));
     // (`-re` for each of the two inputs)
@@ -121,11 +135,16 @@ fn transfer(tx: &str, rx: &str) {
 
 #[test]
 fn both_ways() {
-    transfer(FFFMPEG, FFFMPEG);
+    const LONG: Option<&str> = Some("AES_CM_128_HMAC_SHA1_80");
+    const SHORT: Option<&str> = Some("AES_CM_128_HMAC_SHA1_32");
+    transfer(FFFMPEG, FFFMPEG, None);
+    transfer(FFFMPEG, FFFMPEG, LONG);
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         eprintln!("skipped: no ffmpeg");
         return;
     }
-    transfer(FFFMPEG, "ffmpeg");
-    transfer("ffmpeg", FFFMPEG);
+    for suite in [None, LONG, SHORT] {
+        transfer(FFFMPEG, "ffmpeg", suite);
+        transfer("ffmpeg", FFFMPEG, suite);
+    }
 }

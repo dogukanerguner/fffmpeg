@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **SRTP**: `srtp://` for `-f rtp` and `-f rtp_mpegts`, and `.sdp` inputs with `a=crypto`, with ffmpeg's options (`-srtp_out_suite`, `-srtp_out_params`, `-srtp_in_…`).
+- **Serving RTSP players by multicast**: `-rtsp_flags listen -rtsp_transport udp_multicast` sends every packet once, however many watch.
+- `rtp://` with B pictures: they leave when they are due to be shown at the earliest, so that receivers that go by the arrival of packets (GStreamer's
+  `sdpdemux`) have the sound in its place. Our multicast input joins on the network where the server is.
+- `extrastereo`, `stereowiden`, `stereotools`, `haas` and `avectorscope` take mono and surround sound, as in ffmpeg: it is converted to stereo for them.
 - **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
   same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
 - The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8

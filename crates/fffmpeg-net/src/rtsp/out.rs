@@ -13,9 +13,10 @@
 //!
 //! Options of `rtp` may stand in the query of the URL, too (`?rtcpport=...&ttl=...`).
 use super::client::{interleaved, Client, Url};
+use super::keys::{self, Keys};
 use super::pack::Packer;
 use super::send::{Clock, Flags, Sending};
-use super::serve::Serve;
+use super::serve::{Serve, Wish};
 use super::{bind_pair, control_url, failed, number_pair, sdp, transport_field, Lower, Options, Pair};
 use crate::log::{verbose, warning};
 use crate::udp;
@@ -84,7 +85,10 @@ impl Address {
                 "localaddr" => {
                     a.local = Some(v.parse().map_err(|_| bad(format!("invalid address '{v}' for option '{k}'")))?)
                 }
-                _ if k.starts_with("srtp_") => return Err(Error::Unsupported(format!("{url}: SRTP ({k})"))),
+                // (no message with the URL, which has the key)
+                _ if k.starts_with("srtp_") && in_url => {
+                    return Err(Error::arg(format!("rtp: '{k}' has to be an option, not a part of the URL")))
+                }
                 "timeout" | "listen_timeout" | "reorder_queue_size" | "max_delay" if in_url => {
                     a.query.push((k.to_string(), v.to_string()))
                 }
@@ -107,12 +111,15 @@ struct Way {
     reports: UdpSocket,
     to: SocketAddr,
     report_to: SocketAddr,
+    /// Without what encryption adds.
     size: usize,
+    keys: Option<Keys>,
 }
 
 impl Way {
     fn open(url: &str, options: &fffmpeg_core::Options) -> Result<Way> {
         let a = Address::parse(url, options)?;
+        let keys = keys::of_url(url, options, "out")?;
         if a.host.is_empty() {
             return Err(Error::arg(format!("{url}: a host to send to is required")));
         }
@@ -132,11 +139,18 @@ impl Way {
             reports: open(a.local_report_port.or(a.local_port.and_then(|p| p.checked_add(1))))?,
             to,
             report_to: SocketAddr::new(to.ip(), a.report_port()),
-            size: a.size.unwrap_or(packet_size(to.ip())),
+            size: a.size.unwrap_or(packet_size(to.ip())).saturating_sub(if keys.is_some() {
+                keys::OVERHEAD
+            } else {
+                0
+            }),
+            keys,
         })
     }
 
-    fn send(&self, report: bool, b: &[u8]) -> Result<()> {
+    fn send(&mut self, report: bool, b: &[u8]) -> Result<()> {
+        let sealed = self.keys.as_mut().map(|k| k.protect(report, b));
+        let b = sealed.as_deref().unwrap_or(b);
         match report {
             true => udp::send(&self.reports, b, self.report_to)?,
             false => udp::send(&self.media, b, self.to)?,
@@ -164,17 +178,33 @@ struct Rtp {
     open: Option<(Way, Sending)>,
     clock: Clock,
     description: Option<String>,
+    /// `None`: sound, which does not wait.
+    hold: Option<Hold>,
+}
+
+fn is_address(url: &str) -> Result<()> {
+    let scheme = url.split_once("://").map_or("", |(s, _)| s).to_ascii_lowercase();
+    match scheme == "rtp" || scheme == "srtp" {
+        true => Ok(()),
+        false => Err(Error::arg(format!("{url}: RTP is sent to an address, rtp://host:port"))),
+    }
 }
 
 /// `-f rtp`
 pub fn rtp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dyn Muxer>> {
     let url = out.name().to_string();
-    if !url.to_ascii_lowercase().starts_with("rtp://") {
-        return Err(Error::arg(format!("{url}: RTP is sent to an address, rtp://host:port")));
-    }
+    is_address(&url)?;
     Address::parse(&url, options)?;
+    keys::of_url(&url, options, "out")?;
     Flags::parse(options)?;
-    Ok(Box::new(Rtp { url, options: options.clone(), open: None, clock: Clock::default(), description: None }))
+    Ok(Box::new(Rtp {
+        url,
+        options: options.clone(),
+        open: None,
+        clock: Clock::default(),
+        description: None,
+        hold: None,
+    }))
 }
 
 impl Muxer for Rtp {
@@ -196,20 +226,30 @@ impl Muxer for Rtp {
         if way.report_to.port() != way.to.port().wrapping_add(1) {
             more = format!("a=rtcp:{}\r\n", way.report_to.port());
         }
+        more += &keys::describe(&self.options);
         let media = packer.describe(way.to.port(), &more);
         self.description = Some(sdp::write(metadata.get_ci("title").unwrap_or(""), Some(way.to.ip()), &media));
         let name = self.options.get("cname").map_or_else(own_name, str::to_string);
+        self.hold = (s.media_type() == MediaType::Video).then(Hold::default);
         self.open = Some((way, Sending::new(packer, flags, &name).numbered(&self.options)?));
         Ok(())
     }
 
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
         let Some((way, sending)) = &mut self.open else { return Ok(()) };
-        sending.write(p, &mut self.clock, &mut |report, b| way.send(report, b))
+        let clock = &mut self.clock;
+        let mut go = |p: &Packet| sending.write(p, clock, &mut |report, b| way.send(report, b));
+        match &mut self.hold {
+            Some(h) => h.alone(p, &mut go),
+            None => go(p),
+        }
     }
 
     fn write_trailer(&mut self) -> Result<()> {
         let Some((way, sending)) = &mut self.open else { return Ok(()) };
+        for p in self.hold.take().map(|h| h.queue).unwrap_or_default() {
+            sending.write(&p, &mut self.clock, &mut |report, b| way.send(report, b))?;
+        }
         sending.end(&mut self.clock, &mut |report, b| way.send(report, b))
     }
 
@@ -229,9 +269,7 @@ pub fn refuse_output(url: &str, _: &fffmpeg_core::Options) -> Result<Output> {
 
 /// Where the MPEG-TS muxer writes to for `-f rtp_mpegts`: whole packets, in RTP (RFC 2250).
 pub fn open_ts_output(url: &str, options: &fffmpeg_core::Options) -> Result<Output> {
-    if !url.to_ascii_lowercase().starts_with("rtp://") {
-        return Err(Error::arg(format!("{url}: RTP is sent to an address, rtp://host:port")));
-    }
+    is_address(url)?;
     let way = Way::open(url, options)?;
     let size = ((way.size.max(200) - 12) / 188).max(1) * 188;
     let w = TsWriter {
@@ -322,13 +360,34 @@ impl Hold {
         p.dts.or(p.pts).unwrap_or(0) as f64 * p.time_base.num as f64 / p.time_base.den.max(1) as f64
     }
 
-    /// What goes out now that `p` has come, in this order.
-    fn next(&mut self, p: &Packet, video: bool, go: &mut dyn FnMut(&Packet) -> Result<()>) -> Result<()> {
-        if let (true, Some(pts), Some(dts)) = (video, p.pts, p.dts) {
+    /// The same for pictures whose sound has an output of its own: that comes in step with them, so
+    /// their own times tell how late it is. (GStreamer's `sdpdemux` goes by when packets arrive.)
+    fn alone(&mut self, p: &Packet, go: &mut dyn FnMut(&Packet) -> Result<()>) -> Result<()> {
+        self.ahead(p);
+        if self.lead == 0.0 {
+            return go(p);
+        }
+        self.queue.push_back(p.clone());
+        let until = Hold::at(p) - self.lead + 0.0005;
+        while let Some(q) = self.queue.pop_front_if(|q| Hold::at(q) <= until) {
+            go(&q)?;
+        }
+        Ok(())
+    }
+
+    fn ahead(&mut self, p: &Packet) {
+        if let (Some(pts), Some(dts)) = (p.pts, p.dts) {
             let l = (pts - dts) as f64 * p.time_base.num as f64 / p.time_base.den.max(1) as f64;
             if l <= LEAD {
                 self.lead = self.lead.max(l);
             }
+        }
+    }
+
+    /// What goes out now that `p` has come, in this order.
+    fn next(&mut self, p: &Packet, video: bool, go: &mut dyn FnMut(&Packet) -> Result<()>) -> Result<()> {
+        if video {
+            self.ahead(p);
         }
         let lead = self.lead;
         if lead == 0.0 {
@@ -374,8 +433,10 @@ struct Record {
 pub fn rtsp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dyn Muxer>> {
     let url = Url::parse(out.name())?;
     let o = Options::parse(options, url.tls)?;
-    if o.lower.contains(&Lower::Multicast) {
-        return Err(Error::Unsupported("rtsp: sending to a server by multicast".into()));
+    if o.lower.contains(&Lower::Multicast) && !o.listen {
+        return Err(Error::Unsupported(
+            "rtsp: sending to a server by multicast (players can be served so: -rtsp_flags listen)".into(),
+        ));
     }
     let size = match options.get("pkt_size").map(|v| (v, v.trim().parse::<i64>())) {
         None | Some((_, Ok(-1))) => None,
@@ -384,7 +445,8 @@ pub fn rtsp_muxer(out: Output, options: &fffmpeg_core::Options) -> Result<Box<dy
     };
     let flags = Flags::parse(options)?;
     if o.listen {
-        return Ok(Box::new(Serve::new(url, o, flags, size, options)));
+        let multicast = if o.lower.contains(&Lower::Multicast) { Some(Wish::parse(options)?) } else { None };
+        return Ok(Box::new(Serve::new(url, o, flags, size, options, multicast)));
     }
     Ok(Box::new(Record {
         url,
@@ -611,6 +673,18 @@ mod tests {
         // without B pictures nothing waits
         let plain: Vec<Packet> = (0..3).flat_map(|i| [make(0, i * 40, i * 40), make(1, i * 40, i * 40)]).collect();
         assert_eq!(order(&plain), (vec![(0, 0), (1, 0), (0, 40), (1, 40), (0, 80), (1, 80)], 0));
+        // pictures without their sound: each when it is shown at the earliest
+        let (mut h, mut out) = (Hold::default(), Vec::new());
+        for i in 0..5 {
+            let mut now = Vec::new();
+            h.alone(&make(0, i * 40 + 80, i * 40), &mut |p| {
+                now.push(p.dts.unwrap());
+                Ok(())
+            })
+            .unwrap();
+            out.push(now);
+        }
+        assert_eq!((out, h.queue.len()), (vec![vec![], vec![], vec![0], vec![40], vec![80]], 2));
     }
 
     #[test]

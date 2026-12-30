@@ -493,6 +493,54 @@ fn serve_players() {
     TcpListener::bind(("127.0.0.1", port)).unwrap();
 }
 
+/// Players that receive by multicast get one and the same stream; others may come, too.
+#[test]
+fn serve_a_group() {
+    let port = free_port();
+    let o = options(&[
+        ("rtsp_flags", "listen"),
+        ("listen_timeout", "30"),
+        ("rtsp_transport", "udp_multicast+tcp"),
+        ("ttl", "0"),
+    ]);
+    let url = format!("rtsp://127.0.0.1:{port}/live");
+    let mut m = rtsp_muxer(Output::null(&url), &o).unwrap();
+    let play = |transport: &'static str| {
+        let url = url.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                match open(&url, &[("rtsp_transport", transport), ("timeout", "20000000")]) {
+                    Ok(mut d) => return all(&mut *d),
+                    Err(e) => assert!(
+                        e.to_string().contains("onnection") && start.elapsed() < Duration::from_secs(20),
+                        "{transport}: {e}"
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let first = play("udp_multicast");
+    m.write_header(&sources(), &Metadata::new()).unwrap();
+    let more = [play("udp_multicast"), play("tcp")];
+    std::thread::sleep(Duration::from_millis(1000));
+    for p in packets(3) {
+        m.write_packet(&p).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    m.write_trailer().unwrap();
+    for p in [first].into_iter().chain(more) {
+        check(&p.join().unwrap(), 3);
+    }
+    let bad = |pairs: &[(&str, &str)]| rtsp_muxer(Output::null(&url), &options(pairs)).err().map(|e| e.to_string());
+    let base = [("rtsp_flags", "listen"), ("rtsp_transport", "udp_multicast")];
+    for wrong in [("multicast_address", "10.0.0.1"), ("ttl", "256"), ("localaddr", "x")] {
+        assert!(bad(&[base[0], base[1], wrong]).is_some_and(|e| e.contains(wrong.0)), "{wrong:?}");
+    }
+    assert!(bad(&base[1..]).is_some());
+}
+
 /// A server that wants no UDP and a password, and what it is told.
 #[test]
 fn publish_to_a_server() {

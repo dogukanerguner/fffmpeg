@@ -12,10 +12,10 @@ use super::{bind_pair, choose, number_pair, sdp, transport_field, Lower, Options
 use crate::link::{Link, Listener};
 use crate::log::{verbose, warning};
 use fffmpeg_core::io::interrupted;
-use fffmpeg_core::{force_key, MediaType, Metadata, Muxer, Packet, Rational, Result, Stream};
+use fffmpeg_core::{force_key, Error, MediaType, Metadata, Muxer, Packet, Rational, Result, Stream};
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -31,6 +31,115 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_secs(60);
 /// At the end the queues are emptied for so long.
 const LAST: Duration = Duration::from_secs(5);
+
+/// Players that receive by multicast all get the same packets, sent once.
+struct Group {
+    to: IpAddr,
+    ttl: u32,
+    /// Of every stream: where it goes, and the socket for the packets and one for the reports.
+    ways: Vec<(u16, [UdpSocket; 2])>,
+    /// Stands for all of them; it plays while there are some.
+    player: Arc<Player>,
+    members: Mutex<usize>,
+}
+
+/// What the options say about multicast.
+pub struct Wish {
+    to: Option<IpAddr>,
+    ttl: u32,
+    interface: Option<IpAddr>,
+}
+
+impl Wish {
+    pub fn parse(options: &fffmpeg_core::Options) -> Result<Wish> {
+        let bad = |k: &str, v: &str| Error::arg(format!("rtsp: invalid value '{v}' for option '{k}'"));
+        let address = |k: &str| -> Result<Option<IpAddr>> {
+            options.get(k).map(|v| v.trim().parse().map_err(|_| bad(k, v))).transpose()
+        };
+        let to = address("multicast_address")?;
+        if to.is_some_and(|t| !t.is_multicast()) {
+            return Err(bad("multicast_address", options.get("multicast_address").unwrap_or("")));
+        }
+        let ttl = match options.get("ttl").map(|v| (v, v.trim().parse::<i64>())) {
+            None | Some((_, Ok(-1))) => 16,
+            Some((_, Ok(n @ 0..=255))) => n as u32,
+            Some((v, _)) => return Err(bad("ttl", v)),
+        };
+        Ok(Wish { to, ttl, interface: address("localaddr")? })
+    }
+}
+
+impl Group {
+    /// `at`: where the server listens; that says which network it is, if it is one address.
+    fn new(wish: &Wish, at: IpAddr, streams: usize, o: &Options) -> Result<Group> {
+        // without a wish one of the addresses for use within an organization (RFC 2365, 4291)
+        let r = super::random().to_be_bytes();
+        let to = wish.to.unwrap_or(match at {
+            IpAddr::V4(_) => [239, 255, r[0], r[1].clamp(1, 254)].into(),
+            IpAddr::V6(_) => {
+                let half = |a, b| u16::from_be_bytes([a, b]);
+                [0xff18, 0, 0, 0, 0, 0, half(r[0], r[1]) | 0x8000, half(r[2], r[3])].into()
+            }
+        });
+        let interface = wish.interface.or(Some(at).filter(|a| !a.is_unspecified() && a.is_ipv4() == to.is_ipv4()));
+        // (the ports are free here, too, so that players on this machine can have them)
+        let pairs = (0..streams).map(|_| bind_pair(to, o)).collect::<io::Result<Vec<_>>>()?;
+        let mut ways = Vec::new();
+        for p in &pairs {
+            let port = p.media.local_addr()?.port();
+            let open = || -> Result<UdpSocket> {
+                let s = crate::udp::socket("rtsp", &SocketAddr::new(to, port))?;
+                crate::udp::bind("rtsp", &s, SocketAddr::new(super::any(to), 0), false)?;
+                crate::udp::to_group("rtsp", &s, to, wish.ttl, interface)?;
+                Ok(s.into())
+            };
+            ways.push((port, [open()?, open()?]));
+        }
+        Ok(Group { to, ttl: wish.ttl, ways, player: Arc::default(), members: Mutex::new(0) })
+    }
+
+    /// Sends what comes, until the source ends.
+    fn run(&self) {
+        let mut failed = false;
+        loop {
+            let mut q = lock(&self.player.queue);
+            while q.items.is_empty() {
+                if q.over || q.gone {
+                    return;
+                }
+                q = self.player.more.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            let Some(item) = q.items.pop_front() else { continue };
+            q.bytes -= item.bytes.min(q.bytes);
+            drop(q);
+            let Some((port, sockets)) = self.ways.get(item.track) else { continue };
+            for (report, b) in &item.parts {
+                let to = SocketAddr::new(self.to, port + *report as u16);
+                if let Err(e) = crate::udp::send(&sockets[*report as usize], b, to) {
+                    if !std::mem::replace(&mut failed, true) {
+                        warning!("rtsp: cannot send to {to}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn join(&self) {
+        let mut n = lock(&self.members);
+        *n += 1;
+        lock(&self.player.queue).playing = true;
+    }
+
+    fn leave(&self) {
+        let mut n = lock(&self.members);
+        *n -= 1;
+        if *n == 0 {
+            let mut q = lock(&self.player.queue);
+            (q.playing, q.begun, q.bytes) = (false, false, 0);
+            q.items.clear();
+        }
+    }
+}
 
 /// What a packet of the source became.
 struct Item {
@@ -79,10 +188,12 @@ struct Shared {
     stop: AtomicBool,
     /// Asks the encoder for a key picture.
     wanted: Arc<AtomicBool>,
+    group: Option<Group>,
 }
 
 struct Running {
     shared: Arc<Shared>,
+    group: Option<JoinHandle<()>>,
     thread: Option<JoinHandle<()>>,
     tracks: Vec<Sending>,
     /// The stream whose key pictures are the places to begin; none: anywhere.
@@ -96,16 +207,24 @@ pub struct Serve {
     size: Option<usize>,
     wanted: Arc<AtomicBool>,
     clock: Clock,
+    multicast: Option<Wish>,
     running: Option<Running>,
 }
 
 impl Serve {
-    pub fn new(url: Url, mut o: Options, flags: Flags, size: Option<usize>, all: &fffmpeg_core::Options) -> Serve {
+    pub fn new(
+        url: Url,
+        mut o: Options,
+        flags: Flags,
+        size: Option<usize>,
+        all: &fffmpeg_core::Options,
+        multicast: Option<Wish>,
+    ) -> Serve {
         o.link.rw_timeout.get_or_insert(PATIENCE);
         let wanted = all.get(force_key::REQUESTS).map(force_key::requests).unwrap_or_default();
         // (over UDP nothing else tells a player that this is the end)
         let flags = Flags { send_bye: true, ..flags };
-        Serve { url, options: o, flags, size, wanted, clock: Clock::default(), running: None }
+        Serve { url, options: o, flags, size, wanted, clock: Clock::default(), multicast, running: None }
     }
 }
 
@@ -177,6 +296,7 @@ impl Shared {
 enum Way {
     Connection(u8),
     Ports(Pair),
+    Group,
 }
 
 /// One connection.
@@ -189,6 +309,30 @@ struct Visit<'a> {
     ways: Vec<Option<Way>>,
     /// When something came from there.
     heard: Instant,
+    /// It counts among those the group sends for.
+    member: bool,
+}
+
+impl Visit<'_> {
+    /// What it receives by multicast is wanted by one more, or one less.
+    fn member(&mut self, plays: bool) {
+        let Some(g) = &self.shared.group else { return };
+        if plays == self.member || plays && !self.ways.iter().flatten().any(|w| matches!(w, Way::Group)) {
+            return;
+        }
+        self.member = plays;
+        if plays {
+            g.join();
+        } else {
+            g.leave();
+        }
+    }
+}
+
+impl Drop for Visit<'_> {
+    fn drop(&mut self) {
+        self.member(false);
+    }
 }
 
 impl<'a> Visit<'a> {
@@ -202,6 +346,7 @@ impl<'a> Visit<'a> {
             peer,
             ways: (0..shared.count).map(|_| None).collect(),
             heard: Instant::now(),
+            member: false,
         })
     }
 
@@ -220,6 +365,7 @@ impl<'a> Visit<'a> {
             }
             let mut udp = false;
             for w in self.ways.iter().flatten() {
+                udp |= matches!(w, Way::Group);
                 if let Way::Ports(p) = w {
                     udp = true;
                     while let Ok((_, from)) = p.reports.recv_from(&mut buf) {
@@ -257,6 +403,7 @@ impl<'a> Visit<'a> {
                                 crate::udp::send(s, b, to)?;
                             }
                         }
+                        Way::Group => {}
                     }
                 }
             }
@@ -330,6 +477,10 @@ impl<'a> Visit<'a> {
                     let given = transport_field(wish, "interleaved").and_then(number_pair);
                     let a = given.map_or(i as u8 * 2, |(a, _)| a.min(254) as u8);
                     (Way::Connection(a), format!("RTP/AVP/TCP;unicast;interleaved={a}-{}", a + 1))
+                } else if let (Lower::Multicast, Some(g)) = (lower, &self.shared.group) {
+                    let port = g.ways[i].0;
+                    let t = format!("RTP/AVP;multicast;destination={};port={port}-{};ttl={}", g.to, port + 1, g.ttl);
+                    (Way::Group, t)
                 } else {
                     // To where the request came from, and nowhere else.
                     let (a, b) = transport_field(wish, "client_port").and_then(number_pair).unwrap_or_default();
@@ -344,6 +495,7 @@ impl<'a> Visit<'a> {
             }
             "PLAY" if self.ways.iter().any(Option::is_some) => {
                 c.reply(r, "200 OK", "Range: npt=now-\r\n")?;
+                self.member(true);
                 let mut q = lock(&self.player.queue);
                 if !q.playing {
                     (q.playing, q.begun) = (true, false);
@@ -361,6 +513,7 @@ impl<'a> Visit<'a> {
                 q.items.clear();
                 drop(q);
                 c.reply(r, "200 OK", "")?;
+                self.member(false);
             }
             "TEARDOWN" => {
                 c.reply(r, "200 OK", "")?;
@@ -409,6 +562,10 @@ impl Running {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.group.take() {
+            // (the source may end with an error, and what is left is of no use then)
+            let _ = t.join();
+        }
         // (whoever still writes to a player that takes nothing is left behind)
         if self.shared.connections.load(Ordering::Relaxed) == 0 {
             if let Some(t) = self.thread.take() {
@@ -426,6 +583,8 @@ impl Muxer for Serve {
         let (packers, media) = packers(streams, self.size.unwrap_or(packet_size(any)), self.flags)?;
         let tracks: Vec<_> = packers.into_iter().map(|p| Sending::new(p, self.flags, &own_name())).collect();
         let listener = Listener::open(&o.link, &self.url.host, self.url.port, self.url.tls)?;
+        let at = self.url.host.parse().unwrap_or(any);
+        let group = self.multicast.as_ref().map(|w| Group::new(w, at, streams.len(), o)).transpose()?;
         let shared = Arc::new(Shared {
             url: self.url.clone(),
             options: o.clone(),
@@ -438,11 +597,20 @@ impl Muxer for Serve {
             connections: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             wanted: self.wanted.clone(),
+            group,
         });
+        let mut group = None;
+        if let Some(g) = &shared.group {
+            verbose!("rtsp: by multicast to {}", g.to);
+            lock(&shared.players).push(g.player.clone());
+            let shared = shared.clone();
+            let run = move || shared.group.iter().for_each(Group::run);
+            group = Some(std::thread::Builder::new().name("rtsp group".into()).spawn(run)?);
+        }
         let there = shared.clone();
         let thread = std::thread::Builder::new().name("rtsp server".into()).spawn(move || there.listen(listener))?;
         let video = streams.iter().position(|s| s.media_type() == MediaType::Video);
-        let shared = self.running.insert(Running { shared, thread: Some(thread), tracks, video }).shared.clone();
+        let shared = self.running.insert(Running { shared, group, thread: Some(thread), tracks, video }).shared.clone();
         // The first player.
         let start = Instant::now();
         let mut players = lock(&shared.players);
