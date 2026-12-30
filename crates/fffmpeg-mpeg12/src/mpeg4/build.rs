@@ -307,9 +307,9 @@ impl Job<'_> {
             let out = &mut band.planes[p][at..];
             if self.habits.xvid {
                 if m.flags & INTRA != 0 {
-                    xvid::reconstruct::<false>(block, places, out, stride);
+                    xvid::reconstruct::<WIDE, false>(block, places, out, stride);
                 } else {
-                    xvid::reconstruct::<true>(block, places, out, stride);
+                    xvid::reconstruct::<WIDE, true>(block, places, out, stride);
                 }
             } else if m.flags & INTRA != 0 {
                 dct::reconstruct_known::<WIDE, false>(block, places, out, stride);

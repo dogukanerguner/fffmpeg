@@ -40,6 +40,8 @@ pub(super) struct Habits {
     pub fields: bool,
     /// Pictures go on beyond what is shown, not beyond the last macroblock.
     pub edge: bool,
+    /// Global motion is written in a way of its own (DivX 5.0.0 before build 481).
+    pub early: bool,
     /// Which name counts if there are several.
     pub rank: u8,
 }
@@ -49,7 +51,7 @@ impl Habits {
     /// which one is taken for the first.
     pub fn of_tag(tag: u32) -> Habits {
         match &tag.to_le_bytes().map(|c| c.to_ascii_uppercase()) {
-            b"XVID" | b"XVIX" | b"RMP4" => Habits { xvid: true, chroma: 1, fields: false, edge: true, rank: 0 },
+            b"XVID" | b"XVIX" | b"RMP4" => Habits { xvid: true, chroma: 1, edge: true, ..Habits::default() },
             _ => Habits::default(),
         }
     }
@@ -65,9 +67,9 @@ impl Habits {
             return Some(Habits {
                 xvid: true,
                 chroma: u8::from(build <= 1),
-                fields: false,
                 edge: build <= 12,
                 rank: 3,
+                ..Habits::default()
             });
         }
         if let Some(rest) = user.strip_prefix(b"Lavc") {
@@ -83,7 +85,29 @@ impl Habits {
             503.. => 2,
             _ => 0,
         };
-        Some(Habits { xvid: false, chroma, fields: true, edge: version < 500, rank: 2 })
+        Some(Habits {
+            xvid: false,
+            chroma,
+            fields: true,
+            edge: version < 500,
+            early: version == 500 && build < 481,
+            rank: 2,
+        })
+    }
+
+    /// Refuse what would not give the pictures that ffmpeg makes of it.
+    pub fn check(&self, tag: u32, layer: &Layer) -> Result<()> {
+        let (w, h) = (layer.width, layer.height);
+        if self.edge && (w % 2 != 0 || h % 2 != 0 || layer.interlaced && h % 4 != 0) {
+            return Err(unsupported("this size in a stream of Xvid before 1.0 or DivX 4"));
+        }
+        if self.early && layer.sprite.is_some() {
+            return Err(unsupported("the global motion of early DivX 5"));
+        }
+        if layer.interlaced && tag.to_le_bytes().eq_ignore_ascii_case(b"XVIX") {
+            return Err(unsupported("an interlaced stream with the tag XVIX"));
+        }
+        Ok(())
     }
 }
 

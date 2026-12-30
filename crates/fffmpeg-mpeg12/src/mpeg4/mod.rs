@@ -322,6 +322,7 @@ impl Mpeg4Decoder {
         if layer.partitioned {
             return Err(Error::unsupported("mpeg4: data partitioning is not supported"));
         }
+        self.habits.check(self.params.codec_tag, &layer)?;
         let refs = match pic.kind {
             Kind::I => [None, None],
             Kind::B => self.refs.clone(),

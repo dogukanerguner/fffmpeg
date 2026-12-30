@@ -1232,9 +1232,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
 * **MPEG-4 part 2 decoder**: the pictures are those of `ffmpeg -threads 1`. In interlaced streams with B pictures ffmpeg's own output
   changes with the number of its threads; ours does not. As in ffmpeg, a stream that names Xvid is decoded with Xvid's transform, and
-  some faults of old Xvid and DivX encoders are made up for. Not the same as ffmpeg's: streams of Xvid before 1.0 and DivX 4 with an odd
-  width or height, or interlaced with a height that is not a multiple of 4, interlaced files with the tag `XVIX`, global motion of early builds of DivX 5, and coefficients far beyond
-  what the transform is made for. Refused: data partitioning, complexity estimation, shapes, scalability, other than 8 bits and 4:2:0.
+  some faults of old Xvid and DivX encoders are made up for. Refused, as our pictures would not be ffmpeg's: streams of Xvid before 1.0 (or with
+  only the tag `XVID` and no version) and DivX 4 with an odd width or height, or interlaced with a height that is not a multiple of 4; interlaced
+  files with the tag `XVIX`; global motion of DivX 5.0.0 before build 481. Not the same as ffmpeg's: coefficients far beyond what the transform is
+  made for, and the times in packed files with misplaced pictures. Also refused: data partitioning, complexity estimation, shapes, scalability, other than 8 bits and 4:2:0.
   Damaged pictures are reported and not concealed the way ffmpeg does it.
 * **MPEG-4 part 2 speed**: two camera clips in 1080p that ffmpeg coded with `-q:v 4 -bf 2 -flags +mv4`, `scripts/bench.py` on GitHub's runners with four
   CPUs, times as fast as ffmpeg 8.0.1. With one thread: Neoverse-V3 1.18 and 1.27, Xeon 6975P-C 1.21 and 1.19; on all cores 1.23 and 1.47, 1.07 and

@@ -105,3 +105,27 @@ fn headers_are_described() {
     assert_eq!((h.profile, h.reorders, h.quarter, h.packed), (Some(0xf5), true, true, false));
     assert!(mpeg4_headers(&[b"no header"]).is_none());
 }
+
+#[test]
+fn what_would_differ_is_refused() {
+    let data = STREAMS[0].0;
+    let (_, from, to) = *units(data).iter().find(|u| (0x20..=0x2f).contains(&u.0)).unwrap();
+    let plain = Layer::parse(&mut Bits::new(&data[from + 4..to])).unwrap();
+    let layer = |width, height, interlaced, sprite| Layer { width, height, interlaced, sprite, ..plain.clone() };
+    let refused = |user: &[u8], tag: &[u8; 4], l: Layer| {
+        Habits::of(user).unwrap_or_default().check(u32::from_le_bytes(*tag), &l).is_err()
+    };
+    for old in [&b"XviD0012"[..], b"DivX413b1"] {
+        assert!(refused(old, b"XVID", layer(63, 48, false, None)));
+        assert!(refused(old, b"XVID", layer(64, 47, false, None)));
+        assert!(refused(old, b"XVID", layer(64, 46, true, None)));
+        assert!(!refused(old, b"XVID", layer(64, 46, false, None)));
+    }
+    for new in [&b"XviD0062"[..], b"DivX503b1009", b"Lavc60.1", b""] {
+        assert!(!refused(new, b"XVID", layer(63, 47, true, Some((1, 2)))));
+    }
+    assert!(refused(b"DivX500b413", b"DX50", layer(64, 48, false, Some((1, 2)))));
+    assert!(!refused(b"DivX500b413", b"DX50", layer(64, 48, false, None)));
+    assert!(!refused(b"DivX500b481", b"DX50", layer(64, 48, false, Some((1, 2)))));
+    assert!(refused(b"", b"xvix", layer(64, 48, true, None)));
+}
