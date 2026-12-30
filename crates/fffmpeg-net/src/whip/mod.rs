@@ -216,6 +216,8 @@ struct Shared {
     relay: bool,
     session: Mutex<Session>,
     changed: Condvar,
+    /// The handshake is over, and our last message of it is on its way.
+    open: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -258,12 +260,17 @@ impl Shared {
                 Some((from, data)) => s.input(from, data, Instant::now(), &mut out),
                 None => s.poll(Instant::now(), &mut out),
             }
-            if s.is_ready() || s.failure().is_some() {
-                self.changed.notify_all();
-            }
+            let (ready, over) = (s.is_ready(), s.failure().is_some());
             drop(s);
             self.send(&out);
             out.clear();
+            // Not before that: media that overtake our last message find a server without keys.
+            // (with the lock, or whoever is about to wait does not hear it)
+            if ready && !self.open.load(Ordering::Relaxed) || over {
+                let _s = self.session();
+                self.open.store(ready, Ordering::Relaxed);
+                self.changed.notify_all();
+            }
         }
     }
 }
@@ -525,6 +532,7 @@ impl Connection {
             relay: o.relay,
             session: Mutex::new(session),
             changed: Condvar::new(),
+            open: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         if resource.is_none() {
@@ -559,7 +567,7 @@ impl Connection {
                 drop(s);
                 return Err(e);
             }
-            if s.is_ready() {
+            if c.shared.open.load(Ordering::Relaxed) {
                 break;
             }
             let left = o.limit.saturating_sub(begun.elapsed());
