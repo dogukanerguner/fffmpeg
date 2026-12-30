@@ -2988,13 +2988,12 @@ mod x86 {
         for (f, (r, c)) in few.iter_mut().zip(taps) {
             *f = (r.as_ptr(), both(*c));
         }
-        // (into the sums of the first rows: both are added up in the end)
+        // (into the sums of the first rows of the pairs, which meet those of the second in the end)
         let add = _mm256_and_si256(
             _mm256_cvtepi16_epi32(_mm_loadu_si128(add.as_ptr() as *const __m128i)),
             _mm256_set1_epi32(0xffff),
         );
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        let ones = _mm256_set1_epi16(1);
         let sum = |x: usize| {
             let mut s = add;
             let mut more = |r: *const i16, c: __m256i| {
@@ -3005,11 +3004,12 @@ mod x86 {
             } else {
                 few.iter().for_each(|(r, c)| more(*r, *c));
             }
-            _mm256_srai_epi32::<3>(_mm256_madd_epi16(s, ones))
+            s
         };
         let block = |x: usize| {
-            let (a, b) = (_mm256_packs_epi32(sum(x), sum(x + 8)), _mm256_packs_epi32(sum(x + 16), sum(x + 24)));
-            _mm256_permutevar8x32_epi32(_mm256_packus_epi16(a, b), order)
+            let (a, b) = (_mm256_hadd_epi16(sum(x), sum(x + 8)), _mm256_hadd_epi16(sum(x + 16), sum(x + 24)));
+            let v = _mm256_packus_epi16(_mm256_srai_epi16::<3>(a), _mm256_srai_epi16::<3>(b));
+            _mm256_permutevar8x32_epi32(v, order)
         };
         let whole = out.len() / 32 * 32;
         for x in (0..whole).step_by(32) {
