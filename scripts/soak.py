@@ -217,7 +217,10 @@ def report(programs, whole, restarts):
                 bad.append(f"came back {back} times of {restarts}")
             if len(d) < len(p.drift):
                 bad.append(f"{len(p.drift) - len(d)} of {len(p.drift)} pulls gave nothing")
-            if d and max(d) - min(d) > 40:
+            # The source loops, and a loop lasts some ms longer than its pictures. With a constant frame rate that is
+            # made up by a picture (33 ms) now and then, and at the seam the measurement is off by up to 23 ms. Into a
+            # file, without any server, the distances were spread over 40 ms with fffmpeg and 53 with ffmpeg.
+            if d and max(d) - min(d) > (60 if p.encode else 30):
                 bad.append(f"the distance of sound and picture is not steady: {min(d)} to {max(d)} ms")
             if PROTOCOL == "hls" and len(os.listdir(p.name)) > 12:
                 bad.append(f"{len(os.listdir(p.name))} files are left")

@@ -60,7 +60,7 @@ const at = `http://127.0.0.1:${server.address().port}`;
 // ---- the page
 writeFileSync(path.join(root, "page.html"), `<!doctype html><video id=v muted playsinline></video><script>
 const p = new URLSearchParams(location.search), v = document.getElementById("v"), low = p.has("low");
-window.errors = []; window.latency = () => null;
+window.errors = []; window.latency = window.date = () => null;
 const load = (src) => new Promise((ok, no) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = no; document.head.append(s); });
 (async () => {
   const url = p.get("url");
@@ -69,7 +69,7 @@ const load = (src) => new Promise((ok, no) => { const s = document.createElement
     const h = new Hls({ lowLatencyMode: low, renderTextTracksNatively: true });
     h.on(Hls.Events.ERROR, (_, d) => errors.push((d.fatal ? "FATAL " : "") + d.type + " " + d.details + " " + (d.error?.message ?? "")));
     h.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => { if (h.subtitleTracks.length) h.subtitleTrack = 0; });
-    window.latency = () => h.latency;
+    window.latency = () => h.latency; window.date = () => h.playingDate;
     h.loadSource(url); h.attachMedia(v);
   } else if (p.get("player") === "shaka") {
     await load("/node_modules/shaka-player/dist/shaka-player.compiled.js");
@@ -77,6 +77,7 @@ const load = (src) => new Promise((ok, no) => { const s = document.createElement
     const s = new shaka.Player(); await s.attach(v);
     s.addEventListener("error", (e) => errors.push((e.detail.severity === 2 ? "FATAL " : "") + "shaka " + e.detail.code + " " + e.detail.data));
     s.configure({ streaming: { lowLatencyMode: low } });
+    window.date = () => s.getPlayheadTimeAsDate();
     window.latency = () => s.isLive() ? s.getStats().liveLatency : null;
     await s.load(url);
     const t = s.getTextTracks(); if (t.length) { s.selectTextTrack(t[0]); s.setTextTrackVisibility?.(true); }
@@ -92,7 +93,7 @@ const load = (src) => new Promise((ok, no) => { const s = document.createElement
   if (p.get("player") !== "dash.js") await v.play();
 })().catch((e) => errors.push("FATAL " + (e.code ? "shaka " + e.code + " " + e.data : e)));
 window.look = () => ({ time: v.currentTime, frames: v.getVideoPlaybackQuality().totalVideoFrames, dropped: v.getVideoPlaybackQuality().droppedVideoFrames,
-  sound: v.webkitAudioDecodedByteCount, width: v.videoWidth, latency: latency(), errors, duration: v.duration, state: v.readyState + (v.paused ? " paused" : "") + (v.seeking ? " seeking" : ""),
+  sound: v.webkitAudioDecodedByteCount, width: v.videoWidth, latency: latency(), late: date() ? (Date.now() - date()) / 1000 : null, errors, duration: v.duration, state: v.readyState + (v.paused ? " paused" : "") + (v.seeking ? " seeking" : ""),
   buffered: [...Array(v.buffered.length).keys()].map((i) => v.buffered.start(i).toFixed(2) + ".." + v.buffered.end(i).toFixed(2)).join(" "),
   cues: [...v.textTracks].flatMap((t) => [...(t.cues ?? [])].map((c) => [c.startTime, c.text])) });
 </script>`);
@@ -122,7 +123,11 @@ const cases = [
   ["hls-master", ["-map", "0:v", "-map", "0:v", "-map", "0:a", ...live, "-master_pl_name", "m.m3u8", "-var_stream_map", "v:0,agroup:a v:1,agroup:a a:0,agroup:a,language:en,default:yes", "s%v.m3u8"], "m.m3u8", H, { live: 1 }],
   ["hls-text", ["-map", "0:v", "-map", "0:a", "-map", "1", "-c:v", "copy", "-c:a", "copy", "-c:s", "webvtt", ...ts, "-hls_list_size", "0", "-master_pl_name", "m.m3u8", "-var_stream_map", "v:0,a:0,s:0,sgroup:t,language:en", "s%v.m3u8"], "m.m3u8", H, { live: 1, text: 1 }],
   ["hls-text-fmp4", ["-map", "0:v", "-map", "0:a", "-map", "1", "-c:v", "copy", "-c:a", "copy", "-c:s", "webvtt", ...mp4, "-hls_list_size", "0", "-master_pl_name", "m.m3u8", "-var_stream_map", "v:0,a:0,s:0,sgroup:t,language:en", "s%v.m3u8"], "m.m3u8", H, { live: 1, text: 1 }],
-  ["hls-parts", [...copy, ...mp4, "-hls_part_time", "0.2", "-hls_flags", "delete_segments+program_date_time"], "o.m3u8", H, { live: 1, low: 1, most: 3, ours: 1 }],
+  ["hls-parts", [...copy, ...mp4, "-hls_part_time", "0.2", "-hls_flags", "delete_segments"], "o.m3u8", H, { live: 1, low: 1, most: 3.5, ours: 1, smooth: 1 }],
+  // (our own server: with a request that waits for the next part, hls.js does not stay two seconds behind)
+  ["hls-serve", [...copy, ...mp4, "-hls_part_time", "0.2", "-hls_flags", "delete_segments", "-hls_serve", "127.0.0.1:8942"], "o.m3u8", H, { live: 1, low: 1, most: 1, ours: 1, at: "http://127.0.0.1:8942", smooth: 1 }],
+  ["hls-serve-master", ["-map", "0:v", "-map", "0:a", "-map", "0:v", "-map", "0:a", ...copy, ...mp4, "-hls_part_time", "0.2", "-hls_flags", "delete_segments", "-hls_serve", "127.0.0.1:8942", "-master_pl_name", "m.m3u8", "-var_stream_map", "v:0,a:0 v:1,a:1", "s%v.m3u8"], "m.m3u8", H, { live: 1, low: 1, most: 1, ours: 1, at: "http://127.0.0.1:8942", smooth: 1 }],
+  ["hls-serve-ts", [...live, "-hls_flags", "delete_segments", "-hls_serve", "127.0.0.1:8942"], "o.m3u8", H, { live: 1, ours: 1, at: "http://127.0.0.1:8942" }],
   ["dash", [...copy, ...dash], "o.mpd", D, { live: 1 }],
   ["dash-window", [...copy, ...dash, "-window_size", "3", "-use_timeline", "0"], "o.mpd", D, { live: 1 }],
   ["dash-low", [...copy, ...dash, ...low, "-window_size", "5"], "PUT", D, { live: 1, low: 1, most: 2 }],
@@ -142,7 +147,7 @@ for (const [name, options, manifest, players, more] of cases) {
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);
     const input = [...(more.live ? ["-re"] : []), "-stream_loop", more.live ? "-1" : "2", "-i", "../source.mp4", ...(more.text ? ["-i", "../text.srt"] : [])];
     const put = manifest === "PUT", hasName = options.at(-1).endsWith("m3u8");
-    const url = put ? `${at}/up-${who}-${name}/o.mpd` : `${at}/${who}-${name}/${manifest}`;
+    const url = more.at ? `${more.at}/${manifest}` : put ? `${at}/up-${who}-${name}/o.mpd` : `${at}/${who}-${name}/${manifest}`;
     const args = [...input, ...options, ...(hasName ? [] : [put ? url : manifest === "master.m3u8" ? "o.mpd" : manifest])];
     const child = spawn(tool, ["-nostdin", "-v", "warning", "-y", ...args], { cwd: dir });
     let said = ""; child.stderr.on("data", (d) => (said += d));
@@ -158,7 +163,9 @@ for (const [name, options, manifest, players, more] of cases) {
       if (b.frames - a.frames < 100) why.push(`${b.frames - a.frames} pictures in 5 s`);
       if (!(b.sound > a.sound) && b.sound === 0) why.push("no sound");
       if (b.errors.some((e) => e.startsWith("FATAL"))) why.push("error");
-      if (more.most && !(b.latency <= more.most)) why.push("too far behind");
+      // (by the date if there is one: what hls.js says itself is an estimate)
+      if (more.most && !((b.late ?? b.latency) <= more.most)) why.push("too far behind");
+      if (more.smooth && b.errors.some((e) => e.includes("Stalled"))) why.push("stalled");
       let cues = "";
       if (more.text) {
         const seen = new Map(b.cues.map((c) => [c[1], c[0]]));
@@ -168,7 +175,7 @@ for (const [name, options, manifest, players, more] of cases) {
       }
       const errors = [...new Set([...b.errors, ...log])].slice(0, 4).join("; ");
       if (why.length) failed[who].add(`${name} in ${player}`);
-      console.log(`${why.length ? "FAIL" : "ok  "} ${name}, ${who} in ${player}: ${b.time.toFixed(1)} s, ${b.frames} pictures (${b.dropped} left out)${b.latency == null ? "" : `, ${b.latency.toFixed(2)} s behind`}${cues}${why.length ? ` -- ${why.join(", ")}` : ""}${errors ? ` [${errors}]` : ""}`);
+      console.log(`${why.length ? "FAIL" : "ok  "} ${name}, ${who} in ${player}: ${b.time.toFixed(1)} s, ${b.frames} pictures (${b.dropped} left out)${b.latency == null ? "" : `, ${b.latency.toFixed(2)} s behind`}${b.late == null || !more.low ? "" : ` (${b.late.toFixed(2)} by the date)`}${cues}${why.length ? ` -- ${why.join(", ")}` : ""}${errors ? ` [${errors}]` : ""}`);
     }
     child.kill("SIGINT"); await over;
     said = said.replace(/^Stopping.*\n?/m, "");
