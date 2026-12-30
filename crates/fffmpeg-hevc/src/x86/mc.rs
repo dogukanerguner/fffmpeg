@@ -892,7 +892,11 @@ pub fn tier() -> u8 {
 #[cold]
 fn look() -> u8 {
     use std::arch::is_x86_feature_detected as has;
-    if has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2") {
+    let all = has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2");
+    // Ice Lake and those before it lower their clock for registers of 512 bits, for all that
+    // follows as well: a whole decoder took 6 % longer (Xeon 8370C). Later ones (Sapphire Rapids,
+    // Zen 4) do not, and they are the ones with this extension.
+    if all && has!("avx512bf16") {
         AVX512
     } else if has!("avx2") {
         AVX2
