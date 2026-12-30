@@ -5,7 +5,7 @@
 //! It gives out what it was told of and nothing else: names are looked up in a list, never in a directory.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -68,30 +68,26 @@ impl Shared {
 
 pub struct FileServer {
     shared: Arc<Shared>,
-    port: u16,
+    address: SocketAddr,
 }
 
 impl FileServer {
-    /// `address`: `host:port`, or `:port` for all addresses of this machine.
+    /// `address`: `host:port`, or `:port` for all IPv4 addresses of this machine.
     pub fn new(address: &str) -> io::Result<FileServer> {
         let context = |e: io::Error| io::Error::new(e.kind(), format!("cannot serve at '{address}': {e}"));
-        let listener = match address.strip_prefix(':') {
-            // (one socket for both on most systems)
-            Some(port) => {
-                TcpListener::bind(format!("[::]:{port}")).or_else(|_| TcpListener::bind(format!("0.0.0.0:{port}")))
-            }
-            None => address.to_socket_addrs().and_then(|a| TcpListener::bind(&a.collect::<Vec<_>>()[..])),
-        }
-        .map_err(context)?;
-        let port = listener.local_addr()?.port();
+        // (IPv4: what listens at [::] takes both only on some systems, and can be asked for)
+        let full = if address.starts_with(':') { format!("0.0.0.0{address}") } else { address.to_string() };
+        let listener =
+            full.to_socket_addrs().and_then(|a| TcpListener::bind(&a.collect::<Vec<_>>()[..])).map_err(context)?;
+        let address = listener.local_addr()?;
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         std::thread::Builder::new().name("hls-serve".into()).spawn(move || accept(listener, s))?;
-        Ok(FileServer { shared, port })
+        Ok(FileServer { shared, address })
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.address.port()
     }
 
     /// This file is complete.
@@ -128,7 +124,11 @@ impl Drop for FileServer {
         drop(s);
         self.shared.news.notify_all();
         // (the listener looks up when somebody calls)
-        let _ = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_millis(200));
+        let mut to = self.address;
+        if to.ip().is_unspecified() {
+            to.set_ip(if to.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+        }
+        let _ = TcpStream::connect_timeout(&to, Duration::from_millis(200));
     }
 }
 
@@ -429,6 +429,20 @@ mod tests {
         drop(server);
         assert_eq!(last.join().unwrap().1, b"three\n");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn addresses() {
+        for a in [":0", "localhost:0", "[::1]:0"] {
+            // (not every machine has IPv6)
+            let Ok(s) = FileServer::new(a) else { continue };
+            let port = s.port();
+            assert!(port > 0);
+            drop(s);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{a}");
+        }
+        assert!(FileServer::new("8080").err().unwrap().to_string().contains("cannot serve at '8080'"));
     }
 
     #[test]
