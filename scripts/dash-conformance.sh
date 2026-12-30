@@ -47,7 +47,12 @@ for f in ours/*/o.mpd theirs/*/o.mpd; do
   out=$(echo "$f" | tr / - | sed 's/-o.mpd//').json
   # (twice: it fetches the segments in jobs, here at once, and looks at those that it has. The version of
   # October 2026 breaks off at segments of a SegmentTimeline: then the manifest alone.)
-  check QUEUE_CONNECTION=sync "$once > /dev/null; $once" "$f" "$out" || check A=1 "$once" "$f" "$out" || { echo "  no answer for $f:"; tail -3 err.txt; }
+  # (it also fetches schemas from w3.org each time, which does not always answer)
+  for i in 1 2 3; do
+    check QUEUE_CONNECTION=sync "$once > /dev/null; $once" "$f" "$out" && break
+    grep -q 'SegmentTiming.php' "$out" err.txt && i=3 || sleep 30
+    [ $i = 3 ] && { check A=1 "$once" "$f" "$out" || { sleep 60; check A=1 "$once" "$f" "$out"; } || echo "  no answer for $f"; break; }
+  done
 done
 kill $http
 echo "  segments fetched: $(grep -c 'GET .*m4s\|GET .*stream[01].mp4' http.txt)"
@@ -63,12 +68,14 @@ def walk(x, path, out):
         for v in x: walk(v, path, out)
 for f in sorted(glob.glob("ours-*.json")):
     name, said = f[5:-5], []
-    if "No segments" in open(f).read(): print(f"  {name}: the checker says that it has no segments, only the manifest counts")
+    alone = ["No segments" in open(g).read() for g in (f, "theirs-" + f[5:])]
+    if alone[0]: print(f"  {name}: only the manifest")
     for g in (f, "theirs-" + f[5:]):
         text = open(g).read(); out = set()
         try: walk(json.loads(text[text.index("{"):]), [], out)
-        except Exception as e: print("  cannot be read:", g, e, text[:200].replace("\n", " "))
+        except Exception as e: alone[0] = None; print("  cannot be read:", g, e, text[:200].replace("\n", " "))
         said.append(out)
+    if alone[0] != alone[1]: print(f"  {name}: not comparable, the checker did not read both to the same depth"); continue
     print(f"  {name}: {len(said[0])} remarks on ours, {len(said[1])} on ffmpeg's, {len(said[0] & said[1])} the same")
     for x in sorted(said[0] - said[1])[:12]: print("    only ours:", *x)
     for x in sorted(said[1] - said[0])[:12]: print("    only ffmpeg's:", *x)
