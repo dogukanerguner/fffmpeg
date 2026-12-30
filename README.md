@@ -697,7 +697,8 @@ in 1080p (`medium`, CRF 23) took 14 % more bits in 4:2:2 and 36 % more in 4:4:4 
 
 (The Neoverse-N2 rows are from the version before, which coded one picture after the other.) With one thread 4:4:4 takes 1.07 and 1.02 times as long as
 libx264 at `veryfast` and `medium` on the EPYC 9V45. On x86-64 `ultrafast` is slower than libx264
-in every format, for about a third fewer bits; `superfast` is about level (0.78 to 1.06 times with all threads). `-preset ultrafast -subq 0` searches
+in every format, for about a third fewer bits; `superfast` is about level (0.78 to 1.06 times with all threads of an EPYC 9V74;
+0.83 to 0.89 with one thread of a Xeon 6975P-C, where `ultrafast` takes 1.22 to 1.35 times as long). `-preset ultrafast -subq 0` searches
 whole samples only: on an EPYC 7763 with all threads it took 1.11 times libx264's time instead of 1.28, with 15 instead of 32 % fewer bits at equal PSNR (4:2:0).
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
