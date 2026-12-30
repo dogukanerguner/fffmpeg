@@ -12,6 +12,7 @@ pub mod dash;
 pub mod fifo;
 pub mod fmp4;
 pub mod hls;
+mod place;
 pub mod segment;
 pub mod tee;
 

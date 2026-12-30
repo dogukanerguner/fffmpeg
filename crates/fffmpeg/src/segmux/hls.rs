@@ -1,6 +1,7 @@
 //! The HLS muxer: MPEG-TS or fragmented MP4 segments, media playlists that follow
 //! ffmpeg's `hls` muxer line by line, variant streams and the master playlist.
 use super::fmp4::FragWriter;
+use super::place::{is_url, Place};
 use super::{
     basename, clock, dict, dirname, flags_of, muxer_time_base, packet_in, parse_duration_us, strip_file_url, NegShift,
 };
@@ -80,79 +81,7 @@ struct Config {
     publish_rate: i64,
     captions: Vec<Captions>,
     subtitle_path: Option<String>,
-    server: Option<Server>,
-}
-
-fn is_url(path: &str) -> bool {
-    fffmpeg_core::io::protocol_of(path).is_some_and(|p| p != "file")
-}
-
-/// Where playlists and segments go that are not local files: an HTTP server that takes
-/// each of them in a request of its own.
-struct Server {
-    #[cfg(feature = "network")]
-    client: fffmpeg_net::http::HttpClient,
-    #[cfg(feature = "network")]
-    method: String,
-    #[cfg(feature = "network")]
-    ignore_errors: bool,
-}
-
-impl Server {
-    /// `None` when all the names are local files.
-    fn for_urls(urls: &[Option<&String>], opts: &Options) -> Result<Option<Server>> {
-        let Some(url) = urls.iter().flatten().find(|u| is_url(u)) else { return Ok(None) };
-        #[cfg(feature = "network")]
-        if urls.iter().flatten().all(|u| !is_url(u) || u.starts_with("http://") || u.starts_with("https://")) {
-            return Ok(Some(Server {
-                client: fffmpeg_net::http::HttpClient::from_options(opts)?,
-                method: fffmpeg_net::http::upload_method(opts, "PUT")?,
-                ignore_errors: opts.get_bool("ignore_io_errors", false),
-            }));
-        }
-        let _ = opts;
-        Err(Error::unsupported(format!(
-            "hls: writing the playlist and segments to '{url}' is not supported (only local files and HTTP servers)"
-        )))
-    }
-}
-
-/// Write one complete file. Local files that players may be reading (`replace`) appear
-/// under their name only when they are complete.
-fn store(cfg: &Config, path: &str, data: &[u8], replace: bool) -> Result<()> {
-    #[cfg(feature = "network")]
-    if let (Some(s), true) = (&cfg.server, is_url(path)) {
-        return match s.client.send(path, &s.method, Some(data)) {
-            Err(e) if s.ignore_errors => {
-                crate::log_warn!("hls: {e}");
-                Ok(())
-            }
-            r => r.map_err(|e| super::with_context(format!("hls: {e}"), Error::Io(e))),
-        };
-    }
-    let _ = cfg;
-    let tmp = if replace { format!("{path}.tmp") } else { path.to_string() };
-    std::fs::write(&tmp, data).map_err(|e| super::with_context(format!("hls: Failed to open file '{tmp}': {e}"), e))?;
-    if replace {
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            super::with_context(format!("hls: failed to rename file {tmp} to {path}: {e}"), e)
-        })?;
-    }
-    Ok(())
-}
-
-/// Remove a segment that is not in the playlist any more; it may be gone already.
-fn remove(cfg: &Config, path: &str) {
-    #[cfg(feature = "network")]
-    if let (Some(s), true) = (&cfg.server, is_url(path)) {
-        if let Err(e) = s.client.send(path, "DELETE", None) {
-            crate::log_warn!("hls: failed to delete old segment: {e}");
-        }
-        return;
-    }
-    let _ = cfg;
-    let _ = std::fs::remove_file(path);
+    place: Place,
 }
 
 #[derive(Clone, Debug)]
@@ -329,7 +258,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         return Err(Error::arg("hls: the output must be a playlist file name"));
     }
     let segment_filename = opts.get("hls_segment_filename").map(|s| strip_file_url(s).to_string());
-    let server = Server::for_urls(&[Some(&url), segment_filename.as_ref()], opts)?;
+    let place = Place::new("hls", &[Some(&url), segment_filename.as_ref()], opts)?;
     let names = flags_of(opts.get("hls_flags"), &[]);
     if let Some(bad) = names.iter().find(|n| !flag_names().contains(&n.as_str())) {
         return Err(Error::arg(format!("hls: unknown hls_flags value '{bad}'")));
@@ -352,7 +281,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         periodic_rekey: has("periodic_rekey"),
         iframes_only: has("iframes_only"),
     };
-    if server.is_some() {
+    if place.is_server() {
         // what needs to read a file back or to write into its middle
         let encrypts = opts.contains("hls_key_info_file") || opts.get_bool("hls_enc", false);
         for (on, name) in [
@@ -461,7 +390,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         for (on, name) in [
             (fmp4, "fmp4 segments"),
             (key.is_some(), "encryption"),
-            (server.is_some(), "an output to a server"),
+            (place.is_server(), "an output to a server"),
             (strftime, "-strftime"),
         ] {
             if on {
@@ -520,7 +449,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         publish_rate: opts.get_parsed::<i64>("master_pl_publish_rate")?.unwrap_or(0).max(0),
         captions: opts.get("cc_stream_map").map(parse_cc_stream_map).transpose()?.unwrap_or_default(),
         subtitle_path: opts.get("hls_subtitle_path").map(|s| strip_file_url(s).to_string()),
-        server,
+        place,
     };
     Ok(Box::new(HlsMuxer {
         cfg,
@@ -870,7 +799,7 @@ impl Variant {
                 } else {
                     if !self.init_written || cfg.init_resend {
                         if let Some(init) = init {
-                            store(cfg, &self.init_path, &init, false)?;
+                            cfg.place.store(&self.init_path, &init, false)?;
                             self.init_written = true;
                         }
                     }
@@ -899,7 +828,7 @@ impl Variant {
             }
         }
         if let Some(data) = whole {
-            store(cfg, &path, &data, cfg.flags.temp_file)?;
+            cfg.place.store(&path, &data, cfg.flags.temp_file)?;
         }
         if let Some(tmp) = self.cur_tmp.take_if(|_| self.out.is_none()) {
             std::fs::rename(&tmp, &path).map_err(|e| {
@@ -960,10 +889,10 @@ impl Variant {
                 && (self.out.is_some() && self.cur_path == seg.path
                     || self.segments.iter().chain(&self.old_segments).any(|s| s.path == seg.path));
             if !seg.path.is_empty() && !cfg.flags.single_file && !is_used {
-                remove(cfg, &seg.path);
+                cfg.place.remove(&seg.path);
             }
             if !seg.vtt.is_empty() {
-                remove(cfg, &seg.vtt);
+                cfg.place.remove(&seg.vtt);
             }
         }
     }
@@ -1061,7 +990,7 @@ impl Variant {
             s.push_str("#EXT-X-ENDLIST\n");
         }
         // Replace atomically so that clients never see a partial playlist.
-        store(cfg, &self.playlist, s.as_bytes(), true)?;
+        cfg.place.store(&self.playlist, s.as_bytes(), true)?;
         self.write_subtitle_playlist(cfg, last, target, sequence)
     }
 
@@ -1086,7 +1015,7 @@ impl Variant {
         }
         // (one that goes on into the next segment is in both)
         t.cues.retain(|c| until.is_some_and(|u| c.1 > u || c.0 >= u));
-        store(cfg, &path, head.as_bytes(), cfg.flags.temp_file)?;
+        cfg.place.store(&path, head.as_bytes(), cfg.flags.temp_file)?;
         Ok(path)
     }
 
@@ -1117,7 +1046,7 @@ impl Variant {
         if last && !cfg.flags.omit_endlist {
             s.push_str("#EXT-X-ENDLIST\n");
         }
-        store(cfg, &t.playlist, s.as_bytes(), true)
+        cfg.place.store(&t.playlist, s.as_bytes(), true)
     }
 
     /// `append_list`: continue the playlist of an earlier run.
@@ -1375,7 +1304,7 @@ impl HlsMuxer {
             }
             s.push_str(&format!("\n{}\n\n", rel(&v.playlist)));
         }
-        store(&self.cfg, &path, s.as_bytes(), true)?;
+        self.cfg.place.store(&path, s.as_bytes(), true)?;
         self.master_written = true;
         Ok(())
     }
