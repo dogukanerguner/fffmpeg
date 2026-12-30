@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-30
 
 - **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
   time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
