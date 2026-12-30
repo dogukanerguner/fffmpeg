@@ -26,8 +26,14 @@
   times. Encoding is 1.42–1.93 times as fast on all cores and 1.14–1.38 times with one thread on AArch64, 1.48–1.79 and 1.19–1.38 times
   on an EPYC 7763, 1.14–1.34 and 1.08–1.14 times on a Xeon 8573C. In 0.7.0 all of these were below 1.
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
-  prediction. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
-  ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
+  prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
+- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
+  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
+  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
+- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
 - Damaged MPEG-1/2 streams give the same pictures with any number of threads.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips

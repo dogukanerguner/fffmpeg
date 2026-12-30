@@ -2,6 +2,7 @@
 //! files (SubRip, WebVTT, ASS) and the checksum muxers (`framemd5`, `framecrc`, ...).
 use fffmpeg_core::{CodecId, FormatDesc, Registry};
 
+pub mod asf;
 pub mod ass;
 pub mod av1;
 pub mod avi;
@@ -100,6 +101,20 @@ pub fn register(reg: &mut Registry) {
         global_header: true,
         ..FormatDesc::new("flv", "FLV (Flash Video)")
     });
+    for (name, extensions, muxer) in [
+        ("asf", &["asf", "wmv", "wma"][..], asf::create as fffmpeg_core::registry::CreateMuxerFn),
+        ("asf_stream", &[], asf::create_stream),
+    ] {
+        reg.add_format(FormatDesc {
+            extensions,
+            muxer: Some(muxer),
+            default_video: CodecId::Msmpeg4v3,
+            default_audio: CodecId::Wmav2,
+            codecs: asf::CODECS,
+            global_header: true,
+            ..FormatDesc::new(name, "ASF (Advanced / Active Streaming Format)")
+        });
+    }
     reg.add_format(FormatDesc {
         extensions: &["nut"],
         probe: Some(nut::probe),

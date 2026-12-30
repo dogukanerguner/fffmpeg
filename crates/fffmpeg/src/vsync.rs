@@ -44,8 +44,10 @@ impl Mode {
     pub fn for_format(name: &str) -> Mode {
         match name {
             "null" => Mode::Passthrough,
-            "avi" | "mp4" | "mov" | "matroska" | "webm" | "mpegts" | "flv" | "gif" | "nut" | "framecrc"
-            | "framemd5" | "framehash" | "md5" | "hash" | "streamhash" | "webp" | "apng" | "ogg" => Mode::Vfr,
+            "avi" | "asf" | "asf_stream" | "mp4" | "mov" | "matroska" | "webm" | "mpegts" | "flv" | "gif" | "nut"
+            | "framecrc" | "framemd5" | "framehash" | "md5" | "hash" | "streamhash" | "webp" | "apng" | "ogg" => {
+                Mode::Vfr
+            }
             _ => Mode::Cfr,
         }
     }

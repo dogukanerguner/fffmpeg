@@ -44,6 +44,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
+| ASF / WMV (stream copy and the codecs above) | – | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
 | FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
@@ -54,7 +55,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | `concat` lists, `lavfi` virtual inputs | ✓ | – |
 | `segment`, `framemd5`, `framecrc`, `md5`, `hash`, `null` | – | ✓ |
 
-There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`, `.ogv`) cannot be written. They are not planned.
+There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and `.wmv` only with `-c copy` or another codec. They are not planned.
 
 ### Codecs
 
@@ -836,6 +837,7 @@ prebuilt binaries are (`--no-x264`).
 | `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
 | `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
+| `corpus-r12.txt`: ASF, two passes for MPEG-1/2, codec tags in AVI, `creation_time` | 17 | 17 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -996,8 +998,7 @@ This list is long on purpose.
   HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
   ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
-* Two-pass rate control for encoders other than
-  libx264.
+* Two-pass rate control for encoders other than libx264, our own H.264 encoder, `mpeg1video` and `mpeg2video`.
 
 **Known differences from the ffmpeg command line**
 
@@ -1174,15 +1175,18 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
   with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C
   1.33–1.34; with one thread 1.14–1.38, 1.19–1.38 and 1.08–1.14; at 8 Mbit/s 1.42–1.45, 1.48 and 1.14. With `-q:v 4 -bf 2` our files of
-  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 2 % larger with
-  0.06 dB less, because the search misses some of its fast moving stripes.
+  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 5 % smaller
+  with the same PSNR.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
-  `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no
-  `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
+  `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset`, `-force_key_frames` and two passes (`-pass`, `-passlogfile`, `-qcomp`) work. The log of the
+  first pass is a text of our own; one that ffmpeg wrote is refused. No `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
   becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
   the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
   (ffmpeg: bottom).
+* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`) is written, not read. There are no encoders for the codecs that ffmpeg
+  takes there by itself (MS-MPEG-4, Windows Media Audio), so name others or copy. AAC from a transport stream is
+  written with the header that ASF wants (ffmpeg refuses it).
 * **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
