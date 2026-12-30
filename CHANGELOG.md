@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
-  players need: hls.js about half a second and Shaka 0.2 seconds behind.
+  players need: hls.js about half a second and Shaka 0.2 seconds behind. `:8080` is for this machine only; `0.0.0.0:8080` lets others
+  watch, without TLS and without a password.
 - DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
   that of the first segment.
 

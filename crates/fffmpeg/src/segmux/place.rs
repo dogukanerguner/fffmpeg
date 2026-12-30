@@ -82,7 +82,17 @@ impl Place {
             return Err(Error::arg(format!("{}: -hls_serve needs local files", self.who)));
         }
         let s = fffmpeg_net::serve::FileServer::new(address).map_err(|e| self.trouble(e))?;
-        crate::log_info!("{}: serving http://<this machine>:{}/{}", self.who, s.port(), super::basename(url));
+        let (at, name) = (s.address(), super::basename(url));
+        match at.ip() {
+            ip if ip.is_loopback() => crate::log_info!("{}: serving http://{at}/{name} to this machine only", self.who),
+            ip => {
+                let host = if ip.is_unspecified() { format!("<this machine>:{}", at.port()) } else { at.to_string() };
+                crate::log_info!(
+                    "{}: serving http://{host}/{name} to everyone who can reach it (no TLS, no password)",
+                    self.who
+                );
+            }
+        }
         self.serve = Some((s, super::dirname(url).to_string()));
         Ok(())
     }
