@@ -808,8 +808,14 @@ impl<'a> Parser<'a> {
                 // the fields are half a picture apart
                 let first = self.pic.top_first;
                 let their = usize::from(theirs.select >> f & 1);
-                let shift = if f == their { 0 } else if (f == 1) == first { 1 } else { -1 };
-                let (before, whole) = (before * 2 + shift, whole * 2 + shift);
+                let shift = if f == their {
+                    0
+                } else if (f == 1) == first {
+                    1
+                } else {
+                    -1
+                };
+                let (before, whole) = (self.pic.fields[0] + shift, self.pic.fields[1] + shift);
                 for i in 0..2 {
                     let v = split(theirs.mv[1][f][i], d[i], before, whole);
                     (m.mv[0][f][i], m.mv[1][f][i]) = (v[0], v[1]);

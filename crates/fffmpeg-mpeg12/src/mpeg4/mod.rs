@@ -208,7 +208,17 @@ impl Mpeg4Decoder {
             self.refs = [self.refs[1].take(), Some(built.clone())];
         }
         let (planes, parsed) = self.room(&layer);
-        self.tasks.push(Task { layer, pic, stamp, data: data.to_vec(), from: b.position(), refs, built, planes, parsed });
+        self.tasks.push(Task {
+            layer,
+            pic,
+            stamp,
+            data: data.to_vec(),
+            from: b.position(),
+            refs,
+            built,
+            planes,
+            parsed,
+        });
         if self.tasks.len() >= self.together {
             return self.finish_tasks();
         }

@@ -56,7 +56,9 @@ impl Layer {
                 (w > 0 && h > 0).then(|| Rational::new(w.into(), h.into()))
             }
             1 => Some(Rational::new(1, 1)),
-            n @ 2..=5 => Some([(12, 11), (10, 11), (16, 11), (40, 33)][n as usize - 2]).map(|(n, d)| Rational::new(n, d)),
+            n @ 2..=5 => {
+                Some([(12, 11), (10, 11), (16, 11), (40, 33)][n as usize - 2]).map(|(n, d)| Rational::new(n, d))
+            }
             _ => None,
         };
         let mut low_delay = false;
@@ -106,9 +108,8 @@ impl Layer {
         if b.flag() {
             return Err(unsupported("a depth other than 8 bits"));
         }
-        let weights = b.flag().then(|| {
-            [INTRA_WEIGHTS, INTER_WEIGHTS].map(|usual| if b.flag() { matrix(b) } else { usual })
-        });
+        let weights =
+            b.flag().then(|| [INTRA_WEIGHTS, INTER_WEIGHTS].map(|usual| if b.flag() { matrix(b) } else { usual }));
         let quarter = version != 1 && b.flag();
         if !b.flag() {
             return Err(unsupported("complexity estimation"));
@@ -173,6 +174,8 @@ pub(super) struct Picture {
     pub kind: Kind,
     /// Ticks from the reference shown before to this one, and to the one shown after it (B only).
     pub distance: [i32; 2],
+    /// The same in fields.
+    pub fields: [i32; 2],
     /// Means are rounded down (P and S).
     pub down: bool,
     /// From this quantiser on the DC coefficients of intra blocks are coded like the others.
@@ -193,6 +196,8 @@ pub(super) struct Clock {
     seconds: [i64; 2],
     /// The time of these two in ticks.
     shown: [i64; 2],
+    /// How long a picture is shown: as long as from a reference to the first B picture of all.
+    period: i64,
 }
 
 impl Clock {
@@ -218,10 +223,20 @@ impl Picture {
         b.skip(1);
         let ticks = i64::from(b.get(layer.tick_bits));
         b.skip(1);
-        let mut distance = [0; 2];
+        let (mut distance, mut fields) = ([0; 2], [0; 2]);
         if kind == Kind::B {
             let now = (clock.seconds[1] + more) * i64::from(layer.ticks) + ticks;
             distance = [(now - clock.shown[1]) as i32, (clock.shown[0] - clock.shown[1]) as i32];
+            if clock.period <= 0 {
+                clock.period = (now - clock.shown[1]).max(1);
+            }
+            let at = [clock.shown[1], now, clock.shown[0]].map(|t| (t + clock.period / 2).div_euclid(clock.period));
+            fields = [(at[1] - at[0]) as i32 * 2, (at[2] - at[0]) as i32 * 2];
+            // what is not shown between its two references is left out
+            let between = |d: [i32; 2]| 0 < d[0] && d[0] < d[1];
+            if !between(distance) || layer.interlaced && !between(fields) {
+                return Ok(None);
+            }
         } else {
             clock.seconds = [clock.seconds[0] + more, clock.seconds[0]];
             clock.shown = [clock.seconds[0] * i64::from(layer.ticks) + ticks, clock.shown[0]];
@@ -232,6 +247,7 @@ impl Picture {
         let mut p = Picture {
             kind,
             distance,
+            fields,
             down: matches!(kind, Kind::P | Kind::S) && b.flag(),
             dc_limit: [32, 13, 15, 17, 19, 21, 23, 0][b.get(3) as usize],
             top_first: layer.interlaced && b.flag(),

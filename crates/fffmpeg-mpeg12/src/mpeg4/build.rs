@@ -175,7 +175,8 @@ fn across<const N: usize, const DOWN: bool>(
         }
         let near = &from[usize::from(quarter == 3)..][..N];
         for i in 0..N {
-            let v = 20 * (s[i + 3] + s[i + 4]) - 6 * (s[i + 2] + s[i + 5]) + 3 * (s[i + 1] + s[i + 6]) - (s[i] + s[i + 7]);
+            let v =
+                20 * (s[i + 3] + s[i + 4]) - 6 * (s[i + 2] + s[i + 5]) + 3 * (s[i + 1] + s[i + 6]) - (s[i] + s[i + 7]);
             let v = ((v + 16 - down) >> 5).clamp(0, 255);
             out[i] = if quarter == 2 { v } else { (v + i16::from(near[i]) + 1 - down) >> 1 } as u8;
         }
@@ -192,9 +193,7 @@ fn upright<const N: usize, const AVERAGE: bool, const DOWN: bool>(
     to: &mut Target,
 ) {
     let down = i16::from(DOWN);
-    let row = |i: isize| -> &[u8; N] {
-        from[mirrored(i, h) * pitch..][..N].try_into().unwrap_or(&[0; N])
-    };
+    let row = |i: isize| -> &[u8; N] { from[mirrored(i, h) * pitch..][..N].try_into().unwrap_or(&[0; N]) };
     for (y, out) in to.out[to.at..].chunks_mut(to.stride).enumerate().take(h) {
         let r: [&[u8; N]; 8] = std::array::from_fn(|k| row(y as isize + k as isize - 3));
         let near = r[3 + usize::from(quarter == 3)];
@@ -371,7 +370,11 @@ impl Job<'_> {
             let mean = sum.map(|v| {
                 let n = v.abs();
                 let n = (n >> 4) * 2 + i32::from(n & 15 > 2) + i32::from(n & 15 > 13);
-                if v < 0 { -n } else { n }
+                if v < 0 {
+                    -n
+                } else {
+                    n
+                }
             });
             kept((px / 2, py / 2), mean, 2, (self.layer.width / 2, self.layer.height / 2))
         } else {
