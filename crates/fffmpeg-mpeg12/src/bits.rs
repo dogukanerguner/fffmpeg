@@ -80,6 +80,12 @@ impl<'a> Bits<'a> {
         self.get(1) != 0
     }
 
+    /// How many bits were read.
+    #[inline(always)]
+    pub fn position(&self) -> usize {
+        self.next * 8 - self.have as usize
+    }
+
     /// More was read than there is.
     pub fn overrun(&self) -> bool {
         self.next * 8 > self.data.len() * 8 + self.have as usize

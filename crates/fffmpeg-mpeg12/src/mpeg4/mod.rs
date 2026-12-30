@@ -1,0 +1,398 @@
+//! MPEG-4 part 2 video (ISO/IEC 14496-2): the Simple and the Advanced Simple profile.
+//!
+//! Pictures are read ([`parse`]) and built ([`build`]) apart: the first is one long chain of
+//! codes, but needs no samples, so several pictures are read side by side; the second goes row by
+//! row, and no row needs another one of the same picture.
+mod build;
+mod header;
+mod parse;
+mod tables;
+mod vlc;
+mod warp;
+
+use crate::bits::Bits;
+use crate::slice::Planes;
+use build::{Band, Job};
+use fffmpeg_core::{
+    CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane, Rational, Result,
+    Samples, VideoFrame,
+};
+use header::{Clock, Kind, Layer, Picture};
+use parse::{Parsed, Parser, Room};
+use rayon::prelude::*;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
+    Ok(Box::new(Mpeg4Decoder::new(params, opts)?))
+}
+
+/// Pictures that are read side by side at most.
+const TOGETHER: usize = 16;
+
+/// A picture, as far as it is done.
+#[derive(Default)]
+struct Built {
+    parsed: OnceLock<Parsed>,
+    planes: OnceLock<Planes>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stamp {
+    pts: Option<i64>,
+    duration: i64,
+    time_base: Rational,
+}
+
+struct Task {
+    layer: Arc<Layer>,
+    pic: Picture,
+    stamp: Stamp,
+    data: Vec<u8>,
+    /// Where the macroblocks begin in it, in bits.
+    from: usize,
+    refs: [Option<Arc<Built>>; 2],
+    built: Arc<Built>,
+    /// Where it goes to.
+    planes: Planes,
+    parsed: Parsed,
+}
+
+pub struct Mpeg4Decoder {
+    params: CodecParameters,
+    layer: Option<Arc<Layer>>,
+    clock: Clock,
+    /// The last two references in coding order; the later one is `refs[1]`.
+    refs: [Option<Arc<Built>>; 2],
+    tasks: Vec<Task>,
+    together: usize,
+    /// Pictures that were given out, to use their memory again.
+    used: Vec<Arc<Built>>,
+    /// Memory that is free.
+    free: Vec<(Planes, Parsed)>,
+    /// The later reference, which waits for the pictures shown before it.
+    held: Option<Frame>,
+    /// A second picture of a packet, which belongs to the time of the next one.
+    left: Vec<u8>,
+    out: VecDeque<Result<Frame>>,
+    pool: Option<rayon::ThreadPool>,
+    flushed: bool,
+}
+
+/// The start codes: the code, where it is, and the end of what belongs to it.
+fn units(data: &[u8]) -> Vec<(u8, usize, usize)> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 < data.len() {
+        match data[i + 2] {
+            0 => i += 1,
+            1 if data[i] == 0 && data[i + 1] == 0 => {
+                starts.push(i);
+                i += 4;
+            }
+            _ => i += 3,
+        }
+    }
+    let ends = starts.iter().skip(1).copied().chain([data.len()]);
+    starts.iter().zip(ends).map(|(&s, e)| (data[s + 3], s, e.max(s + 4))).collect()
+}
+
+const PICTURE: u8 = 0xb6;
+
+fn damaged() -> Error {
+    Error::invalid("mpeg4: damaged picture")
+}
+
+impl Mpeg4Decoder {
+    pub fn new(params: &CodecParameters, opts: &Options) -> Result<Mpeg4Decoder> {
+        let threads = match opts.get_parsed::<i64>("threads")? {
+            Some(n) if n > 0 => n.min(256) as usize,
+            _ => 0,
+        };
+        let workers = if threads > 0 { threads } else { rayon::current_num_threads() };
+        let hurry = opts.get("flags").is_some_and(|f| f.contains("low_delay"));
+        let mut d = Mpeg4Decoder {
+            params: params.clone(),
+            layer: None,
+            clock: Clock::default(),
+            refs: [None, None],
+            tasks: Vec::new(),
+            together: if hurry { 1 } else { workers.clamp(1, TOGETHER) },
+            used: Vec::new(),
+            free: Vec::new(),
+            held: None,
+            left: Vec::new(),
+            out: VecDeque::new(),
+            pool: (threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()).flatten(),
+            flushed: false,
+        };
+        // (whatever is wrong with it: the stream may bring its own)
+        let _ = d.units(&params.extradata.clone(), Stamp::default());
+        Ok(d)
+    }
+
+    fn layer(&mut self, layer: Layer) -> Result<()> {
+        if self.layer.as_deref() == Some(&layer) {
+            return Ok(());
+        }
+        let done = self.finish_tasks();
+        let size = |l: &Layer| (l.width, l.height);
+        if self.layer.as_ref().is_some_and(|old| size(old) != size(&layer)) {
+            self.out.extend(self.held.take().map(Ok));
+            self.refs = [None, None];
+            self.free.clear();
+            self.used.clear();
+        }
+        self.layer = Some(Arc::new(layer));
+        done
+    }
+
+    fn packet(&mut self, packet: &Packet) -> Result<()> {
+        let stamp = Stamp { pts: packet.pts, duration: packet.duration, time_base: packet.time_base };
+        let before = if self.left.is_empty() {
+            Ok(())
+        } else {
+            let left = std::mem::take(&mut self.left);
+            self.units(&left, stamp)
+        };
+        before.and(self.units(&packet.data, stamp))
+    }
+
+    fn units(&mut self, data: &[u8], stamp: Stamp) -> Result<()> {
+        let units = units(data);
+        let mut trouble = Ok(());
+        let mut pictures = 0;
+        for &(code, from, to) in &units {
+            let unit = &data[from + 4..to];
+            let mut b = Bits::new(unit);
+            match code {
+                0x20..=0x2f => match Layer::parse(&mut b) {
+                    Ok(l) => trouble = trouble.and(self.layer(l)),
+                    Err(e) => return Err(e),
+                },
+                0xb3 => self.clock.group(&mut b),
+                PICTURE => {
+                    pictures += 1;
+                    if pictures == 2 {
+                        self.left = data[from..].to_vec();
+                        break;
+                    }
+                    trouble = trouble.and(self.picture(unit, stamp));
+                }
+                _ => {}
+            }
+        }
+        trouble
+    }
+
+    fn picture(&mut self, data: &[u8], stamp: Stamp) -> Result<()> {
+        let Some(layer) = self.layer.clone() else {
+            return Err(Error::invalid("mpeg4: a picture in front of the header"));
+        };
+        let mut b = Bits::new(data);
+        let Some(pic) = Picture::parse(&mut b, &layer, &mut self.clock)? else { return Ok(()) };
+        if layer.partitioned {
+            return Err(Error::unsupported("mpeg4: data partitioning is not supported"));
+        }
+        let refs = match pic.kind {
+            Kind::I => [None, None],
+            Kind::B => self.refs.clone(),
+            _ => [self.refs[1].clone(), None],
+        };
+        if pic.kind != Kind::I && refs[0].is_none() || pic.kind == Kind::B && refs[1].is_none() {
+            // decoding began in the middle
+            return Ok(());
+        }
+        let built = Arc::new(Built::default());
+        if pic.kind != Kind::B {
+            self.refs = [self.refs[1].take(), Some(built.clone())];
+        }
+        let (planes, parsed) = self.room(&layer);
+        self.tasks.push(Task { layer, pic, stamp, data: data.to_vec(), from: b.position(), refs, built, planes, parsed });
+        if self.tasks.len() >= self.together {
+            return self.finish_tasks();
+        }
+        Ok(())
+    }
+
+    /// Memory for a picture, with anything in it.
+    fn room(&mut self, layer: &Layer) -> (Planes, Parsed) {
+        if self.free.is_empty() {
+            for i in (0..self.used.len()).rev() {
+                if let Some(b) = Arc::get_mut(&mut self.used[i]) {
+                    let b = std::mem::take(b);
+                    self.used.swap_remove(i);
+                    if let (Some(p), Some(q)) = (b.planes.into_inner(), b.parsed.into_inner()) {
+                        self.free.push((p, q));
+                    }
+                }
+            }
+        }
+        let (across, down) = (layer.across(), layer.down());
+        match self.free.pop() {
+            Some((p, q)) if p.fits(across, down, 1) => (p, q),
+            _ => (Planes::new(across, down, 1), Parsed::default()),
+        }
+    }
+
+    /// Decode what was put off.
+    fn finish_tasks(&mut self) -> Result<()> {
+        let mut tasks = std::mem::take(&mut self.tasks);
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let parallel = self.together > 1;
+        let mut go = || {
+            read(&mut tasks, parallel);
+            for t in &mut tasks {
+                build(t, parallel);
+            }
+        };
+        match &self.pool {
+            Some(p) => p.install(go),
+            None => go(),
+        }
+        let mut whole = true;
+        for t in tasks {
+            whole &= !t.built.parsed.get().is_some_and(|p| p.damaged);
+            let f = self.frame(&t);
+            // (as many as wait to be written somewhere)
+            if self.used.len() > 2 * TOGETHER {
+                self.used.remove(0);
+            }
+            self.used.push(t.built.clone());
+            if t.pic.kind == Kind::B || t.layer.low_delay {
+                self.out.extend(self.held.take_if(|_| t.layer.low_delay).map(Ok));
+                self.out.push_back(Ok(f));
+            } else if let Some(before) = self.held.replace(f) {
+                self.out.push_back(Ok(before));
+            }
+        }
+        if whole {
+            Ok(())
+        } else {
+            Err(damaged())
+        }
+    }
+
+    fn frame(&self, t: &Task) -> Frame {
+        let layer = &t.layer;
+        let mut f = VideoFrame { planes: Vec::new(), ..VideoFrame::new(PixelFormat::Yuv420p, 0, 0) };
+        (f.width, f.height) = (layer.width, layer.height);
+        if let Some(p) = t.built.planes.get() {
+            for (i, (data, stride)) in p.data.iter().zip(p.stride).enumerate() {
+                let size = data.len().min(stride * if i == 0 { layer.height } else { layer.height.div_ceil(2) });
+                #[allow(unsafe_code)]
+                // SAFETY: once they are in `built` the planes are not written to, and they are
+                // only taken out through `Arc::get_mut`, so not as long as the frame has it.
+                let data = unsafe { Samples::lent(data.as_ptr(), size, t.built.clone()) };
+                f.planes.push(Plane { data, stride });
+            }
+        }
+        f.pts = t.stamp.pts;
+        f.duration = t.stamp.duration;
+        f.time_base = t.stamp.time_base;
+        f.pict_type = match t.pic.kind {
+            Kind::I => PictureType::I,
+            Kind::B => PictureType::B,
+            _ => PictureType::P,
+        };
+        f.key = t.pic.kind == Kind::I;
+        f.field = match (layer.interlaced, t.pic.top_first) {
+            (false, _) => 0,
+            (_, true) => 1,
+            _ => 2,
+        };
+        f.chroma_loc = 1;
+        let known = |r: &Rational| r.num > 0 && r.den > 0;
+        f.sar = Some(self.params.sar).filter(known).or(layer.sar).unwrap_or(Rational::new(1, 1));
+        Frame::Video(f)
+    }
+}
+
+/// Read the pictures: first those that others need, then the B pictures.
+fn read(tasks: &mut [Task], parallel: bool) {
+    let one = |t: &mut Task, b_pictures: bool| {
+        if (t.pic.kind == Kind::B) != b_pictures {
+            return;
+        }
+        let mut parsed = std::mem::take(&mut t.parsed);
+        let mut bits = Bits::new(t.data.get(t.from / 8..).unwrap_or(&[]));
+        if t.from % 8 > 0 {
+            bits.skip(t.from as u32 % 8);
+        }
+        let behind = t.refs[1].as_ref().and_then(|r| r.parsed.get()).map(|p| &p.blocks[..]);
+        // (what one macroblock leaves for others is kept from picture to picture)
+        thread_local!(static ROOM: std::cell::RefCell<Room> = std::cell::RefCell::default());
+        ROOM.with(|room| match room.try_borrow_mut() {
+            Ok(mut room) => Parser::new(&t.layer, &t.pic, behind, &mut parsed, &mut room).run(bits),
+            Err(_) => Parser::new(&t.layer, &t.pic, behind, &mut parsed, &mut Room::default()).run(bits),
+        });
+        let _ = t.built.parsed.set(parsed);
+    };
+    for b_pictures in [false, true] {
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().with_max_len(1).for_each(|t| one(t, b_pictures));
+        } else {
+            tasks.iter_mut().for_each(|t| one(t, b_pictures));
+        }
+    }
+}
+
+fn build(t: &mut Task, parallel: bool) {
+    let mut planes = std::mem::take(&mut t.planes);
+    if let Some(parsed) = t.built.parsed.get() {
+        let refs = [0, 1].map(|i| t.refs[i].as_ref().and_then(|r| r.planes.get()));
+        let warp = warp::Warp::new(&t.layer, &t.pic);
+        let job = Job { layer: &t.layer, parsed, warp, down: t.pic.down, refs };
+        let stride = planes.stride;
+        let [a, b, c] = &mut planes.data;
+        let bands = a.chunks_mut(stride[0] * 16).zip(b.chunks_mut(stride[1] * 8).zip(c.chunks_mut(stride[2] * 8)));
+        let bands = bands.enumerate().map(|(row, (a, (b, c)))| Band { planes: [a, b, c], stride, row });
+        if parallel && t.layer.across() * t.layer.down() >= 400 {
+            bands.collect::<Vec<_>>().into_par_iter().for_each(|mut band| job.row(&mut band));
+        } else {
+            bands.for_each(|mut band| job.row(&mut band));
+        }
+    }
+    let _ = t.built.planes.set(planes);
+}
+
+impl Decoder for Mpeg4Decoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
+        if self.flushed {
+            return Err(Error::Eof);
+        }
+        self.packet(packet)
+    }
+
+    fn receive_frame(&mut self) -> Result<Frame> {
+        match self.out.pop_front() {
+            Some(f) => f,
+            None if self.flushed => Err(Error::Eof),
+            None => Err(Error::Again),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.flushed {
+            let left = std::mem::take(&mut self.left);
+            let last = self.units(&left, Stamp::default());
+            let done = self.finish_tasks().and(last);
+            self.out.extend(self.held.take().map(Ok));
+            // (behind the pictures: some stop reading at an error)
+            self.out.extend(done.err().map(Err));
+            self.flushed = true;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.refs = [None, None];
+        self.tasks.clear();
+        self.left.clear();
+        self.held = None;
+        self.out.clear();
+        self.flushed = false;
+    }
+}

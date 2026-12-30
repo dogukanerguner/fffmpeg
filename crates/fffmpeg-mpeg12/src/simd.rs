@@ -281,6 +281,12 @@ mod arm {
         }
     }
 
+    /// 255 less it. (The mean of two such is the mean rounded down.)
+    #[inline(always)]
+    pub(crate) fn not(a: Row) -> Row {
+        unsafe { vmvnq_u8(a) }
+    }
+
     /// `(a + b + 1) / 2`
     #[inline(always)]
     pub(crate) fn mean(a: Row, b: Row) -> Row {
@@ -498,6 +504,12 @@ mod x86 {
                 _mm_storel_epi64(p.cast(), v)
             }
         }
+    }
+
+    /// 255 less it. (The mean of two such is the mean rounded down.)
+    #[inline(always)]
+    pub(crate) fn not(a: Row) -> Row {
+        unsafe { _mm_xor_si128(a, _mm_set1_epi8(-1)) }
     }
 
     /// `(a + b + 1) / 2`
@@ -812,6 +824,12 @@ mod portable {
     pub(crate) unsafe fn store<const N: usize>(p: *mut u8, v: Row) {
         // SAFETY: as promised by the caller.
         unsafe { std::slice::from_raw_parts_mut(p, N) }.copy_from_slice(&v[..N]);
+    }
+
+    /// 255 less it. (The mean of two such is the mean rounded down.)
+    #[inline(always)]
+    pub(crate) fn not(a: Row) -> Row {
+        a.map(|v| !v)
     }
 
     /// `(a + b + 1) / 2`
