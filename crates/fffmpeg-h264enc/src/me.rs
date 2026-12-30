@@ -217,12 +217,15 @@ impl MeBlock<'_> {
         };
         // ---- starting points: neighbouring blocks mostly agree, every one is tried once
         let mut start = [(0, 0); 16];
+        // (-32768, -32768): no vector is that long.
+        let mut keys = [0x8000_8000u32; 16];
         let mut n = 0;
         for &v in std::iter::once(&self.mvp).chain(cands) {
             let v =
                 (((v[0] as i32 + 2) >> 2).clamp(f.lo[0], f.hi[0]), ((v[1] as i32 + 2) >> 2).clamp(f.lo[1], f.hi[1]));
-            if n < start.len() && !start[..n].contains(&v) {
-                start[n] = v;
+            let key = (v.0 as u32) << 16 | v.1 as u16 as u32;
+            if n < start.len() && !keys.iter().fold(false, |any, &k| any | (k == key)) {
+                (start[n], keys[n]) = (v, key);
                 n += 1;
             }
         }

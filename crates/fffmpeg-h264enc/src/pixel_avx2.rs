@@ -516,30 +516,52 @@ pub unsafe fn hpel_outputs(planes: [&Plane; 4], y: isize, mid: &[i16]) -> usize 
     let src = p.at(x0, y) as *const u8;
     let (dh, dv, dc) = (planes[1].at(x0, y), planes[2].at(x0, y), planes[3].at(x0, y));
     let r16 = _mm256_set1_epi16(16);
-    let r512 = _mm256_set1_epi32(512);
-    let (k1m5, k20) = (_mm256_set1_epi32(0xfffb_0001_u32 as i32), _mm256_set1_epi32(20));
-    let z = _mm256_setzero_si256();
-    let round5 = |v: __m256i| narrow(_mm256_srai_epi16::<5>(_mm256_add_epi16(v, r16)));
+    let round5 = |v: __m256i| _mm256_srai_epi16::<5>(_mm256_add_epi16(v, r16));
+    // The filter over sums of the vertical one, the first of which is `mid[x]`.
+    let centre = |x: usize| {
+        // SAFETY: the callers below keep to `x + 21 <= mid.len()`.
+        let l = |k: usize| unsafe { _mm256_loadu_si256(mid.as_ptr().add(x + k) as *const __m256i) };
+        // `(a - 5 b + 20 c + 512) >> 10` in 16 bits. Rounding down in steps is the same as doing it once:
+        // `((a - b) / 4 - b + c) / 4 + c` is `(a - 5 b + 20 c) / 16`. The one sum that can leave
+        // the range saturates only where the result is far beyond that of a sample.
+        let (a, b, c) = (_mm256_add_epi16(l(0), l(5)), _mm256_add_epi16(l(1), l(4)), _mm256_add_epi16(l(2), l(3)));
+        let v = _mm256_srai_epi16::<2>(_mm256_sub_epi16(a, b));
+        let v = _mm256_srai_epi16::<2>(_mm256_adds_epi16(_mm256_sub_epi16(v, b), c));
+        _mm256_srai_epi16::<6>(_mm256_add_epi16(_mm256_add_epi16(v, c), _mm256_set1_epi16(32)))
+    };
+    let pack = |a: __m256i, b: __m256i| _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi16(a, b));
+    let pair = |a: i8, b: i8| _mm256_set1_epi16(i16::from_le_bytes([a as u8, b as u8]));
+    let (k0, k1, k2) = (pair(1, -5), pair(20, 20), pair(-5, 1));
+    let mix = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15));
     let mut x = 0;
+    while x + 32 <= n {
+        // SAFETY: 32 output samples remain in the row; the inputs are the columns `x - 2 .. x + 35` of the
+        // padded row, which ends at `n + 3`, and `mid[x .. x + 37]`, `x + 37 <= n + 5`.
+        unsafe {
+            // Every other sample in 16 lanes.
+            let half = |at: isize| {
+                let r = |k: isize| _mm256_loadu_si256(src.offset(x as isize + at + k) as *const __m256i);
+                let v = _mm256_add_epi16(_mm256_maddubs_epi16(r(-2), k0), _mm256_maddubs_epi16(r(2), k2));
+                round5(_mm256_add_epi16(v, _mm256_maddubs_epi16(r(0), k1)))
+            };
+            let h = _mm256_shuffle_epi8(_mm256_packus_epi16(half(0), half(1)), mix);
+            _mm256_storeu_si256(dh.add(x) as *mut __m256i, h);
+            let l = |k: usize| round5(_mm256_loadu_si256(mid.as_ptr().add(x + k) as *const __m256i));
+            _mm256_storeu_si256(dv.add(x) as *mut __m256i, pack(l(2), l(18)));
+            _mm256_storeu_si256(dc.add(x) as *mut __m256i, pack(centre(x), centre(x + 16)));
+        }
+        x += 32;
+    }
     while x + 16 <= n {
         // SAFETY: sixteen output samples remain in the row; the inputs are the columns
         // `x - 2 .. x + 19` of the padded row and `mid[x .. x + 21]`, `x + 21 <= n + 5`.
         unsafe {
             let r = |k: isize| wide16(src.offset(x as isize + k));
             let h = tap6(r(-2), r(-1), r(0), r(1), r(2), r(3));
-            _mm_storeu_si128(dh.add(x) as *mut __m128i, round5(h));
-            let l = |k: usize| _mm256_loadu_si256(mid.as_ptr().add(x + k) as *const __m256i);
-            _mm_storeu_si128(dv.add(x) as *mut __m128i, round5(l(2)));
-            // The pair sums fit 16 signed bits; the weighted sum needs 32.
-            let (af, be, cd) =
-                (_mm256_add_epi16(l(0), l(5)), _mm256_add_epi16(l(1), l(4)), _mm256_add_epi16(l(2), l(3)));
-            let part = |afbe: __m256i, cd0: __m256i| {
-                let v = _mm256_add_epi32(_mm256_madd_epi16(afbe, k1m5), _mm256_madd_epi16(cd0, k20));
-                _mm256_srai_epi32::<10>(_mm256_add_epi32(v, r512))
-            };
-            let lo = part(_mm256_unpacklo_epi16(af, be), _mm256_unpacklo_epi16(cd, z));
-            let hi = part(_mm256_unpackhi_epi16(af, be), _mm256_unpackhi_epi16(cd, z));
-            _mm_storeu_si128(dc.add(x) as *mut __m128i, narrow(_mm256_packs_epi32(lo, hi)));
+            _mm_storeu_si128(dh.add(x) as *mut __m128i, narrow(round5(h)));
+            let l = _mm256_loadu_si256(mid.as_ptr().add(x + 2) as *const __m256i);
+            _mm_storeu_si128(dv.add(x) as *mut __m128i, narrow(round5(l)));
+            _mm_storeu_si128(dc.add(x) as *mut __m128i, narrow(centre(x)));
         }
         x += 16;
     }
@@ -600,20 +622,7 @@ pub unsafe fn residual4<const DC: bool>(
             _mm256_sub_epi16(a3, _mm256_add_epi16(a2, a2)),
         ]
     };
-    // Transposes the 4x4 matrix in every quarter.
-    let transpose = |r: [__m256i; 4]| {
-        let (l0, l1) = (_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpacklo_epi16(r[2], r[3]));
-        let (h0, h1) = (_mm256_unpackhi_epi16(r[0], r[1]), _mm256_unpackhi_epi16(r[2], r[3]));
-        let (l01, l23) = (_mm256_unpacklo_epi32(l0, l1), _mm256_unpackhi_epi32(l0, l1));
-        let (h01, h23) = (_mm256_unpacklo_epi32(h0, h1), _mm256_unpackhi_epi32(h0, h1));
-        [
-            _mm256_unpacklo_epi64(l01, h01),
-            _mm256_unpackhi_epi64(l01, h01),
-            _mm256_unpacklo_epi64(l23, h23),
-            _mm256_unpackhi_epi64(l23, h23),
-        ]
-    };
-    let v = fwd(transpose(fwd(transpose([row(0), row(1), row(2), row(3)]))));
+    let v = fwd(transpose4x4(fwd(transpose4x4([row(0), row(1), row(2), row(3)]))));
     let (l01, l23) = (_mm256_unpacklo_epi64(v[0], v[1]), _mm256_unpacklo_epi64(v[2], v[3]));
     let (h01, h23) = (_mm256_unpackhi_epi64(v[0], v[1]), _mm256_unpackhi_epi64(v[2], v[3]));
     let mut c = [
@@ -639,6 +648,114 @@ pub unsafe fn residual4<const DC: bool>(
         unsafe { _mm256_storeu_si256(o.as_mut_ptr() as *mut __m256i, l) };
     }
     (dc, nonzero(l[0], l[1]) as u64 | (nonzero(l[2], l[3]) as u64) << 32)
+}
+
+/// See `pixel::scan4x4`.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub fn scan4x4(c: &[i16; 64], out: &mut [i16; 64]) -> (u64, u64) {
+    // The levels that stay in their half of the block, and the one that comes from the other.
+    const N: i8 = -1;
+    let stay = _mm256_setr_epi8(
+        0, 1, 2, 3, 8, 9, N, N, 10, 11, 4, 5, 6, 7, 12, 13, 2, 3, 8, 9, 10, 11, 4, 5, N, N, 6, 7, 12, 13, 14, 15,
+    );
+    let come = _mm256_setr_epi8(
+        N, N, N, N, N, N, 0, 1, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, 14, 15, N, N, N, N, N, N,
+    );
+    let mut l = [_mm256_setzero_si256(); 4];
+    for ((l, c), o) in l.iter_mut().zip(c.as_chunks::<16>().0).zip(out.as_chunks_mut::<16>().0) {
+        // SAFETY: both chunks hold sixteen values.
+        unsafe {
+            let v = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
+            let swapped = _mm256_permute2x128_si256::<1>(v, v);
+            *l = _mm256_or_si256(_mm256_shuffle_epi8(v, stay), _mm256_shuffle_epi8(swapped, come));
+            _mm256_storeu_si256(o.as_mut_ptr() as *mut __m256i, *l);
+        }
+    }
+    let mask = |l: [__m256i; 4]| nonzero(l[0], l[1]) as u64 | (nonzero(l[2], l[3]) as u64) << 32;
+    (mask(l), mask(l.map(|l| _mm256_srli_epi16::<1>(_mm256_abs_epi16(l)))))
+}
+
+/// See `pixel::add_residual4`: the four blocks at once.
+///
+/// # Safety
+/// AVX2 is available; `dst` is valid for 8 rows of 8 samples.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub unsafe fn add_residual4(
+    _: &crate::px::Dsp,
+    dst: *mut u8,
+    stride: usize,
+    c: &mut [i16; 64],
+    v: &[u8; 16],
+    shift: u32,
+    dc: Option<&[i16; 4]>,
+) {
+    // SAFETY: `v` holds sixteen values.
+    let v = unsafe { _mm256_cvtepu8_epi16(_mm_loadu_si128(v.as_ptr() as *const __m128i)) };
+    let shift = _mm_cvtsi32_si128(shift as i32);
+    let mut d = [_mm256_setzero_si256(); 4];
+    for (k, (d, c)) in d.iter_mut().zip(c.as_chunks::<16>().0).enumerate() {
+        // SAFETY: a chunk holds sixteen values.
+        let c = unsafe { _mm256_loadu_si256(c.as_ptr() as *const __m256i) };
+        *d = _mm256_sll_epi16(_mm256_mullo_epi16(c, v), shift);
+        if let Some(dc) = dc {
+            *d = _mm256_or_si256(*d, _mm256_zextsi128_si256(_mm_cvtsi32_si128(dc[k] as u16 as i32)));
+        }
+    }
+    // Columns 0 and 1, and 2 and 3, of the blocks `a` and `b`.
+    let columns = |a: __m256i, b: __m256i| {
+        let (p, q) = (_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b));
+        let (l, h) = (_mm256_unpacklo_epi16(p, q), _mm256_unpackhi_epi16(p, q));
+        (_mm256_unpacklo_epi16(l, h), _mm256_unpackhi_epi16(l, h))
+    };
+    let ((l01, l23), (r01, r23)) = (columns(d[0], d[2]), columns(d[1], d[3]));
+    let pass = |d: [__m256i; 4]| {
+        let e0 = _mm256_add_epi16(d[0], d[2]);
+        let e1 = _mm256_sub_epi16(d[0], d[2]);
+        let e2 = _mm256_sub_epi16(_mm256_srai_epi16::<1>(d[1]), d[3]);
+        let e3 = _mm256_add_epi16(d[1], _mm256_srai_epi16::<1>(d[3]));
+        [_mm256_add_epi16(e0, e3), _mm256_add_epi16(e1, e2), _mm256_sub_epi16(e1, e2), _mm256_sub_epi16(e0, e3)]
+    };
+    let r = pass(transpose4x4(pass([
+        _mm256_unpacklo_epi64(l01, r01),
+        _mm256_unpackhi_epi64(l01, r01),
+        _mm256_unpacklo_epi64(l23, r23),
+        _mm256_unpackhi_epi64(l23, r23),
+    ])));
+    // Rows `y` and `y + 4` in the two halves. (The sum saturates where the sample is clipped either way.)
+    let row = |y: usize| {
+        // SAFETY: rows below 8 are readable for 8 samples.
+        let p = unsafe {
+            let r = |y: usize| _mm_loadl_epi64(dst.add(y * stride) as *const __m128i);
+            _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(r(y), r(y + 4)))
+        };
+        _mm256_add_epi16(p, _mm256_srai_epi16::<6>(_mm256_adds_epi16(r[y], _mm256_set1_epi16(32))))
+    };
+    for y in [0, 2] {
+        let both = _mm256_packus_epi16(row(y), row(y + 1));
+        for (y, v) in [(y, _mm256_castsi256_si128(both)), (y + 4, _mm256_extracti128_si256::<1>(both))] {
+            // SAFETY: as above, for writing.
+            unsafe {
+                _mm_storel_epi64(dst.add(y * stride) as *mut __m128i, v);
+                _mm_storel_epi64(dst.add((y + 1) * stride) as *mut __m128i, _mm_unpackhi_epi64(v, v));
+            }
+        }
+    }
+}
+
+/// Transpose the 4x4 matrix in every quarter.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose4x4(r: [__m256i; 4]) -> [__m256i; 4] {
+    let (l0, l1) = (_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpacklo_epi16(r[2], r[3]));
+    let (h0, h1) = (_mm256_unpackhi_epi16(r[0], r[1]), _mm256_unpackhi_epi16(r[2], r[3]));
+    let (l01, l23) = (_mm256_unpacklo_epi32(l0, l1), _mm256_unpackhi_epi32(l0, l1));
+    let (h01, h23) = (_mm256_unpacklo_epi32(h0, h1), _mm256_unpackhi_epi32(h0, h1));
+    [
+        _mm256_unpacklo_epi64(l01, h01),
+        _mm256_unpackhi_epi64(l01, h01),
+        _mm256_unpacklo_epi64(l23, h23),
+        _mm256_unpackhi_epi64(l23, h23),
+    ]
 }
 
 /// # Safety
