@@ -60,3 +60,6 @@ ffmpeg -y -v error -i a.mkv -c copy -map_metadata -1 o.asf
 @r13-pass-log-missing [two-pass] stdout
 ffmpeg -y -v quiet -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -passlogfile no/such -pass 1 -f null -; echo $?
 ffmpeg -y -v error -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -passlogfile no/such -pass 1 -f null - 2>/dev/null; echo $?
+
+@r13-asf-packing [asf] stdout
+for w in 3151 3152 3153 3154 3173 3174 6328 6347; do ffmpeg -y -v error -f lavfi -i testsrc2=s=${w}x2:d=1,crop=${w}:1,setsar=1 -pix_fmt gray -c:v rawvideo -fflags +bitexact -flags +bitexact o.asf; cksum < o.asf; done

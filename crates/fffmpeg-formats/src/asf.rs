@@ -128,8 +128,9 @@ pub struct AsfMuxer {
     /// Whether the only payload has the packet for itself.
     alone: bool,
     packets: u32,
-    /// The end of the last payload, in milliseconds.
+    /// The end of the last payload, in milliseconds, and when the last packet is shown.
     end: i64,
+    last: i64,
     keys: Vec<Key>,
 }
 
@@ -161,6 +162,7 @@ fn make(out: Output, opts: &Options, framed: bool) -> Result<Box<dyn Muxer>> {
         alone: false,
         packets: 0,
         end: 0,
+        last: 0,
         keys: Vec::new(),
     }))
 }
@@ -439,8 +441,9 @@ impl AsfMuxer {
         self.languages(&mut inner);
         let mut records = Vec::new();
         let mut n = 0;
-        for (i, s) in self.streams.iter().enumerate().filter(|(i, _)| self.tracks[*i].video) {
-            let sar = if s.params.sar.num > 0 && s.params.sar.den > 0 { s.params.sar } else { Rational::new(1, 1) };
+        let known = |s: &Stream| s.params.sar.num > 0 && s.params.sar.den > 0;
+        for (i, s) in self.streams.iter().enumerate().filter(|(i, s)| self.tracks[*i].video && known(s)) {
+            let sar = s.params.sar;
             for (name, v) in [("AspectRatioX", sar.num), ("AspectRatioY", sar.den)] {
                 let name = wide(name);
                 put16(&mut records, 0);
@@ -734,6 +737,7 @@ impl Muxer for AsfMuxer {
         track.objects += 1;
         let (video, number) = (track.video, track.objects as u8);
         self.end = self.end.max(packet.pts.map_or(time, ms).saturating_add(ms(packet.duration.max(0))));
+        self.last = packet.pts.map_or(time, ms);
         let begin = self.packets;
         let total = packet.data.len();
         let mut at = 0;
@@ -748,10 +752,15 @@ impl Muxer for AsfMuxer {
             }
             // (no other payload would fit behind the end of an object that nearly fills it)
             self.alone = self.count == 0 && left + 20 >= whole;
-            let mut n = if self.alone { whole.min(left) } else { left.min(room - PAYLOAD - 2) };
-            if !self.alone && n > 1 && [1, PAYLOAD + 4].contains(&(room - PAYLOAD - 2 - n)) {
-                // a single byte cannot be padded (as ffmpeg sees it), so there are two; and
-                // that much would leave a single one behind the next payload
+            let mut n = if self.alone {
+                left.min(whole) - usize::from(left + 1 == whole)
+            } else {
+                left.min(room - PAYLOAD - 2)
+            };
+            let behind = if self.alone { 0 } else { room - PAYLOAD - 2 - n };
+            if n > 1 && (behind == 1 || behind == PAYLOAD + 4 && self.count == 0) {
+                // a single byte cannot be padded (as ffmpeg sees it), so there are two; and the
+                // first payload of a packet leaves no place that is nearly too small for another
                 n -= 1;
             }
             if self.count == 0 {
@@ -771,7 +780,8 @@ impl Muxer for AsfMuxer {
             }
             b.extend_from_slice(&packet.data[at..at + n]);
             at += n;
-            if self.alone || self.payloads.len() + SEVERAL == self.size {
+            // (at once: what comes next begins in the next packet, also for the index)
+            if self.alone || self.payloads.len() + SEVERAL + PAYLOAD + 2 >= self.size {
                 self.close()?;
             }
         }
@@ -794,7 +804,7 @@ impl Muxer for AsfMuxer {
             let mut b = vec![0; 16];
             put64(&mut b, 10_000_000);
             put32(&mut b, self.keys.iter().map(|k| k.count).max().unwrap_or(0).into());
-            let last = (self.end + PREROLL) / 1000 + 2;
+            let last = (self.last + PREROLL) / 1000 + 2;
             let last = last.clamp(0, LONGEST);
             put32(&mut b, last as u64);
             let mut next = 0;
