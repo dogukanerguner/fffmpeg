@@ -67,6 +67,7 @@ CHECK_FLAGS = {
     "+nolevel": "do not compare audio loudness (lossy)",
     "+noprobe": "skip the layout comparison of exact:/lossy:",
     "+dur1": "allow one second of duration difference",
+    "+majority": "ffmpeg's result varies from run to run (threads): on a difference take the one that more than half of 7 runs give",
     "+srcdiff": "the source pattern is not ffmpeg's (testsrc...): layout only",
 }
 
@@ -165,6 +166,37 @@ def run_case(case, tool, work, indir, shim, timeout):
 
 
 NUM = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def majority(first, run):
+    """The result that more than half of seven runs give (`first` is one of them), or None."""
+    def digest(r):
+        h = hashlib.md5(repr((r["rc"], r["out"])).encode())
+        for root, dirs, files in os.walk(r["dir"]):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                h.update(os.path.relpath(p, r["dir"]).encode() + b"\0" + hashlib.md5(open(p, "rb").read()).digest())
+        return h.hexdigest()
+
+    place, kept, votes = first["dir"], {}, {}
+    r = first
+    for k in range(7):
+        if k:
+            r = run()
+        d = digest(r)
+        votes[d] = votes.get(d, 0) + 1
+        if d not in kept:
+            # (the next run empties the directory)
+            os.rename(place, f"{place}.vote{k}")
+            kept[d] = {**r, "dir": f"{place}.vote{k}"}
+    best = max(votes, key=votes.get)
+    chosen = kept.pop(best)
+    for other in kept.values():
+        shutil.rmtree(other["dir"], ignore_errors=True)
+    shutil.rmtree(place, ignore_errors=True)
+    os.rename(chosen["dir"], place)
+    return {**chosen, "dir": place} if votes[best] > 3 else None
 
 
 def tokens_close(a, b, tol=0.01, abs_tol=0.0):
@@ -674,6 +706,14 @@ def main():
             except Exception as e:  # a broken check must not hide the other cases
                 return "ERROR", "-", [f"{type(e).__name__}: {e}"]
         status, cls, msgs = judge()
+        if status != "PASS" and "+majority" in case.checks:
+            print(f"     {case.id}: ffmpeg six times more, because of {msgs[0] if msgs else status}")
+            often = majority(ra, lambda: run_case(case, "ffmpeg", work, indir, shims["ffmpeg"], args.timeout))
+            if often:
+                ra = often
+                status, cls, msgs = judge()
+            else:
+                msgs = ["ffmpeg gives no result in more than half of its runs"] + msgs
         # ffmpeg's result over a live connection depends on timing (see corpus-live.txt)
         for again in range(2 if case.cat == "live" else 0):
             if status == "PASS":

@@ -86,6 +86,20 @@ impl Eq for Motion {}
 impl Motion {
     pub const NONE: Motion = Motion { mv: [Mv { x: 0, y: 0 }; 2], ref_idx: [-1; 2] };
 
+    /// The vectors are written as one word. (A processor has to wait where 8 bytes are read that
+    /// were just written in parts, and motion is copied to the map at once.)
+    #[inline(always)]
+    pub fn of(a: Mv, b: Mv, ref_idx: [i8; 2]) -> Motion {
+        let mut m = Motion { mv: [a, b], ref_idx };
+        if cfg!(target_endian = "little") {
+            let word = |v: Mv| v.x as u16 as u64 | (v.y as u16 as u64) << 16;
+            let both = word(a) | word(b) << 32;
+            // SAFETY: the vectors are the first 8 of the 12 bytes, and any bits are vectors.
+            unsafe { (&raw mut m).cast::<u64>().write_unaligned(both) };
+        }
+        m
+    }
+
     /// Is there a reference?
     #[inline(always)]
     pub fn exists(&self) -> bool {

@@ -58,6 +58,12 @@ const DEFAULT_MAX_PIXELS: u32 = 1 << 28;
 /// MB with six, 1.9 s and 134 MB with five, 2.2 s and 117 MB with four; eight are no faster.)
 const IN_FLIGHT: c_int = 6;
 const IN_FLIGHT_PIXELS: usize = 1920 * 1088;
+/// The same when an encoder follows that takes longer (option `encoder_follows`). The command is
+/// as fast with these as with six then, and takes 45 to 50 MB less in 1080p. With so much to
+/// decode that the encoder waits it would take a quarter longer: `HEAVY`.
+const IN_FLIGHT_ENCODER: c_int = 3;
+/// How much that is, in bits per pixel.
+const HEAVY: f64 = 0.1;
 
 /// Owner of a rav1d decoder context.
 struct Context(Option<Dav1dContext>);
@@ -104,6 +110,12 @@ pub struct Av1Decoder {
     eof: bool,
 }
 
+/// What the container says of the bit rate, if it does.
+fn bits_per_pixel(p: &CodecParameters) -> Option<f64> {
+    let samples = (p.width * p.height) as f64 * p.frame_rate.as_f64();
+    (p.bit_rate > 0 && samples > 0.0).then(|| p.bit_rate as f64 / samples)
+}
+
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let threads = opt_num::<c_int>(opts, &["threads"])?.unwrap_or(0).clamp(0, 256);
     let mut frame_delay =
@@ -118,7 +130,8 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         };
         // (0, the choice of the library, where it is as good)
         if threads <= IN_FLIGHT * IN_FLIGHT {
-            frame_delay = threads.min(IN_FLIGHT);
+            let light = opts.get_bool("encoder_follows", false) && bits_per_pixel(params).is_some_and(|b| b < HEAVY);
+            frame_delay = threads.min(if light { IN_FLIGHT_ENCODER } else { IN_FLIGHT });
         }
     }
     let max_pixels = opt_num::<u64>(opts, &["max_pixels"])?.unwrap_or(DEFAULT_MAX_PIXELS as u64);
@@ -395,5 +408,21 @@ impl Decoder for Av1Decoder {
         self.out.clear();
         self.eof = false;
         self.need_config = !self.config.is_empty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits_of_a_pixel() {
+        let mut p = CodecParameters::video(fffmpeg_core::CodecId::Av1, 1920, 1080, PixelFormat::Yuv420p);
+        p.frame_rate = Rational::new(25, 1);
+        assert_eq!(bits_per_pixel(&p), None);
+        p.bit_rate = 5_184_000;
+        assert!(bits_per_pixel(&p).is_some_and(|b| (b - 0.1).abs() < 1e-9));
+        p.frame_rate = Rational::new(0, 1);
+        assert_eq!(bits_per_pixel(&p), None);
     }
 }
