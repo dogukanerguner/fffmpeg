@@ -506,11 +506,8 @@ impl<'a> Parser<'a> {
             *b = rest;
             return Some(coded);
         }
-        let len = code >> 24;
-        b.drop(len - 1);
-        let sign = -(b.peek(1) as i32);
-        b.drop(1);
-        Some(Coded { go: (code & 0xff) as usize, level: (code >> 8 & 0xff) as i32, sign, last: code >> 16 & 1 != 0 })
+        let sign = b.drop_signed(code);
+        Some(Coded { go: (code >> 8 & 0xff) as usize, level: (code >> 16 & 0xff) as i32, sign, last: code >> 24 != 0 })
     }
 
     #[inline(never)]
@@ -537,10 +534,8 @@ impl<'a> Parser<'a> {
         if code == 0 {
             return None;
         }
-        let len = code >> 24;
-        let sign = -((b.peek(len) & 1) as i32);
-        b.skip(len);
-        let (mut go, mut level, last) = ((code & 0xff) as usize, (code >> 8 & 0xff) as i32, code >> 16 & 1 != 0);
+        let sign = b.drop_signed(code);
+        let (mut go, mut level, last) = ((code >> 8 & 0xff) as usize, (code >> 16 & 0xff) as i32, code >> 24 != 0);
         if kind == 2 {
             go += usize::from(t.most_run[usize::from(last)][level as usize & 63]) + 1;
         } else {

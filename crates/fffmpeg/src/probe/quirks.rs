@@ -215,6 +215,10 @@ pub fn apply(
             for (i, c) in media.chapters.iter_mut().enumerate() {
                 retime_chapter(c, i as i64, Rational::new(1, 10_000_000));
             }
+            // (ffprobe finds no average rate for these)
+            for s in media.streams.iter_mut().filter(|s| s.codec_id == CodecId::Mpeg4) {
+                s.avg_frame_rate = Rational::new(0, 0);
+            }
         }
         "gif" => {
             remove_tag(&mut media.format.tags, "loop");

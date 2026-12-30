@@ -5,7 +5,7 @@ use super::parse::{Macroblock, Parsed, Vector, DIRECTION, FIELD, FIELD_BLOCKS, F
 use super::warp::Warp;
 use super::xvid;
 use crate::dct;
-use crate::simd::{between, load, mean, mean4, not, pair, store, sums, windows, Row};
+use crate::simd::{across_wide, between, load, mean, mean4, not, pair, store, sums, upright_wide, windows, Row};
 use crate::slice::Planes;
 
 pub(super) struct Job<'a> {
@@ -204,18 +204,27 @@ fn quarters<const N: usize, const AVERAGE: bool, const DOWN: bool, const WIDE: b
             if qx == 0 {
                 load::<N>(from)
             } else {
-                let w = windows::<N, WIDE>(from);
-                part(between::<WIDE, DOWN>(w), [w[3], w[4]], qx)
+                let half =
+                    if WIDE { across_wide::<N, DOWN>(from) } else { between::<false, DOWN>(windows::<N, false>(from)) };
+                part(half, [load::<N>(from), load::<N>(from.add(1))], qx)
             }
         };
+    }
+    let mut halves = [pair(0, 0); 16];
+    if WIDE && qy > 0 {
+        // SAFETY: `WIDE` is only asked for where there is AVX2.
+        halves = unsafe { upright_wide::<DOWN>(&rows, h) };
     }
     for y in 0..h {
         let v = if qy == 0 {
             rows[y]
         } else {
-            let r = std::array::from_fn(|k| rows[mirrored(y as isize + k as isize - 3, h)]);
-            // SAFETY: as above.
-            part(unsafe { between::<WIDE, DOWN>(r) }, [rows[y], rows[y + 1]], qy)
+            if !WIDE {
+                let r = std::array::from_fn(|k| rows[mirrored(y as isize + k as isize - 3, h)]);
+                // SAFETY: nothing more is asked of the processor.
+                halves[y] = unsafe { between::<false, DOWN>(r) };
+            }
+            part(halves[y], [rows[y], rows[y + 1]], qy)
         };
         // SAFETY: `y` is below `h`, for which the length was checked.
         unsafe {

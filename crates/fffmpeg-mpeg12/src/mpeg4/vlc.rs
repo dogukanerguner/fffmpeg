@@ -33,8 +33,8 @@ fn fill<T: Copy>(t: &mut [T], code: &str, bits: u32, v: T) {
     t[from..from + (1 << free)].fill(v);
 }
 
-/// A coefficient: how many places to go on (the zeros and one more) in the lowest byte, then the
-/// level, 1 if it is the last one, and the length of the code with its sign. 0: none such.
+/// A coefficient: the length of the code with its sign in the lowest byte, then how many places to
+/// go on (the zeros and one more), the level, and 1 if it is the last one. 0: none such.
 pub(super) type Coefficient = u32;
 
 pub(super) struct Coefficients {
@@ -52,7 +52,7 @@ impl Coefficients {
     fn new(codes: &[(&str, bool, u8, u8)]) -> Coefficients {
         let mut t = Coefficients { codes: [0; 4096], most_level: [[0; 64]; 2], most_run: [[0; 64]; 2] };
         for &(code, last, run, level) in codes {
-            let v = u32::from(run) + 1 | u32::from(level) << 8 | u32::from(last) << 16 | (code.len() as u32 + 1) << 24;
+            let v = code.len() as u32 + 1 | (u32::from(run) + 1) << 8 | u32::from(level) << 16 | u32::from(last) << 24;
             fill(&mut t.codes, code, 12, v);
             let (l, r, v) = (usize::from(last), usize::from(run), usize::from(level));
             t.most_level[l][r] = t.most_level[l][r].max(level);

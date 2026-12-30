@@ -52,6 +52,16 @@ impl<'a> Bits<'a> {
         self.have -= n;
     }
 
+    /// Drop as many bits as the lowest six of `code` say, and give the last one of them as 0 or -1.
+    /// (Those six are what a shift looks at anyway: the next code waits for nothing else.)
+    #[inline(always)]
+    pub fn drop_signed(&mut self, code: u32) -> i32 {
+        let sign = (self.cache.wrapping_shl(code.wrapping_sub(1)) as i64 >> 63) as i32;
+        self.cache = self.cache.wrapping_shl(code);
+        self.have -= code & 63;
+        sign
+    }
+
     /// The next `n` bits (1 to 32), which stay.
     #[inline(always)]
     pub fn peek(&self, n: u32) -> u32 {
