@@ -4,6 +4,7 @@
 //!   keep-alive, redirects, timeouts and reconnection (feature `http`).
 //! * `http://` / `https://` output: an upload (`PUT`, `POST`), of one file or of the playlists
 //!   and segments of the HLS muxer.
+//! * A server for a live HLS output, which Low-Latency HLS needs (feature `http`).
 //! * `tcp://` and `unix://` input and output: plain byte streams over a socket, connecting
 //!   or listening (feature `sockets`).
 //! * `udp://` input and output: a stream in datagrams, unicast or multicast (feature `sockets`).
@@ -28,6 +29,8 @@ mod md5;
 pub mod rtmp;
 #[cfg(feature = "sockets")]
 pub mod rtsp;
+#[cfg(feature = "http")]
+pub mod serve;
 #[cfg(feature = "sockets")]
 mod sha256;
 #[cfg(feature = "sockets")]

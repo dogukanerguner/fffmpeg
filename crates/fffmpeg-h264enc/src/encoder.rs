@@ -235,12 +235,14 @@ fn write_slice(p: &Params, st: &MbState, hdr: &SliceHeader) -> Coded {
 /// cost next to nothing in the look-ahead.
 fn expected_qp(qps: &[u8], seen: Option<&Est>, mean: f64) -> f64 {
     let Some(e) = seen else { return mean };
+    // The cost from which a macroblock has a residual, about the quantiser step (measured).
+    static STEP: std::sync::OnceLock<[u16; 52]> = std::sync::OnceLock::new();
+    let step = STEP.get_or_init(|| std::array::from_fn(|q| crate::fmath::exp2(q as f64 / 6.0).ceil() as u16));
     let mut prev = mean.round() as i32;
     let mut sum = 0i64;
     for (&q, &cost) in qps.iter().zip(&e.mb_cost) {
         let q = q as i32 - QP_BD;
-        // (about the quantiser step, measured)
-        if cost as f64 >= crate::fmath::exp2(q as f64 / 6.0) {
+        if cost as u32 >= step[q.clamp(0, 51) as usize] as u32 {
             prev = q;
         }
         sum += prev as i64;
@@ -285,6 +287,7 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
             j.hint.as_ref().filter(|_| j.slice_type == SLICE_B).map(|e| &e.mv[scaled as usize ^ 1][..]),
         ],
         hint_scale: j.hint_scale,
+        look: j.hint.as_ref().zip(j.inp.low.as_ref()).map(|(e, l)| (&e.mb_cost[..], &l.intra[..])),
         contexts,
         reach: j.reach,
         weights: if p.weightb && j.slice_type == SLICE_B {
@@ -2185,8 +2188,8 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x6671_2781_d738_baea),
-            (&[("preset", "superfast"), ("crf", "30")], 0xc103_f0e4_579c_0657),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0xd241_3120_387f_7409),
+            (&[("preset", "superfast"), ("crf", "30")], 0xaf4d_a198_4878_f0bd),
             (&[("preset", "veryfast"), ("crf", "26")], 0x8a05_ed9d_d2bd_b4aa),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
@@ -2205,8 +2208,8 @@ mod tests {
             })
             .collect();
         let deep = [
-            0xd29a_6e24_e1c9_4a7d,
-            0xb464_d926_973f_5057,
+            0x725f_a452_03c2_b1eb,
+            0xce82_47d4_30a4_cfcd,
             0xe0d9_4ab6_cdb9_8958,
             0x792c_0e8c_5aa0_2e29,
             0xc7c0_c744_4f26_d2df,

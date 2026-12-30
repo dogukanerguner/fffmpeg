@@ -110,9 +110,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                     at += 1;
                 }
             }
-            self.merge_candidate(cu.part, pb, at)
+            self.merge_candidate(cu.part, &pb, at)
         } else {
-            self.coded_motion(cu, pb)
+            self.coded_motion(cu, &pb)
         };
         let stride = self.info.unit_w;
         let at = y / 4 * stride + x / 4;
@@ -123,7 +123,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         Ok(merge)
     }
 
-    fn coded_motion(&mut self, cu: &Cu, pb: Pb) -> Motion {
+    fn coded_motion(&mut self, cu: &Cu, pb: &Pb) -> Motion {
         let mut lists = [true, false];
         if self.h.kind == SliceType::B {
             let depth = (self.sps.log2_ctb - cu.log2) as usize;
@@ -133,26 +133,27 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 lists = [false, true];
             }
         }
-        let mut m = Motion::NONE;
+        let mut refs = [-1i8; 2];
         let mut coded = [(Mv::default(), false); 2];
         for l in 0..2 {
             if !lists[l] {
                 continue;
             }
-            m.ref_idx[l] = self.ref_idx(self.h.num_refs[l]) as i8;
+            refs[l] = self.ref_idx(self.h.num_refs[l]) as i8;
             if !(l == 1 && self.h.mvd_l1_zero && lists[0]) {
                 coded[l].0 = self.mvd();
             }
             coded[l].1 = self.cabac.bin(MVP_FLAG);
         }
-        for l in 0..2 {
-            if lists[l] {
-                let p = self.predict_mv(pb, l, m.ref_idx[l] as usize, coded[l].1 as usize);
-                let d = coded[l].0;
-                m.mv[l] = Mv { x: p.x.wrapping_add(d.x), y: p.y.wrapping_add(d.y) };
+        let vector = |l: usize| {
+            if !lists[l] {
+                return Mv::default();
             }
-        }
-        m
+            let (d, which) = coded[l];
+            let p = self.predict_mv(pb, l, refs[l] as usize, which as usize);
+            Mv { x: p.x.wrapping_add(d.x), y: p.y.wrapping_add(d.y) }
+        };
+        Motion::of(vector(0), vector(1), refs)
     }
 
     fn ref_idx(&mut self, count: usize) -> usize {
@@ -179,7 +180,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     /// The motion at a neighbouring position (6.4.2); that of no list if it may not be used, as
     /// at an intra block.
     #[inline]
-    fn neighbour(&self, pb: Pb, x: i32, y: i32) -> Motion {
+    fn neighbour(&self, pb: &Pb, x: i32, y: i32) -> Motion {
         let inside = x >= pb.cx && y >= pb.cy && x < pb.cx + pb.cs && y < pb.cy + pb.cs;
         let there = if inside {
             // the second quarter comes before the third
@@ -203,7 +204,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     /// (B1), and at the upper left corner (B2): as `neighbour`, but it takes less to find out
     /// whether they are there.
     #[inline]
-    fn at_left(&self, pb: Pb) -> Motion {
+    fn at_left(&self, pb: &Pb) -> Motion {
         if self.beside(pb.x as usize) {
             self.motion_at(pb.x - 1, pb.y + pb.h - 1)
         } else {
@@ -212,7 +213,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     }
 
     #[inline]
-    fn at_top(&self, pb: Pb) -> Motion {
+    fn at_top(&self, pb: &Pb) -> Motion {
         if self.above(pb.y as usize) {
             self.motion_at(pb.x + pb.w - 1, pb.y - 1)
         } else {
@@ -221,7 +222,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     }
 
     #[inline]
-    fn at_corner(&self, pb: Pb) -> Motion {
+    fn at_corner(&self, pb: &Pb) -> Motion {
         if self.corner(pb.x as usize, pb.y as usize) {
             self.motion_at(pb.x - 1, pb.y - 1)
         } else {
@@ -231,22 +232,20 @@ impl<P: Pixel> SliceDecoder<'_, P> {
 
     // ------------------------------------------------------------------ merge mode
 
-    fn merge_candidate(&self, part: Part, own: Pb, wanted: usize) -> Motion {
-        let level = self.pps.log2_par_mrg_level;
-        let mut pb = own;
-        if level > 2 && pb.cs == 8 {
+    fn merge_candidate(&self, part: Part, own: &Pb, wanted: usize) -> Motion {
+        let m = if self.pps.log2_par_mrg_level > 2 && own.cs == 8 {
             // all parts of the unit share the candidates of the whole
-            pb = Pb { x: pb.cx, y: pb.cy, w: 8, h: 8, index: 0, ..pb };
-        }
-        let mut m = self.merge_list(part, pb, wanted);
+            self.merge_list(part, &Pb { x: own.cx, y: own.cy, w: 8, h: 8, index: 0, ..*own }, wanted)
+        } else {
+            self.merge_list(part, own, wanted)
+        };
         if own.w + own.h == 12 && m.ref_idx[0] >= 0 && m.ref_idx[1] >= 0 {
-            m.ref_idx[1] = -1;
-            m.mv[1] = Mv::default();
+            return Motion::of(m.mv[0], Mv::default(), [m.ref_idx[0], -1]);
         }
         m
     }
 
-    fn merge_list(&self, part: Part, pb: Pb, wanted: usize) -> Motion {
+    fn merge_list(&self, part: Part, pb: &Pb, wanted: usize) -> Motion {
         let level = self.pps.log2_par_mrg_level;
         // blocks that are merged in parallel do not see each other
         let apart = |x: i32, y: i32| pb.x >> level != x >> level || pb.y >> level != y >> level;
@@ -291,12 +290,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         }
         let b_slice = self.h.kind == SliceType::B;
         if self.h.temporal_mvp && n < self.h.max_merge {
-            let mut m = Motion::NONE;
-            for l in 0..1 + b_slice as usize {
-                if let Some(mv) = self.temporal(pb, l, 0) {
-                    (m.mv[l], m.ref_idx[l]) = (mv, 0);
-                }
-            }
+            let one = |l: usize| self.temporal(pb, l, 0).map_or((Mv::default(), -1), |mv| (mv, 0));
+            let (a, b) = (one(0), if b_slice { one(1) } else { (Mv::default(), -1) });
+            let m = Motion::of(a.0, b.0, [a.1, b.1]);
             if m.exists() {
                 list[n] = m;
                 n += 1;
@@ -314,7 +310,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 if a.ref_idx[0] >= 0 && b.ref_idx[1] >= 0 {
                     let same = self.refs[0][a.ref_idx[0] as usize].poc == self.refs[1][b.ref_idx[1] as usize].poc;
                     if !same || a.mv[0] != b.mv[1] {
-                        list[n] = Motion { mv: [a.mv[0], b.mv[1]], ref_idx: [a.ref_idx[0], b.ref_idx[1]] };
+                        list[n] = Motion::of(a.mv[0], b.mv[1], [a.ref_idx[0], b.ref_idx[1]]);
                         n += 1;
                         if n == self.h.max_merge {
                             break;
@@ -329,12 +325,12 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let refs = if b_slice { self.h.num_refs[0].min(self.h.num_refs[1]) } else { self.h.num_refs[0] };
         let i = wanted - n;
         let i = if i < refs { i as i8 } else { 0 };
-        Motion { mv: [Mv::default(); 2], ref_idx: [i, if b_slice { i } else { -1 }] }
+        Motion::of(Mv::default(), Mv::default(), [i, if b_slice { i } else { -1 }])
     }
 
     // ------------------------------------------------------------------ vector prediction
 
-    fn predict_mv(&self, pb: Pb, l: usize, idx: usize, wanted: usize) -> Mv {
+    fn predict_mv(&self, pb: &Pb, l: usize, idx: usize, wanted: usize) -> Mv {
         let target = &self.refs[l][idx];
         // a vector to the very picture
         let exact = |m: &Motion| {
@@ -385,7 +381,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     }
 
     /// The vector of the collocated picture (8.5.3.2.8).
-    fn temporal(&self, pb: Pb, l: usize, idx: usize) -> Option<Mv> {
+    fn temporal(&self, pb: &Pb, l: usize, idx: usize) -> Option<Mv> {
         let (x, y) = (pb.x + pb.w, pb.y + pb.h);
         let ctb = self.sps.log2_ctb;
         let mut mv = None;
@@ -431,7 +427,8 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         (w, h): (usize, usize),
         m: &Motion,
         lists: &[usize],
-        there: [usize; 2],
+        // (not copied: it was written in halves)
+        there: &[usize; 2],
     ) {
         let (sub_x, sub_y) = self.sps.sub(first);
         let depth = if first == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
@@ -491,9 +488,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             there[l] = self.refs[l][m.ref_idx[l] as usize].pic.wait(rows);
         }
         if self.h.weights.is_none() {
-            self.predict_plainly::<8, 2>(0, (x, y), (w, h), m, lists, there);
+            self.predict_plainly::<8, 2>(0, (x, y), (w, h), m, lists, &there);
             if self.sps.planes() > 1 {
-                self.predict_plainly::<4, 3>(1, (x, y), (w, h), m, lists, there);
+                self.predict_plainly::<4, 3>(1, (x, y), (w, h), m, lists, &there);
             }
             return;
         }

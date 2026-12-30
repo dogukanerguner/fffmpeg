@@ -45,7 +45,7 @@ permissions:
 
 concurrency:
   group: verify-release-${{ github.event_name }}-${{ github.ref }}-${{ github.event.inputs.tag }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 defaults:
   run:

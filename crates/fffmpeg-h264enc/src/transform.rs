@@ -326,7 +326,8 @@ pub fn quant(coef: &mut [Coef], mf: &[u16], bias: u32, shift: u32) -> u32 {
 /// Quantise one DC coefficient with the DC rule (one more bit of shift).
 #[inline(always)]
 pub fn quant_dc(v: i32, mf: u32, bias: u32, shift: u32) -> i32 {
-    let a = ((v.unsigned_abs() as u64 * mf as u64 + 2 * bias as u64) >> (shift + 1)).min(MAX_LEVEL as u64) as i32;
+    // (The sums of the DC values of a macroblock with 10 bits are below 2^17, factors below 2^14.)
+    let a = ((v.unsigned_abs() * mf + 2 * bias) >> (shift + 1)).min(MAX_LEVEL as u32) as i32;
     if v < 0 {
         -a
     } else {

@@ -32,6 +32,8 @@ mod ctx;
 mod deblock;
 mod decoder;
 pub mod deep;
+#[cfg(target_arch = "x86_64")]
+mod deep_avx2;
 pub mod dsp;
 pub mod intra;
 mod mb;
