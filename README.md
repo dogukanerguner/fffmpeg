@@ -711,8 +711,8 @@ whole samples only: on an EPYC 7763 with all threads it took 1.11 times libx264'
 Without the deblocking filter as well (`-x264-params subq=0:no-deblock=1`), which libx264's `ultrafast` does not have either, about 3 % fewer bits are left; on an EPYC 9V74 that
 took 0.95 times libx264's time with all threads and 1.08 times the CPU time with one.
 
-**Where it is behind libx264 on x86-64:** `ultrafast` with its defaults (1.4 to 1.6 times the time with one thread, 1.2 to 1.4 with four, 4:2:0), and `superfast` with one
-thread, which on some processors takes up to 5 % longer, in 4:2:2 and 4:4:4 up to 15 %. With `-maxrate` pictures are still coded one after the
+**Where it is behind libx264 on x86-64:** `ultrafast` with its defaults (4:2:0: 1.2 to 1.6 times the time with one thread, depending on the processor, 1.2 to 1.4 with four; more in 4:2:2 and 4:4:4), and `superfast` with one
+thread, which on some processors takes up to 5 % longer, in 4:2:2 and 4:4:4 up to 15 % (with four 5 to 6 %). With `-b:v` or `-maxrate` pictures are still coded one after the
 other, so that more threads help less than at a constant quality.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
