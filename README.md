@@ -40,7 +40,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | HEIC / HEIF and AVIF still pictures, also cut into tiles (iPhone photos), turned, mirrored or cropped | ✓ | – |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
-| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
+| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS and fMP4 segments, AES-128, master playlists, WebVTT, Low-Latency HLS) | ✓ | ✓ |
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
@@ -252,12 +252,40 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   own (`PUT` unless `-method` says otherwise); `delete_segments` sends `DELETE`. `-headers`,
   `-user_agent`, `-tls_verify` and `-ca_file` apply. A refused request ends the job, or with
   `-ignore_io_errors 1` prints a warning. `single_file`, `append_list` and `-hls_enc` need local files.
+* `-f dash https://host/live/o.mpd` does the same with segments and manifest (`-single_file` needs local files). With
+  `-streaming 1` a segment is on its way while it is made, a chunk for each fragment, so that a server that passes on
+  what it has gives low latency: see below.
 * Any other format that can be written without seeking goes out as one request in chunks:
   `-f mpegts -method PUT http://host/file.ts` (default `POST`, as in ffmpeg).
 * `-f mpegts udp://host:port` and `-i udp://@:port`, unicast or multicast, with `pkt_size`, `localaddr`,
   `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
+
+#### HLS and DASH: low latency, and what differs from ffmpeg
+
+* **DASH, low latency:** `-ldash 1 -streaming 1 -use_timeline 0 -utc_timing_url <url>` as in ffmpeg, with `-target_latency`,
+  `-min_playback_rate`, `-max_playback_rate` and `-write_prft`. The server has to pass segments on while they come in.
+* **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
+  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. There is no blocking reload and no preload hint,
+  because those need a server that knows them; players ask for the playlist again and again instead.
+* **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
+  needs an account and was **not** run, nor was Safari.
+* **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our
+  files what it says about ffmpeg's, no more and no less. (It is not content with either: among others it asks for
+  `avc3`, roles for the sound, and no edit lists. With a `SegmentTimeline` it breaks off at the segments of both, and only
+  the manifests were compared.)
+* The playlists and manifests are the same as ffmpeg's in the cases we compared, except:
+  * **WebVTT beside MPEG-TS segments** has the `X-TIMESTAMP-MAP` that says where zero is. Without it (ffmpeg) hls.js and Shaka showed
+    the subtitles up to 1.4 seconds too early. A cue that lasts over the end of a segment is in both, as the specification asks.
+    With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
+  * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
+  * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
+* Without `-ldash` the manifest asks players to stay one segment behind (`suggestedPresentationDelay`), as ffmpeg's does. That is
+  tight: dash.js stopped now and then with either tool; Shaka did not.
+* Not supported: `-lhls`, `-index_correction`, `-frag_type pframes`, WebM segments in DASH. Our own HLS *input* does not
+  read subtitle playlists.
 
 #### SRT
 
@@ -603,8 +631,8 @@ below 1 is faster; `scripts/bench.py --encoder` measures it):
 | `slower` | 0.88–0.90 | 0.86–0.88 | 0.67 | 0.57 |
 | `veryslow` | 0.68–0.70 | 0.63–0.65 | 0.52 | 0.41 |
 
-From `veryfast` on libx264 takes longer, for more bits. An EPYC 9V45 gave 0.89–0.95 from `veryfast` to `slow` with one thread and
-0.78–0.85 with all. Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
+From `veryfast` on libx264 takes longer, for more bits. With several pictures coded at a time (the table is from before that)
+an EPYC 9V45 gave 0.85–0.90 from `veryfast` to `slow` with one thread and 0.72–0.81 with all (before: 0.89–0.95 and 0.78–0.85). Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
 times as long as with libx264 from `veryfast` to `slow`; with one thread up to 1.03 times on the EPYC 9V74 and up to 1.12 times on the 9V45. A video conference takes
 0.52 to 0.68 times as long from `faster` to `slow`. `medium -tune psnr` takes 1.22 to 1.29 times as long as libx264 with the same tune on x86-64
 (one thread; EPYC 7763 and 9V45).
@@ -648,13 +676,18 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | | CPU | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 4:2:2 | Neoverse-N2 | 1.29 | 1.01 | 0.78 | 0.67 | 0.62 | 0.62 | 0.61 |
-| 4:2:2 | EPYC 7763 | 1.58 | 1.17 | 0.91 | 0.86 | 0.83 | 0.87 | 0.91 |
+| 4:2:2 | EPYC 9V45 | 1.52 | 1.08 | 0.85 | 0.78 | 0.77 | 0.80 | 0.76 |
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
-| 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
+| 4:4:4 | EPYC 7763 | 1.71 | 1.07 | 0.91 | 0.82 | 0.77 | 0.83 | 0.78 |
+| 4:4:4 | EPYC 9V45 | – | – | 0.94 | 0.86 | 0.78 | 0.84 | 0.74 |
+| 4:4:4 | Xeon 6975P-C | – | – | 0.92 | 0.80 | 0.75 | 0.82 | 0.75 |
 
-**On synthetic and screen-like pictures 4:2:2 and 4:4:4 need more bits than libx264**: a test pattern in 1080p at `medium`, CRF 23 came out 16 % (4:2:2) and 43 % (4:4:4) larger at the same PSNR, where 4:2:0 was level and 10-bit 4:2:0 was 20 % smaller. The figures above are of camera pictures.
+At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures can be a good deal larger than libx264's, and better: a moving test pattern
+in 1080p (`medium`, CRF 23) took 14 % more bits in 4:2:2 and 36 % more in 4:4:4 (4:2:0: 2 %), with 1.4 and 2.0 dB more PSNR. At equal PSNR
+(CRF 18 to 33) it took 6 and 8 % fewer. For files of the same size choose a higher `-crf` there.
 
-So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
+(The Neoverse-N2 rows are from the version before, which coded one picture after the other.) With one thread 4:4:4 takes 1.07 and 1.02 times as long as
+libx264 at `veryfast` and `medium` on the EPYC 9V45. `ultrafast` and `superfast` are slower than libx264 on x86-64 in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
@@ -987,7 +1020,7 @@ This list is long on purpose.
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
   input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
-  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
   scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or

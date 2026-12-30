@@ -94,6 +94,8 @@ pub struct FrameEnc<'a> {
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
     pub contexts: &'a Contexts,
+    /// How many macroblock rows below its own a macroblock may look at in the references.
+    pub reach: usize,
     pub env: crate::syntax::SliceEnv,
     /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
     /// `[list 0 index][list 1 index]`; empty: always 32.
@@ -586,7 +588,10 @@ impl<'a> MbEnc<'a> {
         }
     }
 
-    fn decide_mb(&mut self, mbx: usize, mby: usize) {
+    tuned!(fn decide_mb = decide_mb_body, decide_mb_avx2, decide_mb_base(&mut .self, mbx: usize, mby: usize));
+
+    #[inline(always)]
+    fn decide_mb_body(&mut self, mbx: usize, mby: usize) {
         let f = self.f;
         self.mbx = mbx;
         self.mby = mby;
@@ -640,9 +645,12 @@ impl<'a> MbEnc<'a> {
     // Intra
     // ------------------------------------------------------------------------------
 
+    tuned!(pub(crate) fn encode_intra = encode_intra_body, encode_intra_avx2, encode_intra_base(&mut .self, md: &mut MbData, m: (u8, u32), limit: u32) -> Option<u32>);
+
     /// Choose and encode the best intra mode if its cost is below `limit`.
     /// Returns the cost, or `None` when nothing was encoded.
-    pub(crate) fn encode_intra(&mut self, md: &mut MbData, (m16, c16): (u8, u32), limit: u32) -> Option<u32> {
+    #[inline(always)]
+    fn encode_intra_body(&mut self, md: &mut MbData, (m16, c16): (u8, u32), limit: u32) -> Option<u32> {
         let p = self.f.p;
         if self.rd && p.rd_level >= 2 {
             return self.encode_intra_rd(md, (m16, c16));
@@ -703,8 +711,11 @@ impl<'a> MbEnc<'a> {
         Some(best.1)
     }
 
+    tuned!(fn encode_intra_rd = encode_intra_rd_body, encode_intra_rd_avx2, encode_intra_rd_base(&mut .self, md: &mut MbData, m: (u8, u32)) -> Option<u32>);
+
     /// As [`Self::encode_intra`], but the three ways compete by rate-distortion cost.
-    fn encode_intra_rd(&mut self, md: &mut MbData, (m16, c16): (u8, u32)) -> Option<u32> {
+    #[inline(always)]
+    fn encode_intra_rd_body(&mut self, md: &mut MbData, (m16, c16): (u8, u32)) -> Option<u32> {
         let p = self.f.p;
         self.enc_i16(md, m16);
         (md.class, md.t8x8) = (I16X16, false);
@@ -997,8 +1008,11 @@ impl<'a> MbEnc<'a> {
         best.0
     }
 
+    tuned!(fn enc_i16 = enc_i16_body, enc_i16_avx2, enc_i16_base(&mut .self, md: &mut MbData, mode: u8));
+
     /// Encode the luma of an Intra16x16 macroblock with prediction `mode`.
-    fn enc_i16(&mut self, md: &mut MbData, mode: u8) {
+    #[inline(always)]
+    fn enc_i16_body(&mut self, md: &mut MbData, mode: u8) {
         md.i16_mode = mode;
         let (ac, dc) = self.enc_i16_plane(0, &mut md.luma, &mut md.luma_dc, mode);
         md.cbp = if ac { 15 } else { 0 };
@@ -1096,10 +1110,12 @@ impl<'a> MbEnc<'a> {
         (any_ac, any_dc)
     }
 
+    tuned!(fn enc_full_intra = enc_full_intra_body, enc_full_intra_avx2, enc_full_intra_base(&mut .self, md: &MbData) -> u8);
+
     /// Encode Cb and Cr of an intra macroblock of 4:4:4 video like its luma, which has just been coded: in the
     /// same way, with its prediction modes. Returns their part of the coded block pattern.
-    #[inline(never)]
-    fn enc_full_intra(&mut self, md: &MbData) -> u8 {
+    #[inline(always)]
+    fn enc_full_intra_body(&mut self, md: &MbData) -> u8 {
         let st = self.f.st;
         let g = st.g;
         let q = qparams(self.qpc(), true);
@@ -1234,9 +1250,12 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    tuned!(fn enc_i4x4 = enc_i4x4_body, enc_i4x4_avx2, enc_i4x4_base(&mut .self, md: &mut MbData, limit: u32) -> Option<u32>);
+
     /// Intra 4x4: choose a mode per block by SATD and encode it. Gives up (returning
     /// `None`) as soon as the cost reaches `limit`.
-    fn enc_i4x4(&mut self, md: &mut MbData, limit: u32) -> Option<u32> {
+    #[inline(always)]
+    fn enc_i4x4_body(&mut self, md: &mut MbData, limit: u32) -> Option<u32> {
         let f = self.f;
         let st = f.st;
         let g = st.g;
@@ -1346,8 +1365,11 @@ impl<'a> MbEnc<'a> {
         Some(cost)
     }
 
+    tuned!(fn enc_i8x8 = enc_i8x8_body, enc_i8x8_avx2, enc_i8x8_base(&mut .self, md: &mut MbData, limit: u32) -> Option<u32>);
+
     /// Intra 8x8, as [`Self::enc_i4x4`].
-    fn enc_i8x8(&mut self, md: &mut MbData, limit: u32) -> Option<u32> {
+    #[inline(always)]
+    fn enc_i8x8_body(&mut self, md: &mut MbData, limit: u32) -> Option<u32> {
         let f = self.f;
         let st = f.st;
         let g = st.g;
@@ -1458,10 +1480,13 @@ impl<'a> MbEnc<'a> {
         Some(cost)
     }
 
+    tuned!(pub(crate) fn enc_chroma = enc_chroma_body, enc_chroma_avx2, enc_chroma_base(&mut .self, md: &mut MbData, intra: bool) -> u8);
+
     /// Transform, quantise and reconstruct both chroma planes (prediction in the
     /// reconstruction planes). Returns the chroma coded block pattern and updates the
     /// chroma neighbour arrays.
-    pub(crate) fn enc_chroma(&mut self, md: &mut MbData, intra: bool) -> u8 {
+    #[inline(always)]
+    fn enc_chroma_body(&mut self, md: &mut MbData, intra: bool) -> u8 {
         if self.f.p.lossless {
             self.enc_chroma_raw(md, intra)
         } else if self.f.p.mb_ch == 16 {

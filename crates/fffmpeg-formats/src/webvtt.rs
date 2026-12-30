@@ -81,6 +81,20 @@ fn fmt_time(ms: i64) -> String {
     }
 }
 
+/// A subtitle as a cue block (with the blank line in front of it), and its times in milliseconds.
+/// `None`: without text. `index` counts the cues.
+pub fn cue(codec: CodecId, packet: &Packet, index: u64) -> Result<Option<(i64, i64, String)>> {
+    let payload = convert_packet(codec, CodecId::WebVtt, &packet.data, index)?;
+    let text = String::from_utf8_lossy(&payload);
+    // A blank line would end the cue early.
+    let text: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (start, end) = packet_times_ms(packet);
+    Ok(Some((start, end, format!("\n{} --> {}\n{}\n", fmt_time(start), fmt_time(end), text.join("\n")))))
+}
+
 struct VttMuxer {
     out: Output,
     codec: CodecId,
@@ -100,17 +114,9 @@ impl Muxer for VttMuxer {
         self.out.write(b"WEBVTT\n")
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
-        let payload = convert_packet(self.codec, CodecId::WebVtt, &packet.data, self.index)?;
-        let text = String::from_utf8_lossy(&payload);
-        // A blank line would end the cue early.
-        let text: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        if text.is_empty() {
-            return Ok(());
-        }
+        let Some((_, _, cue)) = cue(self.codec, packet, self.index)? else { return Ok(()) };
         self.index += 1;
-        let (start, end) = packet_times_ms(packet);
-        let s = format!("\n{} --> {}\n{}\n", fmt_time(start), fmt_time(end), text.join("\n"));
-        self.out.write(s.as_bytes())
+        self.out.write(cue.as_bytes())
     }
     fn write_trailer(&mut self) -> Result<()> {
         self.out.flush()

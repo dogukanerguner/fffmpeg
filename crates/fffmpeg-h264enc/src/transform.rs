@@ -125,6 +125,18 @@ pub fn fdct4(b: &mut [Coef; 16]) {
 /// 8x8 forward transform of a residual block (raster order), in place.
 #[inline(always)]
 pub fn fdct8(b: &mut [Coef; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if super::pixel_avx2::available() {
+        // SAFETY: the processor has the features.
+        return unsafe { super::pixel_avx2::fdct8(b) };
+    }
+    fdct8_any(b)
+}
+
+/// [`fdct8`] without instructions of one processor. (Compilers make vector instructions of this for AArch64,
+/// but not for x86-64.)
+#[inline(always)]
+pub fn fdct8_any(b: &mut [Coef; 64]) {
     let rows: [V8; 8] = std::array::from_fn(|y| std::array::from_fn(|x| b[8 * y + x]));
     let r = fwd8_v(transpose8(fwd8_v(transpose8(rows))));
     for (y, row) in r.iter().enumerate() {
@@ -437,9 +449,11 @@ mod tests {
                 let r = fwd8(std::array::from_fn(|y| want[8 * y + x]));
                 (0..8).for_each(|y| want[8 * y + x] = r[y]);
             }
-            let mut got = b;
-            fdct8(&mut got);
-            assert_eq!(got.map(|v| v as i32), want);
+            for f in [fdct8, fdct8_any] {
+                let mut got = b;
+                f(&mut got);
+                assert_eq!(got.map(|v| v as i32), want);
+            }
         };
         for (u, v) in (0..8).flat_map(|u| (0..8).map(move |v| (u, v))) {
             let basis = |k: usize, i: usize| (std::f64::consts::PI * ((2 * i + 1) * k) as f64 / 16.0).cos();

@@ -1004,6 +1004,7 @@ mod x86 {
     use super::super::pixel::{Kernels, Quant};
     use super::*;
     pub use crate::pixel_avx2::available;
+    use core::arch::x86_64::*;
 
     /// [`Kernels`] with AVX2.
     pub struct Avx2;
@@ -1088,6 +1089,59 @@ mod x86 {
         (dc, mask)
     }
 
+    /// `transform::fdct8`.
+    #[inline]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub fn fdct8(b: &mut [i32; 64]) {
+        let transpose = |m: [__m256i; 8]| {
+            let (mut t, mut u) = (m, m);
+            for i in 0..4 {
+                // Rows `k` and `k + 4` in the halves of a register, then 2x2 and 4x4 blocks change places.
+                t[i] = _mm256_permute2x128_si256::<0x20>(m[i], m[i + 4]);
+                t[i + 4] = _mm256_permute2x128_si256::<0x31>(m[i], m[i + 4]);
+            }
+            for h in [0, 4] {
+                let (a, b) = (_mm256_unpacklo_epi32(t[h], t[h + 1]), _mm256_unpackhi_epi32(t[h], t[h + 1]));
+                let (c, d) = (_mm256_unpacklo_epi32(t[h + 2], t[h + 3]), _mm256_unpackhi_epi32(t[h + 2], t[h + 3]));
+                u[h] = _mm256_unpacklo_epi64(a, c);
+                u[h + 1] = _mm256_unpackhi_epi64(a, c);
+                u[h + 2] = _mm256_unpacklo_epi64(b, d);
+                u[h + 3] = _mm256_unpackhi_epi64(b, d);
+            }
+            u
+        };
+        let (add, sub) = (|a, b| _mm256_add_epi32(a, b), |a, b| _mm256_sub_epi32(a, b));
+        let half = |a| _mm256_srai_epi32::<1>(a);
+        let quarter = |a| _mm256_srai_epi32::<2>(a);
+        let forward = |x: [__m256i; 8]| {
+            let [a0, a1, a2, a3] = [0, 1, 2, 3].map(|i| add(x[i], x[7 - i]));
+            let [a4, a5, a6, a7] = [0, 1, 2, 3].map(|i| sub(x[i], x[7 - i]));
+            let (b0, b1, b2, b3) = (add(a0, a3), add(a1, a2), sub(a0, a3), sub(a1, a2));
+            let b4 = add(add(a5, a6), add(half(a4), a4));
+            let b5 = sub(sub(a4, a7), add(half(a6), a6));
+            let b6 = sub(add(a4, a7), add(half(a5), a5));
+            let b7 = add(sub(a5, a6), add(half(a7), a7));
+            [
+                add(b0, b1),
+                add(b4, quarter(b7)),
+                add(b2, half(b3)),
+                add(b5, quarter(b6)),
+                sub(b0, b1),
+                sub(b6, quarter(b5)),
+                sub(half(b2), b3),
+                sub(quarter(b4), b7),
+            ]
+        };
+        let (rows, _) = b.as_chunks_mut::<8>();
+        // SAFETY: a row is eight values.
+        let d = std::array::from_fn(|y| unsafe { _mm256_loadu_si256(rows[y].as_ptr() as *const __m256i) });
+        let v = forward(transpose(forward(transpose(d))));
+        for (row, v) in rows.iter_mut().zip(v) {
+            // SAFETY: as above.
+            unsafe { _mm256_storeu_si256(row.as_mut_ptr() as *mut __m256i, v) };
+        }
+    }
+
     /// See `pixel::residual8`.
     ///
     /// # Safety
@@ -1103,7 +1157,7 @@ mod x86 {
     ) -> u64 {
         // SAFETY: same contract; `out` holds 64 values.
         unsafe { scalar::diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
-        super::super::transform::fdct8(out);
+        fdct8(out);
         let mut mask = 0;
         for (k, (c, mf)) in out.as_chunks_mut::<16>().0.iter_mut().zip(q.mf.as_chunks::<16>().0).enumerate() {
             if quant16(c, mf, q.bias, q.shift) != 0 {
@@ -1111,6 +1165,24 @@ mod x86 {
             }
         }
         mask
+    }
+
+    /// See `pixel::residual8_pair`.
+    ///
+    /// # Safety
+    /// As that, and [`available`] must hold.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub unsafe fn residual8_pair(
+        src: *const u16,
+        ss: usize,
+        pred: *const u16,
+        ps: usize,
+        out: &mut [[i32; 64]; 2],
+        q: Quant<64>,
+    ) -> [u64; 2] {
+        let [a, b] = out;
+        // SAFETY: same contract; the second block begins 8 samples further right.
+        unsafe { [residual8(src, ss, pred, ps, a, q), residual8(src.add(8), ss, pred.add(8), ps, b, q)] }
     }
 
     /// (There is one form of the filter for each processor here.)
