@@ -1296,7 +1296,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   on a real file of that size. Encrypted files and multi-edit edit lists are not supported.
 * **Channel layouts** are inferred from the channel count; custom layouts are not preserved.
 * **Endless filter outputs** (`apad` without a length, `aloop=-1`, `loop=-1`) are not supported.
-* AAC quality has been measured with objective metrics on synthetic signals only; no listening tests were done.
+* AAC quality has been measured with objective metrics only; no listening tests were done. Against ffmpeg's `aac` at the same bits, the noise-to-mask
+  ratio is lower on average, but higher for sharp clicks with silence between them (castanets): by up to 21 dB at 8 and 11 kHz and by 15 dB on average
+  from 22 kHz up. There, drums and some music are behind too, mostly at the higher bit rates.
 
 ## Layout
 
