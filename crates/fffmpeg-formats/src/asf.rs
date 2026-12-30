@@ -6,7 +6,7 @@
 //! entry per second. `asf_stream` is the same in the frames of the MMS over HTTP protocol.
 use crate::avi::{audio_tag, video_tag};
 use fffmpeg_core::{
-    fourcc, rescale, Chapter, CodecId, CodecParameters, Error, MediaType, Metadata, Muxer, Options, Output, Packet,
+    rescale, Chapter, CodecId, CodecParameters, Error, MediaType, Metadata, Muxer, Options, Output, Packet,
     PixelFormat, Rational, Result, Stream,
 };
 
@@ -285,6 +285,12 @@ fn video_format(p: &CodecParameters, tag: &[u8]) -> Vec<u8> {
 fn coded_rate(p: &CodecParameters, data: &[u8]) -> u64 {
     match p.codec_id {
         CodecId::Mp2 | CodecId::Mp3 => crate::mpa::MpaHeader::parse(data).map_or(0, |h| u64::from(h.bit_rate)),
+        // A/52, table 5.18: the code of the frame size names the rate
+        CodecId::Ac3 if data.len() > 5 && data[5] >> 3 <= 8 => {
+            const RATES: [u16; 19] =
+                [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
+            RATES.get(usize::from(data[4] & 63) / 2).map_or(0, |r| u64::from(*r) * 1000)
+        }
         // six blocks of 256 samples
         CodecId::Ac3 | CodecId::Eac3 => data.len() as u64 * 8 * u64::from(p.sample_rate) / 1536,
         _ => 0,
@@ -641,7 +647,7 @@ impl AsfMuxer {
         let left = self.size - if self.alone { ONE } else { SEVERAL } - self.payloads.len();
         let (kind, padding): (u8, &[u8]) = match left {
             0 => (0, &[]),
-            1..=256 => (0x08, &[(left - 1) as u8]),
+            1..=255 => (0x08, &[(left - 1) as u8]),
             _ => (0x10, &((left - 2) as u16).to_le_bytes()),
         };
         b.push(kind | several);
@@ -728,7 +734,11 @@ impl Muxer for AsfMuxer {
                 room = self.size - SEVERAL;
             }
             self.alone = self.count == 0 && left >= whole;
-            let n = if self.alone { whole } else { left.min(room - PAYLOAD - 2) };
+            let mut n = if self.alone { whole } else { left.min(room - PAYLOAD - 2) };
+            if !self.alone && n > 1 && n + 1 == room - PAYLOAD - 2 {
+                // a single byte cannot be padded (as ffmpeg sees it), so there are two
+                n -= 1;
+            }
             if self.count == 0 {
                 self.times[0] = time;
             }
@@ -751,6 +761,7 @@ impl Muxer for AsfMuxer {
             }
         }
         if video && packet.key {
+            let time = packet.pts.map_or(time, ms);
             self.keys.push(Key { time, packet: begin, count: (self.packets - begin).min(0xffff) as u16 });
         }
         Ok(())
@@ -768,7 +779,7 @@ impl Muxer for AsfMuxer {
             let mut b = vec![0; 16];
             put64(&mut b, 10_000_000);
             put32(&mut b, self.keys.iter().map(|k| k.count).max().unwrap_or(0).into());
-            let last = (self.end + PREROLL) / 1000 + 1;
+            let last = (self.end + PREROLL) / 1000 + 2;
             let last = last.clamp(0, LONGEST);
             put32(&mut b, last as u64);
             let mut next = 0;

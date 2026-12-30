@@ -1109,3 +1109,35 @@ fn asf_packets_hold_what_was_written() {
     assert!(kinds[0] == b'H' && kinds.last() == Some(&b'E'));
     same(&packets, 3200, &all);
 }
+
+#[test]
+fn ffprobe_sees_the_same_in_our_asf() {
+    if !tool("ffmpeg") || !tool("ffprobe") {
+        eprintln!("skipped: ffmpeg / ffprobe not found");
+        return;
+    }
+    let reg = util::registry();
+    let dir = TempDir::new("interop-asf");
+    let Some(src) = generate(&dir, "s.avi", &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]) else {
+        eprintln!("skipped: ffmpeg cannot encode the sample");
+        return;
+    };
+    let (ours, theirs) = (dir.file("ours.asf"), dir.file("theirs.asf"));
+    util::remux(&reg, &src, None, &ours, None, &Options::new(), &Options::new()).unwrap();
+    let copy = ["-v", "error", "-nostdin", "-i", &src, "-map", "0", "-c", "copy", &theirs];
+    assert!(Command::new("ffmpeg").args(copy).status().unwrap().success());
+    let look = |file: &str| {
+        let entries = "packet=stream_index,pts,dts,size,flags:stream=codec_name,width,height,sample_rate,channels";
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", entries, "-of", "csv", file])
+            .output()
+            .unwrap();
+        // (sorted: which of two packets with the same time comes first is up to the one who copies)
+        let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    let (ours, theirs) = (look(&ours), look(&theirs));
+    assert!(ours.len() > 25);
+    assert_eq!(ours, theirs);
+}

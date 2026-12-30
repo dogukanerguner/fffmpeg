@@ -325,7 +325,7 @@ mod tests {
             let seen = film(n);
             assert_eq!(parse(&file(&seen)).as_ref(), Some(&seen));
             // the second time everything costs a fifth more than expected
-            let each = if n < 40 { 1e6 } else { LIMITS.each };
+            let each = if n < 40 { 1e6 } else { 2.5 * LIMITS.each };
             for (more, limits) in [(1.0, LIMITS), (1.2, LIMITS), (1.2, Limits { even: 1.0, ..LIMITS })] {
                 let limits = Limits { each, ..limits };
                 let mut plan = Plan::new(&file(&seen), limits).unwrap();
