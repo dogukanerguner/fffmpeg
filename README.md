@@ -1123,10 +1123,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
   the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
 * **MPEG-1 / MPEG-2 speed**: MPEG-2 jobs of `scripts/bench.py` in 1080p on GitHub's runners with four CPUs, times as fast as ffmpeg 8.0.1.
-  AArch64 (Neoverse-N2): decoding 1.48–1.72 on all cores, 1.09–1.13 with one thread; encoding 1.52–1.89 on all cores, 1.19–1.34
-  with one thread. x86-64 (Intel Xeon 6975P-C and Platinum 8370C): decoding 1.14–1.32 on all cores, 1.03–1.17 with one thread;
-  encoding 1.05–1.39 on all cores, 1.00–1.09 with one thread. With `-q:v 4` our files are 2 to 4 % smaller with
-  0.10 to 0.11 dB less PSNR, at 8 Mbit/s 1 % larger with 0.04 to 0.10 dB less.
+  Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
+  with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C
+  1.33–1.34; with one thread 1.14–1.38, 1.19–1.38 and 1.08–1.14; at 8 Mbit/s 1.42–1.45, 1.48 and 1.14. With `-q:v 4 -bf 2` our files of
+  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 2 % larger with
+  0.06 dB less, because the search misses some of its fast moving stripes.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no

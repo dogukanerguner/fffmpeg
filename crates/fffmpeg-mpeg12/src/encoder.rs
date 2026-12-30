@@ -1,6 +1,6 @@
 //! Pictures in, packets out: the types and the order of the pictures, and the headers.
 use crate::bits::Writer;
-use crate::code::{frame, plan, Choice, Settings};
+use crate::code::{frame, plan, Found, Settings};
 use crate::header::{Matrices, Picture, Scan, Sequence, FRAME};
 use crate::rate::{Rate, Wishes};
 use crate::slice::{shifts, Planes};
@@ -77,7 +77,11 @@ pub struct Mpeg12Encoder {
     spare: Vec<Planes>,
     refs: [Option<Arc<Planes>>; 2],
     /// The choices of the last P and of the last B picture.
-    before: [Vec<Choice>; 2],
+    before: [Found; 2],
+    /// The numbers of the pictures in `refs`.
+    numbers: [i64; 2],
+    /// Whether the last one of `refs` is a P picture.
+    moved: bool,
     /// Pictures that came in, and where the last key picture was.
     count: u64,
     key: Option<u64>,
@@ -252,6 +256,7 @@ impl Mpeg12Encoder {
             buffer: max_rate.map(|m| (m, buffer * 16384.0)),
             constant,
         };
+        let books = Rate::new(wishes);
         let per_second = (fps.round() as u64).max(1);
         let label = o.get("gop_timecode").or_else(|| o.get("timecode"));
         let (time_code, drop) = match label {
@@ -316,9 +321,10 @@ impl Mpeg12Encoder {
                 rounding: [3.0 / 8.0, 0.0],
                 fields: interlaced,
                 reach: far,
+                variance: books.looks(),
                 parallel: workers > 1 && across * down >= 200,
             },
-            rate: Rate::new(wishes),
+            rate: books,
             frame_duration: rescale(1, Rational::new(rate.den, rate.num), time_base).max(1),
             time_base,
             distance,
@@ -329,6 +335,8 @@ impl Mpeg12Encoder {
             spare: Vec::new(),
             refs: [None, None],
             before: Default::default(),
+            numbers: [0; 2],
+            moved: false,
             count: 0,
             key: None,
             group: 0,
@@ -515,13 +523,23 @@ impl Mpeg12Encoder {
         let mut set = self.settings;
         // the search weighs its vectors with the quantiser that is likely
         set.quantiser = code_of(self.rate.likely(kind), pic.coarse);
-        let before = if kind == 1 { &[][..] } else { &self.before[usize::from(kind) - 2] };
+        // (a P picture looks at the last one of its kind only)
+        let none = Found::default();
+        let before = match kind {
+            1 => [&none; 2],
+            2 => [&self.before[0], &none],
+            // (the next picture, if it is not a key picture)
+            _ if self.moved => [&self.before[1], &self.before[0]],
+            _ => [&self.before[1], &none],
+        };
+        let number = new.number as i64;
+        let apart = [if kind == 3 { 0 } else { 1 }, 1].map(|i| number - self.numbers[i]);
         let (across, down) = self.seq.blocks();
         let limit = self.cut + (across * down) as f64 / 2.0;
         let run = || {
             let refs = [refs[0].as_deref(), refs[1].as_deref()];
-            let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, &set);
-            if kind == 2 && choices.iter().filter(|c| c.intra).count() as f64 > limit {
+            let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, apart, &set);
+            if kind == 2 && choices.iter().filter(|c| c.strange).count() as f64 > limit {
                 return None;
             }
             let mut q = self.rate.quantiser(kind, variance);
@@ -572,9 +590,11 @@ impl Mpeg12Encoder {
         #[cfg(test)]
         self.seen.insert(new.number, coded.recon.clone());
         if kind > 1 {
-            self.before[usize::from(kind) - 2] = coded.choices;
+            self.before[usize::from(kind) - 2] = Found { choices: coded.choices, apart };
         }
         if kind < 3 {
+            self.moved = kind == 2;
+            self.numbers = [self.numbers[1], number];
             drop(refs);
             let before = std::mem::replace(&mut self.refs[1], Some(Arc::new(coded.recon)));
             let oldest = std::mem::replace(&mut self.refs[0], before);
