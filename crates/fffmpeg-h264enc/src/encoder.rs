@@ -235,12 +235,14 @@ fn write_slice(p: &Params, st: &MbState, hdr: &SliceHeader) -> Coded {
 /// cost next to nothing in the look-ahead.
 fn expected_qp(qps: &[u8], seen: Option<&Est>, mean: f64) -> f64 {
     let Some(e) = seen else { return mean };
+    // The cost from which a macroblock has a residual, about the quantiser step (measured).
+    static STEP: std::sync::OnceLock<[u16; 52]> = std::sync::OnceLock::new();
+    let step = STEP.get_or_init(|| std::array::from_fn(|q| crate::fmath::exp2(q as f64 / 6.0).ceil() as u16));
     let mut prev = mean.round() as i32;
     let mut sum = 0i64;
     for (&q, &cost) in qps.iter().zip(&e.mb_cost) {
         let q = q as i32 - QP_BD;
-        // (about the quantiser step, measured)
-        if cost as f64 >= crate::fmath::exp2(q as f64 / 6.0) {
+        if cost as u32 >= step[q.clamp(0, 51) as usize] as u32 {
             prev = q;
         }
         sum += prev as i64;

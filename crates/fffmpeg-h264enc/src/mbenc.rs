@@ -197,11 +197,29 @@ pub(crate) fn decimate_score(levels: &[i16], nonzero: u64, tab: &[u8]) -> u32 {
     score
 }
 
+/// [`decimate_score`] of a 4x4 block whose non-zero levels are the bits of `nonzero`.
+#[inline(always)]
+pub(crate) fn decimate4(levels: &[i16; 16], nonzero: u32) -> u32 {
+    // Whether one is neither 0 nor 1 nor -1.
+    if levels.iter().fold(false, |m, &l| m | (l.wrapping_add(1) as u16 > 2)) {
+        return 9;
+    }
+    let (mut score, mut left) = (0, nonzero);
+    while left != 0 {
+        let run = left.trailing_zeros();
+        score += DECIMATE4[run as usize & 15] as u32;
+        left = left >> run >> 1;
+    }
+    score
+}
+
 /// [`decimate_score`] of a chroma 4x4 block without its DC level.
 #[inline]
 pub(crate) fn decimate_ac(c: &[Coef; 16]) -> u32 {
     let lv = zigzag4(c);
-    decimate_score(&lv[1..], crate::pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
+    // (The transform has taken the DC level out: it is 0 here.)
+    debug_assert!(lv[0] == 0);
+    decimate4(&lv, crate::pixel::nonzero16(&lv) >> 1)
 }
 
 /// Position in the zigzag scan of every coefficient of an 8x8 block in raster order.

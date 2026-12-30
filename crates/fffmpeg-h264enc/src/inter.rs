@@ -560,7 +560,7 @@ impl<'a> MbEnc<'a> {
                     if nz != 0 {
                         lv = zigzag4(c);
                         count[4 * b + k] = nz.count_ones() as u8;
-                        score += decimate_score(&lv, crate::pixel::nonzero16(&lv) as u64, &DECIMATE4);
+                        score += decimate4(&lv, crate::pixel::nonzero16(&lv));
                     }
                     if !dry {
                         luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
@@ -603,11 +603,16 @@ impl<'a> MbEnc<'a> {
                     unsafe { f.dsp.idct8_add(self.rec[pl].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr()) };
                 }
             } else {
+                let at = st.g.b4(self.mbx * 4 + 2 * bx, self.mby * 4 + 2 * by);
+                if cbp & (1 << b) == 0 {
+                    nnz.set_run::<2>(at, 0);
+                    nnz.set_run::<2>(at + st.g.s4, 0);
+                    continue;
+                }
                 for k in 0..4 {
-                    let z = 4 * b + k;
                     let (x, y) = (2 * bx + (k & 1), 2 * by + (k >> 1));
-                    let nz = if cbp & (1 << b) != 0 { count[z] } else { 0 };
-                    nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
+                    let nz = count[4 * b + k];
+                    nnz.set(at + (k & 1) + (k >> 1) * st.g.s4, nz);
                     if nz != 0 {
                         nzmask |= 1 << (y * 4 + x);
                         let c = &mut levels.0[b].as_chunks_mut::<16>().0[k];

@@ -100,7 +100,7 @@ fn nc_of(a: u8, b: u8) -> i32 {
 
 /// `level_prefix` 15 and more: what is left of a level code after the shorter ones.
 #[inline(always)]
-fn escape(w: &mut BitWriter, rest: u32) {
+fn escape(w: &mut crate::bits::Bits, rest: u32) {
     if rest < 1 << 12 {
         return w.put(28, 1 << 12 | rest);
     }
@@ -117,10 +117,20 @@ fn escape(w: &mut BitWriter, rest: u32) {
 /// Write one residual block: the levels from `first` on, of `max`, in scan order (those
 /// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC
 /// (`max` is 4, or 8 with 4:2:2).
-pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
+#[inline(always)]
+fn cavlc_block_any(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
     debug_assert!(first + max <= 16);
     let mut mask = (crate::pixel::nonzero16(levels) >> first) & ((1 << max) - 1);
     let n = mask.count_ones() as usize;
+    let tab = match nc {
+        i32::MIN..=1 => 0,
+        2..=3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    };
+    if n == 0 && nc >= 0 {
+        return w.put(COEFF_TOKEN_LEN[tab][0] as u32, COEFF_TOKEN_BITS[tab][0] as u32);
+    }
     // The levels from the highest frequency down, and the zeros before each of them.
     let mut lv = [0i32; 16];
     let mut runs = [0u8; 16];
@@ -145,17 +155,12 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
     } else if nc < 0 {
         (CHROMA_DC_TOKEN_LEN[ti], CHROMA_DC_TOKEN_BITS[ti])
     } else {
-        let tab = match nc {
-            0..=1 => 0,
-            2..=3 => 1,
-            4..=7 => 2,
-            _ => 3,
-        };
         (COEFF_TOKEN_LEN[tab][ti], COEFF_TOKEN_BITS[tab][ti])
     };
+    let mut w = w.bits();
     w.put(len as u32 + t1 as u32, (bits as u32) << t1 | signs);
     if n == 0 {
-        return;
+        return w.done();
     }
     let mut suffix_len = if n > 10 && t1 < 3 { 1u32 } else { 0 };
     for (i, &l) in lv[..n].iter().enumerate().skip(t1) {
@@ -169,13 +174,13 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
             } else if code < 30 {
                 w.put(19, 1 << 4 | (code - 14));
             } else {
-                escape(w, code - 30);
+                escape(&mut w, code - 30);
             }
             suffix_len = 1;
         } else if (code >> suffix_len) < 15 {
             w.put((code >> suffix_len) + 1 + suffix_len, 1 << suffix_len | (code & ((1 << suffix_len) - 1)));
         } else {
-            escape(w, code - (15 << suffix_len));
+            escape(&mut w, code - (15 << suffix_len));
         }
         if l.unsigned_abs() > (3 << (suffix_len - 1)) && suffix_len < 6 {
             suffix_len += 1;
@@ -211,13 +216,41 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
         len = 32;
     }
     w.put(len, bits as u32);
+    w.done();
+}
+
+/// [`cavlc_block_any`] for every processor.
+#[inline(never)]
+fn cavlc_block_base(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
+    cavlc_block_any(w, levels, first, max, nc)
+}
+
+/// [`cavlc_block_any`] with the bit manipulation instructions.
+///
+/// # Safety
+/// `pixel_avx2::available` must hold.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+unsafe fn cavlc_block_fast(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
+    cavlc_block_any(w, levels, first, max, nc)
+}
+
+/// [`cavlc_block_any`]; with `FAST`, `pixel_avx2::available` must hold.
+#[inline(always)]
+fn cavlc_block<const FAST: bool>(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if FAST {
+        // SAFETY: only `write_mb_cavlc` sets `FAST`, and it has asked.
+        return unsafe { cavlc_block_fast(w, levels, first, max, nc) };
+    }
+    cavlc_block_base(w, levels, first, max, nc)
 }
 
 /// The residual of a plane that is coded like luma, with the levels `luma` and `dc`; `nnz` are its
 /// coefficient counts.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn cavlc_plane(
+fn cavlc_plane<const FAST: bool>(
     w: &mut BitWriter,
     st: &MbState,
     md: &MbData,
@@ -234,7 +267,7 @@ fn cavlc_plane(
         nc_of(nnz.get(idx - 1), nnz.get(idx - g.s4))
     };
     if md.class == I16X16 {
-        cavlc_block(w, dc, 0, 16, nc_luma(0, 0));
+        cavlc_block::<FAST>(w, dc, 0, 16, nc_luma(0, 0));
     }
     let blocks = luma.as_chunks::<16>().0;
     for b8 in 0..4 {
@@ -245,15 +278,15 @@ fn cavlc_plane(
             let z = 4 * b8 + k;
             let nc = nc_luma(BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
             if md.class == I16X16 {
-                cavlc_block(w, &blocks[z], 1, 15, nc);
+                cavlc_block::<FAST>(w, &blocks[z], 1, 15, nc);
             } else if md.t8x8 {
                 let mut t = [0i16; 16];
                 for (i, v) in t.iter_mut().enumerate() {
                     *v = luma[64 * b8 + 4 * i + k];
                 }
-                cavlc_block(w, &t, 0, 16, nc);
+                cavlc_block::<FAST>(w, &t, 0, 16, nc);
             } else {
-                cavlc_block(w, &blocks[z], 0, 16, nc);
+                cavlc_block::<FAST>(w, &blocks[z], 0, 16, nc);
             }
         }
     }
@@ -267,6 +300,31 @@ pub fn write_mb_cavlc(
     md: &MbData,
     mbx: usize,
     mby: usize,
+    env: &SliceEnv,
+    qp_delta: i32,
+) {
+    /// # Safety
+    /// `pixel_avx2::available` must hold.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn fast(w: &mut BitWriter, st: &MbState, md: &MbData, at: (usize, usize), env: &SliceEnv, qp_delta: i32) {
+        write_mb_cavlc_any::<true>(w, st, md, at, env, qp_delta);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::pixel_avx2::available() {
+        // SAFETY: the processor has the features.
+        return unsafe { fast(w, st, md, (mbx, mby), env, qp_delta) };
+    }
+    write_mb_cavlc_any::<false>(w, st, md, (mbx, mby), env, qp_delta);
+}
+
+/// [`write_mb_cavlc`]; with `FAST`, `pixel_avx2::available` must hold.
+#[inline(always)]
+fn write_mb_cavlc_any<const FAST: bool>(
+    w: &mut BitWriter,
+    st: &MbState,
+    md: &MbData,
+    (mbx, mby): (usize, usize),
     env: &SliceEnv,
     qp_delta: i32,
 ) {
@@ -354,10 +412,10 @@ pub fn write_mb_cavlc(
     }
     w.se(qp_delta);
 
-    cavlc_plane(w, st, md, mbx, mby, &st.nnz, &md.luma, &md.luma_dc);
+    cavlc_plane::<FAST>(w, st, md, mbx, mby, &st.nnz, &md.luma, &md.luma_dc);
     if env.full {
         for (nnz, l) in st.nnzc.iter().zip(st.full.at(mby * g.mb_w + mbx)) {
-            cavlc_plane(w, st, md, mbx, mby, nnz, &l.luma, &l.dc);
+            cavlc_plane::<FAST>(w, st, md, mbx, mby, nnz, &l.luma, &l.dc);
         }
         return;
     }
@@ -366,14 +424,14 @@ pub fn write_mb_cavlc(
         for pl in 0..2 {
             let mut t = [0; 16];
             t[..8].copy_from_slice(&md.chroma_dc[pl]);
-            cavlc_block(w, &t, 0, 2 * g.c4, -1);
+            cavlc_block::<FAST>(w, &t, 0, 2 * g.c4, -1);
         }
         if cc == 2 {
             for pl in 0..2 {
                 for b in 0..2 * g.c4 {
                     let idx = g.chroma(mbx, mby, b);
                     let nc = nc_of(st.nnzc[pl].get(idx - 1), st.nnzc[pl].get(idx - g.s8));
-                    cavlc_block(w, &md.chroma_ac[pl][b], 1, 15, nc);
+                    cavlc_block::<FAST>(w, &md.chroma_ac[pl][b], 1, 15, nc);
                 }
             }
         }
