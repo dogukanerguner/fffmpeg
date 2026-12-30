@@ -10,6 +10,12 @@
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
   prediction. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
   ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
+- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
+  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
+  has 0.35 dB more PSNR than ffmpeg's second pass (mean over the 15 cases that ffmpeg codes at all).
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
+- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
 - Damaged MPEG-1/2 streams give the same pictures with any number of threads.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips

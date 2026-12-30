@@ -2725,35 +2725,6 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// `2020-01-02T03:04:05Z` (or with a space, fractions, no zone) → seconds since 1904.
-fn parse_creation_time(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let b = s.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (mut hh, mut mm, mut ss) = (0, 0, 0);
-    if b.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
-        hh = num(11..13)?;
-        mm = num(14..16)?;
-        ss = num(17..19)?;
-    }
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    // days from civil (Howard Hinnant's algorithm)
-    let yy = if m <= 2 { y - 1 } else { y };
-    let era = yy.div_euclid(400);
-    let yoe = yy.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let unix = days * 86400 + hh * 3600 + mm * 60 + ss;
-    u64::try_from(unix + 2_082_844_800).ok()
-}
-
 /// `HH:MM:SS:FF` (`;` or `.` before the frames = drop frame) → (frame number, drop frame).
 fn parse_timecode(s: &str, fps: u32) -> Option<(u32, bool)> {
     let b = s.trim().as_bytes();
@@ -2812,7 +2783,11 @@ impl Muxer for Mp4Muxer {
             return Err(Error::arg("mp4: write_header called twice"));
         }
         self.metadata = metadata.clone();
-        self.creation_time = metadata.get_ci("creation_time").and_then(parse_creation_time).unwrap_or(0);
+        self.creation_time = metadata
+            .get_ci("creation_time")
+            .and_then(fffmpeg_core::timefmt::parse_date)
+            .and_then(|t| u64::try_from(t + 2_082_844_800).ok())
+            .unwrap_or(0);
         let max_index = streams.iter().map(|s| s.index).max().unwrap_or(0).max(streams.len().saturating_sub(1));
         self.map = vec![None; max_index + 1];
         for (pos, st) in streams.iter().enumerate() {
@@ -3431,9 +3406,6 @@ mod tests {
 
     #[test]
     fn dates_and_timecodes() {
-        assert_eq!(parse_creation_time("1970-01-02T00:00:00Z"), Some(2_082_844_800 + 86400));
-        assert_eq!(parse_creation_time("2020-01-02 03:04:05"), Some(3_660_779_045));
-        assert_eq!(parse_creation_time("yesterday"), None);
         assert_eq!(parse_timecode("01:00:00:00", 25), Some((90000, false)));
         assert_eq!(parse_timecode("00:01:00;02", 30), Some((1800, true)));
         assert_eq!(parse_timecode("1:2:3", 25), None);

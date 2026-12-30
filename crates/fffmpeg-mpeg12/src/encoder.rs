@@ -263,7 +263,7 @@ impl Mpeg12Encoder {
             constant,
             whole: !coarse,
         };
-        let pass = number("pass", 0..=3, 0)?;
+        let pass = number("pass", 0..=i64::MAX, 0)?;
         let file = o.get("stats").unwrap_or("ffmpeg2pass-0.log");
         let mut plan = None;
         if pass & 2 != 0 {

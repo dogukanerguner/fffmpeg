@@ -998,3 +998,114 @@ fn ffmpeg_reads_our_subtitles() {
         assert!(first.starts_with("1.000000,1.500000"), "{name}: {first}");
     }
 }
+
+/// Pictures of several sizes (one larger than some packets) and audio, with B pictures.
+fn write_asf(create: fffmpeg_core::registry::CreateMuxerFn, size: &str, seekable: bool) -> (Vec<u8>, Vec<Packet>) {
+    let mut opts = Options::new();
+    opts.set("packet_size", size);
+    let dir = TempDir::new("asf");
+    let path = dir.file("a.asf");
+    let shared = SharedBuf::default();
+    let out = match seekable {
+        true => fffmpeg_core::Output::create(&path).unwrap(),
+        false => shared.output(),
+    };
+    let mut m = create(out, &opts).unwrap();
+    let ms = Rational::new(1, 1000);
+    let mut video = CodecParameters::video(CodecId::Mjpeg, 64, 48, PixelFormat::Yuv420p);
+    video.bit_rate = 100_000;
+    let mut audio = CodecParameters::audio(CodecId::PcmS16le, 8000, 1, SampleFormat::S16);
+    audio.bit_rate = 128_000;
+    let streams = [Stream::new(0, video, ms), Stream::new(1, audio, ms)];
+    let mut tags = Metadata::new();
+    tags.set("title", "Şu");
+    m.write_header(&streams, &tags).unwrap();
+    let mut all = Vec::new();
+    for n in 0..60i64 {
+        let len = [1, 700, 9000, 3174, 40, 3171, 6348][n as usize % 7];
+        all.push(packet(0, noise(n as u64 + 1, len), n * 40, 40, ms, n % 5 == 0));
+        all.push(packet(1, noise(n as u64 + 99, 640), n * 40, 40, ms, true));
+    }
+    for p in &all {
+        m.write_packet(p).unwrap();
+    }
+    m.write_trailer().unwrap();
+    drop(m);
+    (if seekable { std::fs::read(&path).unwrap() } else { shared.take() }, all)
+}
+
+/// The payloads of the packets put together again: stream, key, time, data.
+fn read_asf(packets: &[u8], size: usize) -> Vec<(u8, bool, u32, Vec<u8>)> {
+    let le = |b: &[u8]| b.iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b));
+    let mut objects: Vec<(u8, bool, u32, Vec<u8>)> = Vec::new();
+    let mut open = [usize::MAX; 128];
+    assert_eq!(packets.len() % size, 0);
+    for p in packets.chunks(size) {
+        assert_eq!((&p[..3], p[4]), (&[0x82, 0, 0][..], 0x5d));
+        let several = p[3] & 1 != 0;
+        let field = usize::from(p[3] >> 3 & 3);
+        let padding = le(&p[5..5 + field]);
+        let mut at = 5 + field + 6;
+        let count = if several { p[at] & 63 } else { 1 };
+        at += usize::from(several);
+        for _ in 0..count {
+            let (stream, key) = (p[at] & 127, p[at] & 128 != 0);
+            let (offset, total, time) = (le(&p[at + 2..at + 6]), le(&p[at + 7..at + 11]), le(&p[at + 11..at + 15]));
+            assert_eq!(p[at + 6], 8);
+            at += 15;
+            let len = if several { le(&p[at..at + 2]) } else { size - at - padding };
+            at += if several { 2 } else { 0 };
+            if offset == 0 {
+                open[usize::from(stream)] = objects.len();
+                objects.push((stream, key, time as u32, Vec::new()));
+            }
+            let o = &mut objects[open[usize::from(stream)]];
+            assert_eq!(o.3.len(), offset);
+            o.3.extend_from_slice(&p[at..at + len]);
+            assert!(o.3.len() <= total);
+            at += len;
+        }
+        assert_eq!(at + padding, size);
+    }
+    objects
+}
+
+#[test]
+fn asf_packets_hold_what_was_written() {
+    use crate::asf;
+    let same = |packets: &[u8], size: usize, all: &[Packet]| {
+        let objects = read_asf(packets, size);
+        assert_eq!(objects.len(), all.len());
+        for (o, p) in objects.iter().zip(all) {
+            assert_eq!((usize::from(o.0) - 1, i64::from(o.2) - 3100), (p.stream_index, p.pts.unwrap()));
+            assert!(o.1 == (p.key && p.stream_index == 0) && o.3 == p.data);
+        }
+    };
+    let size_of = |b: &[u8]| u64::from_le_bytes(b[16..24].try_into().unwrap()) as usize;
+    for size in [100, 700, 3200, 65536] {
+        let (file, all) = write_asf(asf::create, &size.to_string(), true);
+        let header = size_of(&file);
+        assert_eq!(size_of(&file[30..]), 104);
+        assert_eq!(u64::from_le_bytes(file[70..78].try_into().unwrap()), file.len() as u64);
+        let data = size_of(&file[header..]);
+        same(&file[header + 50..header + data], size, &all);
+        assert_eq!(header + data + size_of(&file[header + data..]), file.len(), "the index is the last one");
+        // to a pipe the sizes are not known
+        let (piped, _) = write_asf(asf::create, &size.to_string(), false);
+        assert_eq!(size_of(&piped[header..]), 50);
+        assert_eq!(piped[header + 50..], file[header + 50..header + data]);
+    }
+    let (framed, all) = write_asf(asf::create_stream, "3200", false);
+    let (mut at, mut packets, mut kinds) = (0, Vec::new(), Vec::new());
+    while at < framed.len() {
+        let len = usize::from(u16::from_le_bytes([framed[at + 2], framed[at + 3]])) + 4;
+        assert_eq!((framed[at], framed[at + 4]), (b'$', kinds.len() as u8));
+        kinds.push(framed[at + 1]);
+        if framed[at + 1] == b'D' {
+            packets.extend_from_slice(&framed[at + 12..at + len]);
+        }
+        at += len;
+    }
+    assert!(kinds[0] == b'H' && kinds.last() == Some(&b'E'));
+    same(&packets, 3200, &all);
+}
