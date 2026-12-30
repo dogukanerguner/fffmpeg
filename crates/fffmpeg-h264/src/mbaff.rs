@@ -145,12 +145,13 @@ impl Ctx {
                 }
                 self.set_pair_mb(bottom, field);
                 self.find_neighbours_aff();
-                if skip[b] {
-                    self.decode_skip::<true>();
-                } else if self.cabac_mode {
-                    self.decode_mb::<true, true>()?;
-                } else {
-                    self.decode_mb::<false, true>()?;
+                match (skip[b], self.cabac_mode, self.ext) {
+                    (true, _, false) => self.decode_skip::<true, false>(),
+                    (true, _, true) => self.decode_skip::<true, true>(),
+                    (_, true, false) => self.decode_mb::<true, true, false>()?,
+                    (_, true, true) => self.decode_mb::<true, true, true>()?,
+                    (_, false, false) => self.decode_mb::<false, true, false>()?,
+                    (_, false, true) => self.decode_mb::<false, true, true>()?,
                 }
             }
             self.advance_pair();

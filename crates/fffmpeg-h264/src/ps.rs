@@ -12,12 +12,68 @@ const MAX_MBS_DIM: u32 = 512;
 #[derive(Clone, PartialEq, Eq)]
 pub struct ScalingLists {
     pub l4: [[u8; 16]; 6],
-    pub l8: [[u8; 64]; 2],
+    /// Intra and inter lists of Y, then (4:4:4 only) of Cb and Cr.
+    pub l8: [[u8; 64]; 6],
+}
+
+/// Quantiser steps the dequantisation tables have room for: 52, 6 for every bit of
+/// depth above 8 (up to 14), and the 3 that chroma DC of 4:2:2 adds.
+pub const QPS: usize = 92;
+
+/// How the samples of a sequence are coded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Format {
+    /// Bits per sample, of luma and chroma alike.
+    pub depth: u8,
+    /// `chroma_format_idc`: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+    pub chroma: u8,
+    /// 4:4:4 with green, blue and red instead of luma and chroma.
+    pub rgb: bool,
+    /// Macroblocks with the lowest quantiser are lossless: their levels are the residual itself.
+    pub bypass: bool,
+}
+
+impl Format {
+    pub const YUV420P8: Format = Format { depth: 8, chroma: 1, rgb: false, bypass: false };
+
+    /// Anything but 8-bit 4:2:0 without lossless macroblocks, the format with a decoding path of its own.
+    pub fn ext(&self) -> bool {
+        *self != Format::YUV420P8
+    }
+
+    /// A sample takes `1 << px` bytes.
+    pub fn px(&self) -> u32 {
+        (self.depth > 8) as u32
+    }
+
+    /// Eight (or four) samples of half the maximum.
+    pub fn gray(&self) -> u64 {
+        if self.depth > 8 {
+            0x0001_0001_0001_0001 << (self.depth - 1)
+        } else {
+            0x8080_8080_8080_8080
+        }
+    }
+
+    /// Offset between the QP of the syntax and the one of the dequantiser.
+    pub fn qp_offset(&self) -> i32 {
+        6 * (self.depth as i32 - 8)
+    }
+
+    /// Size of the chroma block of a macroblock as it is stored. Monochrome pictures get
+    /// 4:2:0 planes without content, as in ffmpeg.
+    pub fn mb_chroma(&self) -> (usize, usize) {
+        match self.chroma {
+            2 => (8, 16),
+            3 => (16, 16),
+            _ => (8, 8),
+        }
+    }
 }
 
 impl ScalingLists {
     pub fn flat() -> ScalingLists {
-        ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 2] }
+        ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] }
     }
 }
 
@@ -26,6 +82,7 @@ pub struct Sps {
     pub id: u8,
     pub profile_idc: u8,
     pub level_idc: u8,
+    pub format: Format,
     pub scaling_present: bool,
     pub scaling: ScalingLists,
     pub log2_max_frame_num: u32,
@@ -95,7 +152,8 @@ fn parse_scaling_list(br: &mut BitReader, out: &mut [u8], fallback: &[u8], defau
 
 /// Parse `seq_scaling_matrix` / `pic_scaling_matrix`. `fallback` is the SPS level matrix
 /// when parsing a PPS (fall-back rule set B), `None` for an SPS (rule set A).
-fn parse_scaling_matrix(br: &mut BitReader, with_8x8: bool, fallback: Option<&ScalingLists>) -> ScalingLists {
+/// `n8`: number of lists for 8x8 blocks in the stream (0, 2 or 6).
+fn parse_scaling_matrix(br: &mut BitReader, n8: usize, fallback: Option<&ScalingLists>) -> ScalingLists {
     let mut s = ScalingLists::flat();
     let fb4 = |i: usize| match fallback {
         Some(f) => f.l4[i],
@@ -107,14 +165,15 @@ fn parse_scaling_matrix(br: &mut BitReader, with_8x8: bool, fallback: Option<&Sc
         parse_scaling_list(br, &mut out, &fb, &DEFAULT_SCALING4[i / 3]);
         s.l4[i] = out;
     }
-    for i in 0..2 {
+    for i in 0..6 {
         let fb = match fallback {
+            _ if i >= 2 => s.l8[i - 2],
             Some(f) => f.l8[i],
             None => DEFAULT_SCALING8[i],
         };
-        if with_8x8 {
+        if i < n8 {
             let mut out = [0u8; 64];
-            parse_scaling_list(br, &mut out, &fb, &DEFAULT_SCALING8[i]);
+            parse_scaling_list(br, &mut out, &fb, &DEFAULT_SCALING8[i & 1]);
             s.l8[i] = out;
         } else {
             s.l8[i] = fb;
@@ -176,30 +235,29 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
     }
     let mut scaling_present = false;
     let mut scaling = ScalingLists::flat();
+    let mut format = Format::YUV420P8;
     if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
         let chroma_format_idc = br.ue();
-        if chroma_format_idc == 3 {
-            br.skip(1);
-        }
+        let separate_planes = chroma_format_idc == 3 && br.read1() != 0;
         let depth_luma = br.ue().saturating_add(8);
         let depth_chroma = br.ue().saturating_add(8);
         let bypass = br.read1();
-        if chroma_format_idc != 1 {
-            return Err(unsupported(match chroma_format_idc {
-                0 => "monochrome video",
-                2 => "4:2:2 chroma subsampling",
-                _ => "4:4:4 chroma subsampling",
-            }));
+        if chroma_format_idc > 3 || depth_luma > 14 || depth_chroma > 14 {
+            return Err(Error::invalid("H.264 SPS: invalid sample format"));
         }
-        if depth_luma != 8 || depth_chroma != 8 {
-            return Err(unsupported("a bit depth above 8"));
+        if separate_planes {
+            return Err(unsupported("4:4:4 with separately coded colour planes"));
         }
-        if bypass != 0 {
-            return Err(unsupported("lossless transform bypass"));
+        if chroma_format_idc != 0 && depth_luma != depth_chroma {
+            return Err(unsupported("a different bit depth of luma and chroma"));
         }
+        if !matches!(depth_luma, 8 | 10 | 12) {
+            return Err(unsupported("a bit depth other than 8, 10 or 12"));
+        }
+        format = Format { depth: depth_luma as u8, chroma: chroma_format_idc as u8, rgb: false, bypass: bypass != 0 };
         scaling_present = br.read1() != 0;
         if scaling_present {
-            scaling = parse_scaling_matrix(br, true, None);
+            scaling = parse_scaling_matrix(br, if chroma_format_idc == 3 { 6 } else { 2 }, None);
         }
     }
     let log2_max_frame_num = br.ue().saturating_add(4);
@@ -251,7 +309,9 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
     }
     let mut crop = [0usize; 4];
     if br.read1() != 0 {
-        let unit = [2, 2, if frame_mbs_only { 2 } else { 4 }, if frame_mbs_only { 2 } else { 4 }];
+        let (ux, uy) = ([1, 2, 2, 1][format.chroma as usize], if format.chroma == 1 { 2 } else { 1 });
+        let uy = if frame_mbs_only { uy } else { 2 * uy };
+        let unit = [ux, ux, uy, uy];
         for (c, u) in crop.iter_mut().zip(unit) {
             *c = (br.ue() as usize).saturating_mul(u);
         }
@@ -289,7 +349,9 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
             if br.read1() != 0 {
                 color.primaries = br.read(8) as u8;
                 color.transfer = br.read(8) as u8;
-                color.matrix = match br.read(8) {
+                let matrix = br.read(8);
+                format.rgb = matrix == 0 && format.chroma == 3;
+                color.matrix = match matrix {
                     1 => ColorMatrix::Bt709,
                     5 => ColorMatrix::Bt601,
                     6 => ColorMatrix::Smpte170m,
@@ -342,6 +404,7 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
         id: id as u8,
         profile_idc,
         level_idc,
+        format,
         scaling_present,
         scaling,
         log2_max_frame_num,
@@ -382,21 +445,27 @@ pub struct Pps {
     pub redundant_pic_cnt_present: bool,
     pub transform_8x8_mode: bool,
     /// Dequantisation factors `[list][qp][raster index]`, already shifted by `qp / 6 + 2`
-    /// so that a coefficient is `(level * factor + 32) >> 6`.
-    pub dequant4: Box<[[[i32; 16]; 52]; 6]>,
-    /// Same for 8x8 blocks, shifted by `qp / 6`.
-    pub dequant8: Box<[[[i32; 64]; 52]; 2]>,
+    /// so that a coefficient is `(level * factor + 32) >> 6`. `qp` includes the offset of
+    /// the bit depth; the six lists are intra Y, Cb, Cr, inter Y, Cb, Cr.
+    pub dequant4: Box<[[[i32; 16]; QPS]]>,
+    /// Same for 8x8 blocks, shifted by `qp / 6`: intra and inter Y, then in 4:4:4 those
+    /// of Cb and Cr.
+    pub dequant8: Box<[[[i32; 64]; QPS]]>,
 }
 
-fn build_dequant(s: &ScalingLists) -> (Box<[[[i32; 16]; 52]; 6]>, Box<[[[i32; 64]; 52]; 2]>) {
-    let mut d4 = Box::new([[[0i32; 16]; 52]; 6]);
-    let mut d8 = Box::new([[[0i32; 64]; 52]; 2]);
+type Dequant<const N: usize> = Box<[[[i32; N]; QPS]]>;
+
+fn build_dequant(s: &ScalingLists, f: Format) -> (Dequant<16>, Dequant<64>) {
+    let qps = 52 + f.qp_offset() as usize + if f.chroma == 2 { 3 } else { 0 };
+    let lists8 = if f.chroma == 3 { 6 } else { 2 };
+    let mut d4 = vec![[[0i32; 16]; QPS]; 6].into_boxed_slice();
+    let mut d8 = vec![[[0i32; 64]; QPS]; lists8].into_boxed_slice();
     for l in 0..6 {
         if l > 0 && s.l4[l] == s.l4[l - 1] {
             d4[l] = d4[l - 1];
             continue;
         }
-        for qp in 0..52 {
+        for qp in 0..qps {
             for k in 0..16 {
                 let pos = ZIGZAG4[k] as usize;
                 let (i, j) = (pos / 4, pos % 4);
@@ -411,12 +480,12 @@ fn build_dequant(s: &ScalingLists) -> (Box<[[[i32; 16]; 52]; 6]>, Box<[[[i32; 64
             }
         }
     }
-    for l in 0..2 {
+    for l in 0..lists8 {
         if l > 0 && s.l8[l] == s.l8[l - 1] {
             d8[l] = d8[l - 1];
             continue;
         }
-        for qp in 0..52 {
+        for qp in 0..qps {
             for k in 0..64 {
                 let pos = ZIGZAG8[k] as usize;
                 let class = norm8_class(pos / 8, pos % 8);
@@ -453,7 +522,11 @@ pub fn parse_pps<'a>(br: &mut BitReader, stop_bit: usize, sps_of: impl Fn(u8) ->
     let deblocking_control_present = br.read1() != 0;
     let constrained_intra_pred = br.read1() != 0;
     let redundant_pic_cnt_present = br.read1() != 0;
-    if br.overrun() || weighted_bipred_idc == 3 || !(0..=51).contains(&init_qp) || !(-12..=12).contains(&cb_offset) {
+    if br.overrun()
+        || weighted_bipred_idc == 3
+        || !(-sps.format.qp_offset()..=51).contains(&init_qp)
+        || !(-12..=12).contains(&cb_offset)
+    {
         return Err(Error::invalid("H.264 PPS: invalid syntax"));
     }
     let mut transform_8x8_mode = false;
@@ -463,14 +536,19 @@ pub fn parse_pps<'a>(br: &mut BitReader, stop_bit: usize, sps_of: impl Fn(u8) ->
         transform_8x8_mode = br.read1() != 0;
         if br.read1() != 0 {
             let fallback = if sps.scaling_present { Some(&sps.scaling) } else { None };
-            scaling = parse_scaling_matrix(br, transform_8x8_mode, fallback);
+            let n8 = match (transform_8x8_mode, sps.format.chroma) {
+                (false, _) => 0,
+                (true, 3) => 6,
+                _ => 2,
+            };
+            scaling = parse_scaling_matrix(br, n8, fallback);
         }
         cr_offset = br.se();
         if br.overrun() || !(-12..=12).contains(&cr_offset) {
             return Err(Error::invalid("H.264 PPS: invalid syntax"));
         }
     }
-    let (dequant4, dequant8) = build_dequant(&scaling);
+    let (dequant4, dequant8) = build_dequant(&scaling, sps.format);
     Ok(Pps {
         id: id as u8,
         sps_id: sps_id as u8,

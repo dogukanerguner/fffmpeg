@@ -347,6 +347,9 @@ impl Drop for Abort<'_> {
 /// processor (or a thread that lost its processor) holds up its stretch of a row and
 /// not everything below it. Without a pool everything runs on the calling thread.
 ///
+/// With `follow` the second section belongs to the first: `(x, y)` of it only runs after row
+/// `y` and `(x + 1, y + 1)` of the first section.
+///
 /// The order of the calls differs between runs, the set of calls and what each of
 /// them may observe do not.
 pub fn wavefront<C>(
@@ -354,6 +357,7 @@ pub fn wavefront<C>(
     w: usize,
     section: usize,
     sections: usize,
+    follow: bool,
     window: usize,
     init: impl Fn() -> C + Sync,
     f: impl Fn(&mut C, usize, usize) + Sync,
@@ -381,17 +385,28 @@ pub fn wavefront<C>(
     let wake = Condvar::new();
     // One past the last macroblock of row `y` that may run now.
     let ready = |y: usize| -> usize {
+        let mut most = w;
+        if follow && y / section == 1 {
+            let done = |y: usize| rows[y].done.load(Ordering::Acquire);
+            if done(y - section) < w {
+                return 0;
+            }
+            if y + 1 < 2 * section {
+                let below = done(y + 1 - section);
+                most = if below == w { w } else { below.saturating_sub(1) };
+            }
+        }
         if y.is_multiple_of(section) {
-            return w;
+            return most;
         }
         if y % section >= window && rows[y - window].done.load(Ordering::Acquire) < w {
             return 0;
         }
         let above = rows[y - 1].done.load(Ordering::Acquire);
         if above == w {
-            w
+            most
         } else {
-            above.saturating_sub(LAG - 1)
+            most.min(above.saturating_sub(LAG - 1))
         }
     };
     let nudge = || {
@@ -530,20 +545,26 @@ mod tests {
         for round in 0..50 {
             let (w, h) = (13 + round % 5, 9 + round % 3);
             let window = [usize::MAX, 3, 1][round % 3];
-            let seen = Mutex::new(vec![false; w * h]);
+            let (sections, follow) = [(1, false), (2, true), (4, true), (3, false)][round % 4];
+            let seen = Mutex::new(vec![false; w * h * sections]);
             let contexts = AtomicUsize::new(0);
             wavefront(
                 Some(&pool),
                 w,
                 h,
-                1,
+                sections,
+                follow,
                 window,
                 || 0usize,
                 |n, x, y| {
                     let mut s = seen.lock().unwrap();
                     assert!(x == 0 || s[y * w + x - 1]);
-                    assert!(y == 0 || s[(y - 1) * w + (x + 1).min(w - 1)]);
-                    assert!(y < window || s[(y - window) * w..][..w].iter().all(|&d| d));
+                    assert!(y % h == 0 || s[(y - 1) * w + (x + 1).min(w - 1)]);
+                    assert!(y % h < window || s[(y - window) * w..][..w].iter().all(|&d| d));
+                    if follow && y / h == 1 {
+                        assert!(s[(y - h) * w..][..w].iter().all(|&d| d));
+                        assert!(y % h == h - 1 || s[(y + 1 - h) * w + (x + 1).min(w - 1)]);
+                    }
                     assert!(!s[y * w + x], "({x}, {y}) ran twice");
                     s[y * w + x] = true;
                     *n += 1;
@@ -553,7 +574,7 @@ mod tests {
                 },
             );
             assert!(seen.lock().unwrap().iter().all(|&v| v));
-            assert_eq!(contexts.load(Ordering::Relaxed), w * h, "every context is handed back");
+            assert_eq!(contexts.load(Ordering::Relaxed), w * h * sections, "every context is handed back");
         }
     }
 
@@ -588,7 +609,17 @@ mod tests {
     fn a_panic_in_a_worker_reaches_the_caller() {
         let pool = Pool::new(3).unwrap();
         let r = catch_unwind(AssertUnwindSafe(|| {
-            wavefront(Some(&pool), 8, 8, 1, usize::MAX, || (), |_, x, y| assert!((x, y) != (5, 5), "boom"), |_| ())
+            wavefront(
+                Some(&pool),
+                8,
+                8,
+                1,
+                false,
+                usize::MAX,
+                || (),
+                |_, x, y| assert!((x, y) != (5, 5), "boom"),
+                |_| (),
+            )
         }));
         assert!(r.is_err());
         // The pool is still usable.

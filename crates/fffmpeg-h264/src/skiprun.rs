@@ -246,7 +246,7 @@ impl Ctx {
                 let x0 = self.mb_x;
                 for i in 0..n {
                     self.mb_x = x0 + i;
-                    self.mc_part::<false>(12, 0, 0, 4, 4);
+                    self.mc_part::<false, false>(12, 0, 0, 4, 4);
                 }
                 self.mb_x = x0;
                 return;

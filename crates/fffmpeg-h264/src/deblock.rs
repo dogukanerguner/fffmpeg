@@ -1,5 +1,6 @@
 //! Deblocking filter control: boundary strengths and edge dispatch (ITU-T H.264 clause 8.7).
 use crate::ctx::*;
+use crate::deep::Px;
 use crate::pic::Mv;
 use crate::tables::{ALPHA, BETA, CHROMA_QP, TC0};
 
@@ -232,7 +233,9 @@ impl Ctx {
     /// Deblock every decoded macroblock of row `mb_y` of the current picture (a frame of
     /// frame macroblocks or a field). Rows must be processed in order.
     pub fn deblock_row(&mut self, mb_y: usize) {
-        if self.structure == PICT_FRAME {
+        if self.ext {
+            self.deblock_row_ext(mb_y);
+        } else if self.structure == PICT_FRAME {
             for mb_x in 0..self.mb_w {
                 if self.quiet_tab[mb_y * self.mb_w + mb_x] || self.below_filter_qp(mb_x, mb_y) {
                     continue;
@@ -241,6 +244,65 @@ impl Ctx {
             }
         } else {
             self.deblock_field_row(mb_y);
+        }
+    }
+
+    /// [`Ctx::deblock_row`] for formats other than 8-bit 4:2:0.
+    #[inline(never)]
+    fn deblock_row_ext(&mut self, mb_y: usize) {
+        let field = self.structure != PICT_FRAME;
+        for mb_x in 0..self.mb_w {
+            let xy = self.xy_of(mb_x, mb_y);
+            // SAFETY: the macroblock lies inside the current picture.
+            unsafe {
+                let [y, cb, cr] = self.mb_planes(self.cur_planes, mb_x, (mb_y * 16) as isize * self.ls, mb_y, self.cs);
+                let m = DbMb {
+                    xy,
+                    y,
+                    c: [cb, cr],
+                    ls: self.ls,
+                    cs: self.cs,
+                    left: if mb_x > 0 { xy - 1 } else { usize::MAX },
+                    top: if mb_y > 0 { xy - self.row_step } else { usize::MAX },
+                    ylim: if field { 2 } else { 4 },
+                    top_intra: if field { 3 } else { 4 },
+                    top_mode: 0,
+                };
+                self.deblock_mb_impl::<true>(&m);
+            }
+        }
+    }
+
+    /// Pointers to the samples of a macroblock in `planes`: column `mb_x`, `luma` bytes
+    /// down the luma plane and macroblock row `row` at stride `cs` in the chroma planes.
+    ///
+    /// # Safety
+    /// The macroblock must lie inside the picture.
+    unsafe fn mb_planes(&self, planes: [*mut u8; 3], mb_x: usize, luma: isize, row: usize, cs: isize) -> [*mut u8; 3] {
+        let chroma = (row * self.mb_ch) as isize * cs + ((mb_x * self.mb_cw) << self.px) as isize;
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            [
+                planes[0].offset(luma + ((mb_x * 16) << self.px) as isize),
+                planes[1].offset(chroma),
+                planes[2].offset(chroma),
+            ]
+        }
+    }
+
+    /// QP of macroblock `mb` for the filter: without the offset of the bit depth.
+    #[inline(always)]
+    fn qp_of<const X: bool>(&self, mb: usize) -> i32 {
+        self.qp_tab[mb] as i32 - if X { self.qp_off } else { 0 }
+    }
+
+    /// The chroma QP for luma QP `qp`.
+    #[inline(always)]
+    fn chroma_qp<const X: bool>(&self, qp: i32, offset: i8) -> i32 {
+        if X {
+            chroma_qp_deep(qp, offset as i32, self.qp_off)
+        } else {
+            chroma_qp(qp, offset)
         }
     }
 
@@ -289,7 +351,7 @@ impl Ctx {
                 top_intra: 4,
                 top_mode: 0,
             };
-            self.deblock_mb_impl(&m);
+            self.deblock_mb_impl::<false>(&m);
         }
     }
 
@@ -315,7 +377,7 @@ impl Ctx {
                     top_intra: 3,
                     top_mode: 0,
                 };
-                self.deblock_mb_impl(&m);
+                self.deblock_mb_impl::<false>(&m);
             }
         }
     }
@@ -335,14 +397,13 @@ impl Ctx {
                 // SAFETY: the macroblock pair lies inside the current picture.
                 unsafe {
                     let row = if field { k * 32 + b } else { k * 32 + b * 16 } as isize;
-                    let crow = if field { k * 16 + b } else { k * 16 + b * 8 } as isize;
+                    let ch = self.mb_ch;
+                    let crow = if field { k * 2 * ch + b } else { k * 2 * ch + b * ch } as isize;
+                    let cx = ((mb_x * self.mb_cw) << self.px) as isize;
                     let mut m = DbMb {
                         xy,
-                        y: self.frame_planes[0].offset(row * fls + (mb_x * 16) as isize),
-                        c: [
-                            self.frame_planes[1].offset(crow * fcs + (mb_x * 8) as isize),
-                            self.frame_planes[2].offset(crow * fcs + (mb_x * 8) as isize),
-                        ],
+                        y: self.frame_planes[0].offset(row * fls + ((mb_x * 16) << self.px) as isize),
+                        c: [self.frame_planes[1].offset(crow * fcs + cx), self.frame_planes[2].offset(crow * fcs + cx)],
                         ls: if field { 2 * fls } else { fls },
                         cs: if field { 2 * fcs } else { fcs },
                         left: usize::MAX,
@@ -376,7 +437,11 @@ impl Ctx {
                             m.top = at + w;
                         }
                     }
-                    self.deblock_mb_impl(&m);
+                    if self.ext {
+                        self.deblock_mb_impl::<true>(&m);
+                    } else {
+                        self.deblock_mb_impl::<false>(&m);
+                    }
                 }
             }
         }
@@ -593,18 +658,46 @@ impl Ctx {
         }
     }
 
+    /// [`Ctx::filter_edge`] for a horizontal edge inside a macroblock of 4:2:2 video, where
+    /// luma is optional and chroma is always filtered.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filter_tall(
+        &self,
+        y: *mut u8,
+        c: [*mut u8; 2],
+        ls: isize,
+        cs: isize,
+        luma: bool,
+        bs: Strength,
+        th: &[Thresh; 3],
+        c_same: bool,
+    ) {
+        let off = Thresh { alpha: 0, ..th[0] };
+        let th = [if luma { th[0] } else { off }, th[1], th[2]];
+        // SAFETY: forwarded.
+        unsafe { self.filter_edge(y, c, ls, cs, true, 1, bs, &th, c_same) }
+    }
+
+    /// [`Ctx::filter_edge`] for 4:4:4 video: the filter of luma for all planes.
+    unsafe fn filter_full(&self, y: *mut u8, c: [*mut u8; 2], ls: isize, dir: usize, bs: Strength, th: &[Thresh; 3]) {
+        for (p, th) in [y, c[0], c[1]].into_iter().zip(th) {
+            // SAFETY: forwarded.
+            unsafe { self.filter_edge(p, c, ls, ls, false, dir, bs, &[*th; 3], false) };
+        }
+    }
+
     /// Thresholds (luma, Cb, Cr) for the edge between the macroblock with `qp` /
     /// chroma QPs `qpc` in slice `sd` and macroblock `n`.
     #[inline(always)]
-    fn edge_thresh(&self, sd: &SliceDeblock, sn: u32, qp: i32, qpc: [i32; 2], n: usize) -> [Thresh; 3] {
+    fn edge_thresh<const X: bool>(&self, sd: &SliceDeblock, sn: u32, qp: i32, qpc: [i32; 2], n: usize) -> [Thresh; 3] {
         let (a_off, b_off) = (sd.alpha_offset as i32, sd.beta_offset as i32);
-        let nqp = self.qp_tab[n] as i32;
+        let nqp = self.qp_of::<X>(n);
         let nsn = self.slice_table[n];
         let noff = if nsn == sn { sd.chroma_qp_offset } else { self.slices[nsn as usize].chroma_qp_offset };
         [
             thresh((qp + nqp + 1) >> 1, a_off, b_off),
-            thresh((qpc[0] + chroma_qp(nqp, noff[0]) + 1) >> 1, a_off, b_off),
-            thresh((qpc[1] + chroma_qp(nqp, noff[1]) + 1) >> 1, a_off, b_off),
+            thresh((qpc[0] + self.chroma_qp::<X>(nqp, noff[0]) + 1) >> 1, a_off, b_off),
+            thresh((qpc[1] + self.chroma_qp::<X>(nqp, noff[1]) + 1) >> 1, a_off, b_off),
         ]
     }
 
@@ -624,8 +717,9 @@ impl Ctx {
             return;
         }
         let t = self.type_of(xy);
-        let qp = self.qp_tab[xy] as i32;
-        let qpc = [chroma_qp(qp, sd.chroma_qp_offset[0]), chroma_qp(qp, sd.chroma_qp_offset[1])];
+        // (With `X` for all formats: the offset is 0 where it does not apply.)
+        let qp = self.qp_of::<true>(xy);
+        let qpc = sd.chroma_qp_offset.map(|o| self.chroma_qp::<true>(qp, o));
         let nz = self.nz_mask[xy] as u32;
         let left = [lt, lt + w];
         // Eight strengths, each for two luma rows of the macroblock.
@@ -643,17 +737,20 @@ impl Ctx {
                 1
             };
         }
-        let th = [self.edge_thresh(&sd, sn, qp, qpc, left[0]), self.edge_thresh(&sd, sn, qp, qpc, left[1])];
+        let th =
+            [self.edge_thresh::<true>(&sd, sn, qp, qpc, left[0]), self.edge_thresh::<true>(&sd, sn, qp, qpc, left[1])];
         // SAFETY: the rows are those of the current macroblock; the caller vouches for
         // the pointers in `m`.
         unsafe {
+            // Chroma rows for a half of the macroblock.
+            let crows = (self.mb_ch / 2) as isize;
             for (g, th) in th.iter().enumerate() {
                 let (g_bs, y, c, ls, cs) = if field {
                     let h = g as isize;
                     (
                         [bs[4 * g], bs[4 * g + 1], bs[4 * g + 2], bs[4 * g + 3]],
                         m.y.offset(8 * h * m.ls),
-                        [m.c[0].offset(4 * h * m.cs), m.c[1].offset(4 * h * m.cs)],
+                        [m.c[0].offset(crows * h * m.cs), m.c[1].offset(crows * h * m.cs)],
                         m.ls,
                         m.cs,
                     )
@@ -667,9 +764,17 @@ impl Ctx {
                         2 * m.cs,
                     )
                 };
-                edge_rows(y, ls, 2, false, g_bs, &th[0]);
-                edge_rows(c[0], cs, 1, true, g_bs, &th[1]);
-                edge_rows(c[1], cs, 1, true, g_bs, &th[2]);
+                let depth = self.format.depth as u32;
+                let half = self.mb_cw == 8;
+                if self.px == 0 {
+                    edge_rows::<u8>(y, ls, 2, false, g_bs, &th[0], depth);
+                    edge_rows::<u8>(c[0], cs, crows as usize / 4, half, g_bs, &th[1], depth);
+                    edge_rows::<u8>(c[1], cs, crows as usize / 4, half, g_bs, &th[2], depth);
+                } else {
+                    edge_rows::<u16>(y, ls, 2, false, g_bs, &th[0], depth);
+                    edge_rows::<u16>(c[0], cs, crows as usize / 4, half, g_bs, &th[1], depth);
+                    edge_rows::<u16>(c[1], cs, crows as usize / 4, half, g_bs, &th[2], depth);
+                }
             }
         }
     }
@@ -679,9 +784,18 @@ impl Ctx {
     /// bottom field macroblock.
     #[cold]
     #[inline(never)]
-    unsafe fn deblock_top_field_pair(&self, m: &DbMb, sd: &SliceDeblock, sn: u32, qp: i32, qpc: [i32; 2]) {
+    unsafe fn deblock_top_field_pair<const X: bool>(
+        &self,
+        m: &DbMb,
+        sd: &SliceDeblock,
+        sn: u32,
+        qp: i32,
+        qpc: [i32; 2],
+    ) {
         let t = self.type_of(m.xy);
         let nz = self.nz_mask[m.xy] as u32;
+        // (The other planes of 4:4:4 video get the filter of luma.)
+        let half = self.mb_cw == 8;
         for j in 0..2usize {
             let n = m.top + j * self.mb_w;
             if self.slice_table[n] == u32::MAX {
@@ -699,19 +813,19 @@ impl Ctx {
                 }
                 bs
             };
-            let th = self.edge_thresh(sd, sn, qp, qpc, n);
+            let th = self.edge_thresh::<X>(sd, sn, qp, qpc, n);
             let j = j as isize;
             // SAFETY: rows of the current macroblock and of the pair above it.
             unsafe {
                 self.filter(m.y.offset(j * m.ls), 2 * m.ls, false, 1, bs, &th[0]);
-                self.filter(m.c[0].offset(j * m.cs), 2 * m.cs, true, 1, bs, &th[1]);
-                self.filter(m.c[1].offset(j * m.cs), 2 * m.cs, true, 1, bs, &th[2]);
+                self.filter(m.c[0].offset(j * m.cs), 2 * m.cs, half, 1, bs, &th[1]);
+                self.filter(m.c[1].offset(j * m.cs), 2 * m.cs, half, 1, bs, &th[2]);
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn deblock_mb_impl(&self, m: &DbMb) {
+    unsafe fn deblock_mb_impl<const X: bool>(&self, m: &DbMb) {
         let xy = m.xy;
         let sn = self.slice_table[xy];
         if sn == u32::MAX {
@@ -722,13 +836,15 @@ impl Ctx {
             return;
         }
         let (ls, cs) = (m.ls, m.cs);
+        // 4:4:4: the other planes are filtered like luma.
+        let full = X && self.mb_cw == 16;
         let ylim = m.ylim;
         let (a_off, b_off) = (sd.alpha_offset as i32, sd.beta_offset as i32);
         // SAFETY: `xy` and its checked neighbours are inside the picture.
         unsafe {
             let t = *self.cur_mb_type.add(xy);
             let intra = t & MB_INTRA != 0;
-            let qp = self.qp_tab[xy] as i32;
+            let qp = self.qp_of::<X>(xy);
             let nz = self.nz_mask[xy] as u32;
             let t8 = t & MB_T8X8 != 0;
             let y = m.y;
@@ -739,7 +855,7 @@ impl Ctx {
             macro_rules! inner {
                 () => {
                     *known.get_or_insert_with(|| {
-                        let qpc = sd.chroma_qp_offset.map(|o| chroma_qp(qp, o));
+                        let qpc = sd.chroma_qp_offset.map(|o| self.chroma_qp::<X>(qp, o));
                         (qpc, [thresh(qp, a_off, b_off), thresh(qpc[0], a_off, b_off), thresh(qpc[1], a_off, b_off)])
                     })
                 };
@@ -784,7 +900,7 @@ impl Ctx {
                         break 'mb_edge;
                     }
                     if dir == 1 && m.top_mode == 2 {
-                        self.deblock_top_field_pair(m, &sd, sn, qp, inner!().0);
+                        self.deblock_top_field_pair::<X>(m, &sd, sn, qp, inner!().0);
                         break 'mb_edge;
                     }
                     let nt = *self.cur_mb_type.add(nxy);
@@ -821,26 +937,34 @@ impl Ctx {
                         Strength::Sets(two, one)
                     };
                     let (qpc, inner) = inner!();
-                    let nqp = self.qp_tab[nxy] as i32;
+                    let nqp = self.qp_of::<X>(nxy);
                     let noff = if nsn == sn { sd.chroma_qp_offset } else { self.slices[nsn as usize].chroma_qp_offset };
                     let th = if nqp == qp && noff == sd.chroma_qp_offset {
                         inner
                     } else {
                         [
                             thresh((qp + nqp + 1) >> 1, a_off, b_off),
-                            thresh((qpc[0] + chroma_qp(nqp, noff[0]) + 1) >> 1, a_off, b_off),
-                            thresh((qpc[1] + chroma_qp(nqp, noff[1]) + 1) >> 1, a_off, b_off),
+                            thresh((qpc[0] + self.chroma_qp::<X>(nqp, noff[0]) + 1) >> 1, a_off, b_off),
+                            thresh((qpc[1] + self.chroma_qp::<X>(nqp, noff[1]) + 1) >> 1, a_off, b_off),
                         ]
                     };
                     let c_same = same_offsets(&sd.chroma_qp_offset) && same_offsets(&noff);
-                    self.filter_edge(y, c, ls, cs, true, dir, bs, &th, c_same);
+                    if full {
+                        self.filter_full(y, c, ls, dir, bs, &th);
+                    } else {
+                        self.filter_edge(y, c, ls, cs, true, dir, bs, &th, c_same);
+                    }
                 }
                 let mv_edges = if dir == 0 { mv_v } else { mv_h };
                 if !intra && nz == 0 && mv_edges == 0 {
                     continue;
                 }
+                // Across the rows of 4:2:2 every edge of luma has one of chroma at the same
+                // height, also where the luma transform is 8x8.
+                let tall = X && !full && dir == 1 && self.mb_ch == 16;
                 for edge in 1..4usize {
-                    if t8 && edge != 2 {
+                    let luma = !(t8 && edge != 2);
+                    if !luma && !tall {
                         continue;
                     }
                     let bs = if intra {
@@ -856,11 +980,33 @@ impl Ctx {
                     };
                     let inner = inner!().1;
                     let step = 4 * edge as isize;
-                    let y = if dir == 0 { y.offset(step) } else { y.offset(step * ls) };
-                    let half = if dir == 0 { 4 } else { 4 * cs };
+                    let y = if dir == 1 {
+                        y.offset(step * ls)
+                    } else if X {
+                        y.offset(step << self.px)
+                    } else {
+                        y.offset(step)
+                    };
+                    let c_same = same_offsets(&sd.chroma_qp_offset);
+                    if full {
+                        let by = if dir == 1 { step * ls } else { step << self.px };
+                        self.filter_full(y, c.map(|p| p.wrapping_offset(by)), ls, dir, bs, &inner);
+                        continue;
+                    }
+                    if tall {
+                        let c = c.map(|p| p.wrapping_offset(step * cs));
+                        self.filter_tall(y, c, ls, cs, luma, bs, &inner, c_same);
+                        continue;
+                    }
+                    let half = if dir == 1 {
+                        4 * cs
+                    } else if X {
+                        4 << self.px
+                    } else {
+                        4
+                    };
                     // (Edge 2 of luma is edge 1 of the two of chroma.)
                     let c = c.map(|p| p.wrapping_offset(half));
-                    let c_same = same_offsets(&sd.chroma_qp_offset);
                     self.filter_edge(y, c, ls, cs, edge == 2, dir, bs, &inner, c_same);
                 }
             }
@@ -874,34 +1020,45 @@ impl Ctx {
 /// # Safety
 /// `4 * rows` rows at `stride`, three samples (chroma: two) to either side of the edge,
 /// must be writable.
-unsafe fn edge_rows(pix: *mut u8, stride: isize, rows: usize, chroma: bool, bs: [u8; 4], th: &Thresh) {
+unsafe fn edge_rows<P: Px>(
+    pix: *mut u8,
+    stride: isize,
+    rows: usize,
+    chroma: bool,
+    bs: [u8; 4],
+    th: &Thresh,
+    depth: u32,
+) {
     if th.alpha == 0 || th.beta == 0 {
         return;
     }
-    let (alpha, beta) = (th.alpha, th.beta);
+    let up = depth - 8;
+    let (alpha, beta) = (th.alpha << up, th.beta << up);
+    let clip = |v: i32| P::of(v.max(0).min((1 << depth) - 1));
     for (g, &b) in bs.iter().enumerate() {
         let tc0 = th.tc[b as usize & 3] as i32;
         if b < 4 && tc0 < 0 {
             continue;
         }
+        let tc0 = tc0 << up;
         for r in 0..rows {
             // SAFETY: guaranteed by the caller.
             unsafe {
-                let p = pix.offset((g * rows + r) as isize * stride);
-                let at = |o: isize| *p.offset(o) as i32;
+                let p = pix.offset((g * rows + r) as isize * stride) as *mut P;
+                let at = |o: isize| (*p.offset(o)).v();
                 let (p0, p1, q0, q1) = (at(-1), at(-2), at(0), at(1));
                 if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
                     continue;
                 }
                 if chroma {
                     if b == 4 {
-                        *p.offset(-1) = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-                        *p = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                        *p.offset(-1) = P::of((2 * p1 + p0 + q1 + 2) >> 2);
+                        *p = P::of((2 * q1 + q0 + p1 + 2) >> 2);
                     } else {
                         let tc = tc0 + 1;
                         let d = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-                        *p.offset(-1) = (p0 + d).clamp(0, 255) as u8;
-                        *p = (q0 - d).clamp(0, 255) as u8;
+                        *p.offset(-1) = clip(p0 + d);
+                        *p = clip(q0 - d);
                     }
                     continue;
                 }
@@ -910,41 +1067,41 @@ unsafe fn edge_rows(pix: *mut u8, stride: isize, rows: usize, chroma: bool, bs: 
                     if (p0 - q0).abs() < (alpha >> 2) + 2 {
                         if (p2 - p0).abs() < beta {
                             let p3 = at(-4);
-                            *p.offset(-1) = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
-                            *p.offset(-2) = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
-                            *p.offset(-3) = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+                            *p.offset(-1) = P::of((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+                            *p.offset(-2) = P::of((p2 + p1 + p0 + q0 + 2) >> 2);
+                            *p.offset(-3) = P::of((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
                         } else {
-                            *p.offset(-1) = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+                            *p.offset(-1) = P::of((2 * p1 + p0 + q1 + 2) >> 2);
                         }
                         if (q2 - q0).abs() < beta {
                             let q3 = at(3);
-                            *p = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
-                            *p.offset(1) = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
-                            *p.offset(2) = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+                            *p = P::of((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+                            *p.offset(1) = P::of((p0 + q0 + q1 + q2 + 2) >> 2);
+                            *p.offset(2) = P::of((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
                         } else {
-                            *p = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                            *p = P::of((2 * q1 + q0 + p1 + 2) >> 2);
                         }
                     } else {
-                        *p.offset(-1) = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
-                        *p = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+                        *p.offset(-1) = P::of((2 * p1 + p0 + q1 + 2) >> 2);
+                        *p = P::of((2 * q1 + q0 + p1 + 2) >> 2);
                     }
                 } else {
                     let mut tc = tc0;
                     if (p2 - p0).abs() < beta {
                         if tc0 != 0 {
-                            *p.offset(-2) = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1).clamp(-tc0, tc0)) as u8;
+                            *p.offset(-2) = P::of(p1 + ((p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1).clamp(-tc0, tc0));
                         }
                         tc += 1;
                     }
                     if (q2 - q0).abs() < beta {
                         if tc0 != 0 {
-                            *p.offset(1) = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1).clamp(-tc0, tc0)) as u8;
+                            *p.offset(1) = P::of(q1 + ((q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1).clamp(-tc0, tc0));
                         }
                         tc += 1;
                     }
                     let d = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-                    *p.offset(-1) = (p0 + d).clamp(0, 255) as u8;
-                    *p = (q0 - d).clamp(0, 255) as u8;
+                    *p.offset(-1) = clip(p0 + d);
+                    *p = clip(q0 - d);
                 }
             }
         }

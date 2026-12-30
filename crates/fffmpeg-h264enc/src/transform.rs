@@ -1,14 +1,15 @@
 //! Forward transforms, quantisation and the matching inverse quantisation
 //! (ITU-T H.264 clause 8.5, flat scaling matrices).
 //!
-//! Coefficient blocks are `i16` in raster order (`block[y * N + x]`). The inverse
+//! Coefficient blocks are [`Coef`] in raster order (`block[y * N + x]`). The inverse
 //! transforms themselves are the kernels of `fffmpeg-h264dsp`.
+use super::px::*;
 use fffmpeg_h264::tables::{norm8_class, NORM_ADJUST4, NORM_ADJUST8};
 use std::sync::OnceLock;
 
-/// Largest coefficient level the encoder emits (keeps CAVLC level codes below the
-/// escape limit of the Baseline / Main / High profiles).
-pub const MAX_LEVEL: i32 = 2047;
+/// Largest coefficient level the encoder emits. With 8 bits it keeps CAVLC level codes below
+/// the escape limit of the Baseline and Main profiles.
+pub const MAX_LEVEL: i32 = if DEPTH == 8 { 2047 } else { 32767 };
 
 /// One dimension of the 4x4 forward core transform.
 #[inline(always)]
@@ -43,7 +44,7 @@ fn fwd8(x: [i32; 8]) -> [i32; 8] {
 }
 
 /// Eight 16-bit lanes: plain arrays that the compiler turns into vector instructions.
-type V8 = [i16; 8];
+type V8 = [Coef; 8];
 
 #[inline(always)]
 fn vadd(a: V8, b: V8) -> V8 {
@@ -94,7 +95,7 @@ fn fwd8_v(x: [V8; 8]) -> [V8; 8] {
 #[inline(always)]
 fn transpose8(mut m: [V8; 8]) -> [V8; 8] {
     for _ in 0..3 {
-        let mut t = [[0i16; 8]; 8];
+        let mut t = [[0 as Coef; 8]; 8];
         for i in 0..4 {
             let (a, b) = (m[i], m[i + 4]);
             t[2 * i] = [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]];
@@ -107,7 +108,7 @@ fn transpose8(mut m: [V8; 8]) -> [V8; 8] {
 
 /// 4x4 forward transform of a residual block (raster order), in place.
 #[inline]
-pub fn fdct4(b: &mut [i16; 16]) {
+pub fn fdct4(b: &mut [Coef; 16]) {
     let mut t = [0i32; 16];
     for y in 0..4 {
         let r = fwd4([b[4 * y] as i32, b[4 * y + 1] as i32, b[4 * y + 2] as i32, b[4 * y + 3] as i32]);
@@ -116,14 +117,14 @@ pub fn fdct4(b: &mut [i16; 16]) {
     for x in 0..4 {
         let r = fwd4([t[x], t[4 + x], t[8 + x], t[12 + x]]);
         for y in 0..4 {
-            b[4 * y + x] = r[y] as i16;
+            b[4 * y + x] = r[y] as Coef;
         }
     }
 }
 
 /// 8x8 forward transform of a residual block (raster order), in place.
 #[inline(always)]
-pub fn fdct8(b: &mut [i16; 64]) {
+pub fn fdct8(b: &mut [Coef; 64]) {
     let rows: [V8; 8] = std::array::from_fn(|y| std::array::from_fn(|x| b[8 * y + x]));
     let r = fwd8_v(transpose8(fwd8_v(transpose8(rows))));
     for (y, row) in r.iter().enumerate() {
@@ -133,8 +134,9 @@ pub fn fdct8(b: &mut [i16; 64]) {
 
 /// A 4x4 block in zigzag scan order.
 #[inline(always)]
-pub fn zigzag4(c: &[i16; 16]) -> [i16; 16] {
+pub fn zigzag4(c: &[Coef; 16]) -> [i16; 16] {
     [c[0], c[1], c[4], c[8], c[5], c[2], c[3], c[6], c[9], c[12], c[13], c[10], c[7], c[11], c[14], c[15]]
+        .map(|v| v as i16)
 }
 
 /// 4x4 Hadamard transform (used for the Intra16x16 luma DC coefficients), no scaling.
@@ -178,13 +180,13 @@ pub struct QuantTables {
     pub v8: [[u8; 64]; 6],
     /// Per QP: the largest SAD of an inter 4x4 residual block that is certain to
     /// quantise to nothing (inter dead zone).
-    pub zsad4: [u32; 52],
+    pub zsad4: [u32; QPS],
     /// Per QP: the largest 4x4 transform coefficients that quantise to nothing (inter dead
     /// zone), for the positions (0, 0), (1, 0) and (1, 1) and all others like them: with two
     /// even, one odd and two odd frequencies.
-    pub dead4: [[i16; 3]; 52],
+    pub dead4: [[Coef; 3]; QPS],
     /// The same as `zsad4` for 8x8 blocks and the 8x8 transform.
-    pub zsad8: [u32; 52],
+    pub zsad8: [u32; QPS],
 }
 
 fn inv8_f64(x: [f64; 8]) -> [f64; 8] {
@@ -231,9 +233,9 @@ pub fn quant_tables() -> &'static QuantTables {
             v4: [[0; 16]; 6],
             mf8: [[0; 64]; 6],
             v8: [[0; 64]; 6],
-            zsad4: [0; 52],
-            dead4: [[0; 3]; 52],
-            zsad8: [0; 52],
+            zsad4: [0; QPS],
+            dead4: [[0; 3]; QPS],
+            zsad8: [0; QPS],
         };
         let g8 = gains8();
         for m in 0..6 {
@@ -261,7 +263,7 @@ pub fn quant_tables() -> &'static QuantTables {
         // slack of 4 covers.
         let mut g4 = [0f64; 16];
         for p in 0..16 {
-            let mut b = [0i16; 16];
+            let mut b = [0 as Coef; 16];
             b[p] = 64;
             fdct4(&mut b);
             for i in 0..16 {
@@ -270,21 +272,21 @@ pub fn quant_tables() -> &'static QuantTables {
         }
         let mut g8w = [0f64; 64];
         for p in 0..64 {
-            let mut b = [0i16; 64];
+            let mut b = [0 as Coef; 64];
             b[p] = 256;
             fdct8(&mut b);
             for i in 0..64 {
                 g8w[i] = g8w[i].max((b[i].unsigned_abs() as f64 + 4.0) / 256.0);
             }
         }
-        for qp in 0..52usize {
+        for qp in 0..QPS {
             let m = qp % 6;
             let shift = 15 + qp as u32 / 6;
             let bias = (1u64 << shift) / 6;
             let k4 = (0..16).map(|i| g4[i] * t.mf4[m][i] as f64).fold(0.0, f64::max);
             // With the dead zone of `mbenc::qparams` for inter residuals.
             t.dead4[qp] =
-                [0, 1, 5].map(|i| ((1u64 << shift) - (1 << shift) / 4 - 1) / t.mf4[m][i] as u64).map(|v| v as i16);
+                [0, 1, 5].map(|i| ((1u64 << shift) - (1 << shift) / 4 - 1) / t.mf4[m][i] as u64).map(|v| v as Coef);
             t.zsad4[qp] = (((1u64 << shift) - bias - 1) as f64 / k4).floor() as u32;
             let k8 = (0..64).map(|i| g8w[i] * t.mf8[m][i] as f64).fold(0.0, f64::max);
             let e8 = 4.0 * t.mf8[m].iter().copied().max().unwrap() as f64;
@@ -298,12 +300,12 @@ pub fn quant_tables() -> &'static QuantTables {
 /// Quantise `n` coefficients in place: `level = (|c| * mf + bias) >> shift`.
 /// Returns the number of non-zero levels.
 #[inline(always)]
-pub fn quant(coef: &mut [i16], mf: &[u16], bias: u32, shift: u32) -> u32 {
+pub fn quant(coef: &mut [Coef], mf: &[u16], bias: u32, shift: u32) -> u32 {
     let mut nz = 0;
     for (c, &m) in coef.iter_mut().zip(mf) {
         let v = *c as i32;
         let a = ((v.unsigned_abs() * m as u32 + bias) >> shift).min(MAX_LEVEL as u32) as i32;
-        *c = if v < 0 { -a } else { a } as i16;
+        *c = if v < 0 { -a } else { a } as Coef;
         nz += (a != 0) as u32;
     }
     nz
@@ -322,11 +324,11 @@ pub fn quant_dc(v: i32, mf: u32, bias: u32, shift: u32) -> i32 {
 
 /// Inverse quantisation of a 4x4 block (flat matrix): `c * V << (qp / 6)`.
 #[inline(always)]
-pub fn dequant4(coef: &mut [i16; 16], v: &[u8; 16], qp_div6: u32, skip_dc: bool) {
+pub fn dequant4(coef: &mut [Coef; 16], v: &[u8; 16], qp_div6: u32, skip_dc: bool) {
     // Sixteen bits are enough: the result is what remains modulo 2^16.
     let dc = coef[0];
     for i in 0..16 {
-        coef[i] = coef[i].wrapping_mul(v[i] as i16) << qp_div6;
+        coef[i] = coef[i].wrapping_mul(v[i] as Coef) << qp_div6;
     }
     if skip_dc {
         coef[0] = dc;
@@ -335,16 +337,16 @@ pub fn dequant4(coef: &mut [i16; 16], v: &[u8; 16], qp_div6: u32, skip_dc: bool)
 
 /// Inverse quantisation of an 8x8 block (flat matrix).
 #[inline(always)]
-pub fn dequant8(coef: &mut [i16; 64], v: &[u8; 64], qp_div6: u32) {
+pub fn dequant8(coef: &mut [Coef; 64], v: &[u8; 64], qp_div6: u32) {
     // `(c * 16 V << (qp / 6) + 32) >> 6`; there is nothing to round from qp 12 on.
     if qp_div6 >= 2 {
         for i in 0..64 {
-            coef[i] = coef[i].wrapping_mul(v[i] as i16) << (qp_div6 - 2);
+            coef[i] = coef[i].wrapping_mul(v[i] as Coef) << (qp_div6 - 2);
         }
     } else {
         let sh = 2 - qp_div6;
         for i in 0..64 {
-            coef[i] = ((coef[i] as i32 * v[i] as i32 + (1 << (sh - 1))) >> sh) as i16;
+            coef[i] = ((coef[i] as i32 * v[i] as i32 + (1 << (sh - 1))) >> sh) as Coef;
         }
     }
 }
@@ -352,40 +354,63 @@ pub fn dequant8(coef: &mut [i16; 64], v: &[u8; 64], qp_div6: u32) {
 /// Inverse transform and scaling of the Intra16x16 luma DC levels (raster order of
 /// 4x4 blocks). Returns the DC coefficient of each block, raster order.
 #[inline]
-pub fn idct_dequant_luma_dc(levels: &[i16; 16], v0: u8, qp_div6: u32) -> [i16; 16] {
+pub fn idct_dequant_luma_dc(levels: &[i16; 16], v0: u8, qp_div6: u32) -> [Coef; 16] {
     let mut f = [0i32; 16];
     for i in 0..16 {
         f[i] = levels[i] as i32;
     }
     hadamard4(&mut f);
     let ls = 16 * v0 as i32;
-    let mut out = [0i16; 16];
+    let mut out = [0 as Coef; 16];
     for i in 0..16 {
         out[i] = if qp_div6 >= 6 {
             (f[i] * ls) << (qp_div6 - 6)
         } else {
             (f[i] * ls + (1 << (5 - qp_div6))) >> (6 - qp_div6)
-        } as i16;
+        } as Coef;
     }
     out
 }
 
 /// Inverse transform and scaling of the chroma DC levels of one plane.
 #[inline(always)]
-pub fn idct_dequant_chroma_dc(levels: [i16; 4], v0: u8, qp_div6: u32) -> [i16; 4] {
+pub fn idct_dequant_chroma_dc(levels: [i16; 4], v0: u8, qp_div6: u32) -> [Coef; 4] {
     let f = hadamard2([levels[0] as i32, levels[1] as i32, levels[2] as i32, levels[3] as i32]);
     let ls = 16 * v0 as i32;
-    let mut out = [0i16; 4];
+    let mut out = [0 as Coef; 4];
     for i in 0..4 {
-        out[i] = (((f[i] * ls) << qp_div6) >> 5) as i16;
+        out[i] = (((f[i] * ls) << qp_div6) >> 5) as Coef;
     }
     out
+}
+
+/// The transform of the DC levels of 4:2:2 chroma, two columns of four in raster order (its own
+/// inverse but for the scale).
+pub fn hadamard2x4(c: [i32; 8]) -> [i32; 8] {
+    let col = |x: usize| {
+        let (a, b, d, e) = (c[x], c[2 + x], c[4 + x], c[6 + x]);
+        [a + b + d + e, a + b - d - e, a - b - d + e, a - b + d - e]
+    };
+    let (l, r) = (col(0), col(1));
+    std::array::from_fn(|i| if i & 1 == 0 { l[i / 2] + r[i / 2] } else { l[i / 2] - r[i / 2] })
+}
+
+/// As [`idct_dequant_chroma_dc`] for 4:2:2 and levels in raster order. `v0` and `qp_div6` are those
+/// of a quantiser three steps coarser than that of the AC levels.
+pub fn idct_dequant_chroma_dc422(levels: [i16; 8], v0: u8, qp_div6: u32) -> [Coef; 8] {
+    let ls = 16 * v0 as i32;
+    hadamard2x4(levels.map(|l| l as i32)).map(|f| {
+        if qp_div6 >= 6 {
+            ((f * ls) << (qp_div6 - 6)) as Coef
+        } else {
+            ((f * ls + (1 << (5 - qp_div6))) >> (6 - qp_div6)) as Coef
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fffmpeg_h264dsp::scalar;
 
     fn rng(seed: &mut u64) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -394,7 +419,7 @@ mod tests {
 
     #[test]
     fn zigzag4_is_the_table() {
-        let c: [i16; 16] = std::array::from_fn(|i| i as i16);
+        let c: [Coef; 16] = std::array::from_fn(|i| i as Coef);
         assert_eq!(zigzag4(&c).map(|v| v as usize), fffmpeg_h264::tables::ZIGZAG4.map(|v| v as usize));
     }
 
@@ -402,7 +427,7 @@ mod tests {
     /// random residuals and on those that maximise each coefficient.
     #[test]
     fn fdct8_matches_the_reference() {
-        let check = |b: [i16; 64]| {
+        let check = |b: [Coef; 64]| {
             let mut want = b.map(|v| v as i32);
             for y in 0..8 {
                 let r = fwd8(std::array::from_fn(|x| want[8 * y + x]));
@@ -418,15 +443,21 @@ mod tests {
         };
         for (u, v) in (0..8).flat_map(|u| (0..8).map(move |v| (u, v))) {
             let basis = |k: usize, i: usize| (std::f64::consts::PI * ((2 * i + 1) * k) as f64 / 16.0).cos();
-            let b = std::array::from_fn(|i| if basis(v, i / 8) * basis(u, i % 8) >= 0.0 { 255 } else { -255 });
+            let b = std::array::from_fn(|i| {
+                if basis(v, i / 8) * basis(u, i % 8) >= 0.0 {
+                    MAX as Coef
+                } else {
+                    -(MAX as Coef)
+                }
+            });
             check(b);
-            check(b.map(|v: i16| -v));
+            check(b.map(|v: Coef| -v));
         }
         let mut seed = 5u32;
         for _ in 0..500 {
             check(std::array::from_fn(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 20) as i16 % 256 * if seed & 0x10000 != 0 { 1 } else { -1 }
+                (seed >> 20) as Coef % (MAX as Coef + 1) * if seed & 0x10000 != 0 { 1 } else { -1 }
             }));
         }
     }
@@ -467,37 +498,38 @@ mod tests {
     fn roundtrip_4x4_and_8x8() {
         let t = quant_tables();
         let mut seed = 7u64;
+        let dsp = Dsp::best(8);
         for qp in [0u32, 6, 12, 20] {
             let tol = 1 + (1 << (qp / 6));
             for _ in 0..200 {
-                let mut res = [0i16; 16];
+                let mut res = [0 as Coef; 16];
                 for r in res.iter_mut() {
-                    *r = (rng(&mut seed) % 256) as i16 - 128;
+                    *r = (rng(&mut seed) % 256) as Coef - 128;
                 }
                 let mut c = res;
                 fdct4(&mut c);
                 quant(&mut c, &t.mf4[(qp % 6) as usize], (1 << (15 + qp / 6)) / 2, 15 + qp / 6);
                 dequant4(&mut c, &t.v4[(qp % 6) as usize], qp / 6, false);
-                let mut px = [128u8; 16];
+                let mut px = [MID; 16];
                 // SAFETY: both buffers hold a 4x4 block.
-                unsafe { scalar::idct4_add(px.as_mut_ptr(), 4, c.as_mut_ptr()) };
+                unsafe { dsp.idct4_add(px.as_mut_ptr(), 4, c.as_mut_ptr()) };
                 for i in 0..16 {
-                    assert!((px[i] as i32 - 128 - res[i] as i32).abs() <= tol, "qp {qp}");
+                    assert!((px[i] as i32 - MID as i32 - res[i] as i32).abs() <= tol, "qp {qp}");
                 }
 
-                let mut res = [0i16; 64];
+                let mut res = [0 as Coef; 64];
                 for r in res.iter_mut() {
-                    *r = (rng(&mut seed) % 256) as i16 - 128;
+                    *r = (rng(&mut seed) % 256) as Coef - 128;
                 }
                 let mut c = res;
                 fdct8(&mut c);
                 quant(&mut c, &t.mf8[(qp % 6) as usize], (1 << (16 + qp / 6)) / 2, 16 + qp / 6);
                 dequant8(&mut c, &t.v8[(qp % 6) as usize], qp / 6);
-                let mut px = [128u8; 64];
+                let mut px = [MID; 64];
                 // SAFETY: both buffers hold an 8x8 block.
-                unsafe { scalar::idct8_add(px.as_mut_ptr(), 8, c.as_mut_ptr()) };
+                unsafe { dsp.idct8_add(px.as_mut_ptr(), 8, c.as_mut_ptr()) };
                 for i in 0..64 {
-                    assert!((px[i] as i32 - 128 - res[i] as i32).abs() <= tol, "qp {qp} 8x8");
+                    assert!((px[i] as i32 - MID as i32 - res[i] as i32).abs() <= tol, "qp {qp} 8x8");
                 }
             }
         }
@@ -511,7 +543,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed >> 8
         };
-        for qp in 0..52usize {
+        for qp in 0..QPS {
             let (m, shift) = (qp % 6, 15 + qp as u32 / 6);
             let bias = (1u32 << shift) / 6;
             for round in 0..400 {
@@ -519,29 +551,29 @@ mod tests {
                 for (n, limit) in [(16usize, t.zsad4[qp]), (64, t.zsad8[qp])] {
                     let mut d = vec![0i32; n];
                     let corners = round % 4 == 0;
-                    let mut left = (limit as i32).min(if corners { 2 * 255 } else { n as i32 * 255 });
+                    let mut left = (limit as i32).min(if corners { 2 * MAX } else { n as i32 * MAX });
                     while left > 0 {
                         let i = if corners { (rnd() as usize) % 2 * (n - 1) } else { rnd() as usize % n };
-                        let step = if round % 3 == 0 { left } else { 1 + (rnd() as i32 % left.min(255)) };
-                        let step = step.min(255 - d[i].abs()).max(0);
+                        let step = if round % 3 == 0 { left } else { 1 + (rnd() as i32 % left.min(MAX)) };
+                        let step = step.min(MAX - d[i].abs()).max(0);
                         if step == 0 {
                             continue;
                         }
                         d[i] += if rnd() & 1 == 0 { step } else { -step };
-                        d[i] = d[i].clamp(-255, 255);
+                        d[i] = d[i].clamp(-MAX, MAX);
                         left -= step;
                     }
                     if n == 16 {
-                        let mut b = [0i16; 16];
+                        let mut b = [0 as Coef; 16];
                         for i in 0..16 {
-                            b[i] = d[i] as i16;
+                            b[i] = d[i] as Coef;
                         }
                         fdct4(&mut b);
                         assert_eq!(quant(&mut b, &t.mf4[m], bias, shift), 0, "4x4 qp {qp}");
                     } else {
-                        let mut b = [0i16; 64];
+                        let mut b = [0 as Coef; 64];
                         for i in 0..64 {
-                            b[i] = d[i] as i16;
+                            b[i] = d[i] as Coef;
                         }
                         fdct8(&mut b);
                         assert_eq!(quant(&mut b, &t.mf8[m], bias << 1, shift + 1), 0, "8x8 qp {qp}");

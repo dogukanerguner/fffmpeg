@@ -65,15 +65,15 @@ fn is_mp4(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "mp4")
 }
 
-/// The oracle: ffmpeg's software decode of `file` as tightly packed yuv420p frames,
-/// and what it wrote to stderr (decode errors; empty for a clean stream).
+/// The oracle: ffmpeg's software decode of `file` as tightly packed frames in the format of
+/// the stream (monochrome as yuv420p), and what it wrote to stderr (decode errors; empty for a clean stream).
 pub fn reference_yuv_log(file: &Path, tmp: &Path) -> (Vec<u8>, String) {
     let mut args = vec!["-v", "error", "-y", "-nostdin", "-hwaccel", "none"];
     if !is_mp4(file) {
         args.extend(["-f", "h264"]);
     }
     args.extend(["-i", file.to_str().unwrap(), "-an", "-fps_mode", "passthrough"]);
-    args.extend(["-f", "rawvideo", "-pix_fmt", "yuv420p", tmp.to_str().unwrap()]);
+    args.extend(["-f", "rawvideo", tmp.to_str().unwrap()]);
     let out = Command::new("ffmpeg").args(&args).output().expect("run ffmpeg");
     let log = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "reference decode: {log}");
@@ -171,7 +171,7 @@ pub fn assert_frames_match(name: &str, frames: &[VideoFrame], reference: &[u8]) 
     let mut pos = 0;
     for (i, f) in frames.iter().enumerate() {
         for (pi, plane) in f.planes.iter().enumerate() {
-            let (w, h) = if pi == 0 { (f.width, f.height) } else { (f.width.div_ceil(2), f.height.div_ceil(2)) };
+            let (w, h) = (f.format.plane_row_bytes(pi, f.width), f.format.plane_height(pi, f.height));
             for y in 0..h {
                 let row = &plane.data[y * plane.stride..y * plane.stride + w];
                 let want = reference.get(pos..pos + w).unwrap_or_else(|| {

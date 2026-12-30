@@ -1,13 +1,23 @@
 //! CABAC syntax element binarisation and context selection (ITU-T H.264 clause 9.3).
-use crate::cabac::{Cabac, State, NUM_CTX};
+use crate::cabac::{Cabac, State, NUM_CTX, PLANE_CTX};
+use crate::cavlc::put_coef;
+use crate::ctx::planes;
 use crate::ctx::{Ctx, MB_DIRECT, MB_I16, MB_I_NXN, MB_SKIP, MB_T8X8, R, SLICE_B};
 use crate::tables::LAST_CTX_8X8;
 
 /// Context offsets by block category: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4,
 /// 3 chroma DC, 4 chroma AC, 5 luma 8x8. Those of the significance map depend on
 /// whether the macroblock is a frame or a field macroblock (`Ctx::sig_base`).
-static CBF_BASE: [u16; 5] = [85, 89, 93, 97, 101];
-static ABS_BASE: [u16; 6] = [227, 237, 247, 257, 266, 426];
+static CBF_BASE: [u16; 14] = {
+    let mut t = planes([85, 89, 93, 97, 101, 0]);
+    let mut p = 0;
+    while p < 3 {
+        t[5 + 4 * p] = (3 * PLANE_CTX + 4 * p) as u16;
+        p += 1;
+    }
+    t
+};
+static ABS_BASE: [u16; 14] = planes([227, 237, 247, 257, 266, 426]);
 
 /// The arithmetic decoder while one syntax element is read: a copy of the engine in
 /// locals, so that its fields stay in registers from bin to bin, and the context
@@ -202,7 +212,7 @@ impl<const BMI: bool> Bins<BMI> {
     /// `coded_block_pattern`; `left_cbp` / `top_cbp` are the neighbours' patterns with
     /// unavailable neighbours passed as 0x0f.
     #[inline(always)]
-    fn cbp(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
+    fn cbp<const CHROMA: bool>(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
         // Luma: one bin per 8x8 block; a neighbouring block without coefficients raises the context.
         let la = |b: u32, bit: u32| ((b >> bit) & 1) ^ 1;
         let (l, t) = (if left_pcm { 0x0f } else { left_cbp }, if top_pcm { 0x0f } else { top_cbp });
@@ -217,7 +227,9 @@ impl<const BMI: bool> Bins<BMI> {
         let c = 73 + 2 * la(cbp, 1) as usize;
         cbp |= self.bin_either(c + 1, c, cbp & 4 != 0) << 3;
 
-        // Chroma.
+        if !CHROMA {
+            return cbp;
+        }
         let ca = if left_pcm { 2 } else { (left_cbp >> 4) & 3 };
         let cb = if top_pcm { 2 } else { (top_cbp >> 4) & 3 };
         let inc = (ca != 0) as usize + 2 * (cb != 0) as usize;
@@ -382,8 +394,10 @@ impl Ctx {
 
     /// `coded_block_pattern`; `left_cbp` / `top_cbp` are the neighbours' patterns with
     /// unavailable neighbours passed as 0x0f.
-    pub fn cabac_cbp(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
-        with_bins!(self, e, e.cbp(left_cbp, top_cbp, left_pcm, top_pcm))
+    ///
+    /// `CHROMA`: the pattern has a chroma part (not in monochrome and 4:4:4 video).
+    pub fn cabac_cbp<const CHROMA: bool>(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
+        with_bins!(self, e, e.cbp::<CHROMA>(left_cbp, top_cbp, left_pcm, top_pcm))
     }
 
     pub fn cabac_qp_delta(&mut self) -> R<i32> {
@@ -431,13 +445,14 @@ impl Ctx {
     ///
     /// # Safety
     /// `scan` must hold `max_coeff` positions that are valid offsets into `out` (and
-    /// `qmul` when not null). With `BMI` the CPU must have BMI2.
+    /// `qmul` when not null). With `BMI` the CPU must have BMI2. With `X` `out` points to
+    /// `i32` values.
     ///
     /// Not inlined: on its own the function has the registers for its loops, which
     /// inside the parser of a macroblock it has to share with everything that parser
     /// keeps alive.
     #[inline(never)]
-    pub unsafe fn cabac_residual<const BMI: bool>(
+    pub unsafe fn cabac_residual<const BMI: bool, const X: bool>(
         &mut self,
         cabac: &mut Cabac,
         cat: usize,
@@ -450,14 +465,14 @@ impl Ctx {
         // up to date around every decision.
         let mut eng = cabac.local();
         // SAFETY: the caller's guarantees are passed on.
-        let r = unsafe { self.cabac_residual_inner::<BMI>(&mut eng, cat, out, scan, qmul, max_coeff) };
+        let r = unsafe { self.cabac_residual_inner::<BMI, X>(&mut eng, cat, out, scan, qmul, max_coeff) };
         *cabac = eng;
         r
     }
 
     /// [`Ctx::cabac_residual`] on an engine that is a local of the caller.
     #[inline(always)]
-    unsafe fn cabac_residual_inner<const BMI: bool>(
+    unsafe fn cabac_residual_inner<const BMI: bool, const X: bool>(
         &mut self,
         cabac: &mut Cabac,
         cat: usize,
@@ -466,8 +481,8 @@ impl Ctx {
         qmul: *const i32,
         max_coeff: usize,
     ) -> R<usize> {
-        let sig = self.sig_base[cat] as usize;
-        let last = self.last_base[cat] as usize;
+        let map = self.map_base[cat] as usize;
+        let (sig, last) = (self.sig_base[cat] as usize, self.last_base[cat] as usize);
         let sig8 = self.sig8;
         let st = &mut self.cabac_state;
         let abs = ABS_BASE[cat] as usize;
@@ -475,12 +490,13 @@ impl Ctx {
         let index = index.as_mut_ptr() as *mut u8;
         let mut n = 0usize;
         // SAFETY: all context indices are below NUM_CTX: the largest are
-        // 436 + 14, 451 + 8 and 426 + 9 for 8x8 blocks of field macroblocks.
+        // 436 + 14, 451 + 8 and 426 + 9 for 8x8 blocks of field macroblocks, or those of the
+        // other planes, `PLANE_CTX` and twice that further on.
         unsafe {
             let last_pos = max_coeff - 1;
             let i = 0usize;
             let mut ended = false;
-            if cat == 5 {
+            if max_coeff == 64 {
                 // As below, with the contexts looked up per position. Here neighbouring
                 // positions can share a significance context: the state loaded ahead
                 // is then older than the one just updated, which is taken instead.
@@ -520,6 +536,22 @@ impl Ctx {
                         break;
                     }
                 }
+            } else if X && cat == 3 && max_coeff == 8 {
+                // Chroma DC of 4:2:2: two positions share a context.
+                let slots = st.as_mut_ptr().add(map);
+                let mut p = 0;
+                while p < last_pos {
+                    let c = 2 * (p / 2).min(2);
+                    if cabac.decode_x::<BMI>(&mut *slots.add(c)) != 0 {
+                        *index.add(n) = 2 * p as u8;
+                        n += 1;
+                        if cabac.decode_x::<BMI>(&mut *slots.add(c + 1)) != 0 {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
             } else {
                 // Whether a coefficient is significant is close to a coin toss, so the
                 // loop does not branch on it. The bins are numbered `q = 2 * p` for
@@ -531,7 +563,7 @@ impl Ctx {
                 // decoded and one is selected. (Each of these contexts is used once
                 // per block, so a state loaded early is never stale.) The only
                 // branches left are the two ways out.
-                let t = st.as_mut_ptr().add(2 * sig - self.sig_base[0] as usize);
+                let t = st.as_mut_ptr().add(map);
                 #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
                 let done = if BMI {
                     // The same loop, written out for the registers of x86-64.
@@ -617,11 +649,9 @@ impl Ctx {
                 ($k:expr, $level:expr) => {{
                     let level = cabac.bypass_sign($level);
                     let pos = *scan.add(*index.add($k) as usize >> 1) as usize;
-                    *out.add(pos) = if qmul.is_null() {
-                        level as i16
-                    } else {
-                        (level.wrapping_mul(*qmul.add(pos)).wrapping_add(32) >> 6) as i16
-                    };
+                    let v =
+                        if qmul.is_null() { level } else { level.wrapping_mul(*qmul.add(pos)).wrapping_add(32) >> 6 };
+                    put_coef::<X>(out, pos, v);
                 }};
             }
             let mut k = n;
