@@ -83,7 +83,7 @@ pub fn video_codec(tag: [u8; 4]) -> CodecId {
 
 /// How raw video payloads are stored in the file.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum RawKind {
+pub(crate) enum RawKind {
     /// Already in the tightly packed layout.
     AsIs,
     /// Windows DIB: rows padded to 32 bits, bottom-up unless the height is negative.
@@ -93,7 +93,12 @@ enum RawKind {
 }
 
 /// Pixel format and layout of uncompressed video.
-fn raw_video_format(compression: [u8; 4], bits: u16, bottom_up: bool, extra: &[u8]) -> Option<(PixelFormat, RawKind)> {
+pub(crate) fn raw_video_format(
+    compression: [u8; 4],
+    bits: u16,
+    bottom_up: bool,
+    extra: &[u8],
+) -> Option<(PixelFormat, RawKind)> {
     let dib = |rgb565| RawKind::Dib { bits, bottom_up, rgb565 };
     let numeric = u32::from_le_bytes(compression);
     let up = compression.map(|c| c.to_ascii_uppercase());
@@ -324,7 +329,7 @@ fn plausible_tag(tag: &[u8]) -> bool {
 }
 
 /// Unpack a DIB into tightly packed top-down rows (plus the palette for 8 bit images).
-fn dib_to_packed(data: &[u8], w: usize, h: usize, kind: RawKind, palette: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dib_to_packed(data: &[u8], w: usize, h: usize, kind: RawKind, palette: &[u8]) -> Option<Vec<u8>> {
     let RawKind::Dib { bits, bottom_up, rgb565 } = kind else { return None };
     let stride = (w * bits as usize).div_ceil(32) * 4;
     // Some writers leave out the padding of the last row.

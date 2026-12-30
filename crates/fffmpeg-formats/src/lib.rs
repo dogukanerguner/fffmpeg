@@ -3,6 +3,7 @@
 use fffmpeg_core::{CodecId, FormatDesc, Registry};
 
 pub mod asf;
+mod asfdemux;
 pub mod ass;
 pub mod av1;
 pub mod avi;
@@ -105,8 +106,11 @@ pub fn register(reg: &mut Registry) {
         ("asf", &["asf", "wmv", "wma"][..], asf::create as fffmpeg_core::registry::CreateMuxerFn),
         ("asf_stream", &[], asf::create_stream),
     ] {
+        let reads = name == "asf";
         reg.add_format(FormatDesc {
             extensions,
+            probe: reads.then_some(asfdemux::probe),
+            demuxer: reads.then_some(asfdemux::open),
             muxer: Some(muxer),
             default_video: CodecId::Msmpeg4v3,
             default_audio: CodecId::Wmav2,
