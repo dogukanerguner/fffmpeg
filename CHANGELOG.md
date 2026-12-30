@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-30
+
+The first version called 1.0: the README's status section says where FFFmpeg is ahead of ffmpeg, level with it, behind it, and what is missing.
 
 - **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
   players need: hls.js about half a second and Shaka 0.2 seconds behind. `:8080` is for this machine only; `0.0.0.0:8080` lets others
   watch, without TLS and without a password.
 - DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
   that of the first segment.
+  With `-hls_playlist 1` the master playlist has the peak as `BANDWIDTH` and the average as `AVERAGE-BANDWIDTH`, as the HLS specification asks.
 - **SRTP**: `srtp://` for `-f rtp` and `-f rtp_mpegts`, and `.sdp` inputs with `a=crypto`, with ffmpeg's options (`-srtp_out_suite`, `-srtp_out_params`, `-srtp_in_…`).
 - **Serving RTSP players by multicast**: `-rtsp_flags listen -rtsp_transport udp_multicast` sends every packet once, however many watch.
 - `rtp://` with B pictures: they leave when they are due to be shown at the earliest, so that receivers that go by the arrival of packets (GStreamer's
@@ -32,13 +35,6 @@
   its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
   cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
   to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
-- **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
-  players need: hls.js about half a second and Shaka 0.2 seconds behind.
-  players need: hls.js about half a second and Shaka 0.2 seconds behind. `:8080` is for this machine only; `0.0.0.0:8080` lets others
-  watch, without TLS and without a password.
-- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
-  that of the first segment.
-  With `-hls_playlist 1` the master playlist has the peak as `BANDWIDTH` and the average as `AVERAGE-BANDWIDTH`, as the HLS specification asks.
 - **FLAC with 32 bits** when `-strict -2` is given, as in ffmpeg: from 32-bit, floating-point and filtered sound. What has 24 bits stays at 24.
 - **Encoders with a choice of sample formats get ffmpeg's**: behind a filter that works in floating point (`volume`, `loudnorm`, `acompressor`, …)
   FLAC, ALAC and TTA have 24 bits and WavPack floating point, also when the input had 16 bits; they had 16. `aformat=sample_fmts=…` counts, too.
