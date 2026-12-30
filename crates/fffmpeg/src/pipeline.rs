@@ -1456,6 +1456,19 @@ fn build_plan(
                         return Err(Error::Io(std::io::Error::other("Input/output error")));
                     }
                 }
+                if pass & 3 == 1 && matches!(name, "mpeg1video" | "mpeg2video") {
+                    let prefix = fo.get_for("passlogfile", ident).unwrap_or("ffmpeg2pass");
+                    let file = format!("{prefix}-{}.log", streams.len());
+                    if let Err(e) = std::fs::File::create(&file) {
+                        if !fffmpeg_core::flog::enabled(fffmpeg_core::flog::ERROR) {
+                            return Err(Error::Io(e));
+                        }
+                        // the exit status is another one once ffmpeg has written this line
+                        let why = crate::fail::describe(&Error::Io(e)).0;
+                        say(format!("{c} Cannot write log file '{file}' for pass-1 encoding: {why}"), false);
+                        return Err(Error::arg("Inappropriate ioctl for device"));
+                    }
+                }
             }
             // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
             let foreign_text = requested == Some("copy")

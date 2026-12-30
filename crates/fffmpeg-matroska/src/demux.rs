@@ -217,6 +217,7 @@ impl MatroskaDemuxer {
         };
         d.read_header()?;
         d.find_start_times();
+        d.look_at_pictures();
         Ok(d)
     }
 
@@ -274,6 +275,43 @@ impl MatroskaDemuxer {
                 {
                     s.start_time = Some(fffmpeg_core::rescale(first, Rational::MICROS, s.time_base));
                 }
+            }
+        }
+    }
+
+    /// Look at the first pictures (the packets stay queued): for B pictures in MPEG-4
+    /// streams, whose header is often wrong about them, and for the sequence header of
+    /// MPEG-1 and MPEG-2, where the track has none.
+    fn look_at_pictures(&mut self) {
+        const PICTURES: usize = 18;
+        let is_b = |data: &[u8]| {
+            let at = data.windows(4).position(|w| w == [0, 0, 1, 0xb6]);
+            at.and_then(|i| data.get(i + 4)).is_some_and(|b| b >> 6 == 2)
+        };
+        let mut seen = vec![0; self.streams.len()];
+        let mut checked = 0;
+        while (0..seen.len()).any(|i| {
+            let p = &self.streams[i].params;
+            match p.codec_id {
+                CodecId::Mpeg4 => !p.b_pictures && seen[i] < PICTURES,
+                CodecId::Mpeg1Video | CodecId::Mpeg2Video => p.extradata.is_empty() && seen[i] == 0,
+                _ => false,
+            }
+        }) {
+            for p in self.queue.iter().skip(checked) {
+                let Some(s) = self.streams.get_mut(p.stream_index) else { continue };
+                seen[p.stream_index] += 1;
+                match s.params.codec_id {
+                    CodecId::Mpeg4 => s.params.b_pictures |= is_b(&p.data),
+                    CodecId::Mpeg1Video | CodecId::Mpeg2Video if s.params.extradata.is_empty() => {
+                        s.params.extradata = sequence_header(&p.data).to_vec();
+                    }
+                    _ => {}
+                }
+            }
+            checked = self.queue.len();
+            if self.done || checked >= 2000 || self.step().is_err() {
+                break;
             }
         }
     }
@@ -1825,6 +1863,19 @@ impl Demuxer for MatroskaDemuxer {
     fn chapters(&self) -> &[Chapter] {
         &self.chapters
     }
+}
+
+/// The sequence header of MPEG-1 or MPEG-2 at the beginning of a picture, with its extensions.
+fn sequence_header(data: &[u8]) -> &[u8] {
+    if !data.starts_with(&[0, 0, 1, 0xb3]) {
+        return &[];
+    }
+    let next = |from: usize| data[from..].windows(4).position(|w| w[..3] == [0, 0, 1]).map(|i| from + i);
+    let mut end = next(4);
+    while let Some(i) = end.filter(|i| data[i + 3] == 0xb5) {
+        end = next(i + 4);
+    }
+    end.map_or(&[], |i| &data[..i])
 }
 
 #[cfg(test)]

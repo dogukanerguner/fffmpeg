@@ -578,6 +578,7 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         #[cfg(feature = "mp4")]
         CodecId::Av1 => av1_details(info, s, data),
         CodecId::Mpeg1Video | CodecId::Mpeg2Video => mpeg12_details(info, s, data),
+        CodecId::Mpeg4 if s.params.b_pictures => info.has_b_frames = 1,
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
         #[cfg(feature = "image")]

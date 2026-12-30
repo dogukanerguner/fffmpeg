@@ -40,11 +40,11 @@ hundreds of people; this project covers the common paths and is honest about the
 | HEIC / HEIF and AVIF still pictures, also cut into tiles (iPhone photos), turned, mirrored or cropped | ✓ | – |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
-| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
+| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS and fMP4 segments, AES-128, master playlists, WebVTT, Low-Latency HLS) | ✓ | ✓ |
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
-| ASF / WMV (stream copy and the codecs above) | – | ✓ |
+| ASF / WMV / WMA (the codecs above; Windows Media Video and Audio are copied, not decoded) | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
 | FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
@@ -252,12 +252,40 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   own (`PUT` unless `-method` says otherwise); `delete_segments` sends `DELETE`. `-headers`,
   `-user_agent`, `-tls_verify` and `-ca_file` apply. A refused request ends the job, or with
   `-ignore_io_errors 1` prints a warning. `single_file`, `append_list` and `-hls_enc` need local files.
+* `-f dash https://host/live/o.mpd` does the same with segments and manifest (`-single_file` needs local files). With
+  `-streaming 1` a segment is on its way while it is made, a chunk for each fragment, so that a server that passes on
+  what it has gives low latency: see below.
 * Any other format that can be written without seeking goes out as one request in chunks:
   `-f mpegts -method PUT http://host/file.ts` (default `POST`, as in ffmpeg).
 * `-f mpegts udp://host:port` and `-i udp://@:port`, unicast or multicast, with `pkt_size`, `localaddr`,
   `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
+
+#### HLS and DASH: low latency, and what differs from ffmpeg
+
+* **DASH, low latency:** `-ldash 1 -streaming 1 -use_timeline 0 -utc_timing_url <url>` as in ffmpeg, with `-target_latency`,
+  `-min_playback_rate`, `-max_playback_rate` and `-write_prft`. The server has to pass segments on while they come in.
+* **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
+  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. There is no blocking reload and no preload hint,
+  because those need a server that knows them; players ask for the playlist again and again instead.
+* **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
+  needs an account and was **not** run, nor was Safari.
+* **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our
+  files what it says about ffmpeg's, no more and no less. (It is not content with either: among others it asks for
+  `avc3`, roles for the sound, and no edit lists. With a `SegmentTimeline` it breaks off at the segments of both, and only
+  the manifests were compared.)
+* The playlists and manifests are the same as ffmpeg's in the cases we compared, except:
+  * **WebVTT beside MPEG-TS segments** has the `X-TIMESTAMP-MAP` that says where zero is. Without it (ffmpeg) hls.js and Shaka showed
+    the subtitles up to 1.4 seconds too early. A cue that lasts over the end of a segment is in both, as the specification asks.
+    With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
+  * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
+  * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
+* Without `-ldash` the manifest asks players to stay one segment behind (`suggestedPresentationDelay`), as ffmpeg's does. That is
+  tight: dash.js stopped now and then with either tool; Shaka did not.
+* Not supported: `-lhls`, `-index_correction`, `-frag_type pframes`, WebM segments in DASH. Our own HLS *input* does not
+  read subtitle playlists.
 
 #### SRT
 
@@ -857,6 +885,7 @@ prebuilt binaries are (`--no-x264`).
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
 | `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
 | `corpus-r12.txt`: ASF, two passes for MPEG-1/2, codec tags in AVI, `creation_time` | 17 | 17 |
+| `corpus-r13.txt`: reading ASF, sources of colours, 24-bit PCM in program streams, MPEG-2 in Matroska | 19 | 19 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -882,34 +911,32 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
-| Intel Xeon Platinum 8370C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 71 | 9 | 0 | 1.81× |
-| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 80 | 0 | 0 | 2.17× |
+| Intel Xeon Platinum 8573C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 77 | 3 | 0 | 1.79× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 80 | 0 | 0 | 2.18× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs. The two Linux tables
-are of the code of 0.7.1, measured just before the version number changed.)
-**The nine ties on x86-64 are seven H.265 decoding jobs and the native H.264 encoder at `veryfast` and `medium`** (0.97–1.08×). H.265
-decoding on x86-64 depends on the processor: on this Xeon 8370C it is level with ffmpeg, on the AMD EPYC runners that
-other runs got it was 1.12–1.17×. MPEG-2, which took two to four times as long as ffmpeg's in 0.7.0, is ahead in every
-row now (1.1–1.6× on x86-64 in this run, 1.2–2.0× on AArch64).
+are of the code of 0.8.0 one merge before the release, which added no change to what they measure. The rows "to a file"
+and "no file" of a job are twins; only the first counts in the sums.)
+**The three ties on x86-64 are H.265 decoding jobs** (1.07–1.08×). H.265 decoding on x86-64 depends on the processor: the run
+for 0.7.1 got a Xeon 8370C and was level with ffmpeg in seven such jobs (0.97–1.07×), AMD EPYC runners gave 1.12–1.17×.
+MPEG-2 is 1.1–1.7× on x86-64 in this run and 1.2–2.0× on AArch64.
 **Corrections in 0.7.1:** the row "WAV 44.1k → 48k resample" of earlier tables did not resample (its input was 48 kHz
-already); the real job is 1.85× on x86-64 and 2.66× on AArch64. The PSNR figures of the MJPEG and SVT-AV1 rows were
-computed against the wrong pictures. Every job is now checked for doing what its label says, and one that does not gets
-no ratio.
+already). The PSNR figures of the MJPEG and SVT-AV1 rows were computed against the wrong pictures. Every job is now
+checked for doing what its label says, and one that does not gets no ratio.
 
 **The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 10.075 s | 10.404 s | 0.97× |
-| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (one thread) | 11.709 s | 11.922 s | 0.98× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 9.066 s | 8.904 s | 1.02× |
-| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (one thread) | 11.471 s | 11.223 s | 1.02× |
-| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (all cores) | 5.148 s | 4.991 s | 1.03× |
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 2.720 s | 2.591 s | 1.05× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.786 s | 4.537 s | 1.05× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 3.987 s | 3.715 s | 1.07× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 5.648 s | 5.244 s | 1.08× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (all cores) | 5.015 s | 4.694 s | 1.07× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (one thread) | 11.246 s | 10.503 s | 1.07× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.455 s | 4.108 s | 1.08× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 9.692 s | 8.765 s | 1.11× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 8.116 s | 7.237 s | 1.12× |
+| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (one thread) | 10.133 s | 9.008 s | 1.12× |
+| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (all cores) | 4.304 s | 3.804 s | 1.13× |
+| → MPEG-2 q=4, camera: crowd run 1080p50 (one thread) | 2.179 s | 1.925 s | 1.13× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -1002,7 +1029,7 @@ This list is long on purpose.
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
   input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
-  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
   scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
@@ -1204,12 +1231,13 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset`, `-force_key_frames` and two passes (`-pass`, `-passlogfile`, `-qcomp`) work. The log of the
   first pass is a text of our own; one that ffmpeg wrote is refused. No `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
   becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
-  the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
-  (ffmpeg: bottom).
-* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`) is written, not read. There are no encoders for the codecs that ffmpeg
+  the picture before), so the two do not always agree.
+* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`): there are no encoders for the codecs that ffmpeg
   takes there by itself (MS-MPEG-4, Windows Media Audio), so name others or copy. AAC from a transport stream is
-  written with the header that ASF wants (ffmpeg refuses it).
-* **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
+  written with the header that ASF wants (ffmpeg refuses it). When read, pictures that wait for B pictures get the presentation time
+  that the file does not have (ffmpeg gives none, and cannot copy such a file to Matroska, MPEG-TS or NUT). Windows Media Video and Audio
+  can be copied, not decoded, and `-f asf_stream` files not be read.
+* **Program streams**: PCM is named `pcm_s16be` or `pcm_s24be` when read (ffmpeg: `pcm_dvd`, whose packets have a header) and written with 16 bits only. H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
   format are placeholders, as in ffmpeg. A seek in a program stream starts at the picture asked for (ffmpeg started
@@ -1246,11 +1274,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the audio visualisers, `noise` and `anoisesrc` (statistically alike; the generator starts elsewhere) are
   independent implementations with the same options, not clones.
 * **Sources**: `color`, `testsrc`, `testsrc2`, `rgbtestsrc`, `yuvtestsrc`, `smptebars`, `smptehdbars`, `pal75bars`, `pal100bars`,
-  `nullsrc`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
+  `nullsrc`, `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum`, `zoneplate`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples
+  (`colorspectrum` as RGB with 8 bits; it has 16 bits here and floating point there, so up to a quarter of the samples of a YUV picture are off by one). `gradients` does when colours and points are given (a few
   samples in 100,000 off by one); chosen by `seed` they are others. `mandelbrot`: the first picture is ffmpeg's but for 0.3 % of
   the pixels; every later one is computed exactly here and approximated by ffmpeg (21 to 22 dB apart), and `convergence` and the
-  `morph` options are refused. Not there: `allrgb`, `allyuv`, `cellauto`, `colorchart`, `colorspectrum`, `haldclutsrc`, `life`,
-  `mptestsrc`, `perlin`, `sierpinski`, `zoneplate`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
+  `morph` options are refused. Not there: `cellauto`, `life`, `mptestsrc`, `perlin`, `sierpinski`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
 * **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
   ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus

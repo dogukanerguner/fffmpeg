@@ -22,7 +22,7 @@ pub struct SrcBase {
     pub n: i64,
 }
 
-fn parse_base(o: &Options, default_size: (usize, usize)) -> Result<SrcBase> {
+pub(crate) fn parse_base(o: &Options, default_size: (usize, usize)) -> Result<SrcBase> {
     let (w, h) = match get(o, &["size", "s"]) {
         Some(s) => util::parse_video_size(s)?,
         None => default_size,
@@ -52,7 +52,7 @@ fn parse_base(o: &Options, default_size: (usize, usize)) -> Result<SrcBase> {
 }
 
 /// A picture generator.
-trait Render: Send {
+pub(crate) trait Render: Send {
     fn format(&self) -> PixelFormat;
     fn color(&self) -> ColorInfo {
         if self.format().is_yuv() {
@@ -127,7 +127,7 @@ impl<R: Render> Filter for Source<R> {
     }
 }
 
-fn boxed<R: Render + 'static>(base: SrcBase, r: R) -> Result<Box<dyn Filter>> {
+pub(crate) fn boxed<R: Render + 'static>(base: SrcBase, r: R) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Source { base, r }))
 }
 

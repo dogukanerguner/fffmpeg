@@ -405,6 +405,7 @@ fn decode_delay(p: &CodecParameters) -> u64 {
         }
         CodecId::Hevc => hevc_sps(&p.extradata).map_or(0, |s| s.num_reorder_pics.min(16) as u64),
         CodecId::Mpeg1Video | CodecId::Mpeg2Video => 1,
+        CodecId::Mpeg4 => p.b_pictures.into(),
         _ => 0,
     }
 }

@@ -322,6 +322,13 @@ impl HttpClient {
         Ok(())
     }
 
+    /// Begin a file whose size nobody knows yet.
+    pub fn upload(&self, url: &str, method: &str) -> io::Result<BodyWriter> {
+        let headers = self.request_headers(url, &host_of(url));
+        let up = self.transport.upload(url, method, &headers).map_err(|e| connection_error(url, e))?;
+        Ok(BodyWriter { client: self.clone(), url: url.to_string(), up: Some(up) })
+    }
+
     /// The same with headers of its own, and with what the server has to say. `origin`: the
     /// host that may see the credentials of the options.
     pub(crate) fn request(
@@ -774,9 +781,7 @@ pub fn open_input(url: &str, options: &Options) -> Result<Input> {
 pub fn open_output(url: &str, options: &Options) -> Result<fffmpeg_core::Output> {
     let client = HttpClient::from_options(options)?;
     let method = upload_method(options, "POST")?;
-    let headers = client.request_headers(url, &host_of(url));
-    let up = client.transport.upload(url, &method, &headers).map_err(|e| connection_error(url, e))?;
-    let w = BodyWriter { client, url: url.to_string(), up: Some(up) };
+    let w = client.upload(url, &method)?;
     Ok(fffmpeg_core::Output::buffered(Box::new(w), 32 * 1024, url))
 }
 
@@ -789,14 +794,16 @@ pub fn upload_method(options: &Options, default: &str) -> Result<String> {
     Ok(m.to_string())
 }
 
-struct BodyWriter {
+/// The body of a request, sent as it is made: each write goes out at once.
+pub struct BodyWriter {
     client: HttpClient,
     url: String,
     up: Option<crate::transport::Upload>,
 }
 
 impl BodyWriter {
-    fn finish(&mut self) -> io::Result<()> {
+    /// End it, and hear what the server says.
+    pub fn finish(&mut self) -> io::Result<()> {
         let Some(up) = self.up.take() else { return Ok(()) };
         let resp = self.client.transport.finish_upload(up, &self.url).map_err(|e| connection_error(&self.url, e))?;
         match resp.status {

@@ -1071,6 +1071,53 @@ fn read_asf(packets: &[u8], size: usize) -> Vec<(u8, bool, u32, Vec<u8>)> {
 }
 
 #[test]
+fn asf_is_read_as_it_was_written() {
+    for size in ["100", "700", "3200", "65536"] {
+        for seekable in [true, false] {
+            let (file, all) = write_asf(crate::asf::create, size, seekable);
+            use crate::asfdemux::{open, probe};
+            let opts = Options::new();
+            assert!(probe(&fffmpeg_core::ProbeData { buf: &file, filename: "x" }) > 0);
+            let mut d = open(Input::from_memory(file.clone(), "a.asf"), &opts).unwrap();
+            assert_eq!(d.metadata().get("title"), Some("Şu"));
+            let codecs: Vec<_> = d.streams().iter().map(|s| s.params.codec_id).collect();
+            assert_eq!(codecs, [CodecId::Mjpeg, CodecId::PcmS16le]);
+            assert_eq!(d.streams()[0].params.frame_rate, Rational::new(25, 1));
+            assert_eq!(d.duration(), seekable.then_some(2_400_000));
+            let read = |d: &mut dyn fffmpeg_core::Demuxer| -> Vec<Packet> {
+                std::iter::from_fn(|| d.read_packet().ok()).collect()
+            };
+            let mut got = read(d.as_mut());
+            // (the order is that of the ends of the packets)
+            got.sort_by_key(|p| (p.pts, p.stream_index));
+            assert_eq!(got.len(), all.len());
+            for (g, p) in got.iter().zip(&all) {
+                assert_eq!((g.stream_index, g.pts, g.dts, g.duration), (p.stream_index, p.pts, p.dts, 40));
+                assert!(g.data == p.data && g.key == p.key);
+            }
+            // every fifth picture is a key picture, 200 ms apart
+            for (at, key) in [(0, 0), (1_000_000, 1000), (1_190_000, 1000), (2_399_000, 2200), (9_000_000, 2200)] {
+                d.seek(at).unwrap();
+                let first = read(d.as_mut()).into_iter().find(|p| p.stream_index == 0).unwrap();
+                assert_eq!((first.pts, first.key), (Some(key), true), "{at}");
+            }
+            // damage and cuts are no reason to stop working
+            for i in (0..file.len()).step_by(file.len() / 97 + 1) {
+                let mut bad = file.clone();
+                bad[i] ^= 0xff;
+                for f in [bad, file[..i].to_vec()] {
+                    if let Ok(mut d) = open(Input::from_memory(f, "a.asf"), &opts) {
+                        read(d.as_mut());
+                        let _ = d.seek(1_000_000);
+                        read(d.as_mut());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn asf_packets_hold_what_was_written() {
     use crate::asf;
     let same = |packets: &[u8], size: usize, all: &[Packet]| {

@@ -2,6 +2,7 @@
 use fffmpeg_core::registry::MakeFilterFn;
 use fffmpeg_core::{FilterDesc, Registry};
 
+mod charts;
 pub mod color;
 pub mod geom;
 pub mod joint;
@@ -172,6 +173,33 @@ pub fn register(reg: &mut Registry) {
     add(reg, "pal100bars", "->V", SRC, sources::make_pal100bars, "Generate PAL 100% color bars.");
     add(reg, "mandelbrot", "->V", SRC, sources::make_mandelbrot, "Render a Mandelbrot fractal.");
     add(reg, "gradients", "->V", SRC, sources::make_gradients, "Draw a gradients.");
+    add(reg, "allrgb", "->V", &["rate", "duration", "sar"], charts::make_allrgb, "Generate all RGB colors.");
+    add(reg, "allyuv", "->V", &["rate", "duration", "sar"], charts::make_allyuv, "Generate all yuv colors.");
+    add(
+        reg,
+        "haldclutsrc",
+        "->V",
+        &["level", "rate", "duration", "sar"],
+        charts::make_haldclutsrc,
+        "Provide an identity Hald CLUT.",
+    );
+    add(
+        reg,
+        "colorchart",
+        "->V",
+        &["rate", "duration", "sar", "patch_size", "preset"],
+        charts::make_colorchart,
+        "Generate color checker chart.",
+    );
+    add(
+        reg,
+        "colorspectrum",
+        "->V",
+        &["size", "rate", "duration", "sar", "type"],
+        charts::make_colorspectrum,
+        "Generate colors spectrum.",
+    );
+    add(reg, "zoneplate", "->V", SRC, charts::make_zoneplate, "Generate zone-plate.");
     add(
         reg,
         "scale",
