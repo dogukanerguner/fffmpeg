@@ -754,7 +754,7 @@ mod tests {
         for fmt in scale_formats() {
             for flags in ["neighbor", "bilinear", "bicubic", "area", "lanczos", "spline", "gauss", "sinc", "bicublin"] {
                 let src = flat(fmt, 34, 26, [200, 100, 50, 255]);
-                let (li, out) = run1("scale", &format!("50:18:flags={flags}"), &[src.clone()]);
+                let (li, out) = run1("scale", &format!("50:18:flags={flags}+bitexact"), &[src.clone()]);
                 assert_eq!((li.width, li.height), (50, 18));
                 let o = &out[0];
                 assert_eq!((o.width, o.height, o.format), (50, 18, fmt));
@@ -777,6 +777,13 @@ mod tests {
                     continue;
                 }
                 assert!(o.to_packed_bytes() == want.to_packed_bytes(), "{fmt} {flags}");
+                if fmt.desc().depth == 8 {
+                    // (ffmpeg's rounding on x86 loses one here and there with many taps)
+                    let (_, out) = run1("scale", &format!("50:18:flags={flags}"), &[src]);
+                    let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 1;
+                    let (o, want) = (out[0].to_packed_bytes(), want.to_packed_bytes());
+                    assert!(o.iter().zip(&want).all(near), "{fmt} {flags}, usual rounding");
+                }
             }
         }
     }

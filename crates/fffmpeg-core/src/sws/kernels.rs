@@ -2979,26 +2979,37 @@ mod x86 {
         |v| _mm256_permute4x64_epi64::<0b11_01_10_00>(v)
     );
 
-    /// # Safety
-    /// See [`super::v8_high_woven`]; the CPU must have AVX2.
+    /// `N`: the number of pairs, 0 for any.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn v8_high_woven(taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
-        let add = _mm256_cvtepi16_epi32(_mm_loadu_si128(add.as_ptr() as *const __m128i));
+    unsafe fn v8_high_woven_fixed<const N: usize>(taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
+        let taps = if N == 0 { taps } else { &taps[..N] };
+        // the weights beside each other, so that the loop below reads nothing else
+        let mut few = [(core::ptr::null(), _mm256_setzero_si256()); N];
+        for (f, (r, c)) in few.iter_mut().zip(taps) {
+            *f = (r.as_ptr(), both(*c));
+        }
+        // (into the sums of the first rows: both are added up in the end)
+        let add = _mm256_and_si256(
+            _mm256_cvtepi16_epi32(_mm_loadu_si128(add.as_ptr() as *const __m128i)),
+            _mm256_set1_epi32(0xffff),
+        );
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         let ones = _mm256_set1_epi16(1);
-        let block = |x: usize| {
-            let mut s = [_mm256_setzero_si256(); 4];
-            for (r, c) in taps {
-                let c = both(*c);
-                for (i, s) in s.iter_mut().enumerate() {
-                    let v = _mm256_loadu_si256(r.as_ptr().add(2 * x + 16 * i) as *const __m256i);
-                    *s = _mm256_add_epi16(*s, _mm256_mulhi_epi16(v, c));
-                }
+        let sum = |x: usize| {
+            let mut s = add;
+            let mut more = |r: *const i16, c: __m256i| {
+                s = _mm256_add_epi16(s, _mm256_mulhi_epi16(_mm256_loadu_si256(r.add(2 * x) as *const __m256i), c));
+            };
+            if N == 0 {
+                taps.iter().for_each(|(r, c)| more(r.as_ptr(), both(*c)));
+            } else {
+                few.iter().for_each(|(r, c)| more(*r, *c));
             }
-            // the sums of the first and of the second rows of the pairs
-            let s = s.map(|s| _mm256_srai_epi32::<3>(_mm256_add_epi32(_mm256_madd_epi16(s, ones), add)));
-            let v = _mm256_packus_epi16(_mm256_packs_epi32(s[0], s[1]), _mm256_packs_epi32(s[2], s[3]));
-            _mm256_permutevar8x32_epi32(v, order)
+            _mm256_srai_epi32::<3>(_mm256_madd_epi16(s, ones))
+        };
+        let block = |x: usize| {
+            let (a, b) = (_mm256_packs_epi32(sum(x), sum(x + 8)), _mm256_packs_epi32(sum(x + 16), sum(x + 24)));
+            _mm256_permutevar8x32_epi32(_mm256_packus_epi16(a, b), order)
         };
         let whole = out.len() / 32 * 32;
         for x in (0..whole).step_by(32) {
@@ -3009,6 +3020,21 @@ mod x86 {
             let mut last = [0u8; 32];
             _mm256_storeu_si256(last.as_mut_ptr() as *mut __m256i, block(whole));
             rest.copy_from_slice(&last[..rest.len()]);
+        }
+    }
+
+    /// # Safety
+    /// See [`super::v8_high_woven`]; the CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn v8_high_woven(taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
+        match taps.len() {
+            1 => v8_high_woven_fixed::<1>(taps, add, out),
+            2 => v8_high_woven_fixed::<2>(taps, add, out),
+            3 => v8_high_woven_fixed::<3>(taps, add, out),
+            4 => v8_high_woven_fixed::<4>(taps, add, out),
+            5 => v8_high_woven_fixed::<5>(taps, add, out),
+            6 => v8_high_woven_fixed::<6>(taps, add, out),
+            _ => v8_high_woven_fixed::<0>(taps, add, out),
         }
     }
 
