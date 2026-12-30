@@ -21,6 +21,8 @@
   stream in 2 to 3 % less, with 10 bits 11 %. Against libx264 `superfast` takes 0.83 to 0.89 times as long there, `ultrafast` 1.22 to 1.35 times: that one is still behind.
   An EPYC 9V74 is less kind (elapsed time in 4:2:0, one thread and four): 1.04 and 0.96, 1.58 and 1.39. The price: against libx264 they save 32 and 14 % of the bits at equal PSNR instead of
   34 and 15 % (14 clips).
+- The H.264 encoder writes the blocks of CAVLC in one piece and keeps fewer notes about each macroblock without CABAC: the same streams in 3 % less CPU time
+  at `ultrafast` (up to 5 % on single clips; one thread, Xeon 8370C, 4:2:0), 1 to 2 % less at `superfast` and `veryfast`. Against libx264 that is 1.31, 0.93 and 0.78 times.
 - **H.264 with 10 bits decodes in half the time on x86-64 with AVX2**: 0.54 times the time of before in 4:2:0 and 0.51 in 4:2:2, which is 0.84 and 0.85
   times ffmpeg's (one thread, Xeon 6973P-C). 4:2:2 with 8 bits takes 6 % less.
 
