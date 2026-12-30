@@ -3,9 +3,14 @@
 ## Unreleased
 
 - **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
-  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all
-  cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
-  1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
+  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on AArch64 (Neoverse-N2, V3) decoding is 1.71–2.34 times as fast
+  on all cores and 1.27–1.55 times with one thread, on x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and 8573C) 1.34–1.81 and 1.24–1.49
+  times. Encoding is 1.42–1.93 times as fast on all cores and 1.14–1.38 times with one thread on AArch64, 1.48–1.79 and 1.19–1.38 times
+  on an EPYC 7763, 1.14–1.34 and 1.08–1.14 times on a Xeon 8573C. In 0.7.0 all of these were below 1.
+- The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
+  prediction. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
+- Damaged MPEG-1/2 streams give the same pictures with any number of threads.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
@@ -15,8 +20,19 @@
   times on the EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
+- **AC-3 and E-AC-3 on x86-64 are faster**: the transforms are written for SSE and AVX, the block decoder is compiled for AVX2 and BMI2
+  as well. Five minutes of 5.1 against ffmpeg 8.0.1 on GitHub's runners with four CPUs (EPYC 7763, EPYC 9V74, Xeon 6973P-C, Xeon 8573C):
+  AC-3 decodes 2.5 to 2.6 times as fast (2.0 to 2.2 before), with one thread 1.24 to 1.39 times (0.97 to 1.09 before). Encoding takes
+  10 to 13 % less time. The samples are the same as before.
+- **AC-3 5.1 to stereo at 16 kHz**, against ffmpeg 8.0.1: 1.9 to 2.2 times as fast on those four (1.6 to 1.8 before), 2.2 times on a
+  Neoverse-V3 (1.6 before), where the channels are now resampled by several threads.
+- Resampling in 16 bits (8-bit audio, or `internal_sample_fmt=s16p`) takes 31 to 46 % less time. All of it stays bit-identical to ffmpeg's.
+- **Correction: the benchmark "44.1 → 48 kHz resample" did not resample.** Its input already had 48 kHz, so the figures of up to 4.9 times
+  (20 times against ffmpeg 6.1.1) were those of a copy. Real ones, against ffmpeg 8.0.1: 1.9 to 2.0 times as fast on x86-64, 2.3 times on a
+  Neoverse-V3, 2.7 times on a Neoverse-N2.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
-  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator.
+  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator,
+  `FFFMPEG_BLOCKS=check` looks for memory errors.
 - `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
   one for every tile), and ICC profile, EXIF metadata, cropping and light level are listed as side data, as in ffprobe.
 - `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.

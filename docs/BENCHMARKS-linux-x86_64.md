@@ -35,7 +35,7 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | WAV → AC-3 192k (5 min stereo) | 0.538 s | 0.201 s | **2.67×** | 0.70 / 0.71 s | 6.9 MiB / 6.9 MiB | valid ✓ (300.03 s, ffmpeg 300.00 s) |
 | WAV → MP2 192k (5 min stereo) | 0.408 s | 0.160 s | **2.54×** | 0.58 / 0.59 s | 6.9 MiB / 6.9 MiB | valid ✓ (300.02 s, ffmpeg 300.00 s) |
 | FLAC → WAV decode | 0.144 s | 0.083 s | **1.73×** | 0.37 / 0.27 s | 54.9 MiB / 54.9 MiB | bit-exact ✓ |
-| WAV 44.1k → 48k resample | 0.068 s | 0.025 s | **2.76×** | 0.11 / 0.05 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| WAV 48k → 48k, `-ar 48000` with nothing to resample ¹ | 0.068 s | 0.025 s | **2.76×** | 0.11 / 0.05 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
 | MP3 → WAV decode | 0.282 s | 0.106 s | **2.65×** | 0.63 / 0.35 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
 | WAV → AAC (m4a, 128k) | 2.726 s | 0.333 s | **8.18×** | 2.94 / 0.38 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
 | WAV → AAC, Apple AudioToolbox both sides | – | – | – | – | – | skipped: not available on this platform |
@@ -125,3 +125,5 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | blend of two clips (720p) | 0.087 s | 0.051 s | **1.71×** | 0.16 / 0.11 s | 118.7 MiB / 118.7 MiB | PSNR vs ffmpeg output: inf dB |
 | xfade of two clips (720p) | 0.206 s | 0.097 s | **2.12×** | 0.48 / 0.30 s | 237.3 MiB / 237.3 MiB | PSNR vs ffmpeg output: 71.985590 dB |
 | thumbnail: seek 30 s → 1 JPEG | 0.074 s | 0.025 s | **2.92×** | 0.12 / 0.05 s | 76.3 KiB / 76.1 KiB | – |
+
+¹ This row was called "WAV 44.1k → 48k resample" up to 0.7.0, but its input already had 48 kHz, so that it measured a copy. `scripts/bench.py` now resamples a file of 44.1 kHz.
