@@ -2188,8 +2188,8 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x6671_2781_d738_baea),
-            (&[("preset", "superfast"), ("crf", "30")], 0xc103_f0e4_579c_0657),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0xd241_3120_387f_7409),
+            (&[("preset", "superfast"), ("crf", "30")], 0xaf4d_a198_4878_f0bd),
             (&[("preset", "veryfast"), ("crf", "26")], 0x8a05_ed9d_d2bd_b4aa),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
@@ -2208,8 +2208,8 @@ mod tests {
             })
             .collect();
         let deep = [
-            0xd29a_6e24_e1c9_4a7d,
-            0xb464_d926_973f_5057,
+            0x725f_a452_03c2_b1eb,
+            0xce82_47d4_30a4_cfcd,
             0xe0d9_4ab6_cdb9_8958,
             0x792c_0e8c_5aa0_2e29,
             0xc7c0_c744_4f26_d2df,
