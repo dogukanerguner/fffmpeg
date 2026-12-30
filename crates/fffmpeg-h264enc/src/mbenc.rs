@@ -93,6 +93,8 @@ pub struct FrameEnc<'a> {
     /// What the look-ahead vectors are multiplied by (1 when they were estimated
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
+    /// The look-ahead's costs per macroblock: as `hint` predicts it, and intra coded.
+    pub look: Option<(&'a [u16], &'a [u16])>,
     pub contexts: &'a Contexts,
     /// How many macroblock rows below its own a macroblock may look at in the references.
     pub reach: usize,
@@ -197,11 +199,34 @@ pub(crate) fn decimate_score(levels: &[i16], nonzero: u64, tab: &[u8]) -> u32 {
     score
 }
 
-/// [`decimate_score`] of a chroma 4x4 block without its DC level.
-#[inline]
-pub(crate) fn decimate_ac(c: &[Coef; 16]) -> u32 {
-    let lv = zigzag4(c);
-    decimate_score(&lv[1..], crate::pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
+/// [`decimate_score`] of a 4x4 block whose non-zero levels are the bits of `nonzero`, and `big` those
+/// beyond 1.
+#[inline(always)]
+pub(crate) fn decimate4(nonzero: u32, big: u32) -> u32 {
+    if big != 0 {
+        return 9;
+    }
+    let (mut score, mut left) = (0, nonzero);
+    while left != 0 {
+        let run = left.trailing_zeros();
+        score += DECIMATE4[run as usize & 15] as u32;
+        left = left >> run >> 1;
+    }
+    score
+}
+
+/// The sum of [`decimate_score`] over four 4x4 blocks of chroma levels, of which the DC ones are 0 and do not count.
+#[inline(always)]
+pub(crate) fn decimate_ac(c: &[Coef; 64]) -> u32 {
+    let (nonzero, big) = pixel::scan4x4(c, &mut [0; 64]);
+    debug_assert!(nonzero & 0x0001_0001_0001_0001 == 0);
+    decimate4x4(nonzero >> 1, big)
+}
+
+/// The sum of [`decimate_score`] over four 4x4 blocks with the masks of `pixel::scan4x4`.
+#[inline(always)]
+pub(crate) fn decimate4x4(nonzero: u64, big: u64) -> u32 {
+    (0..4).map(|k| decimate4((nonzero >> (16 * k)) as u16 as u32, (big >> (16 * k)) as u16 as u32)).sum()
 }
 
 /// Position in the zigzag scan of every coefficient of an 8x8 block in raster order.
@@ -659,7 +684,7 @@ impl<'a> MbEnc<'a> {
             return None;
         }
         let mut best = (I16X16, c16.min(limit));
-        let whole = p.quick_intra && self.f.slice_type != SLICE_I && c16 <= self.lambda * 300;
+        let whole = self.f.slice_type != SLICE_I && (!p.i4_inter || p.quick_intra && c16 <= self.lambda * 300);
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if self.f.bare > 0 {
@@ -1606,11 +1631,7 @@ impl<'a> MbEnc<'a> {
             }
             if !intra && mask != 0 {
                 // Drop a plane's AC coefficients when they are few and small.
-                let mut score = 0;
-                for c in coef.0[pl].as_chunks::<16>().0 {
-                    score += decimate_ac(c);
-                }
-                if score < 7 {
+                if coef.0[pl].as_chunks::<64>().0.iter().map(decimate_ac).sum::<u32>() < 7 {
                     coef.0[pl] = [0; N];
                     nz[pl] = [0; 8];
                 }
@@ -1647,21 +1668,21 @@ impl<'a> MbEnc<'a> {
                 }
             }
             for b in 0..blocks {
-                let (x, y) = (b & 1, b >> 1);
-                let c = &mut coef.0[pl].as_chunks_mut::<16>().0[b];
-                let lv = &mut md.chroma_ac[pl][b];
-                lv[1..].copy_from_slice(&zigzag4(c)[1..]);
                 st.nnzc[pl].set(st.g.chroma(self.mbx, self.mby, b), nz[pl][b]);
-                // SAFETY: the 4x4 chroma block is inside the plane.
-                unsafe {
-                    let dst = self.rec[1 + pl].add(y * 4 * self.rsc + x * 4);
-                    if nz[pl][b] != 0 {
-                        dequant4(c, v, q.div6, true);
-                        c[0] = dcq[b];
-                        f.dsp.idct4_add(dst, self.rsc, c.as_mut_ptr());
-                    } else if dcq[b] != 0 {
-                        c[0] = dcq[b];
-                        f.dsp.idct4_dc_add(dst, self.rsc, c.as_mut_ptr());
+            }
+            for (k, c) in coef.0[pl].as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                // (Nobody reads the AC levels of a macroblock that has none.)
+                if any_ac {
+                    let mut lv = [0; 64];
+                    pixel::scan4x4(c, &mut lv);
+                    md.chroma_ac[pl][4 * k..4 * k + 4].copy_from_slice(lv.as_chunks::<16>().0);
+                }
+                let dc = dcq.as_chunks::<4>().0[k];
+                if dc != [0; 4] || nz[pl][4 * k..4 * k + 4] != [0; 4] {
+                    // SAFETY: the 8x8 block is inside the plane.
+                    unsafe {
+                        let dst = self.rec[1 + pl].add(8 * k * self.rsc);
+                        pixel::add_residual4(&f.dsp, dst, self.rsc, c, v, q.div6, Some(&dc));
                     }
                 }
             }

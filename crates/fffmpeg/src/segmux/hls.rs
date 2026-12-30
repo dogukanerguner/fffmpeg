@@ -1,7 +1,7 @@
 //! The HLS muxer: MPEG-TS or fragmented MP4 segments, media playlists that follow
 //! ffmpeg's `hls` muxer line by line, variant streams and the master playlist.
 use super::fmp4::{FragWriter, STYP};
-use super::place::{is_url, Place};
+use super::place::{is_url, Place, Progress};
 use super::{
     basename, clock, dict, dirname, flags_of, muxer_time_base, packet_in, parse_duration_us, strip_file_url, NegShift,
 };
@@ -174,6 +174,8 @@ struct Variant {
     data: Vec<u8>,
     /// The part under way: where it began and whether a decoder can start there.
     part: Option<(i64, bool)>,
+    /// How long a part is at most, in seconds; 0 before there is one.
+    part_target: f64,
     /// Where the last packet of the reference stream ends.
     last_end: i64,
 }
@@ -277,7 +279,11 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         return Err(Error::arg("hls: the output must be a playlist file name"));
     }
     let segment_filename = opts.get("hls_segment_filename").map(|s| strip_file_url(s).to_string());
-    let place = Place::new("hls", &[Some(&url), segment_filename.as_ref()], opts)?;
+    let mut place = Place::new("hls", &[Some(&url), segment_filename.as_ref()], opts)?;
+    // (an addition of FFFmpeg: Low-Latency HLS needs a server that knows what comes next)
+    if let Some(address) = opts.get("hls_serve").filter(|a| !a.is_empty()) {
+        place.serve(address, &url)?;
+    }
     let names = flags_of(opts.get("hls_flags"), &[]);
     if let Some(bad) = names.iter().find(|n| !flag_names().contains(&n.as_str())) {
         return Err(Error::arg(format!("hls: unknown hls_flags value '{bad}'")));
@@ -878,6 +884,7 @@ impl Variant {
             })?;
         }
         let vtt = self.write_cues(cfg, until)?;
+        cfg.place.put(&path);
         self.append_segment(cfg, &path, duration, pos, size, vtt);
         Ok(())
     }
@@ -894,16 +901,27 @@ impl Variant {
             cfg.place.store(&self.init_path, w.init_segment().unwrap_or(&[]), false)?;
             self.init_written = true;
         }
-        let stem = self.cur_path.strip_suffix(".m4s").unwrap_or(&self.cur_path);
-        let path = format!("{stem}.part{}.m4s", self.parts.len());
+        let path = self.next_part();
         cfg.place.store(&path, &data, true)?;
         if self.data.is_empty() {
             self.data.extend_from_slice(STYP);
         }
         self.data.extend_from_slice(&data);
         let duration = (at - from) as f64 * self.tbs[self.ref_stream].as_f64();
+        // A part takes whole pictures, and none but the last may be shorter than 85 % of what the playlist promises
+        // (RFC 8216bis, 4.4.3.7): four pictures of film are less than that of 0.2 seconds.
+        if self.part_target == 0.0 {
+            let wanted = cfg.part_time as f64 / 1e6;
+            self.part_target = if duration < 0.85 * wanted { duration } else { wanted };
+        }
         self.parts.push(Part { path, duration, independent });
         Ok(())
+    }
+
+    /// The name of the part under way.
+    fn next_part(&self) -> String {
+        let stem = self.cur_path.strip_suffix(".m4s").unwrap_or(&self.cur_path);
+        format!("{stem}.part{}.m4s", self.parts.len())
     }
 
     /// Players need parts only at the end of the playlist: this many segments show them.
@@ -1000,7 +1018,7 @@ impl Variant {
                 target = en.duration.round_ties_even() as i64;
             }
         }
-        let part_time = cfg.part_time as f64 / 1e6;
+        let part_time = self.part_target;
         if cfg.part_time > 0 {
             // known from the start, and the same all the time
             target = target.max((cfg.time as f64 / 1e6).ceil() as i64);
@@ -1013,9 +1031,13 @@ impl Variant {
         s.push_str(&format!("#EXT-X-TARGETDURATION:{target}\n"));
         s.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{sequence}\n"));
         if cfg.part_time > 0 {
-            // (three parts behind is what the specification recommends)
-            s.push_str(&format!("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK={:.5}\n", 3.0 * part_time));
+            // Three parts behind is what the specification recommends. But who cannot wait for the next playlist
+            // at the server reads it again after a segment only (hls.js), and would run dry each time.
+            let (block, more) = if cfg.place.serves() { ("CAN-BLOCK-RELOAD=YES,", 0.0) } else { ("", target as f64) };
+            s.push_str(&format!("#EXT-X-SERVER-CONTROL:{block}PART-HOLD-BACK={:.5}\n", more + 3.0 * part_time));
             s.push_str(&format!("#EXT-X-PART-INF:PART-TARGET={part_time:.5}\n"));
+        } else if cfg.place.serves() {
+            s.push_str("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n");
         }
         match cfg.pl_type {
             PlaylistType::Event => s.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n"),
@@ -1075,7 +1097,8 @@ impl Variant {
             if cfg.flags.single_file || cfg.segment_size > 0 {
                 s.push_str(&format!("#EXT-X-BYTERANGE:{}@{}\n", en.size, en.pos));
             }
-            if cfg.flags.program_date_time {
+            // (players need it to know how far behind they are)
+            if cfg.flags.program_date_time || cfg.part_time > 0 {
                 let secs = prog_date_time.floor();
                 let millis = ((prog_date_time - secs) * 1000.0).round() as i64;
                 let (secs, millis) = if millis >= 1000 { (secs as i64 + 1, 0) } else { (secs as i64, millis) };
@@ -1091,11 +1114,17 @@ impl Variant {
             s.push_str(&format!("#EXT-X-MAP:URI=\"{}\"\n", self.init_uri));
         }
         show_parts(&mut s, &self.parts);
+        let hint = (cfg.part_time > 0 && cfg.place.serves() && !last).then(|| self.next_part());
+        if let Some(h) = &hint {
+            s.push_str(&format!("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{}{}\"\n", cfg.base_url, basename(h)));
+        }
         if last && !cfg.flags.omit_endlist {
             s.push_str("#EXT-X-ENDLIST\n");
         }
         // Replace atomically so that clients never see a partial playlist.
-        cfg.place.store(&self.playlist, s.as_bytes(), true)?;
+        let at =
+            Progress { segment: self.sequence, parts: self.parts.len(), target, ended: last, hint: hint.as_deref() };
+        cfg.place.store_playlist(&self.playlist, &s, at)?;
         self.write_subtitle_playlist(cfg, last, target, sequence)
     }
 
@@ -1151,7 +1180,8 @@ impl Variant {
         if last && !cfg.flags.omit_endlist {
             s.push_str("#EXT-X-ENDLIST\n");
         }
-        cfg.place.store(&t.playlist, s.as_bytes(), true)
+        let at = Progress { segment: self.sequence, parts: 0, target, ended: last, hint: None };
+        cfg.place.store_playlist(&t.playlist, &s, at)
     }
 
     /// `append_list`: continue the playlist of an earlier run.
@@ -1586,6 +1616,7 @@ impl Muxer for HlsMuxer {
                 parts: Vec::new(),
                 data: Vec::new(),
                 part: None,
+                part_target: 0.0,
                 last_end: 0,
                 playlist,
                 seg_pattern,
@@ -1791,7 +1822,7 @@ mod tests {
         let o = [("hls_segment_type", "fmp4"), ("hls_time", "1"), ("hls_part_time", "0.2"), ("hls_list_size", "0")];
         let dir = written("parts", &o, false);
         let text = std::fs::read_to_string(dir.join("o.m3u8")).unwrap();
-        assert!(text.contains("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=0.60000\n#EXT-X-PART-INF:PART-TARGET=0.20000\n"));
+        assert!(text.contains("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=1.60000\n#EXT-X-PART-INF:PART-TARGET=0.20000\n"));
         // (those of the last three segments)
         assert_eq!(text.matches("#EXT-X-PART:DURATION=0.20000,").count(), 15, "{text}");
         assert_eq!(text.matches("INDEPENDENT=YES").count(), 3);
@@ -1804,6 +1835,49 @@ mod tests {
             o.iter().chain([&bad]).for_each(|(k, v)| p.set(*k, *v));
             assert!(create(Output::null("x.m3u8"), &p).is_err(), "{bad:?}");
         }
+    }
+
+    /// `-hls_serve`: a player that asks for the next part gets the playlist when that is there.
+    #[cfg(feature = "network")]
+    #[test]
+    fn served_while_it_is_made() {
+        use std::io::{Read, Write};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let get = move |what: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(c, "GET /{what} HTTP/1.0\r\n\r\n").unwrap();
+            let mut b = Vec::new();
+            c.read_to_end(&mut b).unwrap();
+            b
+        };
+        let dir = std::env::temp_dir().join(format!("fffmpeg-hls-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut o = Options::new();
+        let address = format!("127.0.0.1:{port}");
+        for (k, v) in
+            [("hls_segment_type", "fmp4"), ("hls_time", "1"), ("hls_part_time", "0.2"), ("hls_serve", &address)]
+        {
+            o.set(k, v);
+        }
+        let mut m = create(Output::null(dir.join("o.m3u8").to_str().unwrap()), &o).unwrap();
+        m.write_header(&[pictures()], &Metadata::new()).unwrap();
+        // (a part is complete when the first picture of the next one comes)
+        (0..36).for_each(|i| m.write_packet(&packet(0, i, i % 25 == 0)).unwrap());
+        let text = String::from_utf8(get("o.m3u8?_HLS_msn=1&_HLS_part=1")).unwrap();
+        assert!(text.contains("CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=0.60000\n"), "{text}");
+        assert!(text.ends_with("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"o1.part2.m4s\"\n"), "{text}");
+        let list = std::thread::spawn(move || get("o.m3u8?_HLS_msn=1&_HLS_part=2"));
+        let part = std::thread::spawn(move || get("o1.part2.m4s"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!list.is_finished() && !part.is_finished());
+        (36..42).for_each(|i| m.write_packet(&packet(0, i, false)).unwrap());
+        assert!(String::from_utf8(list.join().unwrap()).unwrap().contains("o1.part2.m4s\"\n"));
+        assert!(part.join().unwrap().ends_with(&std::fs::read(dir.join("o1.part2.m4s")).unwrap()));
+        m.write_trailer().unwrap();
+        assert!(get("o.m3u8?_HLS_msn=9").ends_with(b"#EXT-X-ENDLIST\n"));
+        assert!(get("o1.m4s").ends_with(&std::fs::read(dir.join("o1.m4s")).unwrap()));
+        drop(m);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(all(feature = "mpegts", feature = "formats"))]

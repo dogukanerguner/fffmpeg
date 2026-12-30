@@ -18,6 +18,18 @@
   its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
   cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
   to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
+- **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
+  players need: hls.js about half a second and Shaka 0.2 seconds behind.
+- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
+  that of the first segment.
+- **`ultrafast` and `superfast` take less time on x86-64.** They look less closely where it seldom pays (partitions, intra modes, the
+  look-ahead), and CAVLC, half samples, the scan and the reconstruction of 4x4 blocks are faster. With one thread of a Xeon
+  6975P-C they take 14 and 8 % less CPU time than 0.8.0 in 4:2:0, 13 and 8 % in 4:2:2, 11 and 7 % in 4:4:4, 20 and 17 % in 4:2:0 with 10 bits; `veryfast` writes the same
+  stream in 2 to 3 % less, with 10 bits 11 %. Against libx264 `superfast` takes 0.83 to 0.89 times as long there, `ultrafast` 1.22 to 1.35 times: that one is still behind.
+  An EPYC 9V74 is less kind (elapsed time in 4:2:0, one thread and four): 1.04 and 0.96, 1.58 and 1.39. The price: against libx264 they save 32 and 14 % of the bits at equal PSNR instead of
+  34 and 15 % (14 clips).
+- **H.264 with 10 bits decodes in half the time on x86-64 with AVX2**: 0.54 times the time of before in 4:2:0 and 0.51 in 4:2:2, which is 0.84 and 0.85
+  times ffmpeg's (one thread, Xeon 6973P-C). 4:2:2 with 8 bits takes 6 % less.
 
 ## 0.8.0 — 2026-12-30
 

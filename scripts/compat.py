@@ -165,6 +165,45 @@ def run_case(case, tool, work, indir, shim, timeout):
     return {"dir": d, "rc": rc, "out": out, "err": err, "secs": time.time() - t}
 
 
+def fingerprint(run):
+    """What a run gave: exit status, standard output and every file."""
+    h = hashlib.md5(f"{run['rc']}".encode() + run["out"])
+    for top, dirs, names in os.walk(run["dir"]):
+        dirs.sort()
+        for n in sorted(names):
+            h.update(n.encode())
+            with open(os.path.join(top, n), "rb") as f:
+                h.update(hashlib.md5(f.read()).digest())
+    return h.hexdigest()
+
+
+def majority_run(first, again, runs=5):
+    """The result that more than half of `runs` runs of ffmpeg agree on (`first` is one of them), and how
+    many did; None without such a majority. `again` makes a run in the same directory as `first`."""
+    place = first["dir"]
+    kept, votes = {}, {}
+    run = first
+    try:
+        for n in range(runs):
+            run = run or again()
+            fp = fingerprint(run)
+            votes[fp] = votes.get(fp, 0) + 1
+            if fp not in kept:
+                aside = f"{place}~{n}"
+                shutil.rmtree(aside, ignore_errors=True)
+                os.rename(place, aside)
+                kept[fp] = (run, aside)
+            run = None
+        fp = max(votes, key=votes.get)
+        best, aside = kept[fp]
+        shutil.rmtree(place, ignore_errors=True)
+        os.rename(aside, place)
+        return (best, votes[fp]) if votes[fp] * 2 > runs else (None, votes[fp])
+    finally:
+        for _, aside in kept.values():
+            shutil.rmtree(aside, ignore_errors=True)
+
+
 NUM = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
@@ -721,6 +760,14 @@ def main():
             print(f"     [live] {case.id}: ffmpeg once more, because of {msgs[0] if msgs else status}")
             ra = run_case(case, "ffmpeg", work, indir, shims["ffmpeg"], args.timeout)
             status, cls, msgs = judge()
+        if "+majority" in case.checks and status != "PASS":
+            best, n = majority_run(ra, lambda: run_case(case, "ffmpeg", work, indir, shims["ffmpeg"], args.timeout))
+            print(f"     [majority] {case.id}: {n} of 5 runs of ffmpeg agree; asked because of {msgs[0] if msgs else status}")
+            if best:
+                ra = best
+                status, cls, msgs = judge()
+            else:
+                msgs = ["no two results of ffmpeg agree often enough"] + msgs
         return case, status, cls, msgs, ra, rb, key
 
     results = []

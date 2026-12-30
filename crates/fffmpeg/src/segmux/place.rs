@@ -31,12 +31,25 @@ pub(crate) struct Place {
     /// The muxer, for messages.
     who: &'static str,
     server: Option<Server>,
+    /// `-hls_serve`: we give the files out ourselves; and what stands before their names.
+    #[cfg(feature = "network")]
+    serve: Option<(fffmpeg_net::serve::FileServer, String)>,
+}
+
+/// How far a playlist is, for those who wait for more of it.
+pub(crate) struct Progress<'a> {
+    pub segment: i64,
+    pub parts: usize,
+    pub target: i64,
+    pub ended: bool,
+    /// The part that comes next.
+    pub hint: Option<&'a str>,
 }
 
 impl Place {
     /// For a muxer that writes to these names.
     pub(crate) fn new(who: &'static str, urls: &[Option<&String>], opts: &Options) -> Result<Place> {
-        let Some(url) = urls.iter().flatten().find(|u| is_url(u)) else { return Ok(Place { who, server: None }) };
+        let Some(url) = urls.iter().flatten().find(|u| is_url(u)) else { return Ok(Place::with(who, None)) };
         #[cfg(feature = "network")]
         if urls.iter().flatten().all(|u| !is_url(u) || u.starts_with("http://") || u.starts_with("https://")) {
             let method = fffmpeg_net::http::upload_method(opts, "PUT")?;
@@ -45,12 +58,79 @@ impl Place {
                 method,
                 ignore_errors: opts.get_bool("ignore_io_errors", false),
             };
-            return Ok(Place { who, server: Some(server) });
+            return Ok(Place::with(who, Some(server)));
         }
         let _ = opts;
         Err(Error::unsupported(format!(
             "{who}: writing the playlist and segments to '{url}' is not supported (only local files and HTTP servers)"
         )))
+    }
+
+    fn with(who: &'static str, server: Option<Server>) -> Place {
+        Place {
+            who,
+            server,
+            #[cfg(feature = "network")]
+            serve: None,
+        }
+    }
+
+    /// Give out what is written to the directory of `url`, at `host:port`.
+    #[cfg(feature = "network")]
+    pub(crate) fn serve(&mut self, address: &str, url: &str) -> Result<()> {
+        if self.is_server() {
+            return Err(Error::arg(format!("{}: -hls_serve needs local files", self.who)));
+        }
+        let s = fffmpeg_net::serve::FileServer::new(address).map_err(|e| self.trouble(e))?;
+        crate::log_info!("{}: serving http://<this machine>:{}/{}", self.who, s.port(), super::basename(url));
+        self.serve = Some((s, super::dirname(url).to_string()));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "network"))]
+    pub(crate) fn serve(&mut self, _: &str, _: &str) -> Result<()> {
+        Err(Error::unsupported(format!("{}: -hls_serve needs the 'network' feature of this build", self.who)))
+    }
+
+    pub(crate) fn serves(&self) -> bool {
+        #[cfg(feature = "network")]
+        return self.serve.is_some();
+        #[cfg(not(feature = "network"))]
+        false
+    }
+
+    /// The name of a file for those who fetch it.
+    #[cfg(feature = "network")]
+    fn served<'a>(&self, path: &'a str) -> Option<(&fffmpeg_net::serve::FileServer, &'a str)> {
+        let (s, dir) = self.serve.as_ref()?;
+        Some((s, path.strip_prefix(dir.as_str())?.trim_start_matches('/')))
+    }
+
+    /// A media playlist, for players that read it and those that wait for it.
+    pub(crate) fn store_playlist(&self, path: &str, text: &str, at: Progress) -> Result<()> {
+        self.store(path, text.as_bytes(), true)?;
+        #[cfg(feature = "network")]
+        if let Some((s, name)) = self.served(path) {
+            let progress = fffmpeg_net::serve::Progress {
+                segment: at.segment.max(0) as u64,
+                parts: at.parts as u64,
+                target: at.target.max(0) as u64,
+                ended: at.ended,
+            };
+            let hint = at.hint.and_then(|h| self.served(h)).map(|h| h.1.to_string());
+            s.playlist(name, text.into(), progress, hint);
+        }
+        let _ = (at.segment, at.parts, at.target, at.ended, at.hint);
+        Ok(())
+    }
+
+    /// A complete file that was written without us.
+    pub(crate) fn put(&self, path: &str) {
+        #[cfg(feature = "network")]
+        if let Some((s, name)) = self.served(path) {
+            s.put(name, path.into());
+        }
+        let _ = path;
     }
 
     pub(crate) fn is_server(&self) -> bool {
@@ -83,6 +163,7 @@ impl Place {
         if replace {
             self.rename(&tmp, path)?;
         }
+        self.put(path);
         Ok(())
     }
 
@@ -126,7 +207,9 @@ impl Place {
         match file {
             Growing::File(f, path) => {
                 drop(f);
-                self.rename(&format!("{path}.tmp"), &path)
+                self.rename(&format!("{path}.tmp"), &path)?;
+                self.put(&path);
+                Ok(())
             }
             #[cfg(feature = "network")]
             Growing::Sent(mut w) => self.excuse(w.finish().map_err(|e| self.trouble(e))).map(|_| ()),
@@ -146,6 +229,10 @@ impl Place {
                 crate::log_warn!("{}: failed to delete old segment: {e}", self.who);
             }
             return;
+        }
+        #[cfg(feature = "network")]
+        if let Some((s, name)) = self.served(path) {
+            s.remove(name);
         }
         let _ = std::fs::remove_file(strip_file_url(path));
     }

@@ -267,8 +267,14 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
 * **DASH, low latency:** `-ldash 1 -streaming 1 -use_timeline 0 -utc_timing_url <url>` as in ffmpeg, with `-target_latency`,
   `-min_playback_rate`, `-max_playback_rate` and `-write_prft`. The server has to pass segments on while they come in.
 * **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
-  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. There is no blocking reload and no preload hint,
-  because those need a server that knows them; players ask for the playlist again and again instead.
+  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. Players get below a second only if the server lets
+  them wait for the next part, which web servers cannot do. **`-hls_serve :8080`** gives the files out itself and can:
+  `http://<this machine>:8080/live.m3u8`, with blocking reload, preload hints and rendition reports. In Chrome on the same machine hls.js
+  stayed 0.35 to 0.55 seconds behind and Shaka 0.2, without a stall (by the date in the playlist; hls.js itself counts 0.8 to 1.05). From another web server the same files play 2.7 seconds behind
+  (segments of 2 seconds).
+  The server is plain HTTP/1.1, without TLS and without passwords: everyone who reaches the port can watch. It gives out the files
+  of this output and no others. Put a proxy with HTTPS in front of it for the internet. Apple's players want HTTP/2 for low latency and
+  were not tried.
 * **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
   needs an account and was **not** run, nor was Safari.
 * **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our
@@ -281,6 +287,8 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
     With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
   * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
   * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * The length of the last segment is that of its packets; ffmpeg counts the first packet of the whole stream instead of the segment's
+    own first one, which shows when they differ (AAC that ends with a short packet: 0.0232 seconds instead of 0.0185).
   * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
 * Without `-ldash` the manifest asks players to stay one segment behind (`suggestedPresentationDelay`), as ffmpeg's does. That is
   tight: dash.js stopped now and then with either tool; Shaka did not.
@@ -529,7 +537,7 @@ clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, ani
 captures) is within 0.03 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
 differ: the standard deviation is 0.28–0.41 dB from `faster` on, 0.5 dB for `veryfast`, 0.4 dB for `superfast` and
 0.83 dB for `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
-up to 2 dB lower at CRF 18. The bit rate at the same CRF was 6–16 % lower on average (`ultrafast`
+up to 2 dB lower at CRF 18. (`ultrafast` and `superfast` have changed since: on 14 clips they are now 0.07 and 0.18 dB below libx264's.) The bit rate at the same CRF was 6–16 % lower on average (`ultrafast`
 34 %); with `medium` 0.66–1.11× for single clips. With `-tune psnr` and `-tune ssim` the mean
 is within 0.02–0.23 dB for `veryfast`, `medium` and `slow`, but with the latter single clips spread by 1.0–1.2 dB; with `-tune zerolatency` the match is looser, too.
 
@@ -588,7 +596,9 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −5 / −3 % | −9 / −9 % | −12 / −11 % | −14 / −12 % | −13 / −11 % |
+| −32 / −32 % ¹ | −14 / −12 % ¹ | −6 / −5 % | −3 / −5 % | −5 / −3 % | −9 / −9 % | −12 / −11 % | −14 / −12 % | −13 / −11 % |
+
+¹ Measured again after both became faster, with 14 clips reduced to 640x360 and 960x540; on these it was −34 and −15 % (PSNR) before.
 
 These are the defaults of both, which in libx264 give up some PSNR and SSIM for the look of the picture. With the same `-tune` on both sides
 (`-tune psnr`: PSNR; `-tune ssim`: SSIM):
@@ -621,8 +631,8 @@ below 1 is faster; `scripts/bench.py --encoder` measures it):
 
 | | x86-64 (EPYC 9V74), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
 |---|---|---|---|---|
-| `ultrafast` | 1.70 | 1.45 | 1.21 | 1.14–1.15 |
-| `superfast` | 1.10 | 1.07 | 0.88 | 0.88–0.89 |
+| `ultrafast` | 1.58 ² | 1.39 ² | 1.21 | 1.14–1.15 |
+| `superfast` | 1.04 ² | 0.96 ² | 0.88 | 0.88–0.89 |
 | `veryfast` | 0.81 | 0.84 | 0.68–0.69 | 0.70 |
 | `faster` | 0.79 | 0.79 | 0.62 | 0.59–0.60 |
 | `fast` | 0.79 | 0.77 | 0.60–0.61 | 0.57 |
@@ -630,6 +640,8 @@ below 1 is faster; `scripts/bench.py --encoder` measures it):
 | `slow` | 0.85 | 0.83 | 0.64–0.65 | 0.55–0.56 |
 | `slower` | 0.88–0.90 | 0.86–0.88 | 0.67 | 0.57 |
 | `veryslow` | 0.68–0.70 | 0.63–0.65 | 0.52 | 0.41 |
+
+² After the version in the other cells (1.70 and 1.45, 1.10 and 1.07 before); best of five.
 
 From `veryfast` on libx264 takes longer, for more bits. With several pictures coded at a time (the table is from before that)
 an EPYC 9V45 gave 0.85–0.90 from `veryfast` to `slow` with one thread and 0.72–0.81 with all (before: 0.89–0.95 and 0.78–0.85). Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
@@ -657,8 +669,9 @@ With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at 
 
 | | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---|---|---|---|---|---|
-| bits | −35 / −36 % | −15 / −12 % | −5 / −5 % | −1 / −3 % | −3 / +1 % | −7 / −4 % | −11 / −7 % |
+| bits | −35 / −35 % | −14 / −12 % | −5 / −5 % | −1 / −3 % | −3 / +1 % | −7 / −4 % | −11 / −7 % |
 | x86-64 (EPYC 7763), one thread / all | 1.84 / 1.63 | 1.21 / 1.05 | 0.98 / 0.94 | 0.90 / 0.83 | 0.87 / 0.78 | 0.94 / 0.84 | 0.98 / 0.90 |
+| x86-64 (EPYC 9V74), one thread / all, this version | 1.54 / 1.25 | 0.98 / 0.78 | 0.84 / 0.75 | – | – | – | – |
 | arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
 
 4:2:2 and 4:4:4 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
@@ -666,28 +679,35 @@ all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that c
 
 | | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---|---|---|---|---|---|
-| 4:2:2, 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −4 / −5 / −7 % | −1 / 0 / −1 % | −5 / −3 / 0 % | −10 / −7 / −4 % | −12 / −10 / −7 % |
-| 4:2:2, 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −3 / −4 / −5 % | 0 / +1 / +1 % | −4 / −2 / +2 % | −8 / −6 / −1 % | −12 / −9 / −4 % |
-| 4:4:4, 8 bits | −35 / −43 / −54 % | −11 / −16 / −11 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
-| 4:4:4, 10 bits | −36 / −45 / −56 % | −11 / −16 / −12 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
+| 4:2:2, 8 bits | −35 / −35 / −36 % | −13 / −13 / −11 % | −4 / −5 / −7 % | −1 / 0 / −1 % | −5 / −3 / 0 % | −10 / −7 / −4 % | −12 / −10 / −7 % |
+| 4:2:2, 10 bits | −36 / −36 / −37 % | −13 / −13 / −11 % | −3 / −4 / −5 % | 0 / +1 / +1 % | −4 / −2 / +2 % | −8 / −6 / −1 % | −12 / −9 / −4 % |
+| 4:4:4, 8 bits | −33 / −41 / −51 % | −10 / −15 / −10 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
+| 4:4:4, 10 bits | −34 / −43 / −53 % | −10 / −15 / −10 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
 
 Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slow`, four CPUs, all threads, five clips in 720p and 1080p, 8 bits):
 
 | | CPU | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 4:2:2 | Neoverse-N2 | 1.29 | 1.01 | 0.78 | 0.67 | 0.62 | 0.62 | 0.61 |
-| 4:2:2 | EPYC 9V45 | 1.52 | 1.08 | 0.85 | 0.78 | 0.77 | 0.80 | 0.76 |
+| 4:2:2 | EPYC 9V45 | 1.52 ³ | 1.08 ³ | 0.85 | 0.78 | 0.77 | 0.80 | 0.76 |
+| 4:2:2 | EPYC 9V74 | 1.39 | 1.05 | 0.85 | – | – | – | – |
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
-| 4:4:4 | EPYC 7763 | 1.71 | 1.07 | 0.91 | 0.82 | 0.77 | 0.83 | 0.78 |
+| 4:4:4 | EPYC 7763 | 1.71 ³ | 1.07 ³ | 0.91 | 0.82 | 0.77 | 0.83 | 0.78 |
+| 4:4:4 | EPYC 9V74 | 1.61 | 1.06 | 0.92 | – | – | – | – |
 | 4:4:4 | EPYC 9V45 | – | – | 0.94 | 0.86 | 0.78 | 0.84 | 0.74 |
 | 4:4:4 | Xeon 6975P-C | – | – | 0.92 | 0.80 | 0.75 | 0.82 | 0.75 |
+
+³ Before these two presets were made faster.
 
 At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures can be a good deal larger than libx264's, and better: a moving test pattern
 in 1080p (`medium`, CRF 23) took 14 % more bits in 4:2:2 and 36 % more in 4:4:4 (4:2:0: 2 %), with 1.4 and 2.0 dB more PSNR. At equal PSNR
 (CRF 18 to 33) it took 6 and 8 % fewer. For files of the same size choose a higher `-crf` there.
 
 (The Neoverse-N2 rows are from the version before, which coded one picture after the other.) With one thread 4:4:4 takes 1.07 and 1.02 times as long as
-libx264 at `veryfast` and `medium` on the EPYC 9V45. `ultrafast` and `superfast` are slower than libx264 on x86-64 in every format.
+libx264 at `veryfast` and `medium` on the EPYC 9V45. On x86-64 `ultrafast` is slower than libx264
+in every format, for about a third fewer bits; `superfast` is about level (0.78 to 1.06 times with all threads of an EPYC 9V74;
+0.83 to 0.89 with one thread of a Xeon 6975P-C, where `ultrafast` takes 1.22 to 1.35 times as long). `-preset ultrafast -subq 0` searches
+whole samples only: on an EPYC 7763 with all threads it took 1.11 times libx264's time instead of 1.28, with 15 instead of 32 % fewer bits at equal PSNR (4:2:0).
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
@@ -1168,8 +1188,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (separately coded colour planes, 9 or 14 bits, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
-  not bit-exact with ffmpeg on B-frames. Streams with 10 bits decode faster than with ffmpeg on arm64, but on x86-64 they take 1.2 to 1.4 times
-  as long with four threads and 1.4 to 1.6 times with one (EPYC 7763, 1080p).
+  not bit-exact with ffmpeg on B-frames. Streams with 10 bits decode faster than with ffmpeg on arm64 and, with AVX2, on
+  x86-64: 0.84 times ffmpeg's time in 4:2:0 and 0.85 in 4:2:2 (one thread, Xeon 6973P-C; 1.55 and 1.66 before). Without AVX2 they take longer.
 * **macOS: blocks of 256 KB and more** (pictures, mostly) come from an allocator of our own, which makes decoding on all cores take
   less memory. `FFFMPEG_BLOCKS=off` in the environment turns it off, to rule it out when something looks wrong;
   `FFFMPEG_BLOCKS=check` looks for memory errors in such blocks and ends the program with a message when there is one (slower,

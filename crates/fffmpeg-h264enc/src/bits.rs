@@ -43,6 +43,12 @@ impl BitWriter {
         self.put(1, bit as u32);
     }
 
+    /// The writer's state in registers, for a run of [`Bits::put`].
+    #[inline(always)]
+    pub fn bits(&mut self) -> Bits<'_> {
+        Bits { acc: self.acc, n: self.n, w: self }
+    }
+
     /// Unsigned Exp-Golomb code.
     #[inline(always)]
     pub fn ue(&mut self, v: u32) {
@@ -112,6 +118,33 @@ impl BitWriter {
     }
 }
 
+/// See [`BitWriter::bits`]. What is written counts after [`Bits::done`].
+pub struct Bits<'a> {
+    w: &'a mut BitWriter,
+    acc: u64,
+    n: u32,
+}
+
+impl Bits<'_> {
+    /// As [`BitWriter::put`].
+    #[inline(always)]
+    pub fn put(&mut self, n: u32, v: u32) {
+        debug_assert!(n <= 32 && (n == 32 || v >> n == 0));
+        self.acc = (self.acc << n) | v as u64;
+        self.n += n;
+        if self.n >= 32 {
+            self.n -= 32;
+            let w = (self.acc >> self.n) as u32;
+            self.w.buf.extend_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    #[inline(always)]
+    pub fn done(self) {
+        (self.w.acc, self.w.n) = (self.acc, self.n);
+    }
+}
+
 /// Number of bits of `ue(v)`.
 #[inline(always)]
 pub fn ue_len(v: u32) -> u32 {
@@ -130,7 +163,20 @@ pub fn se_len(v: i32) -> u32 {
 /// Number of emulation prevention bytes [`write_nal`] will add to `rbsp`.
 pub fn escapes(rbsp: &[u8]) -> usize {
     let (mut n, mut zeros) = (0, 0);
-    for &b in rbsp {
+    let mut i = 0;
+    while i < rbsp.len() {
+        // Eight bytes without a zero among them are nothing to look at.
+        if let Some(c) = rbsp[i..].first_chunk::<8>() {
+            let v = u64::from_ne_bytes(*c);
+            const ONES: u64 = u64::MAX / 255;
+            if v.wrapping_sub(ONES) & !v & (ONES << 7) == 0 && (zeros < 2 || c[0] > 3) {
+                zeros = 0;
+                i += 8;
+                continue;
+            }
+        }
+        let b = rbsp[i];
+        i += 1;
         if zeros >= 2 && b <= 3 {
             n += 1;
             zeros = 0;

@@ -454,6 +454,7 @@ hls_playlist_type
 hls_segment_filename
 hls_segment_options
 hls_segment_size
+hls_serve
 hls_segment_type
 hls_start_number_source
 hls_subtitle_path

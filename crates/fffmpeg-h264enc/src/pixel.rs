@@ -766,6 +766,88 @@ pub unsafe fn residual4<const DC: bool>(
     }
 }
 
+/// The levels of four 4x4 blocks (raster order) in scan order, to `out`. Returns the masks of those that are
+/// not 0, and of those that are neither 0 nor 1 nor -1 (bit `16 * block + i`).
+#[inline(always)]
+pub fn scan4x4(c: &[Coef; 64], out: &mut [i16; 64]) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if super::pixel_avx2::available() {
+        // SAFETY: AVX2 is there.
+        return unsafe { super::pixel_avx2::scan4x4(c, out) };
+    }
+    scan4x4_base(c, out)
+}
+
+/// [`scan4x4`] for every processor.
+#[inline(always)]
+pub fn scan4x4_base(c: &[Coef; 64], out: &mut [i16; 64]) -> (u64, u64) {
+    let (mut any, mut big) = (0, 0);
+    for (k, (c, o)) in c.as_chunks::<16>().0.iter().zip(out.as_chunks_mut::<16>().0).enumerate() {
+        *o = super::transform::zigzag4(c);
+        any |= (crate::pixel::nonzero16(o) as u64) << (16 * k);
+        big |= (crate::pixel::nonzero16(&o.map(|v| (v.unsigned_abs() >> 1) as i16)) as u64) << (16 * k);
+    }
+    (any, big)
+}
+
+/// Dequantise the levels `c` of four 4x4 blocks with the factors `v << shift`, transform them back and add them to
+/// the 8x8 samples at `dst`. With `dc` their DC levels must be 0, and these coefficients stand for them.
+///
+/// # Safety
+/// `dst` must be valid for 8 rows of 8 samples.
+#[inline(always)]
+pub unsafe fn add_residual4(
+    dsp: &super::px::Dsp,
+    dst: *mut Px,
+    stride: usize,
+    c: &mut [Coef; 64],
+    v: &[u8; 16],
+    shift: u32,
+    dc: Option<&[Coef; 4]>,
+) {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::add_residual4(dsp, dst, stride, c, v, shift, dc);
+        }
+        add_residual4_base(dsp, dst, stride, c, v, shift, dc)
+    }
+}
+
+/// # Safety
+/// As [`add_residual4`].
+#[inline(always)]
+pub unsafe fn add_residual4_base(
+    dsp: &super::px::Dsp,
+    dst: *mut Px,
+    stride: usize,
+    c: &mut [Coef; 64],
+    v: &[u8; 16],
+    shift: u32,
+    dc: Option<&[Coef; 4]>,
+) {
+    for (k, c) in c.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let dc = dc.map_or(0, |d| d[k]);
+        let any = *c != [0; 16];
+        if !any && dc == 0 {
+            continue;
+        }
+        // SAFETY: the 4x4 block is inside the 8x8 one; `c` holds 16 coefficients.
+        unsafe {
+            let dst = dst.add((k >> 1) * 4 * stride + (k & 1) * 4);
+            if any {
+                super::transform::dequant4(c, v, shift, false);
+                c[0] += dc;
+                dsp.idct4_add(dst, stride, c.as_mut_ptr());
+            } else {
+                c[0] = dc;
+                dsp.idct4_dc_add(dst, stride, c.as_mut_ptr());
+            }
+        }
+    }
+}
+
 /// # Safety
 /// As [`residual4`].
 #[inline(always)]
@@ -1020,6 +1102,7 @@ mod tests {
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
                     let m = (qp % 6) as usize;
                     let (pa, pb) = (a[off..].as_ptr(), b[off + 3..].as_ptr());
+                    let m4 = m;
                     let mut mask = 0;
                     let shift = 15 + qp / 6;
                     let q4 = Quant { mf: &t.mf4[m], bias: (1 << shift) / 6, shift };
@@ -1032,6 +1115,33 @@ mod tests {
                     // SAFETY: as above.
                     let r = unsafe { residual4::<false>(pa, 64, pb, 64, &mut got, q4) };
                     assert_eq!((got, r), (want, ([0; 4], mask)), "residual4 qp {qp}");
+                    let (mut scan, mut scan_want) = ([1i16; 64], [2i16; 64]);
+                    let masks = scan4x4(&got, &mut scan);
+                    assert_eq!(masks, scan4x4_base(&got, &mut scan_want));
+                    assert_eq!(scan, scan_want);
+                    let dsp = super::super::px::Dsp::best(8);
+                    for dc in [None, Some([4000 as Coef, -300, 0, 64])] {
+                        let mut l = got;
+                        if dc.is_some() {
+                            (0..4).for_each(|k| l[16 * k] = 0);
+                        }
+                        let (mut m, mut p, mut q) = (l, b.clone(), b.clone());
+                        // SAFETY: as above.
+                        unsafe {
+                            let at = off + 3;
+                            add_residual4(&dsp, p.as_mut_ptr().add(at), 64, &mut l, &t.v4[m4], qp / 6, dc.as_ref());
+                            add_residual4_base(
+                                &dsp,
+                                q.as_mut_ptr().add(at),
+                                64,
+                                &mut m,
+                                &t.v4[m4],
+                                qp / 6,
+                                dc.as_ref(),
+                            );
+                        }
+                        assert_eq!(p, q, "add_residual4 qp {qp}");
+                    }
                     // SAFETY: as above.
                     let r = unsafe { residual4::<true>(pa, 64, pb, 64, &mut got, q4) };
                     for b in 0..4 {
@@ -1295,11 +1405,19 @@ mod tests {
 
     #[test]
     fn optimised_half_sample_filter_matches_the_reference() {
-        for (seed, flat) in [(7u32, false), (8, true)] {
+        for case in 0..5 {
             let (w, h, pad) = (48, 32, 48);
             let mk = || [Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad)];
             let (mut p, mut q) = (mk(), mk());
-            let data = le(&noise(w * h, seed, flat));
+            // The last ones have the largest sums there can be, of both signs.
+            let plus = |i: usize| ![1, 4].contains(&(i % 6));
+            let data = le(&match case {
+                0 | 1 => noise(w * h, 7 + case, case == 1),
+                2 => noise(w * h, 9, false).iter().map(|&v| if v > MAX as Px / 2 { MAX as Px } else { 0 }).collect(),
+                _ => (0..w * h)
+                    .map(|i| if (plus(i % w) == plus(i / w)) == (case == 3) { MAX as Px } else { 0 })
+                    .collect(),
+            });
             p[0].load(&data, w * BYTES, w, h);
             q[0].load(&data, w * BYTES, w, h);
             p[0].extend_rows(0, h);

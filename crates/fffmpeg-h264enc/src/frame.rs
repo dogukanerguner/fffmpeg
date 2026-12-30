@@ -67,6 +67,21 @@ impl<T: Copy> Shared<T> {
         // SAFETY: the index is checked; no concurrent access per the type's invariant.
         unsafe { *self.0[i].get() = v }
     }
+    /// The `N` elements from `i` on.
+    #[inline(always)]
+    pub fn run<const N: usize>(&self, i: usize) -> [T; N] {
+        let run: &[UnsafeCell<T>; N] = self.0[i..i + N].try_into().expect("N elements");
+        // SAFETY: no concurrent write per the type's invariant.
+        std::array::from_fn(|k| unsafe { *run[k].get() })
+    }
+    /// Store `v` from element `i` on.
+    #[inline(always)]
+    pub fn put_run<const N: usize>(&self, i: usize, v: [T; N]) {
+        for (c, v) in self.0[i..i + N].iter().zip(v) {
+            // SAFETY: no concurrent access per the type's invariant.
+            unsafe { *c.get() = v }
+        }
+    }
     /// Set the `N` elements from `i` on.
     #[inline(always)]
     pub fn set_run<const N: usize>(&self, i: usize, v: T) {
@@ -273,9 +288,10 @@ impl ColMotion {
     fn keep_row(&self, st: &MbState, mby: usize) {
         let g = st.g;
         for y in mby * 4..mby * 4 + 4 {
-            for x in 0..g.mb_w * 4 {
-                let l = (st.refi[0].get(g.b8(x / 2, y / 2)) < 0) as usize;
-                self.mv.set(y * g.mb_w * 4 + x, st.mv[l].get(g.b4(x, y)));
+            for x in 0..g.mb_w * 2 {
+                let l = (st.refi[0].get(g.b8(x, y / 2)) < 0) as usize;
+                let v = st.mv[l].run::<2>(g.b4(2 * x, y));
+                self.mv.put_run(y * g.mb_w * 4 + 2 * x, v);
             }
         }
         for y in mby * 2..mby * 2 + 2 {
