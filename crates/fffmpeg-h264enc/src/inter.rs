@@ -534,7 +534,6 @@ impl<'a> MbEnc<'a> {
             }
         } else {
             for b in 0..4 {
-                let mut score = 0;
                 if sad8[b] <= zq || alive & (1 << b) == 0 {
                     if !dry {
                         luma[64 * b..64 * b + 64].fill(0);
@@ -554,17 +553,12 @@ impl<'a> MbEnc<'a> {
                     }
                     continue;
                 }
-                for (k, c) in c8.as_chunks::<16>().0.iter().enumerate() {
-                    let nz = (mask >> (16 * k)) as u16;
-                    let mut lv = [0; 16];
-                    if nz != 0 {
-                        lv = zigzag4(c);
-                        count[4 * b + k] = nz.count_ones() as u8;
-                        score += decimate4(&lv, crate::pixel::nonzero16(&lv));
-                    }
-                    if !dry {
-                        luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
-                    }
+                let mut unused = [0; 64];
+                let lv = if dry { &mut unused } else { (&mut luma[64 * b..64 * b + 64]).try_into().unwrap() };
+                let (nz, big) = pixel::scan4x4(c8, lv);
+                let score = decimate4x4(nz, big);
+                for (k, n) in count[4 * b..4 * b + 4].iter_mut().enumerate() {
+                    *n = ((nz >> (16 * k)) as u16).count_ones() as u8;
                 }
                 if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
                     if !dry {
@@ -609,17 +603,15 @@ impl<'a> MbEnc<'a> {
                     nnz.set_run::<2>(at + st.g.s4, 0);
                     continue;
                 }
-                for k in 0..4 {
-                    let (x, y) = (2 * bx + (k & 1), 2 * by + (k >> 1));
-                    let nz = count[4 * b + k];
-                    nnz.set(at + (k & 1) + (k >> 1) * st.g.s4, nz);
-                    if nz != 0 {
-                        nzmask |= 1 << (y * 4 + x);
-                        let c = &mut levels.0[b].as_chunks_mut::<16>().0[k];
-                        dequant4(c, &f.qt.v4[q.m], q.div6, false);
-                        // SAFETY: the 4x4 block is inside the plane.
-                        unsafe { f.dsp.idct4_add(self.rec[pl].add(y * 4 * self.rs + x * 4), self.rs, c.as_mut_ptr()) };
-                    }
+                let n = [0, 1, 2, 3].map(|k| count[4 * b + k]);
+                nnz.put_run(at, [n[0], n[1]]);
+                nnz.put_run(at + st.g.s4, [n[2], n[3]]);
+                let set = |k: usize| (n[k] != 0) as u16;
+                nzmask |= (set(0) | set(1) << 1 | set(2) << 4 | set(3) << 5) << (2 * bx + 8 * by);
+                // SAFETY: the 8x8 block is inside the plane.
+                unsafe {
+                    let dst = self.rec[pl].add(by * 8 * self.rs + bx * 8);
+                    pixel::add_residual4(&f.dsp, dst, self.rs, &mut levels.0[b], &f.qt.v4[q.m], q.div6, None);
                 }
             }
         }
@@ -1459,10 +1451,8 @@ impl<'a> MbEnc<'a> {
                     self.tq4::<true>(src, rec, &mut c4.0, &q, false, 4)
                 };
                 dc[4 * k..][..4].copy_from_slice(&d);
-                for (b, c) in c4.0.as_chunks::<16>().0.iter().enumerate() {
-                    if (mask >> (16 * b)) as u16 != 0 {
-                        score += decimate_ac(c);
-                    }
+                if mask != 0 {
+                    score += decimate_ac(&c4.0);
                 }
             }
             if score >= 7 {
