@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: dogukanerguner.FFFmpeg
-PackageVersion: 0.8.0
+PackageVersion: 1.0.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-- RelativeFilePath: fffmpeg-0.8.0-x86_64-pc-windows-msvc\fffmpeg.exe
+- RelativeFilePath: fffmpeg-1.0.0-x86_64-pc-windows-msvc\fffmpeg.exe
   PortableCommandAlias: fffmpeg
-- RelativeFilePath: fffmpeg-0.8.0-x86_64-pc-windows-msvc\fffprobe.exe
+- RelativeFilePath: fffmpeg-1.0.0-x86_64-pc-windows-msvc\fffprobe.exe
   PortableCommandAlias: fffprobe
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/dogukanerguner/fffmpeg/releases/download/v0.8.0/fffmpeg-0.8.0-x86_64-pc-windows-msvc.zip
-  InstallerSha256: 70E6E18B371FB7B3C1FA3243CDCA4D4C9B3B9F4B3B2727A974192E9B0040ED0B
+  InstallerUrl: https://github.com/dogukanerguner/fffmpeg/releases/download/v1.0.0/fffmpeg-1.0.0-x86_64-pc-windows-msvc.zip
+  InstallerSha256: 6F8C006BAC828AB659ADC88BC5CDA071C6999D932DB018A57F133F7227FF279E
 ManifestType: installer
 ManifestVersion: 1.6.0
