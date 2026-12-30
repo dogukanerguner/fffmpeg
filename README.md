@@ -755,7 +755,7 @@ features, so an x86-64 build stops with a message when `nasm` is missing. To bui
 cargo test --workspace     # unit + interop tests (interop tests need ffmpeg and ffprobe on PATH; they skip otherwise)
 scripts/smoke.sh           # 36 end-to-end conversions, every output is validated by ffmpeg and ffprobe
 python3 scripts/compat.py  # runs the command-line corpus in tests/compat/ through ffmpeg and fffmpeg and compares
-python3 scripts/bench.py   # head-to-head benchmark against ffmpeg, writes the table in docs/BENCHMARKS.md
+python3 scripts/bench.py --runs 15 --out docs/BENCHMARKS.md   # head-to-head benchmark against ffmpeg; needs up to 3 GB of disk
 ```
 
 The test strategy is differential: ffmpeg produces inputs and judges outputs. Typical
