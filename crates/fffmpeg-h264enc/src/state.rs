@@ -33,6 +33,15 @@ pub const PRED_BI: u8 = 2;
 /// Direct prediction of an 8x8 sub-macroblock of B_8x8.
 pub const PRED_DIRECT: u8 = 3;
 
+/// The levels of a chroma plane of 4:4:4 video, which is coded like luma: as `luma` and
+/// `luma_dc` of [`MbData`].
+#[derive(Clone)]
+#[repr(C, align(32))]
+pub struct Levels {
+    pub luma: [i16; 256],
+    pub dc: [i16; 16],
+}
+
 /// Everything the entropy coder needs to write one macroblock.
 #[derive(Clone)]
 #[repr(C, align(32))]
@@ -41,10 +50,10 @@ pub struct MbData {
     pub luma: [i16; 256],
     /// Intra16x16 luma DC levels in scan order.
     pub luma_dc: [i16; 16],
-    /// Chroma DC levels `[plane][block]`.
-    pub chroma_dc: [[i16; 4]; 2],
+    /// Chroma DC levels in scan order `[plane][position]`: four, eight with 4:2:2.
+    pub chroma_dc: [[i16; 8]; 2],
     /// Chroma levels `[plane][block][scan position]`; position 0 is unused.
-    pub chroma_ac: [[[i16; 16]; 4]; 2],
+    pub chroma_ac: [[[i16; 16]; 8]; 2],
     /// Motion vector differences `[list][partition]` (per 8x8 block for `PART_8X8`).
     pub mvd: [[[i16; 2]; 4]; 2],
     /// Reference indices `[list][partition]`.
@@ -69,8 +78,8 @@ impl MbData {
         MbData {
             luma: [0; 256],
             luma_dc: [0; 16],
-            chroma_dc: [[0; 4]; 2],
-            chroma_ac: [[[0; 16]; 4]; 2],
+            chroma_dc: [[0; 8]; 2],
+            chroma_ac: [[[0; 16]; 8]; 2],
             mvd: [[[0; 2]; 4]; 2],
             ref_idx: [[-1; 4]; 2],
             pred: [0; 4],
@@ -112,11 +121,20 @@ pub struct Geom {
     pub s8: usize,
     /// Stride of the macroblock arrays.
     pub smb: usize,
+    /// Rows of 4x4 chroma blocks in a macroblock.
+    pub c4: usize,
 }
 
 impl Geom {
-    pub fn new(mb_w: usize, mb_h: usize) -> Geom {
-        Geom { mb_w, mb_h, s4: mb_w * 4 + 2, s8: mb_w * 2 + 2, smb: mb_w + 2 }
+    /// `mb_ch`: rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_ch: usize) -> Geom {
+        Geom { mb_w, mb_h, s4: mb_w * 4 + 2, s8: mb_w * 2 + 2, smb: mb_w + 2, c4: mb_ch / 4 }
+    }
+    /// Index of 4x4 chroma block `b` (raster order) of a macroblock; the neighbours are 1 and
+    /// `s8` before it.
+    #[inline(always)]
+    pub fn chroma(&self, mbx: usize, mby: usize, b: usize) -> usize {
+        self.b8(mbx * 2 + (b & 1), mby * self.c4 + (b >> 1))
     }
     /// Index of 4x4 block (`x`, `y`) (picture coordinates in 4x4 units).
     #[inline(always)]
@@ -171,16 +189,22 @@ pub struct MbState {
     pub refi: [Shared<i8>; 2],
     /// The block is direct predicted (B_Skip, B_Direct_16x16, direct sub-macroblock).
     pub direct8: Shared<u8>,
-    /// Chroma coefficient counts per 4x4 chroma block, `[plane]`, 8x8-array geometry.
+    /// Chroma coefficient counts per 4x4 chroma block, `[plane]`, see [`Geom::chroma`]; with 4:4:4
+    /// as `nnz`.
     pub nnzc: [Shared<u8>; 2],
     // ---- unbordered, per macroblock
     pub mb: Shared<MbData>,
+    /// The levels of Cb and Cr (only with 4:4:4).
+    pub full: Shared<[Levels; 2]>,
 }
 
 impl MbState {
-    pub fn new(mb_w: usize, mb_h: usize) -> MbState {
-        let g = Geom::new(mb_w, mb_h);
+    /// `mb_c`: columns and rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_c: [usize; 2]) -> MbState {
+        let g = Geom::new(mb_w, mb_h, mb_c[1]);
         let n4 = g.s4 * (mb_h * 4 + 1);
+        let full = mb_c[0] == 16;
+        let nc = if full { n4 } else { g.s8 * (mb_h * g.c4 + 1) };
         let n8 = g.s8 * (mb_h * 2 + 1);
         let nmb = g.smb * (mb_h + 1);
         MbState {
@@ -200,8 +224,12 @@ impl MbState {
             mvd: [Shared::new(n4, [0; 2]), Shared::new(n4, [0; 2])],
             refi: [Shared::new(n8, -2), Shared::new(n8, -2)],
             direct8: Shared::new(n8, 0),
-            nnzc: [Shared::new(n8, 0x80), Shared::new(n8, 0x80)],
+            nnzc: [Shared::new(nc, 0x80), Shared::new(nc, 0x80)],
             mb: Shared::new(mb_w * mb_h, MbData::new()),
+            full: Shared::new(
+                if full { mb_w * mb_h } else { 0 },
+                [(); 2].map(|_| Levels { luma: [0; 256], dc: [0; 16] }),
+            ),
         }
     }
 }

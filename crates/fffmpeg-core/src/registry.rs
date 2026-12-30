@@ -257,7 +257,11 @@ impl Registry {
         if let Some(c) = self.codecs.iter().find(|c| c.decoder.is_some() && c.name == name) {
             return Some(c);
         }
-        CodecId::from_alias(name).and_then(|id| self.decoder(id))
+        // The name of a library (`libdav1d`) asks for a decoder in software, as in ffmpeg, whose
+        // hardware decoders all have names of their own.
+        let id = CodecId::from_alias(name)?;
+        let software = |c: &&CodecDesc| c.id == id && c.decoder.is_some() && !c.name.contains("videotoolbox");
+        self.codecs.iter().filter(software).max_by_key(|c| c.priority).or_else(|| self.decoder(id))
     }
     pub fn filter(&self, name: &str) -> Option<&FilterDesc> {
         self.filters.iter().find(|f| f.name == name)
@@ -335,6 +339,34 @@ pub fn parse_filter_args(args: &str, positional: &[&str]) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_of_a_library_is_a_decoder_in_software() {
+        let desc = |id, name, priority| CodecDesc {
+            id,
+            name,
+            long_name: name,
+            decoder: Some(|_, _| Err(Error::Eof)),
+            encoder: None,
+            pix_fmts: &[],
+            sample_fmts: &[],
+            sample_rates: &[],
+            frame_rates: &[],
+            max_channels: 0,
+            priority,
+        };
+        let mut r = Registry::default();
+        r.codecs.push(desc(CodecId::Av1, "av1_videotoolbox", 10));
+        r.codecs.push(desc(CodecId::Av1, "av1", 0));
+        r.codecs.push(desc(CodecId::Vp9, "vp9_videotoolbox", 10));
+        let name = |n: &str| r.decoder_by_name(n).map(|d| d.name);
+        assert_eq!(name("libdav1d"), Some("av1"));
+        assert_eq!(name("av1_videotoolbox"), Some("av1_videotoolbox"));
+        // (better the system's decoder than none)
+        assert_eq!(name("libvpx-vp9"), Some("vp9_videotoolbox"));
+        assert_eq!(r.decoder(CodecId::Av1).unwrap().name, "av1_videotoolbox");
+    }
+
     #[test]
     fn filter_args() {
         let o = parse_filter_args("0m=1 2 1:soft-knee=6:x=-1", &[]);

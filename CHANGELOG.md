@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
+  every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
+  at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
+  A source with 10 bits is now encoded with 10 bits, as libx264 does; `-pix_fmt yuv420p` gives 8. WHIP outputs always get 8.
+- **H.264 with 4:2:2 and 4:4:4, without libx264** (High 4:2:2 and High 4:4:4 Predictive, 8 and 10 bits): `-pix_fmt yuv422p`, `yuv444p` and
+  their 10-bit forms work with `libfffh264` in every preset. A 4:2:2 source is now encoded as 4:2:2, and 4:4:4 and RGB sources (PNG and GIF
+  pictures, some filters) as 4:4:4, as libx264 does; `-pix_fmt yuv420p` gives 4:2:0, which every player takes.
+  From `veryfast` to `slow`, with four CPUs, 4:2:2 takes 0.61 to 0.78 times libx264's time on a Neoverse-N2 and 0.83 to 0.91 times on an EPYC 7763;
+  4:4:4 takes 0.62 to 0.84 times on a Neoverse-N2, but 0.90 to 1.08 times on an EPYC 9V45.
+- **Lossless H.264 without libx264**: `-qp 0`, and `-crf 0` with 8 bits, give back the source exactly, as with libx264. Before, they were the finest
+  quantiser and a warning. With `-profile:v high` and the ones below it they are an error, as there.
+- **The built-in H.264 decoder takes High 10, High 4:2:2 and High 4:4:4 Predictive**, with 4:0:0 to 4:4:4, RGB and lossless, progressive and
+  interlaced, on every platform; before, only VideoToolbox on macOS decoded some of them. Bit-exact with ffmpeg on the conformance streams of the first two that were tested, and on streams of libx264 for the third.
+  With 10 bits it takes 0.72 to 0.80 times ffmpeg's time on a Neoverse-N2 (all threads), but 1.2 to 1.4 times on an EPYC 7763.
+- `libfffh264` with many threads codes more of the pictures at the same time from `faster` on: B pictures together with the picture
+  after them, and the in-loop filter while the rest of the picture is still being decided. With ten threads (Apple M5, busy with other work)
+  that took 2 to 9 % less time from `faster` to `slow`; with four it made no difference. The streams are the same as before.
 - **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
   ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on AArch64 (Neoverse-N2, V3) decoding is 1.71–2.34 times as fast
   on all cores and 1.27–1.55 times with one thread, on x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and 8573C) 1.34–1.81 and 1.24–1.49
@@ -36,6 +53,14 @@
 - **Correction: the benchmark "44.1 → 48 kHz resample" did not resample.** Its input already had 48 kHz, so the figures of up to 4.9 times
   (20 times against ffmpeg 6.1.1) were those of a copy. Real ones, against ffmpeg 8.0.1: 1.9 to 2.0 times as fast on x86-64, 2.3 times on a
   Neoverse-V3, 2.7 times on a Neoverse-N2.
+- **`scripts/bench.py` checks that every job is what its label says**: codec, rate, size, frames and channels of what it reads and of what
+  both tools write, that nothing is copied where a transcode is claimed, and that neither tool uses the system's codecs unasked. A job
+  that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
+  decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
+  timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+- `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
+- `-c:v libdav1d` before `-i` (and any other name of a library) takes the decoder in software; it could end up with VideoToolbox. The
+  "Stream mapping" lines name the decoder that is used, `av1 (av1_videotoolbox)`, instead of always `native`.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
   112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator,
   `FFFMPEG_BLOCKS=check` looks for memory errors.

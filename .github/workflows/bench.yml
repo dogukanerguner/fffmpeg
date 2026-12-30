@@ -22,6 +22,10 @@ on:
         description: "Encoder presets, comma separated (empty = ultrafast to slow; also: slower, veryslow)"
         required: false
         default: ""
+      pix_fmt:
+        description: "Pictures for the encoder presets, e.g. yuv420p10le"
+        required: false
+        default: "yuv420p"
       probe:
         description: "Run the H.264 decoder probe instead (per-tier timing, kernel timing, profile): true / false"
         required: false
@@ -144,8 +148,9 @@ jobs:
       - name: Benchmark
         env:
           PRESETS: ${{ github.event.inputs.presets || '' }}
+          PIX_FMT: ${{ github.event.inputs.pix_fmt || 'yuv420p' }}
         run: |
-          python3 scripts/bench.py --encoder --only "$PRESETS" --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
+          python3 scripts/bench.py --encoder --only "$PRESETS" --pix-fmt "$PIX_FMT" --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
             --out "encoder-${{ matrix.arch }}.md" --json "encoder-${{ matrix.arch }}.json" \
             --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
       - name: Report

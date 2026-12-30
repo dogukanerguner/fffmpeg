@@ -1,18 +1,19 @@
-//! [`crate::rdoq`] with AVX2: all coding states at once.
+//! [`super::rdoq`] with AVX2: all coding states at once.
+use super::px::*;
+use super::rdoq::{is_8x8, quant_with, CTX1, CTX2, WEIGHT};
+use super::transform::MAX_LEVEL;
 use crate::cabac::{BinCosts, NUM_CTX};
-use crate::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
 use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
-use crate::transform::MAX_LEVEL;
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 use std::arch::x86_64::*;
 
-/// `crate::rdoq::quant_rdo`.
+/// `super::rdoq::quant_rdo`.
 ///
 /// # Safety
-/// [`crate::pixel_avx2::available`] must hold.
+/// [`super::pixel_avx2::available`] must hold.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub unsafe fn quant_rdo<const N: usize>(
-    coef: &mut [i16; N],
+    coef: &mut [Coef; N],
     mf: &[u16; N],
     shift: u32,
     scan: &[u8; N],
@@ -26,10 +27,10 @@ pub unsafe fn quant_rdo<const N: usize>(
     })
 }
 
-/// `crate::rdoq::trellis`: the same levels, also where several choices cost the same.
+/// `super::rdoq::trellis`: the same levels, also where several choices cost the same.
 ///
 /// # Safety
-/// [`crate::pixel_avx2::available`] must hold.
+/// [`super::pixel_avx2::available`] must hold.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub unsafe fn trellis<const N: usize>(
@@ -44,6 +45,7 @@ pub unsafe fn trellis<const N: usize>(
     assert!(n <= N);
     let half = 1u32 << (shift - 1);
     let cost = |ctx: usize| costs[ctx % NUM_CTX].map(|c| c as i32);
+    let eight = is_8x8(cat);
     let (sigb, lastb, absb) = (SIG_BASE[cat], LAST_BASE[cat], ABS_BASE[cat]);
     let Some(top) = (0..n).rev().find(|&p| mag(p) + half >= 1 << shift) else { return false };
     // SAFETY: an array of eight `i32` is as large as a register.
@@ -67,7 +69,7 @@ pub unsafe fn trellis<const N: usize>(
         let u = mag(p);
         let (sig, last) = if p + 1 < n {
             let (cs, cl) =
-                if cat == 5 { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
+                if eight { (SIG_CTX_8X8[p.min(62)] as usize, LAST_CTX_8X8[p.min(62)] as usize) } else { (p, p) };
             (cost(sigb + cs), cost(lastb + cl))
         } else {
             ([0; 2], [0; 2])

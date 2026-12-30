@@ -1,18 +1,19 @@
 //! The encoder object: picture scheduling, reference management, packet output.
+use super::deblock::Deblock;
+use super::decide::{Decider, Group, InFrame};
+use super::frame::{Picture, Plane, Recon};
+use super::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
+use super::px::*;
+use super::transform::quant_tables;
 use crate::bits::write_nal;
 use crate::cabac::CabacEncoder;
 use crate::config::{Hrd, Params, RateControl};
-use crate::deblock::Deblock;
-use crate::decide::{Decider, Group, InFrame};
-use crate::frame::{Picture, Plane, Recon};
 use crate::headers::{self, Sei, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
-use crate::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
 use crate::ratecontrol::{FirstPass, RateCtl};
 use crate::slice;
 use crate::state::*;
-use crate::transform::quant_tables;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::AvcConfig;
 use fffmpeg_core::rate_wish::RateWish;
@@ -20,11 +21,25 @@ use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational,
     Result, VideoFrame,
 };
-use fffmpeg_h264dsp::Dsp;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+
+/// The formats of the pictures the encoder takes. Gray ones become the first one.
+const FORMAT: PixelFormat = if DEPTH == 8 { PixelFormat::Yuv420p } else { PixelFormat::Yuv420p10le };
+const FORMAT422: PixelFormat = if DEPTH == 8 { PixelFormat::Yuv422p } else { PixelFormat::Yuv422p10le };
+const FORMAT444: PixelFormat = if DEPTH == 8 { PixelFormat::Yuv444p } else { PixelFormat::Yuv444p10le };
+const GRAY: PixelFormat = if DEPTH == 8 { PixelFormat::Gray8 } else { PixelFormat::Gray10le };
+
+/// The format of the stream.
+fn stream_format(p: &Params) -> PixelFormat {
+    match p.mb_c() {
+        [16, _] => FORMAT444,
+        [_, 16] => FORMAT422,
+        _ => FORMAT,
+    }
+}
 
 /// Compares the encoder's reconstruction with what the native decoder makes of the packets.
 struct Verifier {
@@ -85,6 +100,9 @@ struct Job {
     /// Intra macroblocks, skipped macroblocks, cost.
     stats: [u64; 3],
     avg_qp: f64,
+    /// The sum of the resolved QPs, once the picture went through the in-loop filter and is a
+    /// reference picture with all that belongs to it.
+    finished: Option<u64>,
 }
 
 /// A picture whose packet is not out yet.
@@ -123,6 +141,15 @@ pub struct H264Encoder {
     /// when rate control can do without the size of the picture).
     stage: Option<par::Stage<Coded>>,
     pending: VecDeque<Pending>,
+    /// B pictures that nothing refers to, ready for the analysis: it runs together with that
+    /// of the next anchor, which does not need them either.
+    held: Vec<Job>,
+    /// Whether pictures overlap in that way, and the in-loop filter with the analysis of its
+    /// picture. Where a macroblock takes next to no time (the fastest presets) handing them out
+    /// one by one costs more than the overlap gains.
+    overlap: bool,
+    /// Position in coding order of the last two reference pictures.
+    last_refs: [u64; 2],
     /// Context states of coded pictures (coding position, slice type) that are not
     /// in `ctx_est` yet.
     ctx_staged: Vec<(u64, u8, Box<crate::cabac::States>)>,
@@ -138,7 +165,7 @@ pub struct H264Encoder {
     pool: Vec<Recon>,
     /// Source pictures and look-ahead planes to use again (fresh memory is slow).
     pics: Vec<Picture>,
-    low_planes: Vec<Plane>,
+    low_planes: Vec<crate::frame::Plane>,
     /// Weighted reference planes to use again.
     weighted: Vec<[Plane; 4]>,
     /// Look-ahead pictures that were encoded; their planes return to `low_planes`
@@ -157,6 +184,8 @@ pub struct H264Encoder {
     dump: Option<std::fs::File>,
     verifier: Option<Verifier>,
     threads: Option<Arc<par::Pool>>,
+    /// Threads for the look-ahead and for the decision stage.
+    side: [Option<Arc<par::Pool>>; 2],
     rc: RateCtl,
     /// The network may want fewer bits.
     wish: RateWish,
@@ -210,8 +239,17 @@ fn implicit_weight(cur: i32, poc0: i32, poc1: i32) -> i32 {
     }
 }
 
-pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
-    Ok(Box::new(H264Encoder::new(cfg)?))
+fn deblock<'a>(p: &Params, dsp: Dsp, st: &'a MbState, rec: &'a Recon, ref_ids: &[Vec<i32>; 2]) -> Deblock<'a> {
+    Deblock {
+        st,
+        rec,
+        dsp,
+        alpha_off: p.deblock_alpha * 2,
+        beta_off: p.deblock_beta * 2,
+        chroma_qp_offset: p.chroma_qp_offset,
+        mb_c: p.mb_c(),
+        ref_ids: ref_ids.clone(),
+    }
 }
 
 impl H264Encoder {
@@ -221,7 +259,7 @@ impl H264Encoder {
         write_nal(&mut headers, true, true, 3, 7, &headers::sps(&p));
         write_nal(&mut headers, true, true, 3, 8, &headers::pps(&p));
         let avc = AvcConfig::from_annexb(&headers).ok_or_else(|| Error::invalid("libfffh264: bad parameter sets"))?;
-        let mut params = CodecParameters::video(CodecId::H264, p.width, p.height, PixelFormat::Yuv420p);
+        let mut params = CodecParameters::video(CodecId::H264, p.width, p.height, stream_format(&p));
         params.frame_rate = p.fps;
         params.sar = cfg.params.sar;
         params.color = cfg.params.color;
@@ -287,6 +325,7 @@ impl H264Encoder {
         };
         let wish = RateWish::new(&cfg.options, rc.full_rate());
         let use_est = p.scenecut > 0 || (p.b_adapt && p.bframes > 0) || !matches!(p.rc, RateControl::Cqp(_));
+        let overlap = nthreads >= 3 && !p.zerolatency && p.subme >= 4;
         let look_stage = if nthreads >= 3 && !p.zerolatency {
             Some(
                 par::Stage::new("fffh264-look", 1)
@@ -294,6 +333,15 @@ impl H264Encoder {
             )
         } else {
             None
+        };
+        // While the first pictures wait for their look-ahead there is nothing else to do.
+        let side = match nthreads / 4 {
+            n if n > 1 && look_stage.is_some() => {
+                let pool =
+                    || par::Pool::new(n).map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")));
+                [Some(Arc::new(pool()?)), Some(Arc::new(pool()?))]
+            }
+            _ => [None, None],
         };
         let decider = Decider::new(p.clone(), use_est, rc.needs_plan());
         let decide_stage = match look_stage {
@@ -305,6 +353,7 @@ impl H264Encoder {
         };
         Ok(H264Encoder {
             threads,
+            side,
             stats_out,
             forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
@@ -316,6 +365,9 @@ impl H264Encoder {
             decider: Arc::new(std::sync::Mutex::new(decider)),
             decide_stage,
             deciding: 0,
+            held: Vec::new(),
+            overlap,
+            last_refs: [0; 2],
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
@@ -325,7 +377,7 @@ impl H264Encoder {
             stage,
             pending: VecDeque::new(),
             ctx_staged: Vec::new(),
-            dsp: Dsp::best(),
+            dsp: Dsp::best(p.mb_ch),
             next_display: 0,
             pts_fifo: VecDeque::new(),
             packets_out: 0,
@@ -355,9 +407,10 @@ impl H264Encoder {
 
     fn load(&mut self, v: &VideoFrame) -> Result<Picture> {
         let p = &self.p;
-        let gray = v.format == PixelFormat::Gray8;
-        if v.format != PixelFormat::Yuv420p && !gray {
-            return Err(Error::unsupported(format!("libfffh264: frame is {}, expected yuv420p", v.format)));
+        let gray = v.format == GRAY;
+        let format = stream_format(p);
+        if v.format != format && !(gray && format == FORMAT) {
+            return Err(Error::unsupported(format!("libfffh264: frame is {}, expected {format}", v.format)));
         }
         if v.width != p.width || v.height != p.height {
             return Err(Error::arg(format!(
@@ -366,20 +419,20 @@ impl H264Encoder {
             )));
         }
         let planes = if gray { 1 } else { 3 };
+        let (cw, ch) = p.chroma_size();
         if v.planes.len() < planes {
             return Err(Error::invalid("libfffh264: video frame has too few planes"));
         }
         for (i, pl) in v.planes.iter().take(planes).enumerate() {
-            let (w, h) = if i == 0 { (p.width, p.height) } else { (p.width / 2, p.height / 2) };
-            if pl.stride < w || pl.data.len() < pl.stride * (h - 1) + w {
+            let (w, h) = if i == 0 { (p.width, p.height) } else { (cw, ch) };
+            if pl.stride < w * BYTES || pl.data.len() < pl.stride * (h - 1) + w * BYTES {
                 return Err(Error::invalid(format!("libfffh264: video frame plane {i} is smaller than the picture")));
             }
         }
-        let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, 0));
+        let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, p.mb_c(), 0));
         pic.y.load(&v.planes[0].data, v.planes[0].stride, p.width, p.height);
-        let (cw, ch) = (p.width / 2, p.height / 2);
         if gray {
-            let neutral = vec![128u8; cw];
+            let neutral: Vec<u8> = std::iter::repeat_n(MID.to_le_bytes(), cw).flatten().collect();
             pic.u.load(&neutral, 0, cw, ch);
             pic.v.load(&neutral, 0, cw, ch);
         } else {
@@ -390,7 +443,7 @@ impl H264Encoder {
     }
 
     fn take_recon(&mut self) -> Recon {
-        self.pool.pop().unwrap_or_else(|| Recon::new(self.p.mb_w, self.p.mb_h))
+        self.pool.pop().unwrap_or_else(|| Recon::new(self.p.mb_w, self.p.mb_h, self.p.mb_c()))
     }
 
     /// Queue a picture with its look-ahead data and encode what is ready.
@@ -436,7 +489,7 @@ impl H264Encoder {
                 let InFrame { pic, .. } = std::mem::replace(
                     &mut frame,
                     InFrame {
-                        pic: Picture::new(0, 0, 0),
+                        pic: Picture::new(0, 0, [8; 2], 0),
                         low: None,
                         adj: None,
                         ests: Vec::new(),
@@ -446,8 +499,9 @@ impl H264Encoder {
                         force_key,
                     },
                 );
+                let side = self.side[0].clone();
                 stage.submit(move || {
-                    let (low, adj) = look(None, &pic);
+                    let (low, adj) = look(side.as_deref(), &pic);
                     (pic, low, adj)
                 });
                 self.arriving.push_back(frame);
@@ -481,10 +535,11 @@ impl H264Encoder {
     fn decide(&mut self, frame: InFrame) -> Result<()> {
         if let Some(stage) = &self.decide_stage {
             let decider = self.decider.clone();
+            let side = self.side[1].clone();
             stage.submit(move || {
                 let mut d = decider.lock().unwrap_or_else(|e| e.into_inner());
                 d.push(frame);
-                std::iter::from_fn(|| d.next(None, false)).collect()
+                std::iter::from_fn(|| d.next(side.as_deref(), false)).collect()
             });
             self.deciding += 1;
             // As with the look-ahead: they are made while a group of pictures is coded.
@@ -547,11 +602,18 @@ impl H264Encoder {
         is_ref: bool,
     ) -> Result<()> {
         let mut job = self.prepare(inp, slice_type, idr, tree, cost, is_ref)?;
+        if self.threads.is_some() && !self.rc.vbv {
+            // There will be no second attempt.
+            self.set_qp(&mut job);
+            let mut jobs = vec![job];
+            jobs.append(&mut self.held);
+            return self.encode_together(jobs, is_ref && self.overlap);
+        }
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
             job.rows = if job.bare > 0 { None } else { self.rc.rows(slice_type, &job.row_costs, job.base_qp) };
-            self.analyse(std::slice::from_mut(&mut job));
+            self.analyse(std::slice::from_mut(&mut job), false);
             match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
@@ -573,7 +635,8 @@ impl H264Encoder {
     /// Encode pictures that do not depend on each other (the B pictures between two
     /// anchors), all at once when rate control lets them.
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
-        if self.rc.needs_bits() || frames.len() < 2 {
+        let hold = self.overlap;
+        if self.rc.needs_bits() || !hold && frames.len() < 2 {
             for (inp, cost) in frames {
                 self.encode(inp, SLICE_B, false, None, cost, false)?;
             }
@@ -585,9 +648,23 @@ impl H264Encoder {
             self.set_qp(&mut job);
             jobs.push(job);
         }
-        self.analyse(&mut jobs);
+        if hold {
+            self.held = jobs;
+            return Ok(());
+        }
+        self.encode_together(jobs, false)
+    }
+
+    /// Analyse pictures that do not depend on each other and code them. With `anchor` the first
+    /// one is a reference picture that comes last in coding order.
+    fn encode_together(&mut self, mut jobs: Vec<Job>, anchor: bool) -> Result<()> {
+        self.analyse(&mut jobs, anchor);
+        if anchor {
+            jobs.rotate_left(1);
+        }
         for mut job in jobs {
             let Ok(slice) = self.write(&mut job, false) else { unreachable!("no second attempt was offered") };
+            job.base_qp = job.base_qp.min(self.p.qmax as f64);
             self.complete(job, slice)?;
         }
         Ok(())
@@ -614,12 +691,15 @@ impl H264Encoder {
             // The rate estimates of this picture and of the B pictures coded after it
             // start from the contexts of the pictures at least two before it; so those
             // must be through the entropy stage.
-            while self.pending.len() > 1 {
+            while self.pending.front().is_some_and(|f| f.coded + 2 <= coded) {
                 self.finish_one()?;
             }
+            // The B pictures after the last reference picture may be coded together with this one.
+            let before = self.last_refs[1];
+            self.last_refs = [before, coded];
             let mut i = 0;
             while i < self.ctx_staged.len() {
-                if self.ctx_staged[i].0 + 2 <= coded {
+                if self.ctx_staged[i].0 <= before && self.ctx_staged[i].0 + 2 <= coded {
                     let (_, t, states) = self.ctx_staged.remove(i);
                     self.ctx_est[t as usize] = Some(states);
                 } else {
@@ -735,7 +815,7 @@ impl H264Encoder {
                         let to = self.weighted.pop().unwrap_or_else(|| Recon::luma_planes(mb_w, mb_h));
                         let n = if self.p.subme > 0 { 4 } else { 1 };
                         for (from, to) in r.luma.iter().zip(&to).take(n) {
-                            crate::weight::copy_plane(self.threads.as_deref(), &self.dsp, from, to, w);
+                            super::frame::copy_plane(self.threads.as_deref(), &self.dsp, from, to, w);
                         }
                         to
                     }));
@@ -798,7 +878,7 @@ impl H264Encoder {
             cabac_init_idc: 0,
         };
         Ok(Job {
-            st: self.free_sts.pop().unwrap_or_else(|| Arc::new(MbState::new(self.p.mb_w, self.p.mb_h))),
+            st: self.free_sts.pop().unwrap_or_else(|| Arc::new(MbState::new(self.p.mb_w, self.p.mb_h, self.p.mb_c()))),
             qp_mb: self.free_qp.pop().unwrap_or_else(|| vec![26; nmb]),
             ctx: self.ctx_est[slice_type as usize].clone(),
             inp,
@@ -824,6 +904,7 @@ impl H264Encoder {
             hdr,
             stats: [0; 3],
             avg_qp: 26.0,
+            finished: None,
         })
     }
 
@@ -862,15 +943,16 @@ impl H264Encoder {
                 q += t[i];
             }
             let q = (q.round() as i32).clamp(self.p.qmin, self.p.qmax);
-            *out = q as u8;
+            *out = (q + QP_BD) as u8;
             sum += q as i64;
         }
         job.hdr.qp = ((sum as f64 / job.qp_mb.len() as f64).round() as i32).clamp(self.p.qmin, self.p.qmax);
     }
 
     /// Mode decision, prediction, transform and reconstruction of all macroblocks of
-    /// the pictures, which must not refer to each other.
-    fn analyse(&mut self, jobs: &mut [Job]) {
+    /// the pictures, which must not refer to each other. With `finish` the first one goes
+    /// through the in-loop filter, some rows behind, and becomes a reference picture.
+    fn analyse(&mut self, jobs: &mut [Job], finish: bool) {
         let t0 = std::time::Instant::now();
         let rows = if self.p.adapt { self.p.mb_h } else { 0 };
         let contexts: Vec<Contexts> = jobs
@@ -887,6 +969,8 @@ impl H264Encoder {
             })
             .collect();
         let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
+        // QP at the end of the rows that are resolved, and the sum of the QPs.
+        let (last_qp, qp_sum) = (AtomicU8::new((jobs[0].hdr.qp + QP_BD) as u8), AtomicU64::new(0));
         {
             let fes: Vec<FrameEnc> = jobs
                 .iter()
@@ -921,6 +1005,7 @@ impl H264Encoder {
                             Vec::new()
                         },
                         env: crate::syntax::SliceEnv {
+                            full: self.p.full(),
                             slice_type: j.slice_type,
                             num_ref: j.hdr.num_ref,
                             t8x8: self.p.t8x8,
@@ -928,16 +1013,39 @@ impl H264Encoder {
                     }
                 })
                 .collect();
-            let h = self.p.mb_h;
+            let (w, h) = (self.p.mb_w, self.p.mb_h);
+            let j = &jobs[0];
+            let filter = finish.then(|| deblock(&self.p, self.dsp, &j.st, &j.rec, &j.ref_ids));
+            let behind = |x: usize, y: usize| {
+                let Some(filter) = &filter else { return };
+                if x == 0 {
+                    // (the rows begin one after the other)
+                    let mut prev = last_qp.load(Ordering::Acquire);
+                    qp_sum.fetch_add(slice::resolve_row(&j.st, y, &mut prev), Ordering::Relaxed);
+                    last_qp.store(prev, Ordering::Release);
+                }
+                if self.p.deblock {
+                    filter.filter_mb(x, y);
+                }
+                if x + 1 == w {
+                    // (and end in order)
+                    j.rec.finish_row(y, self.p.subme > 0);
+                }
+            };
             let window = jobs.iter().filter_map(|j| j.rows.as_ref()).map(|r| r.window).min();
             par::wavefront(
                 self.threads.as_deref(),
-                self.p.mb_w,
+                w,
                 h,
-                fes.len(),
+                fes.len() + finish as usize,
+                finish,
                 window.unwrap_or(usize::MAX),
                 || fes.iter().map(MbEnc::new).collect::<Vec<_>>(),
-                |mbs, x, y| mbs[y / h].encode_mb(x, y % h),
+                |mbs, x, y| match (y / h, finish) {
+                    (0, _) => mbs[0].encode_mb(x, y),
+                    (1, true) => behind(x, y - h),
+                    (k, _) => mbs[k - finish as usize].encode_mb(x, y % h),
+                },
                 |mbs| {
                     for (mb, s) in mbs.iter().zip(&stats) {
                         s[0].fetch_add(mb.n_intra as u64, Ordering::Relaxed);
@@ -950,6 +1058,9 @@ impl H264Encoder {
         for (j, s) in jobs.iter_mut().zip(&stats) {
             j.stats = [s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed), s[2].load(Ordering::Relaxed)];
         }
+        if finish {
+            jobs[0].finished = Some(qp_sum.into_inner());
+        }
         if let Some(t) = &mut self.times {
             t[2] += t0.elapsed();
         }
@@ -961,7 +1072,8 @@ impl H264Encoder {
     fn write(&mut self, job: &mut Job, retry: bool) -> std::result::Result<Option<Coded>, f64> {
         let t0 = std::time::Instant::now();
         let nmb = self.p.mb_w * self.p.mb_h;
-        job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp) as f64 / nmb as f64;
+        let sum = job.finished.unwrap_or_else(|| slice::resolve_qp(&job.st, job.hdr.qp + QP_BD));
+        job.avg_qp = sum as f64 / nmb as f64 - QP_BD as f64;
         // In the terms of anchor pictures: the pictures between follow these.
         let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
         job.rec.avg_qp = (job.avg_qp - off) as f32;
@@ -972,22 +1084,19 @@ impl H264Encoder {
         // A picture nothing refers to is only filtered when somebody looks at it.
         let filter = self.p.deblock && (is_ref || self.dump.is_some() || self.verifier.is_some());
         let ref_ids = &job.ref_ids;
+        let finished = job.finished.is_some();
         let post = |threads: Option<&par::Pool>| {
+            if finished {
+                return;
+            }
             if filter {
-                let db = Deblock {
-                    st,
-                    rec,
-                    dsp: self.dsp,
-                    alpha_off: self.p.deblock_alpha * 2,
-                    beta_off: self.p.deblock_beta * 2,
-                    chroma_qp_offset: self.p.chroma_qp_offset,
-                    ref_ids: ref_ids.clone(),
-                };
+                let db = deblock(&self.p, self.dsp, st, rec, ref_ids);
                 par::wavefront(
                     threads,
                     self.p.mb_w,
                     self.p.mb_h,
                     1,
+                    false,
                     usize::MAX,
                     || (),
                     |_, x, y| db.filter_mb(x, y),
@@ -1094,10 +1203,11 @@ impl H264Encoder {
         // ---- reference storage
         if self.dump.is_some() || self.verifier.is_some() {
             let (w, h) = (self.p.width, self.p.height);
-            let mut yuv = Vec::with_capacity(w * h * 3 / 2);
+            let (cw, ch) = self.p.chroma_size();
+            let mut yuv = Vec::with_capacity((w * h + 2 * cw * ch) * BYTES);
             rec.luma[0].store(&mut yuv, w, h);
-            rec.u.store(&mut yuv, w / 2, h / 2);
-            rec.v.store(&mut yuv, w / 2, h / 2);
+            rec.u.store(&mut yuv, cw, ch);
+            rec.v.store(&mut yuv, cw, ch);
             if let Some(f) = &mut self.dump {
                 f.seek(SeekFrom::Start(inp.display as u64 * yuv.len() as u64))?;
                 f.write_all(&yuv)?;
@@ -1322,19 +1432,20 @@ impl H264Encoder {
                     let got = f.to_packed_bytes();
                     if got != want {
                         let (w, h) = (self.p.width, self.p.height);
-                        let pos = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
+                        let pos = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0) / BYTES;
                         let (plane, x, y) = if pos < w * h {
                             (0, pos % w, pos / w)
                         } else {
-                            let q = (pos - w * h) % (w * h / 4);
-                            (1 + (pos - w * h) / (w * h / 4), q % (w / 2), q / (w / 2))
+                            let (cw, ch) = self.p.chroma_size();
+                            let q = (pos - w * h) % (cw * ch);
+                            (1 + (pos - w * h) / (cw * ch), q % cw, q / cw)
                         };
                         return Err(Error::invalid(format!(
                             "libfffh264 verify: frame {n} differs from the encoder's reconstruction: plane {plane} at ({x}, {y}), macroblock ({}, {}): decoded {} vs encoder {}",
-                            if plane == 0 { x / 16 } else { x / 8 },
-                            if plane == 0 { y / 16 } else { y / 8 },
-                            got[pos],
-                            want[pos]
+                            if plane == 0 { x / 16 } else { x / self.p.mb_cw },
+                            if plane == 0 { y / 16 } else { y / self.p.mb_ch },
+                            got[pos * BYTES],
+                            want[pos * BYTES]
                         )));
                     }
                 }
@@ -1408,6 +1519,10 @@ impl Encoder for H264Encoder {
                 self.decided()?;
             }
             self.encode_ready(true)?;
+            if !self.held.is_empty() {
+                let held = std::mem::take(&mut self.held);
+                self.encode_together(held, false)?;
+            }
             while !self.pending.is_empty() {
                 self.finish_one()?;
             }
@@ -1466,19 +1581,28 @@ mod tests {
                 buf[w * h + w * h / 4 + y * (w / 2) + x] = (128 + ((y + 2 * n) % 48) as i32 - 24) as u8;
             }
         }
-        let mut f = VideoFrame::from_packed_bytes(PixelFormat::Yuv420p, w, h, &buf).unwrap();
+        // With more bits: something in the lowest ones.
+        let more = |(i, &v): (usize, &u8)| (((v as u32) << MORE) + (i as u32 * 7 >> 2) % (1 << MORE)) as Px;
+        let buf: Vec<u8> = buf.iter().enumerate().flat_map(|p| more(p).to_le_bytes()).collect();
+        let mut f = VideoFrame::from_packed_bytes(FORMAT, w, h, &buf).unwrap();
         f.pts = Some(n as i64);
         f.time_base = Rational::new(1, 25);
         f
     }
 
     fn config(w: usize, h: usize, opts: &[(&str, &str)]) -> EncoderConfig {
-        let mut params = CodecParameters::video(CodecId::H264, w, h, PixelFormat::Yuv420p);
+        let mut params = CodecParameters::video(CodecId::H264, w, h, FORMAT);
         params.frame_rate = Rational::new(25, 1);
         let mut cfg = EncoderConfig::new(params, Rational::new(1, 25));
         for (k, v) in opts {
             if *k == "b" {
                 cfg.params.bit_rate = v.parse().unwrap();
+            } else if DEPTH > 8 && *k == "profile" && v.len() < 5 {
+                // The tools of these 8-bit profiles.
+                cfg.options.set("8x8dct", ["0", "1"][(*v == "high") as usize]);
+            } else if DEPTH > 8 && *k == "profile" && *v == "baseline" {
+                cfg.options.set("8x8dct", "0");
+                cfg.options.set("coder", "cavlc");
             } else {
                 cfg.options.set(*k, *v);
             }
@@ -1576,9 +1700,10 @@ mod tests {
             let k = (i % 12) as i32;
             let (gain, end) = (64 - 5 * k, if i / 12 == 0 { 16 } else { 235 });
             for (pl, plane) in v.planes.iter_mut().enumerate() {
-                let end = if pl == 0 { end } else { 128 };
-                let data: Vec<u8> =
-                    plane.data.iter().map(|&s| (end + (((s as i32 - end) * gain) >> 6)).clamp(0, 255) as u8).collect();
+                let end = if pl == 0 { end } else { 128 } << MORE;
+                let fade = |s: Px| (end + (((s as i32 - end) * gain) >> 6)).clamp(0, MAX) as Px;
+                let samples = plane.data.as_chunks::<BYTES>().0;
+                let data: Vec<u8> = samples.iter().flat_map(|&s| fade(Px::from_le_bytes(s)).to_le_bytes()).collect();
                 plane.data = data.into();
             }
             v
@@ -1631,9 +1756,10 @@ mod tests {
                 let mut f = picture(w, h, if i / 40 % 3 == 2 { i * 7 } else { i });
                 if i / 40 % 3 == 1 {
                     let mut seed = i as u32 + 1;
-                    for v in f.planes[0].data.iter_mut() {
+                    for v in f.planes[0].data.as_chunks_mut::<BYTES>().0 {
                         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        *v = v.wrapping_add((seed >> 27) as u8);
+                        let more = Px::from_le_bytes(*v).wrapping_add(((seed >> 27) << MORE) as Px);
+                        *v = (more & MAX as Px).to_le_bytes();
                     }
                 }
                 enc.send_frame(&Frame::Video(f)).unwrap();
@@ -1797,25 +1923,26 @@ mod tests {
     #[test]
     fn gray_is_full_range_with_neutral_chroma() {
         let mut cfg = config(64, 48, &[("crf", "20"), ("verify", "1")]);
-        cfg.params.pix_fmt = Some(PixelFormat::Gray8);
+        cfg.params.pix_fmt = Some(GRAY);
         let mut enc = H264Encoder::new(&cfg).unwrap();
         assert!(enc.p.full_range);
         for _ in 0..3 {
-            let ramp: Vec<u8> = (0..64 * 48).map(|i| (i % 64 * 4) as u8).collect();
-            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(PixelFormat::Gray8, 64, 48, &ramp).unwrap()))
-                .unwrap();
+            let ramp: Vec<u8> = (0..64 * 48).flat_map(|i| (((i % 64 * 4) as Px) << MORE).to_le_bytes()).collect();
+            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(GRAY, 64, 48, &ramp).unwrap())).unwrap();
         }
         enc.flush().unwrap();
         let mut dec = fffmpeg_h264::H264Decoder::with_threads(&enc.params().clone(), 1).unwrap();
         dec.send_packet(&enc.receive_packet().unwrap()).unwrap();
         dec.flush().unwrap();
         let Frame::Video(v) = dec.receive_frame().unwrap() else { panic!("no picture") };
-        assert!(v.planes[1].data.iter().chain(&v.planes[2].data).all(|&c| c == 128));
+        for pl in &v.planes[1..] {
+            assert!(pl.data.as_chunks::<BYTES>().0.iter().all(|&c| Px::from_le_bytes(c) == MID));
+        }
     }
 
     #[test]
     fn bitrates_are_met() {
-        let stats = std::env::temp_dir().join(format!("fffh264-stats-{}", std::process::id()));
+        let stats = std::env::temp_dir().join(format!("fffh264-stats-{DEPTH}-{}", std::process::id()));
         let stats = stats.to_str().unwrap();
         for preset in ["ultrafast", "veryfast", "medium"] {
             let rate = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64 * 25.0;
@@ -1842,7 +1969,7 @@ mod tests {
             &[("b", "300000")],
             &[("b", "200000"), ("maxrate", "200000"), ("bufsize", "100000")],
             &[("crf", "20"), ("maxrate", "400000"), ("bufsize", "300000")],
-            &[("qp", "0")],
+            &[("qp", "1")],
         ];
         const SIZES: [(usize, usize); 8] =
             [(2, 2), (16, 16), (18, 14), (2, 64), (66, 2), (130, 98), (82, 50), (322, 242)];
@@ -1906,7 +2033,15 @@ mod tests {
                 data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
             })
             .collect();
-        let want: Vec<u64> = cases.iter().map(|c| c.1).collect();
+        let deep = [
+            0xd29a_6e24_e1c9_4a7d,
+            0x02b0_3199_996d_b44b,
+            0x56b9_a50b_10bd_43f0,
+            0x792c_0e8c_5aa0_2e29,
+            0x1976_a36b_e67b_dc2e,
+            0x7a8d_8722_856b_3822,
+        ];
+        let want: Vec<u64> = if DEPTH == 8 { cases.iter().map(|c| c.1).collect() } else { deep.to_vec() };
         assert_eq!(got, want, "{got:#x?}");
     }
 
@@ -1928,17 +2063,149 @@ mod tests {
         }
     }
 
+    /// 4:2:2 and 4:4:4: the native decoder reproduces the reconstruction, whatever the number of
+    /// threads.
+    #[test]
+    fn more_chroma() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[("preset", "ultrafast"), ("crf", "23")],
+            &[("preset", "superfast"), ("crf", "30")],
+            &[("preset", "veryfast"), ("crf", "4")],
+            &[("preset", "medium"), ("crf", "20")],
+            &[("preset", "medium"), ("crf", "24"), ("coder", "cavlc")],
+            &[("preset", "slower"), ("qp", "40")],
+            &[("preset", "veryfast"), ("tune", "zerolatency"), ("intra-refresh", "1"), ("g", "8")],
+        ];
+        for (format, w, h) in [(FORMAT422, 178, 146), (FORMAT422, 178, 145), (FORMAT444, 175, 143)] {
+            let cw = if format == FORMAT444 { w } else { w / 2 };
+            let more = |n: usize| {
+                let f = picture(w + 1 & !1, h + 1 & !1, n);
+                let mut out = VideoFrame::new(format, w, h);
+                for (pl, (d, s)) in out.planes.iter_mut().zip(&f.planes).enumerate() {
+                    for y in 0..h {
+                        // (rows and columns of chroma out of order: detail 4:2:0 could not hold)
+                        let mix = |i: usize, n: usize| (i / 2 + (i & 1) * 3).min(n / 2 - 1);
+                        let from = if pl == 0 { y } else { mix(y, h) };
+                        for x in 0..if pl == 0 { w } else { cw } {
+                            let at = if pl == 0 || format == FORMAT422 { x } else { mix(x, w) };
+                            let px = &s.data[from * s.stride + at * BYTES..][..BYTES];
+                            d.data[y * d.stride + x * BYTES..][..BYTES].copy_from_slice(px);
+                        }
+                    }
+                }
+                (out.pts, out.time_base) = (f.pts, f.time_base);
+                out
+            };
+            for opts in cases {
+                let run = |threads: &str| {
+                    let mut o = opts.to_vec();
+                    o.extend([("verify", "1"), ("threads", threads)]);
+                    let mut cfg = config(w, h, &o);
+                    cfg.params.pix_fmt = Some(format);
+                    let mut enc = H264Encoder::new(&cfg).unwrap();
+                    assert_eq!(enc.params().pix_fmt, Some(format));
+                    let mut out = Vec::new();
+                    for n in 0..12 {
+                        enc.send_frame(&Frame::Video(more(n))).unwrap_or_else(|e| panic!("{format} {o:?}: {e}"));
+                    }
+                    enc.flush().unwrap_or_else(|e| panic!("{format} {o:?}: {e}"));
+                    while let Ok(p) = enc.receive_packet() {
+                        out.extend_from_slice(&p.data);
+                    }
+                    out
+                };
+                let one = run("1");
+                assert!(!one.is_empty());
+                assert!(one == run("4"), "{format} {opts:?}");
+            }
+            let mut cfg = config(w, h, &[]);
+            cfg.params.pix_fmt = Some(format);
+            cfg.options.set("profile", "high10");
+            let e = H264Encoder::new(&cfg).err().expect("no such video in this profile").to_string();
+            assert!(e.contains(if format == FORMAT444 { "high444" } else { "high422" }), "{e}");
+        }
+    }
+
+    /// The lowest quantiser is lossless, in every format, whatever the number of threads.
+    #[test]
+    fn lossless() {
+        for (format, w, h) in [(FORMAT, 98, 66), (FORMAT422, 98, 65), (FORMAT444, 97, 65)] {
+            for preset in ["ultrafast", "superfast", "veryfast", "medium", "slower"] {
+                for more in [&[][..], &[("coder", "cavlc")], &[("bf", "0"), ("refs", "3")]] {
+                    let run = |threads: &str| {
+                        let mut o = vec![("preset", preset), ("qp", "0"), ("threads", threads)];
+                        o.extend(more);
+                        let mut cfg = config(w, h, &o);
+                        cfg.params.pix_fmt = Some(format);
+                        let mut enc = H264Encoder::new(&cfg).unwrap();
+                        assert_eq!(enc.params().profile, Some(244));
+                        let mut sent = Vec::new();
+                        for n in 0..6 {
+                            let f = picture(w + 1 & !1, h + 1 & !1, n);
+                            let mut out = VideoFrame::new(format, w, h);
+                            for (d, s) in out.planes.iter_mut().zip(&f.planes) {
+                                let row = d.stride.min(s.stride);
+                                let rows = s.data.len() / s.stride;
+                                for (y, d) in d.data.chunks_mut(d.stride).enumerate() {
+                                    let s = &s.data[y % rows * s.stride..][..s.stride];
+                                    // (Chroma that is wider than 4:2:0 repeats itself.)
+                                    for (x, v) in d.iter_mut().enumerate() {
+                                        *v = s[x % row.max(1) % s.len()];
+                                    }
+                                }
+                            }
+                            (out.pts, out.time_base) = (f.pts, f.time_base);
+                            sent.push(out.to_packed_bytes());
+                            enc.send_frame(&Frame::Video(out)).unwrap();
+                        }
+                        enc.flush().unwrap();
+                        let mut dec = fffmpeg_h264::H264Decoder::new(enc.params()).unwrap();
+                        let (mut stream, mut got) = (Vec::new(), Vec::new());
+                        while let Ok(p) = enc.receive_packet() {
+                            stream.extend_from_slice(&p.data);
+                            dec.send_packet(&p).unwrap();
+                        }
+                        dec.flush().unwrap();
+                        while let Ok(Frame::Video(f)) = dec.receive_frame() {
+                            got.push(f.to_packed_bytes());
+                        }
+                        assert!(got == sent, "{format} {o:?}");
+                        stream
+                    };
+                    assert!(run("1") == run("4"), "{format} {preset} {more:?}");
+                }
+            }
+        }
+        let e =
+            H264Encoder::new(&config(64, 48, &[("qp", "0"), ("profile", if DEPTH > 8 { "high10" } else { "high" })]))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(e.contains("lossless"), "{e}");
+        // CRF 0 is lossless with 8 bits, as with libx264.
+        let p = Params::from_config(&config(64, 48, &[("crf", "0")])).unwrap();
+        assert_eq!(p.lossless, DEPTH == 8);
+    }
+
     #[test]
     fn unsupported_input_is_rejected_with_a_reason() {
         let mut cfg = config(64, 48, &[]);
-        cfg.params.pix_fmt = Some(PixelFormat::Yuv444p);
-        let e = H264Encoder::new(&cfg).err().expect("4:4:4 must be rejected").to_string();
+        cfg.params.pix_fmt = Some(PixelFormat::Yuv411p);
+        let e = H264Encoder::new(&cfg).err().expect("4:1:1 must be rejected").to_string();
         assert!(e.contains("yuv420p"), "{e}");
         let e = H264Encoder::new(&config(63, 48, &[])).err().expect("odd width must be rejected").to_string();
         assert!(e.contains("even"), "{e}");
+        if DEPTH > 8 {
+            for profile in ["high", "main", "baseline"] {
+                let mut cfg = config(64, 48, &[]);
+                cfg.options.set("profile", profile);
+                let e = H264Encoder::new(&cfg).err().expect("no such profile with 10 bits").to_string();
+                assert!(e.contains("high10"), "{e}");
+            }
+        }
         let e = H264Encoder::new(&config(64, 48, &[("preset", "ludicrous")])).err().unwrap().to_string();
         assert!(e.contains("ultrafast"), "{e}");
-        let e = H264Encoder::new(&config(64, 48, &[("profile", "high444")])).err().unwrap().to_string();
+        let e = H264Encoder::new(&config(64, 48, &[("profile", "cavlc444")])).err().unwrap().to_string();
         assert!(e.contains("baseline"), "{e}");
         // A frame that does not match the opened size.
         let mut enc = H264Encoder::new(&config(64, 48, &[])).unwrap();
@@ -1947,6 +2214,11 @@ mod tests {
 
     #[test]
     fn profile_constraints_are_applied() {
+        if DEPTH > 8 {
+            let p = Params::from_config(&config(64, 48, &[("preset", "ultrafast")])).unwrap();
+            assert_eq!((p.profile.idc(), p.depth, p.qmin), (110, 10, -12));
+            return;
+        }
         let p = Params::from_config(&config(64, 48, &[("profile", "baseline")])).unwrap();
         assert!(!p.cabac && p.bframes == 0 && !p.t8x8);
         let p = Params::from_config(&config(64, 48, &[("profile", "main")])).unwrap();
@@ -1972,7 +2244,7 @@ mod tests {
         .unwrap();
         assert_eq!((q.keyint, q.min_keyint, q.bframes, q.refs, q.mbtree, q.cabac), (48, 12, 2, 4, false, false));
         assert_eq!((q.vbv_maxrate, q.vbv_bufsize), (5_000_000, 8_000_000));
-        assert_eq!(q.rc, RateControl::Cqp(30), "the parameter string wins over -crf");
+        assert_eq!(q.rc, RateControl::Cqp(30 - QP_BD), "the parameter string wins over -crf");
         assert_eq!(p(&[("x264-params", "bitrate=1500")]).unwrap().rc, RateControl::Abr(1_500_000));
         assert!(p(&[("x264-params", "no-deblock")]).is_ok_and(|p| !p.deblock));
         let e = p(&[("x264-params", "nonsense=3")]).err().unwrap().to_string();

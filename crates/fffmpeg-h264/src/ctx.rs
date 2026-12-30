@@ -9,7 +9,7 @@ use crate::bits::BitReader;
 use crate::cabac::{Cabac, NUM_CTX};
 use crate::dsp::Dsp;
 use crate::pic::{Mv, PicBuf, Picture, DONE};
-use crate::ps::Pps;
+use crate::ps::{Format, Pps};
 use crate::tables::{
     CHROMA_QP, FIELD4, FIELD4_T, FIELD8_CAVLC, FIELD8_T, SIG_CTX_8X8, SIG_CTX_8X8_FIELD, ZIGZAG4, ZIGZAG4_T,
     ZIGZAG8_CAVLC, ZIGZAG8_T,
@@ -196,6 +196,16 @@ pub fn frame_planes_possible(mb_w: usize, crop: [usize; 4]) -> bool {
     crop[0] == 0 && crop[1] == 0 && crop[2] == 0 && PicBuf::luma_stride(mb_w) == mb_w * 16
 }
 
+/// First byte of a row, first row, bytes per row and rows of the visible part of the
+/// planes of a picture.
+fn visible(buf: &PicBuf, crop: [usize; 4]) -> [(usize, usize, usize, usize); 3] {
+    let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
+    let (cw, ch) = buf.format.mb_chroma();
+    let (sx, sy, px) = ((cw == 8) as usize, (ch == 8) as usize, buf.format.px());
+    let chroma = ((crop[0] >> sx) << px, crop[2] >> sy, w.div_ceil(1 << sx) << px, h.div_ceil(1 << sy));
+    [(crop[0] << px, crop[2], w << px, h), chroma, chroma]
+}
+
 /// The visible part of a finished picture as planes that keep `buf` alive, if its rows
 /// follow each other without gaps ([`frame_planes_possible`], but rows cut off at the top
 /// do no harm).
@@ -203,17 +213,15 @@ pub fn frame_planes_possible(mb_w: usize, crop: [usize; 4]) -> bool {
 /// # Safety
 /// The picture is finished, and nobody writes to the buffer before the planes are gone.
 pub unsafe fn lend_planes(buf: &Arc<PicBuf>, crop: [usize; 4]) -> Option<Vec<Plane>> {
-    if crop[0] != 0 || crop[1] != 0 || buf.ls != buf.mb_w * 16 {
+    if crop[0] != 0 || crop[1] != 0 || PicBuf::luma_stride(buf.mb_w) != buf.mb_w * 16 {
         return None;
     }
-    let h = buf.mb_h * 16 - crop[2] - crop[3];
-    let dims = [(buf.ls, crop[2], h), (buf.cs, crop[2] / 2, h.div_ceil(2)), (buf.cs, crop[2] / 2, h.div_ceil(2))];
-    let lend = |(i, &(w, y, rows)): (usize, &(usize, usize, usize))| {
+    let lend = |(i, &(_, y, w, rows)): (usize, &(usize, usize, usize, usize))| {
         // SAFETY: rows of the picture; the rest is up to the caller.
         let data = unsafe { Samples::lent(buf.row(i, 0, y, w * rows).as_ptr(), w * rows, buf.clone()) };
         Plane { data, stride: w }
     };
-    Some(dims.iter().enumerate().map(lend).collect())
+    Some(visible(buf, crop).iter().enumerate().map(lend).collect())
 }
 
 /// Give planes from [`alloc_frame_planes`] the length of the visible rows.
@@ -285,11 +293,8 @@ fn stream_rows_done() {
 /// on three x86-64 server CPU models, that took 1 to 4 % less CPU time with four
 /// threads. With one thread it took about 1 % more, so that path copies normally.
 pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>, stream: bool) {
-    let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     planes.resize_with(3, || Plane { data: Default::default(), stride: 0 });
-    let dims = [(crop[0], crop[2], w, h), (crop[0] / 2, crop[2] / 2, cw, ch), (crop[0] / 2, crop[2] / 2, cw, ch)];
-    for (i, &(x0, y0, pw, ph)) in dims.iter().enumerate() {
+    for (i, &(x0, y0, pw, ph)) in visible(buf, crop).iter().enumerate() {
         let p = &mut planes[i];
         p.stride = pw;
         let data = p.data.to_mut();
@@ -340,12 +345,44 @@ pub struct WeightEntry {
 /// CABAC context offsets of `significant_coeff_flag` and `last_significant_coeff_flag`
 /// by block category (0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC,
 /// 4 chroma AC, 5 luma 8x8), for frame and field macroblocks.
-pub static SIG_BASE: [[u16; 6]; 2] = [[105, 120, 134, 149, 152, 402], [277, 292, 306, 321, 324, 436]];
-pub static LAST_BASE: [[u16; 6]; 2] = [[166, 181, 195, 210, 213, 417], [338, 353, 367, 382, 385, 451]];
+///
+/// In 4:4:4 video Cb has the categories 6 to 9 and Cr 10 to 13 (as 0, 1, 2 and 5 for luma),
+/// with contexts `PLANE_CTX` and twice that further on.
+pub static SIG_BASE: [[u16; 14]; 2] = [planes([105, 120, 134, 149, 152, 402]), planes([277, 292, 306, 321, 324, 436])];
+pub static LAST_BASE: [[u16; 14]; 2] = [planes([166, 181, 195, 210, 213, 417]), planes([338, 353, 367, 382, 385, 451])];
+/// Where the interleaved flags (see `cabac::slot`) of each category start.
+pub static MAP_BASE: [[u16; 14]; 2] = [maps(&SIG_BASE[0], 105), maps(&SIG_BASE[1], 277)];
 
-/// 16 byte aligned coefficient storage: 16 luma, 4 Cb and 4 Cr blocks of 16.
-#[repr(C, align(16))]
-pub struct Coefs(pub [i16; 24 * 16]);
+/// The categories of all planes from those of luma and 4:2:0 chroma.
+pub const fn planes(luma: [u16; 6]) -> [u16; 14] {
+    let mut t = [0; 14];
+    let mut cat = 0;
+    while cat < 14 {
+        t[cat] = if cat < 6 {
+            luma[cat]
+        } else {
+            luma[[0, 1, 2, 5][(cat - 6) % 4]] + (crate::cabac::PLANE_CTX * (1 + (cat - 6) / 4)) as u16
+        };
+        cat += 1;
+    }
+    t
+}
+
+const fn maps(sig: &[u16; 14], first: u16) -> [u16; 14] {
+    let mut t = [0; 14];
+    let mut cat = 0;
+    while cat < 14 {
+        let plane = if cat < 6 { 0 } else { (crate::cabac::PLANE_CTX * (1 + (cat - 6) / 4)) as u16 };
+        t[cat] = 2 * (sig[cat] - plane) - first + plane;
+        cat += 1;
+    }
+    t
+}
+
+/// Aligned coefficient storage: 16 luma, 4 Cb and 4 Cr blocks of 16. With `Ctx::ext`
+/// the coefficients are `i32` and there are 16 blocks of each plane.
+#[repr(C, align(64))]
+pub struct Coefs(pub [i16; 2 * 48 * 16]);
 
 /// Macroblock rows in the motion tables of a picture that no other picture predicts from.
 pub const WINDOW_ROWS: usize = 8;
@@ -370,6 +407,20 @@ pub struct Ctx {
     pub row_step: usize,
     pub xy_base: usize,
 
+    // ---- sample format (see `Format`) ----
+    pub format: Format,
+    /// Anything but 8-bit 4:2:0. The macroblock functions have a const parameter `X`
+    /// of the same meaning: with `X` the coefficients are 32 bits wide and the fields
+    /// below apply; without it they have the values of 8-bit 4:2:0.
+    pub ext: bool,
+    /// A sample takes `1 << px` bytes.
+    pub px: u32,
+    /// Added to the QPs of the syntax in `qp`, `qpc` and `qp_tab`.
+    pub qp_off: i32,
+    /// Size in samples of the chroma block of a macroblock.
+    pub mb_cw: usize,
+    pub mb_ch: usize,
+
     // ---- current picture ----
     /// `PICT_FRAME`, `PICT_TOP` or `PICT_BOTTOM`.
     pub structure: u8,
@@ -379,7 +430,7 @@ pub struct Ctx {
     /// The sequence allows field coding; selects the macroblock decoding variant that
     /// copes with fields and with references of another structure.
     pub il: bool,
-    /// Sample (0, 0) of the frame and its strides.
+    /// Sample (0, 0) of the frame and its strides (in bytes, as all strides).
     pub frame_planes: [*mut u8; 3],
     pub frame_ls: isize,
     pub frame_cs: isize,
@@ -422,6 +473,9 @@ pub struct Ctx {
     pub cbp_tab: Vec<u16>,
     /// Coefficient counts per 4x4 block: luma in decoding order, then Cb, then Cr.
     pub nnz_tab: Vec<[u8; 24]>,
+    /// The same for Cb and Cr of 4:2:2 and 4:4:4, blocks in raster order, four to a row
+    /// (4:2:2 uses two of them).
+    pub nnzc_tab: Vec<[[u8; 16]; 2]>,
     /// Bit `4 * y + x` set when the transform block covering luma 4x4 block (x, y) has coefficients.
     pub nz_mask: Vec<u16>,
     /// Intra NxN prediction modes: bottom row (4), then right column (4).
@@ -541,8 +595,9 @@ pub struct Ctx {
     pub scan4_dc: &'static [u8; 16],
     pub scan8: &'static [u8; 64],
     pub scan8_cavlc: &'static [[u8; 16]; 4],
-    pub sig_base: &'static [u16; 6],
-    pub last_base: &'static [u16; 6],
+    pub sig_base: &'static [u16; 14],
+    pub map_base: &'static [u16; 14],
+    pub last_base: &'static [u16; 14],
     pub sig8: &'static [u8; 63],
     pub qp: i32,
     pub qpc: [i32; 2],
@@ -572,18 +627,28 @@ pub struct Ctx {
     pub ipred_cache: [i8; 40],
     /// Luma rows 1..=4 as in the other caches; Cb at `49 + x + 8 * y`, Cr at `53 + x + 8 * y`.
     pub nnz_cache: [u8; 64],
+    /// Chroma of 4:2:2 and 4:4:4, laid out as the luma rows of `nnz_cache`.
+    pub nnzc_cache: [[u8; 40]; 2],
     /// Total coefficients of each 8x8 luma block when the 8x8 transform is used.
     pub nnz8: [u8; 4],
+    /// The same of Cb and Cr in 4:4:4 video.
+    pub nnzc8: [[u8; 4]; 2],
+    /// Intra16x16 DC levels of Cb and Cr in 4:4:4 video.
+    pub plane_dc32: [[i32; 16]; 2],
     pub coef: Box<Coefs>,
     pub luma_dc: [i16; 16],
     pub chroma_dc: [[i16; 4]; 2],
+    /// `luma_dc` and `chroma_dc` with `ext`.
+    pub luma_dc32: [i32; 16],
+    pub chroma_dc32: [[i32; 8]; 2],
     pub luma_dc_nz: bool,
     pub chroma_dc_nz: [bool; 2],
-    /// Scratch for the second prediction of weighted bi-prediction (16 rows at `ls`).
-    pub tmp: Vec<u8>,
+    /// Scratch for the second prediction of weighted bi-prediction (16 rows at `ls`;
+    /// in words, for the alignment).
+    pub tmp: Vec<u64>,
     /// Scratch for prediction blocks that reach over the left or right picture edge
     /// (21 rows at `ls`).
-    pub edge: Vec<u8>,
+    pub edge: Vec<u64>,
     /// Motion tables for pictures that no other picture predicts from (see `PicBuf`
     /// for the layout); allocated on first use.
     pub own_mv: Vec<Mv>,
@@ -615,7 +680,7 @@ pub fn fill_rect<T: Copy>(c: &mut [T; 40], idx: usize, w: usize, h: usize, v: T)
 /// The luma blocks of the macroblock with coefficients, from `nnz_cache`: bit
 /// `4 * y + x` for the block in column `x`, row `y`.
 #[inline(always)]
-pub fn coded_blocks(c: &[u8; 64]) -> u16 {
+pub fn coded_blocks<const N: usize>(c: &[u8; N]) -> u16 {
     let mut mask = 0;
     for y in 0..4 {
         let row = u32::from_le_bytes([c[12 + 8 * y], c[13 + 8 * y], c[14 + 8 * y], c[15 + 8 * y]]);
@@ -625,6 +690,18 @@ pub fn coded_blocks(c: &[u8; 64]) -> u16 {
         mask |= ((set.wrapping_mul(0x0020_4081) >> 28) as u16) << (4 * y);
     }
     mask
+}
+
+/// Chroma QP (without the offset of the bit depth) that belongs to luma QP `qp`;
+/// `qp_off`: 6 for every bit above 8.
+#[inline(always)]
+pub fn chroma_qp_deep(qp: i32, offset: i32, qp_off: i32) -> i32 {
+    let q = (qp + offset).max(-qp_off).min(51);
+    if q < 0 {
+        q
+    } else {
+        CHROMA_QP[q as usize] as i32
+    }
 }
 
 /// Cache index of each of the 24 coefficient blocks in `nnz_cache`.
@@ -642,6 +719,12 @@ impl Ctx {
             fmb_h: 0,
             mbs: 0,
             mb_h: 0,
+            format: Format::YUV420P8,
+            ext: false,
+            px: 0,
+            qp_off: 0,
+            mb_cw: 8,
+            mb_ch: 8,
             pic_rows: 0,
             pic_mbs: 0,
             row_step: 0,
@@ -672,6 +755,7 @@ impl Ctx {
             qp_tab: Vec::new(),
             cbp_tab: Vec::new(),
             nnz_tab: Vec::new(),
+            nnzc_tab: Vec::new(),
             nz_mask: Vec::new(),
             ipred_tab: Vec::new(),
             chroma_mode_tab: Vec::new(),
@@ -736,6 +820,7 @@ impl Ctx {
             scan8: &ZIGZAG8_T,
             scan8_cavlc: &ZIGZAG8_CAVLC,
             sig_base: &SIG_BASE[0],
+            map_base: &MAP_BASE[0],
             last_base: &LAST_BASE[0],
             sig8: &SIG_CTX_8X8,
             qp: 26,
@@ -761,10 +846,15 @@ impl Ctx {
             direct_uniform: false,
             ipred_cache: [-1; 40],
             nnz_cache: [0; 64],
+            nnzc_cache: [[0; 40]; 2],
+            nnzc8: [[0; 4]; 2],
+            plane_dc32: [[0; 16]; 2],
             nnz8: [0; 4],
-            coef: Box::new(Coefs([0; 24 * 16])),
+            coef: Box::new(Coefs([0; 2 * 48 * 16])),
             luma_dc: [0; 16],
             chroma_dc: [[0; 4]; 2],
+            luma_dc32: [0; 16],
+            chroma_dc32: [[0; 8]; 2],
             luma_dc_nz: false,
             chroma_dc_nz: [false; 2],
             tmp: Vec::new(),
@@ -778,8 +868,14 @@ impl Ctx {
         }
     }
 
-    /// Size the per-picture tables for a new sequence (`mb_h`: frame height).
-    pub fn set_geometry(&mut self, mb_w: usize, mb_h: usize, ls: usize) {
+    /// Size the per-picture tables for a new sequence (`mb_h`: frame height; `ls`: luma
+    /// stride in bytes).
+    pub fn set_geometry(&mut self, mb_w: usize, mb_h: usize, ls: usize, format: Format) {
+        self.format = format;
+        self.ext = format.ext();
+        self.px = format.px();
+        self.qp_off = format.qp_offset();
+        (self.mb_cw, self.mb_ch) = format.mb_chroma();
         self.mb_w = mb_w;
         self.fmb_h = mb_h;
         self.mb_h = mb_h;
@@ -789,6 +885,7 @@ impl Ctx {
         self.qp_tab = vec![0; n];
         self.cbp_tab = vec![0; n];
         self.nnz_tab = vec![[0; 24]; n];
+        self.nnzc_tab = if self.format.chroma >= 2 { vec![[[0; 16]; 2]; n] } else { Vec::new() };
         self.nz_mask = vec![0; n];
         self.ipred_tab = vec![[2; 8]; n];
         self.chroma_mode_tab = vec![0; n];
@@ -797,8 +894,8 @@ impl Ctx {
         self.still_tab = vec![0; n];
         self.quiet_tab = vec![false; n];
         // Rows of a field are two frame rows apart.
-        self.tmp = vec![0; 2 * ls * 16 + 64];
-        self.edge = vec![0; 2 * ls * 21 + 64];
+        self.tmp = vec![0; ls * 4 + 8];
+        self.edge = vec![0; (ls * 21).div_ceil(4) + 8];
         self.own_mv = Vec::new();
     }
 
@@ -806,8 +903,8 @@ impl Ctx {
     /// caller keeps `pic` alive and gives this context sole write access to it until
     /// [`Ctx::end_picture`] returns.
     pub fn begin_picture(&mut self, pic: &PicBuf, st: &PicStart) {
-        if self.mb_w != pic.mb_w || self.fmb_h != pic.mb_h {
-            self.set_geometry(pic.mb_w, pic.mb_h, pic.ls);
+        if self.mb_w != pic.mb_w || self.fmb_h != pic.mb_h || self.format != pic.format {
+            self.set_geometry(pic.mb_w, pic.mb_h, pic.ls, pic.format);
         }
         self.frame_planes = [pic.plane(0), pic.plane(1), pic.plane(2)];
         self.cur_mv = pic.mv();
@@ -824,11 +921,11 @@ impl Ctx {
     /// Decode the next picture straight into the spare capacity of `planes` (allocated
     /// by [`alloc_frame_planes`] for this geometry), which must stay untouched until
     /// [`Ctx::end_picture`] returns; the two fields of a frame go into the same planes.
-    /// Only for pictures that are not used for reference: their motion data stays in
-    /// this context.
+    /// Only for 8-bit 4:2:0 pictures that are not used for reference: their motion data
+    /// stays in this context.
     pub fn begin_frame(&mut self, planes: &mut [Plane], mb_w: usize, mb_h: usize, st: &PicStart) {
-        if self.mb_w != mb_w || self.fmb_h != mb_h {
-            self.set_geometry(mb_w, mb_h, PicBuf::luma_stride(mb_w));
+        if self.mb_w != mb_w || self.fmb_h != mb_h || self.ext {
+            self.set_geometry(mb_w, mb_h, PicBuf::luma_stride(mb_w), Format::YUV420P8);
         }
         // No other picture reads the motion of this one, and within it only the rows
         // that are not deblocked yet are needed.
@@ -931,8 +1028,8 @@ impl Ctx {
     }
 
     fn begin_common(&mut self, st: &PicStart) {
-        self.frame_ls = PicBuf::luma_stride(self.mb_w) as isize;
-        self.frame_cs = self.frame_ls / 2;
+        self.frame_ls = (PicBuf::luma_stride(self.mb_w) << self.px) as isize;
+        self.frame_cs = self.frame_ls * self.mb_cw as isize / 16;
         self.structure = st.structure;
         self.mbaff = st.mbaff && st.structure == PICT_FRAME;
         self.second_field = st.second_field;
@@ -999,6 +1096,7 @@ impl Ctx {
         self.scan8 = [&ZIGZAG8_T, &FIELD8_T][f];
         self.scan8_cavlc = [&ZIGZAG8_CAVLC, &FIELD8_CAVLC][f];
         self.sig_base = &SIG_BASE[f];
+        self.map_base = &MAP_BASE[f];
         self.last_base = &LAST_BASE[f];
         self.sig8 = [&SIG_CTX_8X8, &SIG_CTX_8X8_FIELD][f];
     }
@@ -1050,14 +1148,11 @@ impl Ctx {
                 self.slice_table[xy] = u32::MAX;
                 // SAFETY: the macroblock lies inside the current picture, `xy < mbs`.
                 unsafe {
-                    for r in 0..16 {
-                        let row = self.cur_planes[0].offset((y * 16 + r) as isize * self.ls + (x * 16) as isize);
-                        std::ptr::write_bytes(row, 0, 16);
-                    }
-                    for p in 1..3 {
-                        for r in 0..8 {
-                            let row = self.cur_planes[p].offset((y * 8 + r) as isize * self.cs + (x * 8) as isize);
-                            std::ptr::write_bytes(row, 0, 8);
+                    for p in 0..3 {
+                        let (w, h, stride) = if p == 0 { (16, 16, self.ls) } else { (self.mb_cw, self.mb_ch, self.cs) };
+                        for r in 0..h {
+                            let at = (y * h + r) as isize * stride + ((x * w) << self.px) as isize;
+                            std::ptr::write_bytes(self.cur_planes[p].offset(at), 0, w << self.px);
                         }
                     }
                     *self.cur_mb_type.add(xy) = MB_I16 | self.type_or;
@@ -1181,8 +1276,14 @@ impl Ctx {
         self.ref_avail[rs][list][r] = avail;
     }
 
+    /// Set the QP (without the offset of the bit depth, as in the syntax).
     #[inline(always)]
-    pub fn set_qp(&mut self, qp: i32) {
+    pub fn set_qp<const X: bool>(&mut self, qp: i32) {
+        if X {
+            self.qp = qp + self.qp_off;
+            self.qpc = self.chroma_qp_offset.map(|o| chroma_qp_deep(qp, o, self.qp_off) + self.qp_off);
+            return;
+        }
         self.qp = qp;
         self.qpc = [
             CHROMA_QP[(qp + self.chroma_qp_offset[0]).clamp(0, 51) as usize] as i32,
@@ -1243,6 +1344,49 @@ impl Ctx {
             self.ia_top = self.top_type != 0;
             self.ia_topleft = self.topleft_type != 0;
             self.ia_topright = self.topright_type != 0;
+        }
+    }
+
+    /// [`Ctx::fill_nnz_cache`] for the chroma of 4:2:2 and 4:4:4, whose blocks have the rows
+    /// of luma; also clears the counts of the current macroblock.
+    pub fn fill_nnzc_cache(&mut self, unavailable: u8) {
+        for p in 0..2 {
+            let c = &mut self.nnzc_cache[p];
+            // The last column that 4:2:2 uses is the second one.
+            let last = self.mb_cw / 4 - 1;
+            for i in 0..4 {
+                c[4 + i] = if self.top_type != 0 { self.nnzc_tab[self.top_xy][p][12 + i] } else { unavailable };
+                c[11 + 8 * i] = if self.left_type != 0 {
+                    self.nnzc_tab[self.left_xy[i >> 1]][p][4 * self.left_rows[i] as usize + last]
+                } else {
+                    unavailable
+                };
+                c[12 + 8 * i..16 + 8 * i].fill(0);
+            }
+        }
+    }
+
+    /// 4:4:4 video with CABAC, a macroblock with the 8x8 transform: `coded_block_flag` of its
+    /// 8x8 blocks is predicted from 8x8 blocks only (clause 9.3.3.1.1.9): neighbours with the
+    /// 4x4 transform count as blocks without coefficients.
+    pub fn only_8x8_neighbours(&mut self) {
+        let small = |t: u16| t != 0 && t & (MB_T8X8 | MB_PCM) == 0;
+        let left = if self.mbaff {
+            std::array::from_fn(|h| self.left_type != 0 && small(self.type_of(self.left_xy[h])))
+        } else {
+            [small(self.left_type); 2]
+        };
+        let top = small(self.top_type);
+        let [cb, cr] = &mut self.nnzc_cache;
+        for c in [&mut self.nnz_cache[..], &mut cb[..], &mut cr[..]] {
+            if top {
+                c[4..8].fill(0);
+            }
+            for i in 0..4 {
+                if left[i >> 1] {
+                    c[11 + 8 * i] = 0;
+                }
+            }
         }
     }
 
@@ -1518,6 +1662,15 @@ impl Ctx {
             mask = coded_blocks(c);
         }
         self.nz_mask[xy] = mask;
+    }
+
+    /// Store the counts of `nnzc_cache`.
+    pub fn write_back_nnzc(&mut self) {
+        for (c, t) in self.nnzc_cache.iter().zip(&mut self.nnzc_tab[self.mb_xy]) {
+            for y in 0..4 {
+                t[4 * y..4 * y + 4].copy_from_slice(&c[12 + 8 * y..16 + 8 * y]);
+            }
+        }
     }
 
     /// Store motion data of list `list` from the caches into the current picture.
