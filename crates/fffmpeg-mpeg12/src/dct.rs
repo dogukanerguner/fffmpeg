@@ -117,11 +117,17 @@ pub(crate) fn reconstruct_known<const WIDE: bool, const ADD: bool>(
     if places & 0b100_100 == 0 {
         return arm::reconstruct_low::<ADD>(block, out, stride);
     }
+    #[cfg(target_arch = "x86_64")]
+    if WIDE && places & 0b100_100 == 0 {
+        #[allow(unsafe_code)]
+        // SAFETY: the caller promises AVX2.
+        return unsafe { x86::reconstruct_low::<ADD>(block, out, stride) };
+    }
     reconstruct::<WIDE, ADD>(block, out, stride)
 }
 
 /// The first pass for the last coefficient being 1 and the only one of its row.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const LAST_ROW: [i32; 8] = {
     let (w, mut r) = ([W7, -W5, W3, -W1, W1, -W3, W5, -W7], [0; 8]);
     let mut x = 0;
@@ -131,7 +137,19 @@ const LAST_ROW: [i32; 8] = {
     }
     r
 };
-/// The most that this adds to a sum of the second pass.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+/// What the last coefficient, if it is 1, adds to the odd sums of the second pass.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const LAST: [[[i32; 8]; 4]; 2] = {
+    let (w, mut t) = ([W7, -W5, W3, -W1], [[[0; 8]; 4]; 2]);
+    let mut i = 0;
+    while i < 32 {
+        t[1][i / 8][i % 8] = w[i / 8] * LAST_ROW[i % 8];
+        i += 1;
+    }
+    t
+};
+/// The most that [`LAST_ROW`] adds to a sum of the second pass.
 const LAST_MOST: i32 = W1 * 11;
 
 /// A block with a DC coefficient, and perhaps 1 as its last one; false if that would show.
@@ -205,7 +223,6 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
-        assert!(stride < 1 << 32 && out.len() >= stride * 7 + 8);
         // SAFETY: `k` is below 8.
         let row = |k: usize| unsafe { _mm_loadu_si128(block.as_ptr().add(k * 8).cast()) };
         let both = |k: usize| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(k)), row(k + 4));
@@ -235,6 +252,14 @@ mod x86 {
             _mm256_unpackhi_epi64(c, d),
         ];
         let r = sums(t, COL_BIAS);
+        put::<ADD>(r, out, stride);
+    }
+
+    /// Shift the sums of the second pass, and store or add them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn put<const ADD: bool>(r: [__m256i; 8], out: &mut [u8], stride: usize) {
+        assert!(stride < 1 << 32 && out.len() >= stride * 7 + 8);
         let to = out.as_mut_ptr();
         let line = |y: usize| {
             let v = _mm256_packs_epi32(_mm256_srai_epi32::<COL_SHIFT>(r[y]), _mm256_srai_epi32::<COL_SHIFT>(r[y + 4]));
@@ -261,6 +286,64 @@ mod x86 {
                 _mm_storel_epi64(to.add((y + 5) * stride).cast(), _mm_unpackhi_epi64(high, high));
             }
         }
+    }
+
+    /// [`reconstruct`] for a block with coefficients in the first four columns and rows only,
+    /// and perhaps 1 as the last one.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn reconstruct_low<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+        const { assert!(DC_ROWS && ROW_SHIFT == 11) };
+        // two weights for each half
+        let two = |a: i32, b: i32, c: i32, d: i32| {
+            let (p, q) = (a & 0xffff | b << 16, c & 0xffff | d << 16);
+            _mm256_setr_epi32(p, p, p, p, q, q, q, q)
+        };
+        let add = |a, b| _mm256_add_epi32(a, b);
+        let sub = |a, b| _mm256_sub_epi32(a, b);
+        // SAFETY: `k` is below 4, and a row has eight coefficients.
+        let m = [0, 1, 2, 3].map(|k| unsafe { _mm_loadl_epi64(block.as_ptr().add(k * 8).cast()) });
+        let even = _mm256_broadcastsi128_si256(_mm_unpacklo_epi16(m[0], m[2]));
+        let odd = _mm256_broadcastsi128_si256(_mm_unpacklo_epi16(m[1], m[3]));
+        let bias = _mm256_set1_epi32(ROW_BIAS);
+        // the sums 0 | 1 and 2 | 3
+        let e01 = add(_mm256_madd_epi16(even, two(W4, W2, W4, W6)), bias);
+        let e23 = add(_mm256_madd_epi16(even, two(W4, -W6, W4, -W2)), bias);
+        let o01 = _mm256_madd_epi16(odd, two(W1, W3, W3, -W7));
+        let o23 = _mm256_madd_epi16(odd, two(W5, -W1, W7, -W5));
+        // Of two sums each the 16 bits above the shift; then for each sample the coefficients
+        // 0, 2, 1 and 3 of the next pass.
+        let turn = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15));
+        let low = |a: __m256i, b: __m256i| {
+            let v = _mm256_blend_epi16::<0b1010_1010>(
+                _mm256_srli_epi32::<ROW_SHIFT>(a),
+                _mm256_slli_epi32::<{ 16 - ROW_SHIFT }>(b),
+            );
+            _mm256_shuffle_epi8(v, turn)
+        };
+        // rows that have a DC coefficient only
+        let rest = _mm_or_si128(m[1], _mm_or_si128(m[2], m[3]));
+        let same = |v: __m128i| _mm256_broadcastq_epi64(_mm_shufflelo_epi16::<0b11_01_10_00>(v));
+        let alone = same(_mm_cmpeq_epi16(rest, _mm_setzero_si128()));
+        let eight = same(_mm_slli_epi16::<3>(m[0]));
+        // the samples 0, 2 | 1, 3 and 5, 7 | 4, 6
+        let a = _mm256_blendv_epi8(low(add(e01, o01), add(e23, o23)), eight, alone);
+        let b = _mm256_blendv_epi8(low(sub(e23, o23), sub(e01, o01)), eight, alone);
+        let (a, b) = (_mm256_castsi256_ps(a), _mm256_castsi256_ps(b));
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 6, 2, 7, 3);
+        let even = _mm256_permutevar8x32_epi32(_mm256_castps_si256(_mm256_shuffle_ps::<0b10_00_10_00>(a, b)), order);
+        let odd = _mm256_permutevar8x32_epi32(_mm256_castps_si256(_mm256_shuffle_ps::<0b11_01_11_01>(a, b)), order);
+        let last = &LAST[usize::from(block[63] != 0)];
+        let bias = _mm256_set1_epi32(COL_BIAS);
+        let e = [W2, W6, -W6, -W2].map(|w| add(_mm256_madd_epi16(even, two(W4, w, W4, w)), bias));
+        let o = [(W1, W3), (W3, -W7), (W5, -W1), (W7, -W5)].map(|(a, b)| _mm256_madd_epi16(odd, two(a, b, a, b)));
+        let mut r = [bias; 8];
+        for k in 0..4 {
+            // SAFETY: eight numbers each.
+            let o = add(o[k], unsafe { _mm256_loadu_si256(last[k].as_ptr().cast()) });
+            (r[k], r[7 - k]) = (add(e[k], o), sub(e[k], o));
+        }
+        put::<ADD>(r, out, stride);
     }
 }
 
@@ -309,17 +392,6 @@ mod arm {
             (sums(low, bias), sums(high, bias))
         }
     }
-
-    /// What the last coefficient, if it is 1, adds to the odd sums of the second pass.
-    const LAST: [[[i32; 8]; 4]; 2] = {
-        let (w, mut t) = ([W7, -W5, W3, -W1], [[[0; 8]; 4]; 2]);
-        let mut i = 0;
-        while i < 32 {
-            t[1][i / 8][i % 8] = w[i / 8] * LAST_ROW[i % 8];
-            i += 1;
-        }
-        t
-    };
 
     /// [`reconstruct`] for a block with coefficients in the first four columns and rows only,
     /// and perhaps 1 as the last one.
@@ -581,6 +653,15 @@ mod tests {
                     reconstruct_known::<false, false>(block, places, &mut b, 8);
                 }
                 assert_eq!(a, b, "{add} {block:?}");
+                #[cfg(target_arch = "x86_64")]
+                if crate::wide() {
+                    b = old;
+                    match add {
+                        true => reconstruct_known::<true, true>(block, places, &mut b, 8),
+                        false => reconstruct_known::<true, false>(block, places, &mut b, 8),
+                    }
+                    assert_eq!(a, b, "{add} {block:?}");
+                }
             }
         };
         for dc in -2048..2048 {

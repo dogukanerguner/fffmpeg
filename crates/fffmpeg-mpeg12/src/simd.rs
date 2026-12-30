@@ -133,6 +133,22 @@ pub(crate) fn squares(a: &[u8], step: usize, b: &[u8], pitch: usize) -> u32 {
     sum_of(t)
 }
 
+/// The sum of the differences of 16 rows of 16 samples (`a - b`), and that of their squares.
+#[inline(always)]
+pub(crate) fn sum_and_squares(a: &[u8], step: usize, b: &[u8], pitch: usize) -> (i32, i32) {
+    assert!(step.max(pitch) < 1 << 24 && a.len() >= step * 15 + 16 && b.len() >= pitch * 15 + 16);
+    let zero = pair(0, 0);
+    let (mut own, mut other, mut t) = (nothing(), nothing(), no_squares());
+    for y in 0..16 {
+        // SAFETY: `y` is below 16; the lengths are checked above.
+        let (p, q) = unsafe { (load::<16>(a.as_ptr().add(y * step)), load::<16>(b.as_ptr().add(y * pitch))) };
+        own = differences(own, p, zero);
+        other = differences(other, q, zero);
+        t = squared(t, p, q);
+    }
+    (total_of(own) as i32 - total_of(other) as i32, sum_of(t) as i32)
+}
+
 /// The absolute differences of 8 rows of 8 samples from `left`, and of the 8 beside from `right`.
 #[inline(always)]
 pub(crate) fn sums_from(a: &[u8], pitch: usize, left: u8, right: u8) -> (u32, u32) {
@@ -143,6 +159,48 @@ pub(crate) fn sums_from(a: &[u8], pitch: usize, left: u8, right: u8) -> (u32, u3
         t = differences(t, unsafe { load::<16>(a.as_ptr().add(y * pitch)) }, from);
     }
     halves(t)
+}
+
+/// The differences of two blocks of eight columns and `h` (up to 16) rows, `u` and `v`, from
+/// what lies side by side in `patch`, 16 apart.
+#[inline(always)]
+pub(crate) fn sad_beside(u: &[u8], v: &[u8], pitch: usize, patch: &[u8; 256], h: usize) -> u32 {
+    let far = pitch < 1 << 24 && (1..=16).contains(&h);
+    assert!(far && u.len().min(v.len()) >= (h - 1) * pitch + 8);
+    let mut t = nothing();
+    for y in 0..h {
+        // SAFETY: `y` is below h; the lengths are checked above, and `patch` has 16 rows.
+        unsafe {
+            let own = beside(load::<8>(u.as_ptr().add(y * pitch)), load::<8>(v.as_ptr().add(y * pitch)));
+            t = differences(t, own, load::<16>(patch.as_ptr().add(y * 16)));
+        }
+    }
+    total_of(t)
+}
+
+/// The sums of the first eight rows of these blocks.
+#[inline(always)]
+pub(crate) fn sums_beside(u: &[u8], v: &[u8], pitch: usize) -> (u32, u32) {
+    assert!(pitch < 1 << 24 && u.len().min(v.len()) >= 7 * pitch + 8);
+    let (mut t, zero) = (nothing(), pair(0, 0));
+    for y in 0..8 {
+        // SAFETY: `y` is below 8; the lengths are checked above.
+        let own = unsafe { beside(load::<8>(u.as_ptr().add(y * pitch)), load::<8>(v.as_ptr().add(y * pitch))) };
+        t = differences(t, own, zero);
+    }
+    halves(t)
+}
+
+/// Every sample of `a` the mean of itself and that of `b`.
+#[inline(always)]
+pub(crate) fn average(a: &mut [u8; 256], b: &[u8; 256]) {
+    for y in 0..16 {
+        // SAFETY: both have 16 rows of 16.
+        unsafe {
+            let p = a.as_mut_ptr().add(y * 16);
+            store::<16>(p, mean(load::<16>(p), load::<16>(b.as_ptr().add(y * 16))));
+        }
+    }
 }
 
 /// [`sad`] of 16 rows or fewer at four places of `b` at once, without a limit.
@@ -1013,5 +1071,9 @@ mod tests {
         let pairs = (0..64).map(|i| (a[i / 8 * 20 + i % 8], b[i / 8 * 9 + i % 8]));
         assert_eq!(squares(&a, 20, &b, 9), pairs.map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum());
         assert_eq!(squares(&[255; 64], 8, &[0; 8], 0), 255 * 255 * 64);
+        let (a, b) = (noise(16 * 20), noise(16 * 17));
+        let pairs = || (0..256).map(|i| i32::from(a[i / 16 * 20 + i % 16]) - i32::from(b[i / 16 * 17 + i % 16]));
+        assert_eq!(sum_and_squares(&a, 20, &b, 17), (pairs().sum(), pairs().map(|d| d * d).sum()));
+        assert_eq!(sum_and_squares(&[0; 256], 16, &[255; 16], 0), (-255 * 256, 255 * 255 * 256));
     }
 }
