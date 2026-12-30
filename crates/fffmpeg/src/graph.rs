@@ -1084,6 +1084,12 @@ impl Graph {
             && self.nodes.iter().all(|n| n.name == "null")
     }
 
+    /// Does every picture that comes in go out in its size, at most in another pixel format?
+    pub fn only_formats(&self) -> bool {
+        let one = self.inputs.len() == 1 && self.outputs.len() == 1;
+        one && self.nodes.iter().all(|n| matches!(n.name.as_str(), "null" | "format"))
+    }
+
     /// Pass on pictures of any size, if there is no filter that looks at them.
     pub fn let_sizes_through(&mut self) -> bool {
         self.loose = self.nodes.iter().all(|n| n.name == "null");
