@@ -485,7 +485,7 @@ fn option_errors_and_forced_key_pictures() {
     };
     fails(&["-preset", "warp"], "ultrafast");
     fails(&["-tune", "speed"], "zerolatency");
-    fails(&["-profile:v", "high10"], "baseline");
+    fails(&["-profile:v", "cavlc444"], "baseline");
     fails(&["-level", "9.9"], "level");
     fails(&["-crf", "abc"], "crf");
     fails(&["-x264-params", "nonsense=1"], "nonsense");
@@ -582,4 +582,109 @@ fn default_software_encoder() {
     assert!(want == encode("b.h264", &["-c:v", "h264"]), "-c:v h264");
     assert!(want == encode("c.h264", &["-c:v", "libx264"]), "-c:v libx264");
     assert!(want == encode("d.h264", &[]), "no -c:v");
+}
+
+/// 4:2:2 pictures stay 4:2:2 (High 4:2:2) unless the command asks for something else.
+#[test]
+fn more_chroma() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("more-chroma");
+    let pattern = format!("testsrc2=s={W}x{H}:r=24");
+    for (fmt, profile) in [
+        ("yuv422p", "High 4:2:2"),
+        ("yuv422p10le", "High 4:2:2"),
+        ("yuv444p", "High 4:4:4 Predictive"),
+        ("yuv444p10le", "High 4:4:4 Predictive"),
+    ] {
+        let src = d.path(&format!("{fmt}.mkv"));
+        ffmpeg(&["-f", "lavfi", "-i", &pattern, "-frames:v", "24", "-pix_fmt", fmt, "-c:v", "ffv1", &src]);
+        for (i, options) in
+            [&[][..], &["-preset", "ultrafast"], &["-preset", "veryfast", "-coder", "cavlc"]].into_iter().enumerate()
+        {
+            let out = d.path(&format!("{fmt}{i}.mp4"));
+            let mut a = vec!["-i", &src, "-c:v", "libfffh264"];
+            a.extend_from_slice(options);
+            a.push(&out);
+            fff(&a);
+            assert_eq!(probe(&out, "stream=profile,pix_fmt"), format!("{profile},{fmt}"), "{options:?}");
+            let raw = |bin: &str| {
+                ok(bin, &["-v", "error", "-nostdin", "-i", &out, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", fmt, "-"])
+                    .stdout
+            };
+            let (theirs, ours) = (raw("ffmpeg"), raw(FFFMPEG));
+            let samples = if fmt.starts_with("yuv444") { 3 } else { 2 };
+            assert_eq!(theirs.len(), W * H * samples * 24 * if fmt.ends_with('p') { 1 } else { 2 });
+            assert!(theirs == ours, "{fmt} {options:?}: decoders disagree");
+        }
+        let out = d.path(&format!("{fmt}-420.mp4"));
+        fff(&["-i", &src, "-c:v", "libfffh264", "-pix_fmt", "yuv420p", &out]);
+        assert_eq!(probe(&out, "stream=profile,pix_fmt"), "High,yuv420p");
+    }
+}
+
+/// `-crf 0` and `-qp 0` give back the source.
+#[test]
+fn lossless() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("lossless");
+    let pattern = format!("testsrc2=s={W}x{H}:r=24");
+    for (fmt, rate) in [("yuv420p", "-crf"), ("yuv420p", "-qp"), ("yuv420p10le", "-qp"), ("yuv444p", "-crf")] {
+        let src = d.path(&format!("{fmt}.mkv"));
+        ffmpeg(&["-f", "lavfi", "-i", &pattern, "-frames:v", "24", "-pix_fmt", fmt, "-c:v", "ffv1", &src]);
+        let out = d.path(&format!("{fmt}{rate}.mp4"));
+        fff(&["-i", &src, "-c:v", "libfffh264", rate, "0", &out]);
+        assert_eq!(probe(&out, "stream=profile,pix_fmt"), format!("High 4:4:4 Predictive,{fmt}"));
+        let raw = |bin: &str, file: &str| {
+            ok(bin, &["-v", "error", "-nostdin", "-i", file, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", fmt, "-"])
+                .stdout
+        };
+        let want = raw("ffmpeg", &src);
+        assert!(!want.is_empty());
+        assert!(raw("ffmpeg", &out) == want && raw(FFFMPEG, &out) == want, "{fmt} {rate}");
+    }
+}
+
+/// 10-bit pictures stay 10-bit (High 10) unless the command asks for something else.
+#[test]
+fn ten_bits() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("ten-bits");
+    let src = d.path("src.mkv");
+    let pattern = format!("testsrc2=s={W}x{H}:r=24");
+    ffmpeg(&["-f", "lavfi", "-i", &pattern, "-frames:v", "24", "-pix_fmt", "yuv420p10le", "-c:v", "ffv1", &src]);
+    let raw = |bin: &str, file: &str| {
+        ok(
+            bin,
+            &["-v", "error", "-nostdin", "-i", file, "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"],
+        )
+        .stdout
+    };
+    for (i, (options, profile)) in [
+        (&[][..], "High 10,yuv420p10le"),
+        (&["-preset", "veryfast", "-coder", "cavlc"], "High 10,yuv420p10le"),
+        (&["-profile:v", "high10", "-preset", "ultrafast", "-qp", "30"], "High 10,yuv420p10le"),
+        (&["-pix_fmt", "yuv420p"], "High,yuv420p"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = d.path(&format!("{i}.mp4"));
+        let mut a = vec!["-i", &src, "-c:v", "libfffh264"];
+        a.extend_from_slice(options);
+        a.push(&out);
+        fff(&a);
+        assert_eq!(probe(&out, "stream=profile,pix_fmt"), profile, "{options:?}");
+        let (theirs, ours) = (raw("ffmpeg", &out), raw(FFFMPEG, &out));
+        assert_eq!(theirs.len(), W * H * 3 * 24);
+        assert!(theirs == ours, "{options:?}: decoders disagree");
+    }
+    let high =
+        run(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-c:v", "libfffh264", "-profile:v", "high", &d.path("x.mp4")]);
+    assert!(!high.status.success() && String::from_utf8_lossy(&high.stderr).contains("high10"));
 }

@@ -1761,13 +1761,18 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
     late
 }
 
+/// An output that browsers watch.
+fn to_browsers(o: &OutputPlan) -> bool {
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
+}
+
 /// An output whose viewers can ask for key pictures.
 fn takes_requests(o: &OutputPlan) -> bool {
     let serves = || {
         let flags = o.fo.get("rtsp_flags").is_some_and(|f| f.contains("listen"));
         o.format.name == "rtsp" && (flags || o.fo.get("listen_timeout").is_some())
     };
-    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip") || serves()
+    to_browsers(o) || serves()
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -5922,6 +5927,10 @@ fn run_plan(
             let mut accept: Vec<PixelFormat> = enc.pix_fmts.to_vec();
             if o.format.name == "yuv4mpegpipe" {
                 accept = fffmpeg_raw::y4m::Y4M_PIX_FMTS.to_vec();
+            }
+            if enc.id == CodecId::H264 && to_browsers(o) && accept.contains(&PixelFormat::Yuv420p) {
+                // Browsers play neither High 10 nor High 4:2:2, whatever the source is.
+                accept = vec![PixelFormat::Yuv420p];
             }
             if let Some(name) = o.fo.get_for("pix_fmt", st.ident) {
                 let (fmt, full) = PixelFormat::parse(if enc.id == CodecId::Png { big_endian(name) } else { name })

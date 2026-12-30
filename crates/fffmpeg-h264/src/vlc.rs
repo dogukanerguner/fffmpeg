@@ -123,6 +123,52 @@ pub static TOTAL_ZEROS_BITS: [&[u8]; 15] = [
 pub static CHROMA_DC_TOTAL_ZEROS_LEN: [&[u8]; 3] = [&[1, 2, 3, 3], &[1, 2, 2], &[1, 1]];
 pub static CHROMA_DC_TOTAL_ZEROS_BITS: [&[u8]; 3] = [&[1, 1, 1, 0], &[1, 1, 0], &[1, 0]];
 
+/// The same three for the eight DC coefficients of a 4:2:2 chroma block.
+#[rustfmt::skip]
+pub static CHROMA422_DC_TOKEN_LEN: [u8; 36] = [
+     1,  0,  0,  0,
+     7,  2,  0,  0,
+     7,  7,  3,  0,
+     9,  7,  7,  5,
+     9,  9,  7,  6,
+    10, 10,  9,  7,
+    11, 11, 10,  7,
+    12, 12, 11, 10,
+    13, 12, 12, 11,
+];
+
+#[rustfmt::skip]
+pub static CHROMA422_DC_TOKEN_BITS: [u8; 36] = [
+     1,  0,  0,  0,
+    15,  1,  0,  0,
+    14, 13,  1,  0,
+     7, 12, 11,  1,
+     6,  5, 10,  1,
+     7,  6,  4,  9,
+     7,  6,  5,  8,
+     7,  6,  5,  4,
+     7,  5,  4,  4,
+];
+
+pub static CHROMA422_DC_TOTAL_ZEROS_LEN: [&[u8]; 7] = [
+    &[1, 3, 3, 4, 4, 4, 5, 5],
+    &[3, 2, 3, 3, 3, 3, 3],
+    &[3, 3, 2, 2, 3, 3],
+    &[3, 2, 2, 2, 3],
+    &[2, 2, 2, 2],
+    &[2, 2, 1],
+    &[1, 1],
+];
+pub static CHROMA422_DC_TOTAL_ZEROS_BITS: [&[u8]; 7] = [
+    &[1, 2, 3, 2, 3, 1, 1, 0],
+    &[0, 1, 1, 4, 5, 6, 7],
+    &[0, 1, 1, 2, 6, 7],
+    &[6, 0, 1, 2, 7],
+    &[0, 1, 2, 3],
+    &[0, 1, 1],
+    &[0, 1],
+];
+
 pub static RUN_LEN: [&[u8]; 7] = [
     &[1, 1],
     &[1, 2, 2],
@@ -239,6 +285,8 @@ pub struct Tables {
     /// `total_zeros` by `total_coeff - 1`.
     pub total_zeros: Vec<Vlc>,
     pub chroma_dc_total_zeros: Vec<Vlc>,
+    pub chroma422_dc_token: Vlc,
+    pub chroma422_dc_total_zeros: Vec<Vlc>,
     /// `run_before` by `min(zeros_left, 7) - 1`.
     pub run: Vec<Vlc>,
 }
@@ -265,6 +313,10 @@ pub fn tables() -> &'static Tables {
         chroma_dc_total_zeros: (0..3)
             .map(|i| Vlc::build(3, &list_codes(CHROMA_DC_TOTAL_ZEROS_LEN[i], CHROMA_DC_TOTAL_ZEROS_BITS[i])))
             .collect(),
+        chroma422_dc_token: Vlc::build(8, &token_codes(&CHROMA422_DC_TOKEN_LEN, &CHROMA422_DC_TOKEN_BITS)),
+        chroma422_dc_total_zeros: (0..7)
+            .map(|i| Vlc::build(5, &list_codes(CHROMA422_DC_TOTAL_ZEROS_LEN[i], CHROMA422_DC_TOTAL_ZEROS_BITS[i])))
+            .collect(),
         run: (0..7).map(|i| Vlc::build(if i == 6 { 6 } else { 3 }, &list_codes(RUN_LEN[i], RUN_BITS[i]))).collect(),
     })
 }
@@ -282,7 +334,14 @@ mod tests {
         // `build` asserts prefix freeness; all these codes use (almost) the whole code space,
         // so a mistyped entry shows up as a collision or as a hole.
         let t = tables();
-        for v in t.total_zeros.iter().chain(&t.chroma_dc_total_zeros).chain(&t.run).chain(&t.coeff_token) {
+        for v in t
+            .total_zeros
+            .iter()
+            .chain(&t.chroma_dc_total_zeros)
+            .chain(&t.chroma422_dc_total_zeros)
+            .chain(&t.run)
+            .chain(&t.coeff_token)
+        {
             let (used, size) = kraft(v);
             assert!(used * 100 >= size * 96, "{used}/{size}");
         }

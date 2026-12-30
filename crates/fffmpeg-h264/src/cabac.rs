@@ -10,7 +10,13 @@
 use crate::cabac_tables::{CABAC_INIT, RANGE_LPS};
 
 /// Number of context variables used by frame-coded 4:2:0 streams (ctxIdx 0..=459).
-pub const NUM_CTX: usize = 460;
+///
+/// The standard's context variables 0..460, two more sets of them for the residual of Cb and
+/// Cr in 4:4:4 video (460..1012 in the standard, with the initial values of luma), and
+/// `coded_block_flag` of 8x8 blocks, four for each plane (1012..1024 there).
+pub const NUM_CTX: usize = 3 * PLANE_CTX + 12;
+/// Distance between the sets of the planes.
+pub const PLANE_CTX: usize = 460;
 
 const fn build_trans() -> [u8; 256] {
     const LPS_NEXT: [u8; 64] = [
@@ -699,13 +705,21 @@ impl Cabac {
     }
 }
 
-/// Initialise all context variables for a slice.
-pub fn init_states(states: &mut [State; NUM_CTX], variant: usize, slice_qp: i32) {
+/// Initialise all context variables for a slice; those only 4:4:4 video has with `all`.
+pub fn init_states(states: &mut [State; NUM_CTX], variant: usize, slice_qp: i32, all: bool) {
     let qp = slice_qp.clamp(0, 51);
     let tab = &CABAC_INIT[variant.min(3)];
     for (ctx, mn) in tab.iter().enumerate() {
         let pre = (((mn[0] as i32 * qp) >> 4) + mn[1] as i32).clamp(1, 126);
         states[slot(ctx)] = EXPANDED[if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as usize];
+    }
+    if all {
+        states.copy_within(..PLANE_CTX, PLANE_CTX);
+        states.copy_within(..PLANE_CTX, 2 * PLANE_CTX);
+        // The flags of 8x8 blocks start like those of 4x4 blocks.
+        for p in 0..3 {
+            states.copy_within(93..97, 3 * PLANE_CTX + 4 * p);
+        }
     }
 }
 

@@ -1,8 +1,8 @@
 //! In-loop deblocking filter (ITU-T H.264 clause 8.7) for frame macroblocks.
-use crate::frame::Recon;
+use super::frame::Recon;
+use super::px::*;
 use crate::state::*;
-use fffmpeg_h264::tables::{ALPHA, BETA, CHROMA_QP, TC0};
-use fffmpeg_h264dsp::Dsp;
+use fffmpeg_h264::tables::{ALPHA, BETA, TC0};
 
 pub struct Deblock<'a> {
     pub st: &'a MbState,
@@ -12,6 +12,8 @@ pub struct Deblock<'a> {
     pub alpha_off: i32,
     pub beta_off: i32,
     pub chroma_qp_offset: i32,
+    /// Rows of a macroblock's chroma blocks.
+    pub mb_c: [usize; 2],
     /// Picture identity of every reference index, per list.
     pub ref_ids: [Vec<i32>; 2],
 }
@@ -56,6 +58,30 @@ impl Deblock<'_> {
         diff as u8
     }
 
+    /// Filter edge `edge` across the columns (`dir` 0) or rows of a macroblock at `at` in luma, or a
+    /// plane that is coded like it; `qp` is the average of both sides.
+    #[inline(always)]
+    fn luma_edge(&self, at: *mut Px, stride: isize, dir: usize, edge: usize, qp: i32, bs: &[u8; 4]) {
+        let ia = (qp + self.alpha_off).clamp(0, 51) as usize;
+        let ib = (qp + self.beta_off).clamp(0, 51) as usize;
+        let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
+        if alpha == 0 || beta == 0 {
+            return;
+        }
+        let d = &self.dsp.all;
+        // SAFETY: the edge and the samples on both sides of it are inside the padded plane; `tc` has
+        // four entries.
+        unsafe {
+            let pix = if dir == 0 { at.add(4 * edge) } else { at.offset(4 * edge as isize * stride) } as *mut u8;
+            if bs[0] == 4 {
+                (if dir == 0 { d.loop_luma_intra_h } else { d.loop_luma_intra_v })(pix, bytes(stride), alpha, beta);
+            } else {
+                let tc = bs.map(|b| TC0[ia][b as usize]);
+                (if dir == 0 { d.loop_luma_h } else { d.loop_luma_v })(pix, bytes(stride), alpha, beta, tc.as_ptr());
+            }
+        }
+    }
+
     /// Filter all edges of one macroblock. Macroblocks must be filtered in raster order
     /// (or any order in which the left, above and above-right neighbours come first).
     pub fn filter_mb(&self, mbx: usize, mby: usize) {
@@ -70,9 +96,13 @@ impl Deblock<'_> {
         let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
         let y = self.rec.luma[0].at(px, py);
         let ys = self.rec.luma[0].stride as isize;
-        let c = [self.rec.u.at(px / 2, py / 2), self.rec.v.at(px / 2, py / 2)];
+        // The planes of 4:4:4 video are all filtered as luma is.
+        let full = self.mb_c[0] == 16;
+        let tall = self.mb_c[1] == 16 && !full;
+        let (cx, cy) = ((mbx * self.mb_c[0]) as isize, (mby * self.mb_c[1]) as isize);
+        let c = [self.rec.u.at(cx, cy), self.rec.v.at(cx, cy)];
         let cs = self.rec.u.stride as isize;
-        let cqp = |q: i32| CHROMA_QP[(q + self.chroma_qp_offset).clamp(0, 51) as usize] as i32;
+        let cqp = |q: i32| chroma_qp(q, self.chroma_qp_offset) - QP_BD;
         // Inter macroblocks without coefficients and with one motion vector have no
         // internal edges to filter.
         let uni = st.uni.get(mbi) != 0;
@@ -92,7 +122,11 @@ impl Deblock<'_> {
         for dir in 0..2usize {
             let n_mbi = if dir == 0 { mbi - 1 } else { mbi - g.smb };
             for edge in 0..4usize {
-                if edge > 0 && (uniform || (t8 && edge & 1 == 1)) {
+                // Across the rows of 4:2:2 every edge of luma has one of chroma at the same height,
+                // also where the luma transform is 8x8.
+                let every = tall && dir == 1;
+                let luma = !(t8 && edge & 1 == 1);
+                if edge > 0 && (uniform || !luma && !every) {
                     continue;
                 }
                 let mut bs = [0u8; 4];
@@ -143,38 +177,16 @@ impl Deblock<'_> {
                     }
                 }
                 // ---- luma
-                let qpav = (qp_p + qp + 1) >> 1;
-                let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
-                let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
-                let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
-                if alpha != 0 && beta != 0 {
-                    // SAFETY: the edge and the samples on both sides of it are inside
-                    // the padded plane; `tc` has four entries.
-                    unsafe {
-                        let pix = if dir == 0 { y.add(4 * edge) } else { y.offset(4 * edge as isize * ys) };
-                        if bs[0] == 4 {
-                            if dir == 0 {
-                                (self.dsp.loop_luma_intra_h)(pix, ys, alpha, beta);
-                            } else {
-                                (self.dsp.loop_luma_intra_v)(pix, ys, alpha, beta);
-                            }
-                        } else {
-                            let tc = [
-                                TC0[ia][bs[0] as usize],
-                                TC0[ia][bs[1] as usize],
-                                TC0[ia][bs[2] as usize],
-                                TC0[ia][bs[3] as usize],
-                            ];
-                            if dir == 0 {
-                                (self.dsp.loop_luma_h)(pix, ys, alpha, beta, tc.as_ptr());
-                            } else {
-                                (self.dsp.loop_luma_v)(pix, ys, alpha, beta, tc.as_ptr());
-                            }
+                if luma {
+                    self.luma_edge(y, ys, dir, edge, ((qp_p + qp + 1) >> 1) - QP_BD, &bs);
+                    if full {
+                        for plane in c {
+                            self.luma_edge(plane, cs, dir, edge, (cqp(qp_p) + cqp(qp) + 1) >> 1, &bs);
                         }
                     }
                 }
                 // ---- chroma
-                if edge & 1 == 0 {
+                if (edge & 1 == 0 || every) && !full {
                     let qpav = (cqp(qp_p) + cqp(qp) + 1) >> 1;
                     let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
                     let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
@@ -183,13 +195,16 @@ impl Deblock<'_> {
                         for plane in c {
                             // SAFETY: as for luma.
                             unsafe {
-                                let pix =
-                                    if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
+                                let pix = if dir == 0 {
+                                    plane.add(2 * edge)
+                                } else {
+                                    plane.offset(if every { 4 } else { 2 } * edge as isize * cs)
+                                };
                                 if bs[0] == 4 {
                                     if dir == 0 {
-                                        (self.dsp.loop_chroma_intra_h)(pix, cs, alpha, beta);
+                                        (self.dsp.all.loop_chroma_intra_h)(pix as *mut u8, bytes(cs), alpha, beta);
                                     } else {
-                                        (self.dsp.loop_chroma_intra_v)(pix, cs, alpha, beta);
+                                        (self.dsp.all.loop_chroma_intra_v)(pix as *mut u8, bytes(cs), alpha, beta);
                                     }
                                 } else {
                                     let tc = [
@@ -199,9 +214,21 @@ impl Deblock<'_> {
                                         TC0[ia][bs[3] as usize],
                                     ];
                                     if dir == 0 {
-                                        (self.dsp.loop_chroma_h)(pix, cs, alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_h)(
+                                            pix as *mut u8,
+                                            bytes(cs),
+                                            alpha,
+                                            beta,
+                                            tc.as_ptr(),
+                                        );
                                     } else {
-                                        (self.dsp.loop_chroma_v)(pix, cs, alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_v)(
+                                            pix as *mut u8,
+                                            bytes(cs),
+                                            alpha,
+                                            beta,
+                                            tc.as_ptr(),
+                                        );
                                     }
                                 }
                             }

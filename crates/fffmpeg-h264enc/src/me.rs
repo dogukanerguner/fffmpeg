@@ -1,13 +1,14 @@
 //! Motion estimation for one block: integer search (diamond, hexagon or uneven
 //! multi-hexagon) followed by half and quarter sample refinement.
+use super::frame::{ref_planes, Plane, MV_MARGIN};
+use super::pixel::{Base, Kernels};
+use super::px::*;
 use crate::bits::se_len;
 use crate::config::MeMethod;
-use crate::frame::{ref_planes, Plane, MV_MARGIN};
-use crate::pixel::{Base, Kernels};
 
 /// One block to search for in one reference picture.
 pub struct MeBlock<'a> {
-    pub src: *const u8,
+    pub src: *const Px,
     pub ss: usize,
     /// The full and half sample planes of that picture.
     pub r: &'a [Plane; 4],
@@ -85,7 +86,7 @@ static UMH: [(i32, i32); 16] = [
 struct Full<'a, 'b, K, const W: usize, const H: usize> {
     b: &'a MeBlock<'b>,
     /// Top-left of the co-located block in the reference.
-    p0: *const u8,
+    p0: *const Px,
     stride: usize,
     /// Inclusive limits in whole samples.
     lo: [i32; 2],
@@ -161,7 +162,7 @@ impl MeBlock<'_> {
     /// Returns the best vector and its cost (SATD + motion vector bits * lambda).
     pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8) -> Found {
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
+        if super::pixel_avx2::available() {
             // SAFETY: the processor has the features.
             return unsafe {
                 match (self.w, self.h) {
@@ -181,7 +182,7 @@ impl MeBlock<'_> {
     }
 
     /// # Safety
-    /// [`crate::pixel_avx2::available`] must hold.
+    /// [`super::pixel_avx2::available`] must hold.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     unsafe fn search_avx2<const W: usize, const H: usize>(
@@ -191,7 +192,7 @@ impl MeBlock<'_> {
         cands: &[[i16; 2]],
         subme: u8,
     ) -> Found {
-        self.search_with::<crate::pixel_avx2::Avx2, W, H>(method, range, cands, subme)
+        self.search_with::<super::pixel_avx2::Avx2, W, H>(method, range, cands, subme)
     }
 
     #[inline(always)]

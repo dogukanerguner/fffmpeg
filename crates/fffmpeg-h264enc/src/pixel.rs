@@ -5,20 +5,22 @@
 //! bytes, like the kernels of `fffmpeg-h264dsp`. The portable versions here are the
 //! reference; optimised ones (`pixel_neon`, `pixel_sse2`) are bit-exact with them and are checked
 //! against them by the unit tests.
-use crate::frame::Plane;
+use super::frame::Plane;
+use super::px::*;
 
 /// Portable reference implementations.
 pub mod scalar {
+    use super::super::px::*;
     use super::Plane;
 
     /// See `pixel::nonzero16`.
-    pub fn nonzero16(v: &[i16; 16]) -> u32 {
+    pub fn nonzero16(v: &[Coef; 16]) -> u32 {
         v.iter().rev().fold(0, |m, &l| m << 1 | (l != 0) as u32)
     }
 
     /// # Safety
     /// As `pixel::sad_quads`.
-    pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+    pub unsafe fn sad_quads(a: *const Px, sa: usize, b: *const Px, sb: usize) -> [u32; 4] {
         // SAFETY: the quadrants are inside the blocks.
         [0, 1, 2, 3].map(|q| unsafe {
             let (x, y) = ((q & 1) * 8, (q >> 1) * 8);
@@ -31,7 +33,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `h` rows of `w` samples and must not overlap.
     #[inline(always)]
-    pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize, h: usize) {
+    pub unsafe fn copy(dst: *mut Px, ds: usize, src: *const Px, ss: usize, w: usize, h: usize) {
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             unsafe { std::ptr::copy_nonoverlapping(src.add(y * ss), dst.add(y * ds), w) };
@@ -43,7 +45,7 @@ pub mod scalar {
     /// # Safety
     /// All three blocks must be valid for `h` rows of `w` samples; `dst` must not overlap the sources.
     #[inline(always)]
-    pub unsafe fn avg(dst: *mut u8, ds: usize, a: *const u8, b: *const u8, ss: usize, w: usize, h: usize) {
+    pub unsafe fn avg(dst: *mut Px, ds: usize, a: *const Px, b: *const Px, ss: usize, w: usize, h: usize) {
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             unsafe {
@@ -51,7 +53,7 @@ pub mod scalar {
                     (std::slice::from_raw_parts(a.add(y * ss), w), std::slice::from_raw_parts(b.add(y * ss), w));
                 let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
                 for x in 0..w {
-                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
+                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as Px;
                 }
             }
         }
@@ -62,7 +64,7 @@ pub mod scalar {
     /// # Safety
     /// As [`avg`].
     #[inline(always)]
-    pub unsafe fn avg2(dst: *mut u8, ds: usize, a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) {
+    pub unsafe fn avg2(dst: *mut Px, ds: usize, a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) {
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             unsafe {
@@ -70,7 +72,7 @@ pub mod scalar {
                     (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w));
                 let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
                 for x in 0..w {
-                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
+                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as Px;
                 }
             }
         }
@@ -81,7 +83,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `h` rows of `w` samples.
     #[inline(always)]
-    pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+    pub unsafe fn sad(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
         let mut sum = 0u32;
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
@@ -101,14 +103,14 @@ pub mod scalar {
     /// # Safety
     /// All blocks must be valid for `h` rows of `W` samples.
     pub unsafe fn satd_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32 {
-        let mut t = vec![0u8; W * h];
+        let mut t = vec![0 as Px; W * h];
         // SAFETY: guaranteed by the caller; `t` holds `h` rows of `W` samples.
         unsafe {
             avg(t.as_mut_ptr(), W, a, b, ps, W, h);
@@ -122,9 +124,9 @@ pub mod scalar {
     /// All blocks must be valid for `h` rows of `W` samples.
     #[inline(always)]
     pub unsafe fn sad_n<const W: usize, const N: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        p: [*const u8; N],
+        p: [*const Px; N],
         ps: usize,
         h: usize,
     ) -> [u32; N] {
@@ -138,10 +140,10 @@ pub mod scalar {
     /// All blocks must be valid for `h` rows of `W` samples.
     #[inline(always)]
     pub unsafe fn sad_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32 {
@@ -165,7 +167,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `h` rows of `w` samples.
     #[inline(always)]
-    pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+    pub unsafe fn ssd(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
         let mut sum = 0u32;
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
@@ -186,11 +188,11 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for 4 rows of 4 samples.
     #[inline(always)]
-    pub unsafe fn satd4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+    pub unsafe fn satd4(a: *const Px, sa: usize, b: *const Px, sb: usize) -> u32 {
         let mut t = [0i32; 16];
         for y in 0..4 {
             // SAFETY: guaranteed by the caller.
-            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 4]), &*(b.add(y * sb) as *const [u8; 4])) };
+            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [Px; 4]), &*(b.add(y * sb) as *const [Px; 4])) };
             let d = [
                 pa[0] as i32 - pb[0] as i32,
                 pa[1] as i32 - pb[1] as i32,
@@ -228,8 +230,8 @@ pub mod scalar {
     ///
     /// # Safety
     /// `src` must be valid for `N` rows of `N` samples.
-    pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &super::Edge) -> [u32; 4] {
-        let part = |v: &[u8; 16], i: usize| hadamard4([0, 1, 2, 3].map(|k| 4 * v[i + k] as i32));
+    pub unsafe fn satd_intra<const N: usize>(src: *const Px, ss: usize, e: &super::Edge) -> [u32; 4] {
+        let part = |v: &[Px; 16], i: usize| hadamard4([0, 1, 2, 3].map(|k| 4 * v[i + k] as i32));
         let mut sum = [0u32; 4];
         for y in (0..N).step_by(4) {
             let left = part(&e.left, y);
@@ -237,7 +239,7 @@ pub mod scalar {
                 let top = part(&e.top, x);
                 // SAFETY: guaranteed by the caller.
                 let rows = [0, 1, 2, 3].map(|k| unsafe {
-                    let r = &*(src.add((y + k) * ss + x) as *const [u8; 4]);
+                    let r = &*(src.add((y + k) * ss + x) as *const [Px; 4]);
                     hadamard4(r.map(|v| v as i32))
                 });
                 for u in 0..4 {
@@ -262,7 +264,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `h` rows of `w` samples.
     #[inline(always)]
-    pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+    pub unsafe fn satd(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
         let mut sum = 0;
         for y in (0..h).step_by(4) {
             for x in (0..w).step_by(4) {
@@ -279,7 +281,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for 8 rows of 8 samples.
     #[inline(always)]
-    pub unsafe fn sa8d8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+    pub unsafe fn sa8d8(a: *const Px, sa: usize, b: *const Px, sb: usize) -> u32 {
         let mut t = [[0i32; 8]; 8];
         #[inline(always)]
         fn h8(d: [i32; 8]) -> [i32; 8] {
@@ -307,7 +309,7 @@ pub mod scalar {
         }
         for y in 0..8 {
             // SAFETY: guaranteed by the caller.
-            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 8]), &*(b.add(y * sb) as *const [u8; 8])) };
+            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [Px; 8]), &*(b.add(y * sb) as *const [Px; 8])) };
             let mut d = [0i32; 8];
             for x in 0..8 {
                 d[x] = pa[x] as i32 - pb[x] as i32;
@@ -329,7 +331,7 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `h` rows of `w` samples.
     #[inline(always)]
-    pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+    pub unsafe fn sa8d(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
         let mut sum = 0;
         for y in (0..h).step_by(8) {
             for x in (0..w).step_by(8) {
@@ -345,14 +347,14 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for `N` rows of `N` samples; `out` for `N * N` values.
     #[inline(always)]
-    pub unsafe fn diff<const N: usize>(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    pub unsafe fn diff<const N: usize>(src: *const Px, ss: usize, pred: *const Px, ps: usize, out: *mut Coef) {
         for y in 0..N {
             // SAFETY: guaranteed by the caller.
             unsafe {
-                let (a, b) = (&*(src.add(y * ss) as *const [u8; N]), &*(pred.add(y * ps) as *const [u8; N]));
-                let o = &mut *(out.add(y * N) as *mut [i16; N]);
+                let (a, b) = (&*(src.add(y * ss) as *const [Px; N]), &*(pred.add(y * ps) as *const [Px; N]));
+                let o = &mut *(out.add(y * N) as *mut [Coef; N]);
                 for x in 0..N {
-                    o[x] = a[x] as i16 - b[x] as i16;
+                    o[x] = a[x] as Coef - b[x] as Coef;
                 }
             }
         }
@@ -363,18 +365,18 @@ pub mod scalar {
     /// # Safety
     /// Both blocks must be valid for 4 rows of 4 samples; `out` for 16 values.
     #[inline(always)]
-    pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    pub unsafe fn sub_dct4(src: *const Px, ss: usize, pred: *const Px, ps: usize, out: *mut Coef) {
         // SAFETY: same contract.
         unsafe {
             diff::<4>(src, ss, pred, ps, out);
-            crate::transform::fdct4(&mut *(out as *mut [i16; 16]));
+            super::super::transform::fdct4(&mut *(out as *mut [Coef; 16]));
         }
     }
 
     /// Quantise sixteen coefficients in place; returns the number of non-zero levels.
     #[inline(always)]
-    pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
-        crate::transform::quant(coef, mf, bias, shift)
+    pub fn quant16(coef: &mut [Coef; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+        super::super::transform::quant(coef, mf, bias, shift)
     }
 
     /// Sum and sum of squares of a `w`x`h` block (for variance).
@@ -382,7 +384,7 @@ pub mod scalar {
     /// # Safety
     /// The block must be valid for `h` rows of `w` samples.
     #[inline(always)]
-    pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32) {
+    pub unsafe fn var_sums(a: *const Px, sa: usize, w: usize, h: usize) -> (u32, u32) {
         let (mut s, mut ss) = (0u32, 0u32);
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
@@ -404,7 +406,7 @@ pub mod scalar {
     ///
     /// # Safety
     /// Both blocks must be valid for 8 rows of 8 samples, `out` for 64 values.
-    pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    pub unsafe fn sub_dct4x4(src: *const Px, ss: usize, pred: *const Px, ps: usize, out: *mut Coef) {
         for b in 0..4 {
             let (x, y) = (4 * (b & 1), 4 * (b >> 1));
             // SAFETY: a quarter of the caller's blocks.
@@ -417,10 +419,10 @@ pub mod scalar {
     ///
     /// # Safety
     /// Both blocks must be valid for 16 rows of 16 samples.
-    pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    pub unsafe fn alive_quads(src: *const Px, ss: usize, pred: *const Px, ps: usize, limit: [Coef; 3]) -> u8 {
         (0..4).fold(0, |m, q| {
             let (x, y) = (8 * (q & 1), 8 * (q >> 1));
-            let mut c = [0i16; 64];
+            let mut c = [0 as Coef; 64];
             // SAFETY: a quarter of the caller's blocks; `c` holds 64 values.
             unsafe { sub_dct4x4(src.add(y * ss + x), ss, pred.add(y * ps + x), ps, c.as_mut_ptr()) };
             let alive = c.iter().enumerate().any(|(i, c)| c.abs() > limit[(i & 1) + (i >> 2 & 1)]);
@@ -428,10 +430,11 @@ pub mod scalar {
         })
     }
 
-    /// Halve two rows: every output sample is the rounded mean of a 2x2 square.
-    pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    /// Halve two rows: every output sample is the rounded mean of a 2x2 square, in 8 bits.
+    pub fn halve_rows(dst: &mut [u8], a: &[Px], b: &[Px]) {
         for (x, d) in dst.iter_mut().enumerate() {
-            *d = ((a[2 * x] as u16 + a[2 * x + 1] as u16 + b[2 * x] as u16 + b[2 * x + 1] as u16 + 2) >> 2) as u8;
+            *d = ((a[2 * x] as u16 + a[2 * x + 1] as u16 + b[2 * x] as u16 + b[2 * x + 1] as u16 + (2 << MORE))
+                >> (2 + MORE)) as u8;
         }
     }
 
@@ -441,18 +444,18 @@ pub mod scalar {
     /// All columns from `-(pad - 3)` to `w + pad - 3` are produced.
     ///
     /// The full-sample plane must be final and border-extended for rows `y0 - 2 ..= y1 + 2`.
-    pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+    pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
         let p = &planes[0];
         let stride = p.stride as isize;
         let x0 = -(p.pad as isize - 3);
         let n = p.w + 2 * p.pad - 6;
-        let mut mid = vec![0i16; n + 8];
+        let mut mid = vec![0 as Coef; n + 8];
         for y in y0..y1 {
             // SAFETY: the rows `y - 2 ..= y + 3` and the columns `x0 - 2 .. x0 + n + 3` are
             // inside the padded planes (callers keep `y` within `-(pad - 3) .. h + pad - 3`);
             // the destination rows are owned by the caller (see `Plane`'s invariant).
             unsafe {
-                let src = p.at(x0, y) as *const u8;
+                let src = p.at(x0, y) as *const Px;
                 let dh = planes[1].at(x0, y);
                 let dv = planes[2].at(x0, y);
                 let dc = planes[3].at(x0, y);
@@ -468,7 +471,7 @@ pub mod scalar {
                         *s.offset(2 * stride) as i32,
                         *s.offset(3 * stride) as i32,
                     );
-                    mid[(x + 2) as usize] = v as i16;
+                    mid[(x + 2) as usize] = v as Coef;
                 }
                 for x in 0..n {
                     let s = src.add(x);
@@ -480,8 +483,8 @@ pub mod scalar {
                         *s.offset(2) as i32,
                         *s.offset(3) as i32,
                     );
-                    *dh.add(x) = ((h + 16) >> 5).clamp(0, 255) as u8;
-                    *dv.add(x) = ((mid[x + 2] as i32 + 16) >> 5).clamp(0, 255) as u8;
+                    *dh.add(x) = ((h + 16) >> 5).clamp(0, MAX) as Px;
+                    *dv.add(x) = ((mid[x + 2] as i32 + 16) >> 5).clamp(0, MAX) as Px;
                     let c = tap6(
                         mid[x] as i32,
                         mid[x + 1] as i32,
@@ -490,19 +493,14 @@ pub mod scalar {
                         mid[x + 4] as i32,
                         mid[x + 5] as i32,
                     );
-                    *dc.add(x) = ((c + 512) >> 10).clamp(0, 255) as u8;
+                    *dc.add(x) = ((c + 512) >> 10).clamp(0, MAX) as Px;
                 }
             }
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-use crate::pixel_neon as simd;
-#[cfg(target_arch = "x86_64")]
-use crate::pixel_sse2 as simd;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-use scalar as simd;
+use super::simd;
 
 pub use scalar::diff;
 
@@ -517,9 +515,9 @@ pub trait Kernels {
     /// # Safety
     /// See [`Kernels`].
     unsafe fn sad_n<const W: usize, const N: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        p: [*const u8; N],
+        p: [*const Px; N],
         ps: usize,
         h: usize,
     ) -> [u32; N];
@@ -528,10 +526,10 @@ pub trait Kernels {
     /// # Safety
     /// See [`Kernels`].
     unsafe fn sad_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32;
@@ -539,16 +537,16 @@ pub trait Kernels {
     ///
     /// # Safety
     /// See [`Kernels`].
-    unsafe fn satd<const W: usize>(src: *const u8, ss: usize, a: *const u8, ps: usize, h: usize) -> u32;
+    unsafe fn satd<const W: usize>(src: *const Px, ss: usize, a: *const Px, ps: usize, h: usize) -> u32;
     /// SATD against the rounded average of `a` and `b`.
     ///
     /// # Safety
     /// See [`Kernels`].
     unsafe fn satd_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32;
@@ -560,9 +558,9 @@ pub struct Base;
 impl Kernels for Base {
     #[inline(always)]
     unsafe fn sad_n<const W: usize, const N: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        p: [*const u8; N],
+        p: [*const Px; N],
         ps: usize,
         h: usize,
     ) -> [u32; N] {
@@ -571,10 +569,10 @@ impl Kernels for Base {
     }
     #[inline(always)]
     unsafe fn sad_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32 {
@@ -582,16 +580,16 @@ impl Kernels for Base {
         unsafe { simd::sad_avg::<W>(src, ss, a, b, ps, h) }
     }
     #[inline(always)]
-    unsafe fn satd<const W: usize>(src: *const u8, ss: usize, a: *const u8, ps: usize, h: usize) -> u32 {
+    unsafe fn satd<const W: usize>(src: *const Px, ss: usize, a: *const Px, ps: usize, h: usize) -> u32 {
         // SAFETY: same contract.
         unsafe { simd::satd_base(src, ss, a, ps, W, h) }
     }
     #[inline(always)]
     unsafe fn satd_avg<const W: usize>(
-        src: *const u8,
+        src: *const Px,
         ss: usize,
-        a: *const u8,
-        b: *const u8,
+        a: *const Px,
+        b: *const Px,
         ps: usize,
         h: usize,
     ) -> u32 {
@@ -605,23 +603,23 @@ impl Kernels for Base {
 /// # Safety
 /// As [`scalar::copy`].
 #[inline(always)]
-pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize, h: usize) {
+pub unsafe fn copy(dst: *mut Px, ds: usize, src: *const Px, ss: usize, w: usize, h: usize) {
     // SAFETY: same contract; the fixed-size copies cover exactly `w` samples per row.
     unsafe {
         match w {
             16 => {
                 for y in 0..h {
-                    *(dst.add(y * ds) as *mut [u8; 16]) = *(src.add(y * ss) as *const [u8; 16]);
+                    *(dst.add(y * ds) as *mut [Px; 16]) = *(src.add(y * ss) as *const [Px; 16]);
                 }
             }
             8 => {
                 for y in 0..h {
-                    *(dst.add(y * ds) as *mut [u8; 8]) = *(src.add(y * ss) as *const [u8; 8]);
+                    *(dst.add(y * ds) as *mut [Px; 8]) = *(src.add(y * ss) as *const [Px; 8]);
                 }
             }
             4 => {
                 for y in 0..h {
-                    *(dst.add(y * ds) as *mut [u8; 4]) = *(src.add(y * ss) as *const [u8; 4]);
+                    *(dst.add(y * ds) as *mut [Px; 4]) = *(src.add(y * ss) as *const [Px; 4]);
                 }
             }
             _ => scalar::copy(dst, ds, src, ss, w, h),
@@ -634,7 +632,7 @@ pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize,
 /// # Safety
 /// As [`scalar::avg`].
 #[inline(always)]
-pub unsafe fn avg(dst: *mut u8, ds: usize, a: *const u8, b: *const u8, ss: usize, w: usize, h: usize) {
+pub unsafe fn avg(dst: *mut Px, ds: usize, a: *const Px, b: *const Px, ss: usize, w: usize, h: usize) {
     // SAFETY: same contract.
     unsafe { simd::avg2(dst, ds, a, ss, b, ss, w, h) }
 }
@@ -644,7 +642,7 @@ pub unsafe fn avg(dst: *mut u8, ds: usize, a: *const u8, b: *const u8, ss: usize
 /// # Safety
 /// As [`scalar::avg2`].
 #[inline(always)]
-pub unsafe fn avg2(dst: *mut u8, ds: usize, a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) {
+pub unsafe fn avg2(dst: *mut Px, ds: usize, a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) {
     // SAFETY: same contract.
     unsafe { simd::avg2(dst, ds, a, sa, b, sb, w, h) }
 }
@@ -654,7 +652,7 @@ pub unsafe fn avg2(dst: *mut u8, ds: usize, a: *const u8, sa: usize, b: *const u
 /// # Safety
 /// As [`scalar::sad`].
 #[inline(always)]
-pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+pub unsafe fn sad(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: same contract.
     unsafe { simd::sad(a, sa, b, sb, w, h) }
 }
@@ -664,7 +662,7 @@ pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
 /// # Safety
 /// As [`scalar::ssd`].
 #[inline(always)]
-pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+pub unsafe fn ssd(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: same contract.
     unsafe { simd::ssd(a, sa, b, sb, w, h) }
 }
@@ -674,7 +672,7 @@ pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
 /// # Safety
 /// As [`scalar::sub_dct4`].
 #[inline(always)]
-pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+pub unsafe fn sub_dct4(src: *const Px, ss: usize, pred: *const Px, ps: usize, out: *mut Coef) {
     // SAFETY: same contract.
     unsafe { simd::sub_dct4(src, ss, pred, ps, out) }
 }
@@ -684,7 +682,7 @@ pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, ou
 /// # Safety
 /// As [`scalar::sub_dct4x4`].
 #[inline(always)]
-pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+pub unsafe fn sub_dct4x4(src: *const Px, ss: usize, pred: *const Px, ps: usize, out: *mut Coef) {
     // SAFETY: same contract.
     unsafe { simd::sub_dct4x4(src, ss, pred, ps, out) }
 }
@@ -694,12 +692,12 @@ pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, 
 /// # Safety
 /// As [`scalar::alive_quads`].
 #[inline(always)]
-pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+pub unsafe fn alive_quads(src: *const Px, ss: usize, pred: *const Px, ps: usize, limit: [Coef; 3]) -> u8 {
     // SAFETY: same contract; AVX2 is only used when it is there.
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
-            return crate::pixel_avx2::alive_quads(src, ss, pred, ps, limit);
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::alive_quads(src, ss, pred, ps, limit);
         }
         #[cfg(target_arch = "aarch64")]
         return simd::alive_quads(src, ss, pred, ps, limit);
@@ -710,7 +708,7 @@ pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize,
 
 /// See [`scalar::halve_rows`].
 #[inline]
-pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
+pub fn halve_rows(dst: &mut [u8], a: &[Px], b: &[Px]) {
     let n = dst.len();
     assert!(a.len() >= 2 * n && b.len() >= 2 * n);
     let done = n & !15;
@@ -723,13 +721,13 @@ pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
 /// Quantise sixteen coefficients in place: `level = (|c| * mf + bias) >> shift`,
 /// at most 2047. Returns the number of non-zero levels.
 #[inline(always)]
-pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+pub fn quant16(coef: &mut [Coef; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
     simd::quant16(coef, mf, bias, shift)
 }
 
 /// [`quant16`] of an 8x8 block.
 #[inline(always)]
-pub fn quant64(coef: &mut [i16; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u32 {
+pub fn quant64(coef: &mut [Coef; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u32 {
     let (c, _) = coef.as_chunks_mut::<16>();
     let (m, _) = mf.as_chunks::<16>();
     c.iter_mut().zip(m).map(|(c, m)| quant16(c, m, bias, shift)).sum()
@@ -751,18 +749,18 @@ pub struct Quant<'a, const N: usize> {
 /// Both blocks must be valid for 8 rows of 8 samples.
 #[inline(always)]
 pub unsafe fn residual4<const DC: bool>(
-    src: *const u8,
+    src: *const Px,
     ss: usize,
-    pred: *const u8,
+    pred: *const Px,
     ps: usize,
-    out: &mut [i16; 64],
+    out: &mut [Coef; 64],
     q: Quant<16>,
-) -> ([i16; 4], u64) {
+) -> ([Coef; 4], u64) {
     // SAFETY: same contract; AVX2 is only used when it is there.
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
-            return crate::pixel_avx2::residual4::<DC>(src, ss, pred, ps, out, q);
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::residual4::<DC>(src, ss, pred, ps, out, q);
         }
         residual4_base::<DC>(src, ss, pred, ps, out, q)
     }
@@ -772,13 +770,13 @@ pub unsafe fn residual4<const DC: bool>(
 /// As [`residual4`].
 #[inline(always)]
 unsafe fn residual4_base<const DC: bool>(
-    src: *const u8,
+    src: *const Px,
     ss: usize,
-    pred: *const u8,
+    pred: *const Px,
     ps: usize,
-    out: &mut [i16; 64],
+    out: &mut [Coef; 64],
     q: Quant<16>,
-) -> ([i16; 4], u64) {
+) -> ([Coef; 4], u64) {
     // SAFETY: same contract; `out` holds 64 values.
     unsafe { sub_dct4x4(src, ss, pred, ps, out.as_mut_ptr()) };
     let (mut dc, mut mask) = ([0; 4], 0);
@@ -800,18 +798,18 @@ unsafe fn residual4_base<const DC: bool>(
 /// Both blocks must be valid for 8 rows of 8 samples.
 #[inline(always)]
 pub unsafe fn residual8(
-    src: *const u8,
+    src: *const Px,
     ss: usize,
-    pred: *const u8,
+    pred: *const Px,
     ps: usize,
-    out: &mut [i16; 64],
+    out: &mut [Coef; 64],
     q: Quant<64>,
 ) -> u64 {
     // SAFETY: same contract; AVX2 is only used when it is there.
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
-            return crate::pixel_avx2::residual8(src, ss, pred, ps, out, q);
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::residual8(src, ss, pred, ps, out, q);
         }
         residual8_base(src, ss, pred, ps, out, q)
     }
@@ -821,16 +819,16 @@ pub unsafe fn residual8(
 /// As [`residual8`].
 #[inline(always)]
 unsafe fn residual8_base(
-    src: *const u8,
+    src: *const Px,
     ss: usize,
-    pred: *const u8,
+    pred: *const Px,
     ps: usize,
-    out: &mut [i16; 64],
+    out: &mut [Coef; 64],
     q: Quant<64>,
 ) -> u64 {
     // SAFETY: same contract; `out` holds 64 values.
     unsafe { diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
-    crate::transform::fdct8(out);
+    super::transform::fdct8(out);
     if quant64(out, q.mf, q.bias, q.shift) != 0 {
         nonzero64(out)
     } else {
@@ -840,13 +838,13 @@ unsafe fn residual8_base(
 
 /// Bit `i` of the result is set when `v[i]` is not zero.
 #[inline(always)]
-pub fn nonzero16(v: &[i16; 16]) -> u32 {
+pub fn nonzero16(v: &[Coef; 16]) -> u32 {
     simd::nonzero16(v)
 }
 
 /// [`nonzero16`] of an 8x8 block.
 #[inline(always)]
-pub fn nonzero64(v: &[i16; 64]) -> u64 {
+pub fn nonzero64(v: &[Coef; 64]) -> u64 {
     let (c, _) = v.as_chunks::<16>();
     c.iter().rev().fold(0, |m, c| m << 16 | nonzero16(c) as u64)
 }
@@ -856,7 +854,7 @@ pub fn nonzero64(v: &[i16; 64]) -> u64 {
 /// # Safety
 /// Both blocks must be valid for 16 rows of 16 samples.
 #[inline(always)]
-pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+pub unsafe fn sad_quads(a: *const Px, sa: usize, b: *const Px, sb: usize) -> [u32; 4] {
     // SAFETY: same contract.
     unsafe { simd::sad_quads(a, sa, b, sb) }
 }
@@ -866,7 +864,7 @@ pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u3
 /// # Safety
 /// As [`scalar::satd4`].
 #[inline(always)]
-pub unsafe fn satd4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+pub unsafe fn satd4(a: *const Px, sa: usize, b: *const Px, sb: usize) -> u32 {
     // SAFETY: same contract.
     unsafe { simd::satd(a, sa, b, sb, 4, 4) }
 }
@@ -876,17 +874,17 @@ pub unsafe fn satd4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
 /// # Safety
 /// As [`scalar::satd`].
 #[inline(always)]
-pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+pub unsafe fn satd(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: same contract.
     unsafe { simd::satd(a, sa, b, sb, w, h) }
 }
 
 /// What an intra predicted block of up to 16x16 samples is predicted from.
 pub struct Edge {
-    pub top: [u8; 16],
-    pub left: [u8; 16],
-    pub corner: u8,
-    pub dc: u8,
+    pub top: [Px; 16],
+    pub left: [Px; 16],
+    pub corner: Px,
+    pub dc: Px,
 }
 
 /// SATD against the DC, vertical, horizontal and gradient predictions of a block, see
@@ -895,12 +893,12 @@ pub struct Edge {
 /// # Safety
 /// As [`scalar::satd_intra`].
 #[inline(always)]
-pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
+pub unsafe fn satd_intra<const N: usize>(src: *const Px, ss: usize, e: &Edge) -> [u32; 4] {
     // SAFETY: same contract; AVX2 is only used when it is there.
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
-            return crate::pixel_avx2::satd_intra::<N>(src, ss, e);
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::satd_intra::<N>(src, ss, e);
         }
         #[cfg(target_arch = "aarch64")]
         return simd::satd_intra::<N>(src, ss, e);
@@ -914,7 +912,7 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
 /// # Safety
 /// As [`scalar::sa8d`].
 #[inline(always)]
-pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+pub unsafe fn sa8d(a: *const Px, sa: usize, b: *const Px, sb: usize, w: usize, h: usize) -> u32 {
     let mut sum = 0;
     #[cfg(target_arch = "x86_64")]
     if w == 16 {
@@ -938,13 +936,13 @@ pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
 /// # Safety
 /// As [`scalar::var_sums`].
 #[inline(always)]
-pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32) {
+pub unsafe fn var_sums(a: *const Px, sa: usize, w: usize, h: usize) -> (u32, u32) {
     // SAFETY: same contract.
     unsafe { simd::var_sums(a, sa, w, h) }
 }
 
 /// Rows `y0..y1` of the three half-sample planes; see [`scalar::hpel_filter`].
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+pub fn hpel_filter(planes: [&Plane; 4], y0: isize, y1: isize) {
     simd::hpel_filter(planes, y0, y1)
 }
 
@@ -952,7 +950,11 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
 mod tests {
     use super::*;
 
-    fn noise(n: usize, seed: u32, flat: bool) -> Vec<u8> {
+    fn le(v: &[Px]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn noise(n: usize, seed: u32, flat: bool) -> Vec<Px> {
         let mut s = seed;
         (0..n)
             .map(|_| {
@@ -961,10 +963,10 @@ mod tests {
                     if (s >> 20) & 1 == 0 {
                         0
                     } else {
-                        255
+                        MAX as Px
                     }
                 } else {
-                    (s >> 24) as u8
+                    (s >> (32 - DEPTH)) as Px
                 }
             })
             .collect()
@@ -972,19 +974,19 @@ mod tests {
 
     #[test]
     fn transform_kernels_match_the_reference() {
-        let t = crate::transform::quant_tables();
+        let t = super::super::transform::quant_tables();
         for (seed, flat) in [(11u32, false), (12, true), (13, false)] {
             let a = noise(64 * 8, seed, flat);
             let b = noise(64 * 8, seed + 7, flat);
             for off in 0..40 {
-                let (mut x, mut y) = ([0i16; 16], [0i16; 16]);
+                let (mut x, mut y) = ([0 as Coef; 16], [0 as Coef; 16]);
                 // SAFETY: 8 rows of 64 samples; the block is 4x4 at an offset below 60.
                 unsafe {
                     sub_dct4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, x.as_mut_ptr());
                     scalar::sub_dct4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, y.as_mut_ptr());
                 }
                 assert_eq!(x, y, "sub_dct4");
-                let (mut x4, mut y4) = ([0i16; 64], [0i16; 64]);
+                let (mut x4, mut y4) = ([0 as Coef; 64], [0 as Coef; 64]);
                 // SAFETY: 8 rows of 64 samples; the block is 8x8 at an offset below 56.
                 unsafe {
                     sub_dct4x4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, x4.as_mut_ptr());
@@ -1002,7 +1004,7 @@ mod tests {
                         scalar::quant16(c, q4.mf, q4.bias, q4.shift);
                         mask |= (scalar::nonzero16(c) as u64) << (16 * b);
                     }
-                    let mut got = [1i16; 64];
+                    let mut got = [1 as Coef; 64];
                     // SAFETY: as above.
                     let r = unsafe { residual4::<false>(pa, 64, pb, 64, &mut got, q4) };
                     assert_eq!((got, r), (want, ([0; 4], mask)), "residual4 qp {qp}");
@@ -1015,9 +1017,9 @@ mod tests {
                     assert_eq!((got, r), (want, (dc, mask & !0x0001_0001_0001_0001)), "residual4 dc qp {qp}");
                     // SAFETY: as above.
                     unsafe { scalar::diff::<8>(pa, 64, pb, 64, want.as_mut_ptr()) };
-                    crate::transform::fdct8(&mut want);
+                    super::super::transform::fdct8(&mut want);
                     let q8 = Quant { mf: &t.mf8[m], bias: (1 << (shift + 1)) / 6, shift: shift + 1 };
-                    crate::transform::quant(&mut want, q8.mf, q8.bias, q8.shift);
+                    super::super::transform::quant(&mut want, q8.mf, q8.bias, q8.shift);
                     let mask = (0..64).fold(0u64, |m, i| m | ((want[i] != 0) as u64) << i);
                     // SAFETY: as above.
                     let r = unsafe { residual8(pa, 64, pb, 64, &mut got, q8) };
@@ -1027,8 +1029,8 @@ mod tests {
                     for extreme in [false, true] {
                         let mut c = x;
                         if extreme {
-                            c[off % 16] = i16::MIN;
-                            c[(off + 5) % 16] = i16::MAX;
+                            c[off % 16] = Coef::MIN;
+                            c[(off + 5) % 16] = Coef::MAX;
                             c[(off + 9) % 16] = -1;
                         }
                         let (mut p, mut q) = (c, c);
@@ -1048,10 +1050,10 @@ mod tests {
     fn residual_kernels_match_the_reference() {
         for seed in 1..40u32 {
             let r = noise(64, seed, false);
-            let v: [i16; 64] = std::array::from_fn(|i| match r[i] {
+            let v: [Coef; 64] = std::array::from_fn(|i| match r[i] {
                 0..=150 => 0,
-                b @ 151..=200 => b as i16 - 175,
-                201..=220 => i16::MIN,
+                b @ 151..=200 => (b as Coef) - 175,
+                201..=220 => Coef::MIN,
                 221..=235 => 256,
                 _ => -1,
             });
@@ -1065,13 +1067,13 @@ mod tests {
                 let want = [0, 8, 64 * 8, 64 * 8 + 8].map(|o| scalar::sad(a.add(o), 64, b.add(o), 64, 8, 8));
                 assert_eq!(sad_quads(a, 64, b, 64), want);
                 // A little noise with a stronger block somewhere, as after a good prediction.
-                let mut c: Vec<u8> = std::slice::from_raw_parts(a, 64 * 16).to_vec();
+                let mut c: Vec<Px> = std::slice::from_raw_parts(a, 64 * 16).to_vec();
                 for (i, c) in c.iter_mut().enumerate() {
                     let near = (i % 64) / 4 == seed as usize % 4 && i / 256 == seed as usize / 4 % 4;
                     *c = c.saturating_add(r[i % 64] % if near { 24 } else { 6 });
                 }
-                let t = crate::transform::quant_tables();
-                for qp in 0..52u32 {
+                let t = super::super::transform::quant_tables();
+                for qp in 0..QPS as u32 {
                     let limit = t.dead4[qp as usize];
                     let got = alive_quads(a, 64, c.as_ptr(), 64, limit);
                     assert_eq!(got, scalar::alive_quads(a, 64, c.as_ptr(), 64, limit), "qp {qp}");
@@ -1090,23 +1092,23 @@ mod tests {
 
     #[test]
     fn intra_costs_are_the_satd_of_the_predictions() {
-        fn check<const N: usize>(src: &[u8], e: &Edge) {
+        fn check<const N: usize>(src: &[Px], e: &Edge) {
             // SAFETY: the buffer holds 16 rows of 64 samples.
             let (got, want) =
                 unsafe { (satd_intra::<N>(src.as_ptr(), 64, e), scalar::satd_intra::<N>(src.as_ptr(), 64, e)) };
             assert_eq!(got, want, "size {N}");
-            let pred = |f: &dyn Fn(usize, usize) -> u8| -> u32 {
-                let p: Vec<u8> = (0..N * N).map(|i| f(i % N, i / N)).collect();
+            let pred = |f: &dyn Fn(usize, usize) -> Px| -> u32 {
+                let p: Vec<Px> = (0..N * N).map(|i| f(i % N, i / N)).collect();
                 // SAFETY: as above; `p` holds `N` rows of `N` samples.
                 unsafe { scalar::satd(src.as_ptr(), 64, p.as_ptr(), N, N, N) }
             };
             assert_eq!(want[..3], [pred(&|_, _| e.dc), pred(&|x, _| e.top[x]), pred(&|_, y| e.left[y])]);
             let grad = |x: usize, y: usize| e.top[x] as i32 + e.left[y] as i32 - e.corner as i32;
-            if (0..N * N).all(|i| (0..256).contains(&grad(i % N, i / N))) {
-                assert_eq!(want[3], pred(&|x, y| grad(x, y) as u8));
+            if (0..N * N).all(|i| (0..=MAX).contains(&grad(i % N, i / N))) {
+                assert_eq!(want[3], pred(&|x, y| grad(x, y) as Px));
             }
         }
-        let extreme = |v: Vec<u8>| -> Vec<u8> { v.iter().map(|&v| if v < 128 { 0 } else { 255 }).collect() };
+        let extreme = |v: Vec<Px>| -> Vec<Px> { v.iter().map(|&v| if v < MID { 0 } else { MAX as Px }).collect() };
         for seed in 1..60u32 {
             let (mut src, mut n) = (noise(64 * 16, seed, seed % 3 == 0), noise(40, seed + 90, seed % 2 == 0));
             if seed % 5 == 0 {
@@ -1155,7 +1157,7 @@ mod tests {
                         if w % 8 == 0 && h % 8 == 0 {
                             assert_eq!(sa8d(pa, sa, pb, sb, w, h), scalar::sa8d(pa, sa, pb, sb, w, h), "sa8d {w}x{h}");
                         }
-                        let (mut d0, mut d1) = ([0u8; 16 * 16], [0u8; 16 * 16]);
+                        let (mut d0, mut d1) = ([0 as Px; 16 * 16], [0 as Px; 16 * 16]);
                         copy(d0.as_mut_ptr(), 16, pa, sa, w, h);
                         scalar::copy(d1.as_mut_ptr(), 16, pa, sa, w, h);
                         assert_eq!(d0, d1, "copy {w}x{h}");
@@ -1218,9 +1220,9 @@ mod tests {
         check_search_kernels::<Base, 16>();
         check_search_kernels::<Base, 8>();
         #[cfg(target_arch = "x86_64")]
-        if crate::pixel_avx2::available() {
-            check_search_kernels::<crate::pixel_avx2::Avx2, 16>();
-            check_search_kernels::<crate::pixel_avx2::Avx2, 8>();
+        if super::super::pixel_avx2::available() {
+            check_search_kernels::<super::super::pixel_avx2::Avx2, 16>();
+            check_search_kernels::<super::super::pixel_avx2::Avx2, 8>();
         }
     }
 
@@ -1243,11 +1245,11 @@ mod tests {
         let mk = || [Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad)];
         let (mut p, mut q) = (mk(), mk());
         for x in [&mut p, &mut q] {
-            x[0].load(&noise(w * h, 33, true), w, w, h);
+            x[0].load(&le(&noise(w * h, 33, true)), w * BYTES, w, h);
             x[0].extend_rows(0, h);
         }
-        simd::hpel_filter_with(&p, -40, h as isize + 40, false);
-        scalar::hpel_filter(&q, -40, h as isize + 40);
+        simd::hpel_filter_with(p.each_ref(), -40, h as isize + 40, false);
+        scalar::hpel_filter(q.each_ref(), -40, h as isize + 40);
         for i in 1..4 {
             for y in -40..h as isize + 40 {
                 for x in -(pad as isize - 3)..(w + pad - 3) as isize {
@@ -1264,14 +1266,14 @@ mod tests {
             let (w, h, pad) = (48, 32, 48);
             let mk = || [Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad)];
             let (mut p, mut q) = (mk(), mk());
-            let data = noise(w * h, seed, flat);
-            p[0].load(&data, w, w, h);
-            q[0].load(&data, w, w, h);
+            let data = le(&noise(w * h, seed, flat));
+            p[0].load(&data, w * BYTES, w, h);
+            q[0].load(&data, w * BYTES, w, h);
             p[0].extend_rows(0, h);
             q[0].extend_rows(0, h);
             let (y0, y1) = (-(pad as isize - 3), h as isize + pad as isize - 3);
-            hpel_filter(&p, y0, y1);
-            scalar::hpel_filter(&q, y0, y1);
+            hpel_filter(p.each_ref(), y0, y1);
+            scalar::hpel_filter(q.each_ref(), y0, y1);
             for i in 1..4 {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 p[i].store(&mut a, w, h);
