@@ -584,6 +584,11 @@ impl TsWriter {
         })
     }
 
+    /// Where time zero is on the clock of the stream (90 kHz), once a packet has gone out.
+    pub fn zero(&self) -> Option<i64> {
+        self.offset
+    }
+
     /// Make the next packet start with PAT / PMT / SDT (new HLS segment).
     pub fn request_tables(&mut self) {
         self.last_pat = None;

@@ -422,6 +422,7 @@ pub fn register(reg: &mut Registry) {
             f.no_file = true;
             f.default_video = CodecId::H264;
             f.default_audio = CodecId::Aac;
+            f.default_subtitle = CodecId::WebVtt;
         }
         None => reg.add_format(FormatDesc {
             aliases: &["applehttp"],
@@ -429,6 +430,7 @@ pub fn register(reg: &mut Registry) {
             muxer: Some(hls::create),
             default_video: CodecId::H264,
             default_audio: CodecId::Aac,
+            default_subtitle: CodecId::WebVtt,
             no_file: true,
             global_header: true,
             ..FormatDesc::new("hls", "Apple HTTP Live Streaming")
