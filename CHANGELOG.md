@@ -63,6 +63,15 @@
 - `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.
 - `fffprobe`: `r_frame_rate` of raw H.264, H.265 and MPEG video is the rate that the stream names, whatever `-framerate` says; IVF files
   have a duration and a number of frames; `chroma_location` of H.264 without usability information is unspecified.
+- **DASH with low latency and to HTTP servers**: `-f dash https://…/o.mpd` sends segments and manifest (`-method`, `-headers`, …), with
+  `-streaming 1` while they are made. New: `-ldash`, `-target_latency`, `-min_playback_rate`, `-max_playback_rate`, `-write_prft`,
+  `-frag_type duration`, `-global_sidx`, `-mpd_profile dvb_dash`.
+- DASH: with `-window_size` and `-use_timeline 0`, `startNumber` moved with the window, so that players looked for the wrong segments.
+- **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`). ffmpeg has nothing like it.
+- **WebVTT subtitles in HLS** (`sgroup` in `-var_stream_map`, `-hls_subtitle_path`), at the right time in players: ffmpeg's come up to
+  1.4 seconds too early beside MPEG-TS segments.
+- HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
+  `-hls_start_number_source` had `datetime` and `epoch_us` the wrong way round when given as numbers.
 
 ## 0.7.0 — 2026-12-29
 

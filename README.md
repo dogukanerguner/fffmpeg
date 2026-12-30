@@ -40,7 +40,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | HEIC / HEIF and AVIF still pictures, also cut into tiles (iPhone photos), turned, mirrored or cropped | ✓ | – |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
-| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
+| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS and fMP4 segments, AES-128, master playlists, WebVTT, Low-Latency HLS) | ✓ | ✓ |
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
@@ -251,12 +251,34 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   own (`PUT` unless `-method` says otherwise); `delete_segments` sends `DELETE`. `-headers`,
   `-user_agent`, `-tls_verify` and `-ca_file` apply. A refused request ends the job, or with
   `-ignore_io_errors 1` prints a warning. `single_file`, `append_list` and `-hls_enc` need local files.
+* `-f dash https://host/live/o.mpd` does the same with segments and manifest (`-single_file` needs local files). With
+  `-streaming 1` a segment is on its way while it is made, a chunk for each fragment, so that a server that passes on
+  what it has gives low latency: see below.
 * Any other format that can be written without seeking goes out as one request in chunks:
   `-f mpegts -method PUT http://host/file.ts` (default `POST`, as in ffmpeg).
 * `-f mpegts udp://host:port` and `-i udp://@:port`, unicast or multicast, with `pkt_size`, `localaddr`,
   `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
+
+#### HLS and DASH: low latency, and what differs from ffmpeg
+
+* **DASH, low latency:** `-ldash 1 -streaming 1 -use_timeline 0 -utc_timing_url <url>` as in ffmpeg, with `-target_latency`,
+  `-min_playback_rate`, `-max_playback_rate` and `-write_prft`. The server has to pass segments on while they come in.
+* **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
+  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. There is no blocking reload and no preload hint,
+  because those need a server that knows them; players ask for the playlist again and again instead.
+* **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
+  needs an account and was **not** run, nor was Safari.
+* The playlists and manifests are the same as ffmpeg's in the cases we compared, except:
+  * **WebVTT beside MPEG-TS segments** has the `X-TIMESTAMP-MAP` that says where zero is. Without it (ffmpeg) hls.js and Shaka showed
+    the subtitles up to 1.4 seconds too early. A cue that lasts over the end of a segment is in both, as the specification asks.
+    With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
+  * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
+  * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
+* Not supported: `-lhls`, `-index_correction`, `-frag_type pframes`, WebM segments in DASH. Our own HLS *input* does not
+  read subtitle playlists.
 
 #### SRT
 
@@ -977,7 +999,7 @@ This list is long on purpose.
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
   input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
-  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
   scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
