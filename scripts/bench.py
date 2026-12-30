@@ -6,6 +6,7 @@ result with ffmpeg as the referee (bit-exact match, or PSNR / size for lossy job
 
     python3 scripts/bench.py [--runs 3] [--only substring] [--out docs/BENCHMARKS.md]
     python3 scripts/bench.py --audit [--only substring]
+    python3 scripts/bench.py --runs 15 --out docs/BENCHMARKS.md --json bench.json    (the whole table)
     python3 scripts/bench.py --encoder [--runs 3] [--only ultrafast,medium]
 
 With --encoder it times the native H.264 encoder preset by preset instead, against
@@ -27,7 +28,7 @@ Runs on macOS and Linux. A job that names a codec one of the two tools does not 
 this machine (for example the Apple VideoToolbox / AudioToolbox codecs on Linux) is
 listed as "skipped: not available on this platform" instead of failing.
 """
-import argparse, hashlib, json, os, platform, re, resource, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, platform, re, resource, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FFF = os.environ.get("FFFMPEG", os.path.join(ROOT, "target", "release", "fffmpeg"))
@@ -174,7 +175,7 @@ def wrong_inputs(job):
     if job.gives and not job.copies and not any(o in job.args for o in ("-vf", "-af", "-filter_complex")):
         # (without frame counts and lengths: only the format)
         kind = lambda text: [w.split()[:3] for w in text.split(" + ")]
-        if kind(job.takes[0]) == kind(job.gives):
+        if job.out != "-" and kind(job.takes[0]) == kind(job.gives):
             wrong.append("writes the format that it reads")
     return wrong
 
@@ -415,19 +416,10 @@ def camera_clips(cache):
     return have
 
 
-def camera_mpeg2(clips, d, files=True):
-    """Two of the camera clips as raw video and as MPEG-2 by ffmpeg: (label, raw, MPEG-2)."""
-    have = []
-    for name, label in (("crowd", "crowd run 1080p50"), ("rush", "rush hour 1080p25")):
-        raw, coded = (os.path.join(d, "%s-mpeg2%s" % (name, e)) for e in (".y4m", ".ts"))
-        if files:
-            src = [path for l, path in clips if l == label + ", CRF 23"]
-            if not src:
-                continue
-            sh([FF, "-v", "error", "-y", "-i", src[0], "-an", "-frames:v", "120", raw])
-            sh([FF, "-v", "error", "-y", "-stream_loop", "4", "-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", coded])
-        have.append((label, raw, coded))
-    return have
+def camera_mpeg2(d):
+    """Two of the camera clips as raw video and as MPEG-2: (label, raw, MPEG-2). `make_input` makes them."""
+    return [(label, *(os.path.join(d, "%s-mpeg2%s" % (name, e)) for e in (".y4m", ".ts")))
+            for name, label in (("crowd", "crowd run 1080p50"), ("rush", "rush hour 1080p25"))]
 
 
 # Presets that --encoder measures, and the fixed settings: equal CRF for the encoders whose
@@ -556,62 +548,151 @@ def encoder_table(a, d):
     return "\n".join(md) + "\n", results
 
 
-def build_inputs(d):
-    """Synthesise test media with ffmpeg."""
-    mk = lambda *a: sh([FF, "-v", "error", "-y", *a])
-    p = lambda f: os.path.join(d, f)
-    # 5 minutes of stereo "music-like" audio: tones + pink noise
-    mk("-f", "lavfi", "-i", "sine=f=220:d=300", "-f", "lavfi", "-i", "sine=f=3520:d=300", "-f", "lavfi", "-i",
-       "anoisesrc=d=300:c=pink:a=0.25:seed=7", "-filter_complex",
-       "[0][2]amix=inputs=2:normalize=0[l];[1][2]amix=inputs=2:normalize=0[r];[l][r]amerge,volume=0.6", "-c:a", "pcm_s16le",
-       p("music.wav"))
-    # (48 kHz, the rate of the noise; up to 0.7.0 the resampling job read it too and so measured a copy)
-    mk("-i", p("music.wav"), "-ar", "44100", "-c:a", "pcm_s16le", p("music44.wav"))
-    # 1080p, 10 s, mixed synthetic content
-    mk("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=10", "-pix_fmt", "yuv420p", p("v1080.y4m"))
-    # H.264 + AAC, 60 s 1080p (hardware encode keeps generation fast; falls back to libx264)
-    r = sh([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=60", "-f", "lavfi", "-i",
-            "sine=f=440:d=60", "-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-g", "60", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            "-b:a", "128k", p("h264.mp4")], check=False)
-    if r.returncode != 0:
-        mk("-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=60", "-f", "lavfi", "-i", "sine=f=440:d=60", "-c:v",
-           "h264_videotoolbox", "-b:v", "8M", "-c:a", "aac", p("h264.mp4"))
-    mk("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=3", "-pix_fmt", "yuv420p", p("v720.y4m"))
-    # (another picture for the filters with two inputs: a cross-fade of a clip with itself shows nothing)
-    mk("-f", "lavfi", "-i", "testsrc=s=1280x720:r=30:d=3", "-pix_fmt", "yuv420p", p("v720b.y4m"))
-    mk("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=8", "-pix_fmt", "yuv420p", p("v720long.y4m"))
-    mk("-i", p("music.wav"), "-c:a", "aac", "-b:a", "128k", p("music.m4a"))
-    mk("-i", p("h264.mp4"), "-c", "copy", p("h264.mkv"))
-    mk("-i", p("music.wav"), "-c:a", "libmp3lame", "-b:a", "192k", p("music.mp3"))
-    mk("-i", p("music.wav"), "-c:a", "flac", p("music.flac"))
+def make_input(name, p, clips=()):
+    """Synthesise one of the input files with ffmpeg: `p` gives the path of a name.
+
+    `INPUT_FROM` says which other ones it is made from. The encoder of some is not in every ffmpeg
+    build: these are left out without it, and so are their jobs.
+    """
+    mk = lambda *a: sh([FF, "-v", "error", "-y", *a, p(name)])
+    try_mk = lambda *a: sh([FF, "-v", "error", "-y", *a, p(name)], check=False)
+    lavfi = lambda src: ("-f", "lavfi", "-i", src)
     # 5.1 broadcast-style audio
     pan = "pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.1*FL|BL=0.7*FR|BR=0.7*FL"
-    mk("-i", p("music.wav"), "-af", pan, "-c:a", "ac3", "-b:a", "448k", p("music51.ac3"))
-    mk("-i", p("music.wav"), "-af", pan, "-c:a", "eac3", "-b:a", "384k", p("music51.eac3"))
-    # Opus and Vorbis, stereo and 5.1. Not every ffmpeg build has the encoders; the jobs are left out without them.
-    for f, args in (("music.opus", ["-c:a", "libopus", "-b:a", "128k"]),
-                    ("music51.opus", ["-af", pan, "-c:a", "libopus", "-b:a", "320k", "-mapping_family", "1"]),
-                    ("music.ogg", ["-c:a", "libvorbis", "-b:a", "160k"]),
-                    ("music51.ogg", ["-af", pan, "-c:a", "libvorbis", "-b:a", "384k"])):
-        sh([FF, "-v", "error", "-y", "-i", p("music.wav"), *args, p(f)], check=False)
-    # HE-AAC needs an encoder that not every ffmpeg build has; the jobs are left out without it.
-    sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k", p("music_he.m4a")],
-       check=False)
-    sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k",
-        p("music_hev2.m4a")], check=False)
-    # AV1, 10 s 1080p; left out without the encoder
-    sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libsvtav1", "-preset", "10", "-crf", "30", p("av1.mp4")], check=False)
-    # H.265, 10 s 1080p with 8 and with 10 bits; left out without the encoder
-    for name, fmt in (("hevc8.mp4", "yuv420p"), ("hevc10.mp4", "yuv420p10le")):
-        sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", fmt,
-            "-x265-params", "log-level=error", p(name)], check=False)
-    mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
-    mk("-i", p("v1080.y4m"), "-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", p("mpeg2.ts"))
-    # FFV1 with both entropy coders
-    mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "rice", p("ffv1.mkv"))
-    mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def", p("ffv1r.mkv"))
-    os.makedirs(p("png_in"), exist_ok=True)
-    mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
+    music, video, yuv = ("-i", p("music.wav")), ("-i", p("v1080.y4m")), ("-pix_fmt", "yuv420p")
+    if name == "music.wav":
+        # 5 minutes of stereo "music-like" audio: tones + pink noise (48 kHz, the rate of the noise)
+        mk(*lavfi("sine=f=220:d=300"), *lavfi("sine=f=3520:d=300"), *lavfi("anoisesrc=d=300:c=pink:a=0.25:seed=7"), "-filter_complex",
+           "[0][2]amix=inputs=2:normalize=0[l];[1][2]amix=inputs=2:normalize=0[r];[l][r]amerge,volume=0.6", "-c:a", "pcm_s16le")
+    elif name == "music44.wav":
+        # (up to 0.7.0 the resampling job read the 48 kHz file and so measured a copy)
+        mk(*music, "-ar", "44100", "-c:a", "pcm_s16le")
+    elif name == "music.m4a":
+        mk(*music, "-c:a", "aac", "-b:a", "128k")
+    elif name == "music.mp3":
+        mk(*music, "-c:a", "libmp3lame", "-b:a", "192k")
+    elif name == "music.flac":
+        mk(*music, "-c:a", "flac")
+    elif name == "music51.ac3":
+        mk(*music, "-af", pan, "-c:a", "ac3", "-b:a", "448k")
+    elif name == "music51.eac3":
+        mk(*music, "-af", pan, "-c:a", "eac3", "-b:a", "384k")
+    elif name == "music.opus":
+        try_mk(*music, "-c:a", "libopus", "-b:a", "128k")
+    elif name == "music51.opus":
+        try_mk(*music, "-af", pan, "-c:a", "libopus", "-b:a", "320k", "-mapping_family", "1")
+    elif name == "music.ogg":
+        try_mk(*music, "-c:a", "libvorbis", "-b:a", "160k")
+    elif name == "music51.ogg":
+        try_mk(*music, "-af", pan, "-c:a", "libvorbis", "-b:a", "384k")
+    elif name == "music_he.m4a":
+        try_mk(*music, "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k")
+    elif name == "music_hev2.m4a":
+        try_mk(*music, "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k")
+    elif name == "v1080.y4m":
+        # 1080p, 10 s, mixed synthetic content
+        mk(*lavfi("testsrc2=s=1920x1080:r=30:d=10"), *yuv)
+    elif name == "h264.mp4":
+        # H.264 + AAC, 60 s 1080p (falls back to the hardware encoder)
+        av = (*lavfi("testsrc2=s=1920x1080:r=30:d=60"), *lavfi("sine=f=440:d=60"))
+        x264 = ("-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-g", "60", *yuv, "-c:a", "aac", "-b:a", "128k")
+        if try_mk(*av, *x264).returncode != 0:
+            mk(*av, "-c:v", "h264_videotoolbox", "-b:v", "8M", "-c:a", "aac")
+    elif name == "h264.mkv":
+        mk("-i", p("h264.mp4"), "-c", "copy")
+    elif name == "v720.y4m":
+        mk(*lavfi("testsrc2=s=1280x720:r=30:d=3"), *yuv)
+    elif name == "v720b.y4m":
+        # (another picture for the filters with two inputs: a cross-fade of a clip with itself shows nothing)
+        mk(*lavfi("testsrc=s=1280x720:r=30:d=3"), *yuv)
+    elif name == "v720long.y4m":
+        mk(*lavfi("testsrc2=s=1280x720:r=30:d=8"), *yuv)
+    elif name == "av1.mp4":
+        try_mk(*video, "-c:v", "libsvtav1", "-preset", "10", "-crf", "30")
+    elif name in ("hevc8.mp4", "hevc10.mp4"):
+        try_mk(*video, "-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", "yuv420p" if name == "hevc8.mp4" else "yuv420p10le",
+               "-x265-params", "log-level=error")
+    elif name == "mjpeg.avi":
+        mk(*video, "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3")
+    elif name == "mpeg2.ts":
+        mk(*video, "-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2")
+    elif name == "ffv1.mkv":
+        mk(*video, "-c:v", "ffv1", "-coder", "rice")
+    elif name == "ffv1r.mkv":
+        mk(*video, "-c:v", "ffv1", "-coder", "range_def")
+    elif name == "png_in":
+        os.makedirs(p(name), exist_ok=True)
+        sh([FF, "-v", "error", "-y", *video, "-frames:v", "30", os.path.join(p(name), "f_%03d.png")])
+    elif name.endswith("-mpeg2.y4m"):
+        # a camera clip as raw video, and from that as MPEG-2 by ffmpeg
+        label = {"crowd": "crowd run 1080p50", "rush": "rush hour 1080p25"}[name.split("-")[0]] + ", CRF 23"
+        mk("-i", next(path for l, path in clips if l == label), "-an", "-frames:v", "120")
+    elif name.endswith("-mpeg2.ts"):
+        mk("-stream_loop", "4", "-i", p(INPUT_FROM[name]), "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2")
+    else:
+        raise ValueError(name)
+
+
+# Input files made from another one.
+INPUT_FROM = {"h264.mkv": "h264.mp4", "crowd-mpeg2.ts": "crowd-mpeg2.y4m", "rush-mpeg2.ts": "rush-mpeg2.y4m"}
+INPUT_FROM.update({"music" + n: "music.wav" for n in (
+    "44.wav", ".m4a", ".mp3", ".flac", "51.ac3", "51.eac3", ".opus", "51.opus", ".ogg", "51.ogg", "_he.m4a", "_hev2.m4a")})
+INPUT_FROM.update({n: "v1080.y4m" for n in (
+    "av1.mp4", "hevc8.mp4", "hevc10.mp4", "mjpeg.avi", "mpeg2.ts", "ffv1.mkv", "ffv1r.mkv", "png_in")})
+
+
+class Inputs:
+    """The input files of a list of jobs: each is made for the first job that reads it and removed
+    after the last one, so that the disk holds little more than what the running job needs."""
+
+    def __init__(self, d, todo, clips, keep):
+        self.d, self.clips, self.keep, self.made, self.peak = d, clips, keep, set(), 0
+        self.todo = [self.names(j) for j in todo]
+
+    def names(self, job):
+        """The files of our own directory that a job reads."""
+        paths = [job.args[i + 1] for i in range(len(job.args) - 1) if job.args[i] == "-i"] + ([job.ref] if job.ref else [])
+        inside = [os.path.relpath(x, self.d).split(os.sep)[0] for x in paths if x.startswith(self.d + os.sep)]
+        return list(dict.fromkeys(inside))
+
+    def make(self, name):
+        if name in self.made:
+            return
+        if name in INPUT_FROM:
+            self.make(INPUT_FROM[name])
+        make_input(name, lambda f: os.path.join(self.d, f), self.clips)
+        self.made.add(name)
+
+    def ready(self, job):
+        """Make what the job reads; the name of a file that this ffmpeg cannot make, or None."""
+        for n in self.names(job):
+            self.make(n)
+        self.measure()
+        return next((n for n in self.names(job) if size(os.path.join(self.d, n)) == 0), None)
+
+    def done(self, n):
+        """Job number `n` is finished: remove its outputs and what no later job needs."""
+        self.measure()
+        if self.keep:
+            return
+        for tool in ("ffmpeg", "fffmpeg"):
+            shutil.rmtree(os.path.join(self.d, "out_" + tool), ignore_errors=True)
+        needed = set()
+        for names in self.todo[n + 1:]:
+            for x in names:
+                # (with what the ones that are not there yet are made from)
+                while x:
+                    needed.add(x)
+                    x = None if x in self.made else INPUT_FROM.get(x)
+        for x in sorted(self.made - needed):
+            path = os.path.join(self.d, x)
+            _PROBED.pop(path, None)
+            shutil.rmtree(path) if os.path.isdir(path) else os.path.exists(path) and os.remove(path)
+            # (it stays in `made`: nothing asks for it again)
+
+    def measure(self):
+        total = sum(os.path.getsize(os.path.join(at, f)) for at, _, files in os.walk(self.d) for f in files)
+        self.peak = max(self.peak, total)
 
 
 def clip_takes(codec, label):
@@ -672,12 +753,10 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  "oac3_16k.wav", "audio-cross", group=a,
                  note=dither, takes="ac3 48000Hz 6ch 300s", gives="pcm_s16le 16000Hz 2ch 300s"))
     for name, f in (("HE-AAC v1", "music_he.m4a"), ("HE-AAC v2", "music_hev2.m4a")):
-        if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
-            J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a, ff_pre=["-c:a", "aac"],
+        J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a, ff_pre=["-c:a", "aac"],
                          takes="aac 48000Hz 2ch 300s", gives=pcm))
     for name, f in (("Opus", "music.opus"), ("Opus 5.1", "music51.opus"), ("Vorbis", "music.ogg"), ("Vorbis 5.1", "music51.ogg")):
-        if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
-            J.append(Job("%s → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a,
+        J.append(Job("%s → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "audio-cross", group=a,
                          takes="%s 48000Hz %dch 300s" % (name.split()[0].lower(), 6 if "5.1" in name else 2), gives=pcm51 if "5.1" in name else pcm))
     c = "Container"
     J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c,
@@ -708,13 +787,11 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  takes=yuv(hd, 300), gives="ffv1 1920x1080 yuv420p 300f"))
     # (the software decoder on both sides, also where the default would be the hardware)
     for name, bits in (("hevc8.mp4", 8), ("hevc10.mp4", 10)):
-        if os.path.exists(p(name)) and os.path.getsize(p(name)):
-            J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v,
+        J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v,
                          fff_pre=["-c:v", "hevc"], ff_pre=["-c:v", "hevc"],
                          takes="hevc 1920x1080 %s 300f" % ("yuv420p" if bits == 8 else "yuv420p10le")))
-    if os.path.exists(p("av1.mp4")) and os.path.getsize(p("av1.mp4")):
-        # (without the option fffmpeg takes the hardware decoder of a Mac that has one)
-        J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
+    # (without the option fffmpeg takes the hardware decoder of a Mac that has one)
+    J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
                      fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"],
                      takes="av1 1920x1080 yuv420p 300f"))
     J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v,
@@ -726,6 +803,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  takes="mjpeg 1920x1080 yuv420p 60f", gives=yuv(hd, 60)))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
                  group=v,
+                 note="it depends on the CPU and the version; ours is that of ffmpeg 8.1 on arm64",
                  takes=yuv(hd, 300), gives="png 1920x1080 rgb24 30f"))
     J.append(Job("PNG sequence decode → raw", ["-i", p("png_in/f_%03d.png"), "-pix_fmt", "yuv420p"], "opng.y4m", "psnr-cross", group=v,
                  takes="png 1920x1080 rgb24 30f", gives=yuv(hd, 30)))
@@ -733,6 +811,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
                  "ofx.y4m", "psnr-cross", group=v,
                  takes=yuv(hd, 300), gives=yuv(hd, 300)))
     J.append(Job("gblur sigma=3 (1080p)", ["-i", p("v1080.y4m"), "-vf", "gblur=sigma=3"], "oblur.y4m", "psnr-cross", group=v,
+                 note="ffmpeg's vector code for AVX2 and SSE4.1 rounds single samples in another way; ours equals its portable code",
                  takes=yuv(hd, 300), gives=yuv(hd, 300)))
     J.append(Job("H.264 → H.264 720p + AAC (hardware)", ["-i", p("h264.mp4"), "-vf", "scale=1280:720", "-b:v", "4M", "-c:a", "aac", "-b:a", "128k"],
                  "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"],
@@ -797,11 +876,32 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
     J.append(Job("thumbnail: seek 30 s → 1 JPEG", ["-ss", "30", "-i", p("h264.mp4"), "-frames:v", "1"], "thumb.jpg", "psnr-cross", group=v,
                  ff_args=["-update", "1"],
                  takes=mp4, gives="mjpeg 1920x1080 yuv420p 1f"))
-    return J
+    return [x for job in J for x in with_twin(job)]
+
+
+def with_twin(job):
+    """A job that writes raw video, and the same work without a file.
+
+    Raw video is hundreds of megabytes, so that much of the time is the disk's: the second row
+    is the time of the codecs and filters alone.
+    """
+    if not job.out.endswith(".y4m"):
+        return [job]
+    twin = Job(job.name + ", no file (-f null)", [*job.args, "-f", "null"], "-", "pictures", job.ref, job.note, job.fff_args, job.ff_args,
+               job.group, job.fff_pre, job.ff_pre, job.takes, job.gives, job.system)
+    job.name += ", to a file"
+    return [job, twin]
+
+
+def pictures_of(job, tool, cmd):
+    """The pictures that a job without a file makes: a list of (bytes, checksum)."""
+    r = sh([cmd[0], "-hide_banner", "-v", "error", "-nostats", *cmd[1:-3], "-f", "framecrc", "-"])
+    rows = [l.split(",") for l in r.stdout.decode().splitlines() if l and not l.startswith("#")]
+    return [(int(x[4]), x[5].strip()) for x in rows]
 
 
 def run_job(job, d, runs):
-    res = {"name": job.name, "group": job.group}
+    res = {"name": job.name, "group": job.group, "twin": job.verify == "pictures"}
     miss = missing_codec(job)
     if miss:
         res.update({"ffmpeg": None, "fffmpeg": None, "skipped": miss, "check": SKIPPED})
@@ -819,6 +919,18 @@ def run_job(job, d, runs):
     wrong = wrong_inputs(job)
     for tool in cmds:
         wrong += wrong_codecs(job, tool, [cmds[tool][0], *cmds[tool][6:]])
+    compared = ""
+    if job.verify == "pictures" and not wrong:
+        try:
+            a, b = (pictures_of(job, t, [cmds[t][0], *cmds[t][6:]]) for t in ("ffmpeg", "fffmpeg"))
+            _, wh, pix, frames = job.gives.split()
+            w, h = map(int, wh.split("x"))
+            want = [w * h * {"yuv420p": 3, "yuv444p": 6}[pix] // 2] * int(frames[:-1])
+            wrong += ["%s makes %d pictures of %s bytes, not %s" % (t, len(x), "/".join(sorted({str(n) for n, _ in x})), job.gives)
+                      for t, x in (("ffmpeg", a), ("fffmpeg", b)) if [n for n, _ in x] != want]
+            compared = "pictures identical to ffmpeg's ✓" if a == b else "pictures as in the row above"
+        except RuntimeError:
+            pass  # reported by the measurement
     if wrong:
         res.update({"ffmpeg": None, "fffmpeg": None, "wrong": wrong, "check": "WRONG JOB ✗: " + "; ".join(wrong)})
         return res
@@ -856,7 +968,7 @@ def run_job(job, d, runs):
             res.update({"ffmpeg": None, "fffmpeg": None, "wrong": wrong, "check": "WRONG JOB ✗: " + "; ".join(wrong)})
             return res
     # ---- verification ----
-    check = ""
+    check = compared
     try:
         a, b = outs["ffmpeg"], outs["fffmpeg"]
         if res.get("fffmpeg") and job.verify == "lossless-audio":
@@ -912,7 +1024,8 @@ def run_job(job, d, runs):
                 check = "ffmpeg reports errors ✗"
     except Exception as e:  # verification is best effort
         check = "verify failed: %s" % str(e).splitlines()[0][:80]
-    res["check"] = check + (" (%s)" % job.note if job.note and check else "")
+    # (the note is the reason for a difference)
+    res["check"] = check + (" (%s)" % job.note if job.note and check and "✓" not in check else "")
     return res
 
 
@@ -936,6 +1049,8 @@ def main():
         a.runs = 1
     if not os.path.exists(FFF):
         sys.exit("fffmpeg binary not found at %s (cargo build --release)" % FFF)
+    # (stopped from outside it cleans up, too)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     d = tempfile.mkdtemp(prefix="fffbench-")
     try:
         if a.encoder:
@@ -946,24 +1061,33 @@ def main():
                         fh.write(data)
             print(text)
             return
-        print("generating inputs in", d, file=sys.stderr)
-        build_inputs(d)
+        free = shutil.disk_usage(d).free
+        if free < 4 << 30:
+            sys.exit("less than 4 GiB free in %s (TMPDIR), the files of a job need up to 3" % d)
+        print("working in %s, files are removed as soon as no job needs them" % d, file=sys.stderr)
         results = []
+        chosen = lambda js: [j for j in js if not a.only or a.only.lower() in j.name.lower()]
         # (fetched only when a selected job uses them)
-        wanted = lambda *clips: a.clips and (not a.only or any(a.only.lower() in j.name.lower() and "camera" in j.name for j in jobs(d, *clips)))
-        labels = camera_hevc(None, files=False)
-        hevc = wanted((), labels)
-        mpeg2 = wanted((), (), camera_mpeg2((), d, files=False))
+        wanted = lambda *clips: a.clips and any("camera" in j.name for j in chosen(jobs(d, *clips)))
+        hevc, mpeg2 = wanted((), camera_hevc(None, files=False)), wanted((), (), camera_mpeg2(d))
         clips = camera_clips(a.clips) if hevc or mpeg2 or wanted(camera_labels()) else ()
-        for job in jobs(d, clips, camera_hevc(a.clips) if hevc else (), camera_mpeg2(clips, d) if mpeg2 else ()):
-            if a.only and a.only.lower() not in job.name.lower():
+        there = {l for l, _ in clips}
+        mpeg2 = [m for m in camera_mpeg2(d) if m[0] + ", CRF 23" in there] if mpeg2 else ()
+        todo = chosen(jobs(d, clips, camera_hevc(a.clips) if hevc else (), mpeg2))
+        inputs = Inputs(d, todo, clips, a.keep)
+        for n, job in enumerate(todo):
+            missing = inputs.ready(job)
+            if missing:
+                print("%-40s left out: this ffmpeg cannot make %s" % (job.name, missing), file=sys.stderr)
+                inputs.done(n)
                 continue
             r = run_job(job, d, a.runs)
             results.append(r)
-            if not a.keep:
-                # (raw video of up to 900 MB from each tool: not kept until the end)
-                for tool in ("ffmpeg", "fffmpeg"):
-                    shutil.rmtree(os.path.join(d, "out_" + tool), ignore_errors=True)
+            inputs.done(n)
+            if a.json:
+                # (after every job: an interrupted run is not lost)
+                with open(a.json, "w") as fh:
+                    json.dump(results, fh, indent=1)
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
             if r.get("wrong"):
                 print("%-40s %s" % (r["name"], r["check"]), file=sys.stderr)
@@ -977,6 +1101,7 @@ def main():
             print(line, file=sys.stderr)
             if not g:
                 print("    fffmpeg error:", r.get("fffmpeg_err"), file=sys.stderr)
+        print("at most %.2f GB on the disk at a time" % (inputs.peak / 1e9), file=sys.stderr)
         ffv = sh([FF, "-version"]).stdout.decode().splitlines()[0]
         fffv = sh([FFF, "-version"]).stdout.decode().splitlines()[0]
         cpu = cpu_model()
@@ -991,9 +1116,12 @@ def main():
         import math
         skipped = [r for r in results if r.get("skipped")]
         wrong = [r for r in results if r.get("wrong")]
-        ran = [r for r in results if not r.get("skipped") and not r.get("wrong")]
-        both = [r for r in results if r.get("ffmpeg") and r.get("fffmpeg")]
-        ratios = [(r, r["ffmpeg"]["wall"] / r["fffmpeg"]["wall"]) for r in both]
+        ran = [r for r in results if not r.get("skipped") and not r.get("wrong") and not r["twin"]]
+        # (the second row of a job that writes raw video would count its work twice)
+        ratio = lambda rows: [(r, r["ffmpeg"]["wall"] / r["fffmpeg"]["wall"]) for r in rows]
+        measured = [r for r in results if r.get("ffmpeg") and r.get("fffmpeg")]
+        both, twins = [r for r in measured if not r["twin"]], ratio(r for r in measured if r["twin"])
+        ratios = ratio(both)
         geo = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else float("nan")
         faster = [x for x in ratios if x[1] >= 1.10]
         slower = [x for x in ratios if x[1] <= 0.90]
@@ -1004,6 +1132,10 @@ def main():
                "* fffmpeg was at least 10 %% faster in **%d**, within ±10 %% in **%d**, and at least 10 %% slower in **%d**." % (
                    len(faster), len(even), len(slower)),
                "* Geometric mean of the speed-up over all jobs: **%.2f×**." % geo([x[1] for x in ratios])]
+        if twins:
+            files = [x[1] for x in ratios if x[0]["name"].endswith(", to a file")]
+            md.append("* %d more rows repeat a job that writes raw video without its file (`-f null`): %.2f×, with the file %.2f×. "
+                      "The other figures of this summary leave them out." % (len(twins), geo([x[1] for x in twins]), geo(files)))
         if wrong:
             md.append("* **%d jobs do not do what their label says** and are left out of all figures: %s." % (
                 len(wrong), "; ".join(r["name"] for r in wrong)))

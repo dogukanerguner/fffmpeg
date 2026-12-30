@@ -7,7 +7,7 @@
 //! | `handshake_timeout` | milliseconds until the media must flow after the server's answer, default 10000 |
 //! | `pkt_size` | largest packet, default 1200 |
 //! | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
-//! | `whip_flags` | `dtls_active`: begin the handshake ourselves; otherwise the server chooses. `rtx`: send lost packets again in a stream of their own (RFC 4588) |
+//! | `whip_flags` | `dtls_active`: begin the handshake ourselves, whatever the server says; `dtls_actpass`: the server chooses. Otherwise the first, and the second if the server refuses. `rtx`: send lost packets again in a stream of their own (RFC 4588) |
 //! | `cert_file`, `key_file` | the certificate for DTLS (PEM, P-256), default: a new one each time |
 //! | `ts_buffer_size` | of the socket, in bytes |
 //! | `ice_server` | TURN servers, separated by spaces, for networks that let no UDP through to the server: `turn:user:password@host:port`, with `?transport=tcp` by TCP, `turns:` by TLS. Those that the server names (`Link`) are used without it |
@@ -66,7 +66,8 @@ struct Settings {
     limit: Duration,
     size: usize,
     history: usize,
-    active: bool,
+    /// Whether we begin the handshake; `None`: if the server lets us.
+    active: Option<bool>,
     /// Offer a stream of its own for what is sent again. MediaMTX (pion) passes on fewer pictures
     /// with it (10 % lost at 4 Mbit/s: 62 % of them, not 75), so that it has to be asked for.
     rtx: bool,
@@ -86,10 +87,11 @@ impl Settings {
             let n = v.trim().parse().ok().filter(|n| (least..=most).contains(n));
             n.ok_or_else(|| Error::arg(format!("whip: invalid value '{v}' for option '{key}' ({least} to {most})")))
         };
-        let (mut active, mut rtx) = (false, false);
+        let (mut active, mut rtx) = (None, false);
         for f in options.get("whip_flags").unwrap_or("").split(['+', '|']).filter(|f| !f.is_empty() && *f != "0") {
             match f {
-                "dtls_active" => active = true,
+                "dtls_active" => active = Some(true),
+                "dtls_actpass" => active = Some(false),
                 "rtx" => rtx = true,
                 other => return Err(Error::Unsupported(format!("whip: the flag '{other}' of -whip_flags"))),
             }
@@ -214,6 +216,8 @@ struct Shared {
     relay: bool,
     session: Mutex<Session>,
     changed: Condvar,
+    /// The handshake is over, and our last message of it is on its way.
+    open: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -256,12 +260,17 @@ impl Shared {
                 Some((from, data)) => s.input(from, data, Instant::now(), &mut out),
                 None => s.poll(Instant::now(), &mut out),
             }
-            if s.is_ready() || s.failure().is_some() {
-                self.changed.notify_all();
-            }
+            let (ready, over) = (s.is_ready(), s.failure().is_some());
             drop(s);
             self.send(&out);
             out.clear();
+            // Not before that: media that overtake our last message find a server without keys.
+            // (with the lock, or whoever is about to wait does not hear it)
+            if ready && !self.open.load(Ordering::Relaxed) || over {
+                let _s = self.session();
+                self.open.store(ready, Ordering::Relaxed);
+                self.changed.notify_all();
+            }
         }
     }
 }
@@ -465,21 +474,31 @@ impl Connection {
             .into_iter()
             .collect();
         let login = Login::new();
-        let text = offer::Offer {
-            tracks: offered,
-            login: &login,
-            fingerprint: &cert::fingerprint("sha-256", &certificate.certificate).unwrap_or_default(),
-            setup: if o.active { "active" } else { "actpass" },
-            cname,
-            hosts: &hosts,
-            more: !o.servers.is_empty(),
-        }
-        .write();
-
         let client = HttpClient::from_options(options)?;
         let origin = url::host_of(url);
         let kind = [("Content-Type", "application/sdp"), ("Accept", "application/sdp")];
-        let mut r = client.request(url, &origin, "POST", &kind, Some(text.as_bytes()))?;
+        // Whoever begins the handshake sends its first message again in time when it gets lost. Some
+        // servers wait for a second with that. (RFC 9725, 4.4.4: those that do not want it say so.)
+        let text = |active: bool| {
+            offer::Offer {
+                tracks: offered,
+                login: &login,
+                fingerprint: &cert::fingerprint("sha-256", &certificate.certificate).unwrap_or_default(),
+                setup: if active { "active" } else { "actpass" },
+                cname,
+                hosts: &hosts,
+                more: !o.servers.is_empty(),
+            }
+            .write()
+        };
+        let ask = |active| client.request(url, &origin, "POST", &kind, Some(text(active).as_bytes()));
+        let mut r = match ask(o.active != Some(false)) {
+            Err(e) if o.active.is_none() && [400, 406, 422, 500].iter().any(|c| crate::http::is_status(&e, *c)) => {
+                verbose!("whip: {e}; once more, and the server may begin the handshake");
+                ask(false)?
+            }
+            r => r?,
+        };
         let etag = r.header("etag").map(str::to_string);
         // Whoever names servers here also says how to log in there (RFC 9725, 4.6).
         let mut servers = o.servers.clone();
@@ -513,6 +532,7 @@ impl Connection {
             relay: o.relay,
             session: Mutex::new(session),
             changed: Condvar::new(),
+            open: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         if resource.is_none() {
@@ -547,7 +567,7 @@ impl Connection {
                 drop(s);
                 return Err(e);
             }
-            if s.is_ready() {
+            if c.shared.open.load(Ordering::Relaxed) {
                 break;
             }
             let left = o.limit.saturating_sub(begun.elapsed());

@@ -746,10 +746,12 @@ impl Muxer for AsfMuxer {
                 self.close()?;
                 room = self.size - SEVERAL;
             }
-            self.alone = self.count == 0 && left >= whole;
-            let mut n = if self.alone { whole } else { left.min(room - PAYLOAD - 2) };
-            if !self.alone && n > 1 && n + 1 == room - PAYLOAD - 2 {
-                // a single byte cannot be padded (as ffmpeg sees it), so there are two
+            // (no other payload would fit behind the end of an object that nearly fills it)
+            self.alone = self.count == 0 && left + 20 >= whole;
+            let mut n = if self.alone { whole.min(left) } else { left.min(room - PAYLOAD - 2) };
+            if !self.alone && n > 1 && [1, PAYLOAD + 4].contains(&(room - PAYLOAD - 2 - n)) {
+                // a single byte cannot be padded (as ffmpeg sees it), so there are two; and
+                // that much would leave a single one behind the next payload
                 n -= 1;
             }
             if self.count == 0 {

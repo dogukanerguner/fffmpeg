@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
+  prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
+- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
+  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
+  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index, **and read**:
+  every codec that is decoded in other containers, and Windows Media Video and Audio for copies.
+- New sources: `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum` and `zoneplate`, with ffmpeg's samples.
+- PCM with 20 and 24 bits in program streams (DVD) is read; before, it was left out.
+- MPEG-4 and MPEG-1 video with B pictures from a Matroska file keeps its order when it is copied to another container.
+- Interlaced MPEG-2 without a known field order is coded bottom field first, as by ffmpeg.
+- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in
+  Matroska, and the picture types and field order of MPEG-1/2 frames.
+- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
+- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
+- **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
+  its side: ffmpeg rounds in a shorter way there, and now so do we (68 to 70 dB PSNR against it before). With `accurate_rnd` or `bitexact`
+  in the flags of `scale` the result is the one of AArch64.
+- **`scripts/bench.py` checks that every job is what its label says**: codec, rate, size, frames and channels of what it reads and of what
+  both tools write, that nothing is copied where a transcode is claimed, and that neither tool uses the system's codecs unasked. A job
+  that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
+  decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
+  timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+  Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
+  table needs less than 3 GB of disk at a time.
+- `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
+  mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
+  stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
+- WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
+  more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
+
+## 0.7.1 — 2026-12-30
+
+- WHIP: when the server begins the DTLS handshake, the first pictures could overtake our last message of it and were lost.
 - **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
   at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
@@ -25,21 +60,8 @@
   times. Encoding is 1.42–1.93 times as fast on all cores and 1.14–1.38 times with one thread on AArch64, 1.48–1.79 and 1.19–1.38 times
   on an EPYC 7763, 1.14–1.34 and 1.08–1.14 times on a Xeon 8573C. In 0.7.0 all of these were below 1.
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
-  prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
-  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
-- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
-  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
-  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
-- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index, **and read**: the codecs that are decoded elsewhere, too, and Windows Media Video and
-  Audio for copies.
-- New sources: `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum` and `zoneplate`, with ffmpeg's samples.
-- PCM with 20 and 24 bits in program streams (DVD) is read; before, it was left out.
-- MPEG-4 and MPEG-1 video with B pictures from a Matroska file keeps its order when it is copied to another container.
-- Interlaced MPEG-2 without a known field order is coded bottom field first, as by ffmpeg.
-- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in
-  Matroska, and the picture types and field order of MPEG-1/2 frames.
-- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
-- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
+  prediction. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
 - Damaged MPEG-1/2 streams give the same pictures with any number of threads.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips

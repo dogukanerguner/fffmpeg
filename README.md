@@ -221,9 +221,11 @@ The protocol is implemented here, in Rust, from the published specifications; TL
 * **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
   came back every time, sound and picture were never more than 33 ms apart, and the memory hardly grew once the heap had found its
-  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). SRT and WHIP, with 15 restarts in 140 minutes, ten of them in the first
-  20: from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded), 0.03 to 0.3 MB by WHIP copied. The encoded stream by WHIP
-  still takes 1.8 to 1.9 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). With 15 restarts
+  in 130 to 140 minutes, ten of them in the first 20, it was from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded) and by WHIP
+  encoded, 0.03 to 0.3 MB by WHIP copied. (libx264 fills 1.1 MB for each of its threads when that one first meets a flash; in ffmpeg, too.
+  That can come late: with 6 threads the last of these steps came after 153 minutes, and nothing in the two hours after it.)
+  In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
@@ -380,7 +382,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
 | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
 | `pkt_size` | largest packet, default 1200 bytes |
-| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `whip_flags dtls_active` | begin the DTLS handshake whatever the server says. Without a flag that is offered, and left to the server if it refuses (RFC 9725) |
+| `whip_flags dtls_actpass` | leave it to the server from the start |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
 | `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
@@ -418,9 +421,9 @@ picture needs, then all up to the next key picture. In the same test about a qua
 seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
 leave nothing out.
 
-**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
-takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
-does not wait for that (5 of 100 above a second), but not every server may allow it.
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections to MediaMTX came about, half of them within 0.11 s,
+9 of 10 within 0.46 s, and one took more than a second (1.23 s). For that FFFmpeg begins the DTLS handshake itself, unless the server
+refuses. With `-whip_flags dtls_actpass`, MediaMTX begins it and sends a lost message again only after a second: then it is one in five.
 
 **Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
 tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP
@@ -469,7 +472,7 @@ coded stream is **byte-identical to ffmpeg 8.1.2's** (about 140 compared cases a
 CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / MPEG-TS), so frame
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
-deterministic there), or, against ffmpeg on x86-64, when the command scales or converts pixel formats
+deterministic there), or, against ffmpeg on x86-64, with one of the few conversions that differ there
 (see the scaler under known differences). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
@@ -649,6 +652,8 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
 | 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
 
+**On synthetic and screen-like pictures 4:2:2 and 4:4:4 need more bits than libx264**: a test pattern in 1080p at `medium`, CRF 23 came out 16 % (4:2:2) and 43 % (4:4:4) larger at the same PSNR, where 4:2:0 was level and 10-bit 4:2:0 was 20 % smaller. The figures above are of camera pictures.
+
 So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
@@ -798,7 +803,7 @@ features, so an x86-64 build stops with a message when `nasm` is missing. To bui
 cargo test --workspace     # unit + interop tests (interop tests need ffmpeg and ffprobe on PATH; they skip otherwise)
 scripts/smoke.sh           # 36 end-to-end conversions, every output is validated by ffmpeg and ffprobe
 python3 scripts/compat.py  # runs the command-line corpus in tests/compat/ through ffmpeg and fffmpeg and compares
-python3 scripts/bench.py   # head-to-head benchmark against ffmpeg, writes the table in docs/BENCHMARKS.md
+python3 scripts/bench.py --runs 15 --out docs/BENCHMARKS.md   # head-to-head benchmark against ffmpeg; needs up to 3 GB of disk
 ```
 
 The test strategy is differential: ffmpeg produces inputs and judges outputs. Typical
@@ -862,29 +867,34 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.58× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.88× |
+| Intel Xeon Platinum 8370C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 71 | 9 | 0 | 1.81× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 80 | 0 | 0 | 2.17× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
-(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
-**The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
-two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
-SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
-1.97× and 2.24×.
-Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
-a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs. The two Linux tables
+are of the code of 0.7.1, measured just before the version number changed.)
+**The nine ties on x86-64 are seven H.265 decoding jobs and the native H.264 encoder at `veryfast` and `medium`** (0.97–1.08×). H.265
+decoding on x86-64 depends on the processor: on this Xeon 8370C it is level with ffmpeg, on the AMD EPYC runners that
+other runs got it was 1.12–1.17×. MPEG-2, which took two to four times as long as ffmpeg's in 0.7.0, is ahead in every
+row now (1.1–1.6× on x86-64 in this run, 1.2–2.0× on AArch64).
+**Corrections in 0.7.1:** the row "WAV 44.1k → 48k resample" of earlier tables did not resample (its input was 48 kHz
+already); the real job is 1.85× on x86-64 and 2.66× on AArch64. The PSNR figures of the MJPEG and SVT-AV1 rows were
+computed against the wrong pictures. Every job is now checked for doing what its label says, and one that does not gets
+no ratio.
 
-**The slowest and the closest jobs on x86-64:**
+**The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 1080p → MPEG-2 (8 Mbit/s, 2 B pictures) | 0.819 s | 3.081 s | 0.27× |
-| MPEG-2 1080p decode → null | 0.154 s | 0.315 s | 0.49× |
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.574 s | 1.406 s | 1.12× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 2.064 s | 1.836 s | 1.12× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 2.465 s | 2.192 s | 1.12× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.173 s | 2.796 s | 1.13× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 5.846 s | 5.079 s | 1.15× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 10.075 s | 10.404 s | 0.97× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (one thread) | 11.709 s | 11.922 s | 0.98× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 9.066 s | 8.904 s | 1.02× |
+| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (one thread) | 11.471 s | 11.223 s | 1.02× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (all cores) | 5.148 s | 4.991 s | 1.03× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 2.720 s | 2.591 s | 1.05× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.786 s | 4.537 s | 1.05× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 3.987 s | 3.715 s | 1.07× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 5.648 s | 5.244 s | 1.08× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -1033,7 +1043,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   version lines (`libavutil …`) are not printed.
 * **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
-  encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
+  encoder. The default bit rate is next to that of `aac` (72 kb/s mono, 128 stereo, 320 for 5.1), and with
+  `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
   `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
@@ -1097,9 +1108,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   16 bits per sample in and out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
   2,393 conversions recorded from ffmpeg 8.1.2). Which ffmpeg that is:
   * On arm64, ffmpeg as it comes (compare with `-filter_threads 1`; its slice threads change some pictures).
-  * On x86-64, ffmpeg with `-sws_flags +bitexact` or `+accurate_rnd`, or with `-cpuflags 0` (checked with 8.0.1 and
-    8.1.4). By default its assembly rounds the vertical pass to 8-bit planes in a shorter way: single
-    samples differ by 1, 56 to 74 dB PSNR. Outputs in RGB, NV12 and with more than 8 bits are equal without flags.
+  * On x86-64, ffmpeg as it comes as well, for scaled YUV and gray with 8 bits: its assembly rounds the vertical pass in a
+    shorter way, and so do we there (`sws_vectors_x86.txt` in the same place: 750 conversions recorded from ffmpeg 8.0.1; 8.1.4, 9.1
+    and a development version of 2026-12-29 give the same, but for packed 4:2:2 whose width is not a multiple of 16 from 9.1 on). The pictures of the two architectures therefore
+    differ in single samples by 1 (56 to 74 dB PSNR). `accurate_rnd` or `bitexact` in the `flags` of `scale` gives the
+    portable result, as in ffmpeg. Not equal on x86-64: `flags=fast_bilinear`, and NV12 and packed or RGB outputs made from more than 8 bits.
   * Two conversions without scaling have one arithmetic in each of ffmpeg's versions; we use the one of
     arm64: `yuv420p` / `yuv422p` to 8-bit RGB (up to 3 from x86-64 or C) and `bgr24` to `yuv420p` (up to 1).
 

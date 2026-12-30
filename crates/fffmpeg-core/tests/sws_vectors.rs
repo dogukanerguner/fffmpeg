@@ -39,11 +39,11 @@ fn params(flags: &str) -> Params {
     Params { kernel: Kernel::from_name(flags).expect("kernel"), ..Params::default() }
 }
 
-#[test]
-fn pictures_are_those_of_swscale() {
-    let text = include_str!("data/sws_vectors.txt");
+/// The conversions of one file whose result is not the recorded one. `x86`: they are those of
+/// ffmpeg on x86-64; the ones that are no scaling (`-`) are the converter's of this
+/// architecture and only checked there, `but` those whose line starts like this.
+fn differing(text: &str, x86: bool, but: &[&str]) -> Vec<String> {
     let mut bad = Vec::new();
-    let mut n = 0;
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let f: Vec<&str> = line.split(' ').collect();
         let num = |i: usize| f[i].parse::<usize>().expect("number");
@@ -51,21 +51,42 @@ fn pictures_are_those_of_swscale() {
         let (sf, sw, sh, df, dw, dh) = (fmt(0), num(1), num(2), fmt(3), num(4), num(5));
         let src = picture(sf, sw, sh);
         let out = if f[6] == "-" {
+            if x86 && !cfg!(target_arch = "x86_64") || but.iter().any(|b| line.starts_with(b)) {
+                continue;
+            }
             pixconv::convert(&src, df).expect("conversion")
         } else {
             let c = ColorInfo::UNSPECIFIED;
-            let s = Scaler::new((sf, sw, sh, c), (df, dw, dh, c), &params(f[6])).expect("scaler");
+            let p = Params { high_halves: x86, ..params(f[6]) };
+            let s = Scaler::new((sf, sw, sh, c), (df, dw, dh, c), &p).expect("scaler");
             let mut out = VideoFrame::new(df, dw, dh);
             assert!(s.run(&src, &mut out));
             out
         };
-        n += 1;
         if format!("{:016x}", fnv(&out.to_packed_bytes())) != f[7] {
-            bad.push(line);
+            bad.push(line.to_string());
         }
     }
-    assert!(n > 1900);
-    assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
+    bad
+}
+
+const X86: &str = include_str!("data/sws_vectors_x86.txt");
+
+#[test]
+fn pictures_are_those_of_swscale() {
+    let text = include_str!("data/sws_vectors.txt");
+    // (what x86-64 converts in another way is in the other file)
+    let other: Vec<&str> = X86.lines().filter_map(|l| Some(l.split_at(l.find(" - ")? + 3).0)).collect();
+    let bad = differing(text, false, if cfg!(target_arch = "x86_64") { &other } else { &[] });
+    assert!(text.lines().count() > 1900);
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn pictures_are_those_of_swscale_on_x86() {
+    let bad = differing(X86, true, &[]);
+    assert!(X86.lines().count() > 700);
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// Whatever the size, the scaler neither panics nor leaves a part of the output unwritten.
