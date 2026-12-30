@@ -418,9 +418,9 @@ picture needs, then all up to the next key picture. In the same test about a qua
 seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
 leave nothing out.
 
-**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
-takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
-does not wait for that (5 of 100 above a second), but not every server may allow it.
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections to MediaMTX came about, half of them within 0.11 s,
+9 of 10 within 0.46 s, and one took more than a second (1.23 s). For that FFFmpeg begins the DTLS handshake itself, unless the server
+refuses. With `-whip_flags dtls_actpass`, MediaMTX begins it and sends a lost message again only after a second: then it is one in five.
 
 **Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
 tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP
