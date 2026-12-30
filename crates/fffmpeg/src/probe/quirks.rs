@@ -211,6 +211,11 @@ pub fn apply(
         "mpegts" => mpegts(media, path, scan),
         "flv" => flv(media, scan),
         "avi" => avi(media, scan),
+        "asf" => {
+            for (i, c) in media.chapters.iter_mut().enumerate() {
+                retime_chapter(c, i as i64, Rational::new(1, 10_000_000));
+            }
+        }
         "gif" => {
             remove_tag(&mut media.format.tags, "loop");
         }

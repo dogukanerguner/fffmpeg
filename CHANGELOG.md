@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
+  players need: hls.js about half a second and Shaka 0.2 seconds behind.
+- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
+  that of the first segment.
+
+## 0.8.0 — 2026-12-30
+
 - **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
   time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
   and 1080p took 0.68, 0.59 and 0.53 times the time they took before at `veryfast`, `superfast` and `ultrafast`; that is 0.51, 0.64 and 0.99
@@ -16,9 +23,7 @@
   `-streaming 1` while they are made. New: `-ldash`, `-target_latency`, `-min_playback_rate`, `-max_playback_rate`, `-write_prft`,
   `-frag_type duration`, `-global_sidx`, `-mpd_profile dvb_dash`.
 - DASH: with `-window_size` and `-use_timeline 0`, `startNumber` moved with the window, so that players looked for the wrong segments.
-  `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was that of the first segment.
-- **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`), and `-hls_serve :8080` gives
-  them out with the blocking reload that players need: hls.js about half a second and Shaka 0.2 seconds behind. ffmpeg has nothing like it.
+- **Low-Latency HLS**: `-hls_part_time 0.2` writes fMP4 segments in parts as well (`#EXT-X-PART`). ffmpeg has nothing like it.
 - **WebVTT subtitles in HLS** (`sgroup` in `-var_stream_map`, `-hls_subtitle_path`), at the right time in players: ffmpeg's come up to
   1.4 seconds too early beside MPEG-TS segments.
 - HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
@@ -29,7 +34,14 @@
 - **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
   film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
   where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
-- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index, **and read**:
+  every codec that is decoded in other containers, and Windows Media Video and Audio for copies.
+- New sources: `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum` and `zoneplate`, with ffmpeg's samples.
+- PCM with 20 and 24 bits in program streams (DVD) is read; before, it was left out.
+- MPEG-4 and MPEG-1 video with B pictures from a Matroska file keeps its order when it is copied to another container.
+- Interlaced MPEG-2 without a known field order is coded bottom field first, as by ffmpeg.
+- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in
+  Matroska, and the picture types and field order of MPEG-1/2 frames.
 - `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
 - AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
 - **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on

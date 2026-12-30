@@ -29,6 +29,8 @@ pub struct PacketState {
     pts_buffer: Vec<Option<i64>>,
     resume_at: Option<i64>,
     sought: bool,
+    /// Video packets since the beginning or the last seek (counted for old codecs only).
+    pictures: u32,
 }
 
 const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -83,6 +85,7 @@ impl PacketState {
             pts_buffer: vec![None; s.has_b_frames.clamp(0, 16) as usize + 1],
             resume_at: None,
             sought: false,
+            pictures: 0,
         }
     }
 
@@ -90,6 +93,7 @@ impl PacketState {
     pub fn after_seek(&mut self, s: &StreamInfo, target: i64, has_video: bool) {
         // ffmpeg's MOV demuxer primes the decoder again when it resumes with the first sample
         self.sought = true;
+        self.pictures = 0;
         let reprime = self.format.starts_with("mov") && s.media == MediaType::Audio;
         self.first = reprime;
         self.start_skip = if reprime { s.start_skip } else { 0 };
@@ -150,6 +154,19 @@ impl PacketState {
                 i += 1;
             }
             p.dts = b[0];
+            // the first two pictures, before there is anything to go by
+            let old = matches!(s.codec_id, CodecId::Mpeg1Video | CodecId::Mpeg2Video | CodecId::Mpeg4);
+            if old && s.has_b_frames == 1 {
+                let after = |t: i64, n: i64| Some(t + n * p.duration.max(0));
+                match (self.pictures, p.dts, p.pts) {
+                    (0, None, Some(t)) if self.sought => p.dts = Some(t),
+                    (0, None, Some(t)) if s.codec_id == CodecId::Mpeg1Video => p.dts = Some(t),
+                    (0, None, Some(t)) => p.dts = after(t, -1),
+                    (1, Some(t), _) if s.codec_id == CodecId::Mpeg1Video && !self.sought => p.dts = after(t, 1),
+                    _ => {}
+                }
+                self.pictures = self.pictures.saturating_add(1);
+            }
         }
         side.discard = p.discard;
         if s.media == MediaType::Audio {
@@ -226,6 +243,8 @@ pub struct FrameOut {
     pub pict_type: char,
     pub interlaced: bool,
     pub top_field_first: bool,
+    /// Half pictures to show in addition.
+    pub repeat_pict: i64,
     pub nb_samples: i64,
     pub tags: Vec<(String, String)>,
     pub side_data: Vec<SideData>,
@@ -248,6 +267,8 @@ pub struct FrameMaker {
     /// Unregistered user data in the configuration record: ffmpeg's HEVC decoder attaches
     /// it to every frame.
     hevc_user_data: bool,
+    /// MPEG-2: the sequence has no interlaced pictures.
+    progressive_sequence: bool,
 }
 
 impl FrameMaker {
@@ -281,6 +302,7 @@ impl FrameMaker {
             reskip: 0,
             hevc_pps: Default::default(),
             hevc_user_data: false,
+            progressive_sequence: false,
         };
         if s.codec_id == CodecId::Hevc {
             use super::hevc;
@@ -409,6 +431,37 @@ impl FrameMaker {
                 f.key = irap || (p.key && f.pict_type == 'I');
                 if user_data {
                     f.side_data.push(SideData::Other("H.26[45] User Data Unregistered SEI message".into()));
+                }
+            }
+            CodecId::Mpeg1Video | CodecId::Mpeg2Video => {
+                let mut at = 0;
+                while let Some(i) = p.data[at..].windows(4).position(|w| w[..3] == [0, 0, 1]) {
+                    at += i + 4;
+                    match (p.data[at - 1], &p.data[at..]) {
+                        (0x00, [_, b, ..]) => {
+                            f.pict_type = match b >> 3 & 7 {
+                                1 => 'I',
+                                2 => 'P',
+                                3 => 'B',
+                                _ => f.pict_type,
+                            };
+                        }
+                        (0xb5, [a, b, ..]) if a >> 4 == 1 => self.progressive_sequence = b & 8 != 0,
+                        (0xb5, [a, _, c, d, e, ..]) if a >> 4 == 8 => {
+                            let (top, repeat) = (d & 0x80 != 0, d & 2 != 0);
+                            // (a picture that is only a top field)
+                            f.top_field_first = top || c & 3 == 1;
+                            f.interlaced = e & 0x80 == 0 && !self.progressive_sequence;
+                            f.repeat_pict = match (repeat, self.progressive_sequence) {
+                                (false, _) => 0,
+                                (true, true) => 2 + 2 * i64::from(top),
+                                (true, false) => i64::from(!f.interlaced),
+                            };
+                            // the slices follow
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             CodecId::Vp9 => {

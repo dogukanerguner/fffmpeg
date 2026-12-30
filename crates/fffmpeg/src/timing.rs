@@ -24,7 +24,8 @@ pub fn reorder_depth(p: &CodecParameters) -> usize {
                 .and_then(|n| hevc::parse_sps(n).ok())
                 .map_or(0, |s| s.reorder as usize)
         }
-        CodecId::Mpeg2Video => 1,
+        CodecId::Mpeg1Video | CodecId::Mpeg2Video => 1,
+        CodecId::Mpeg4 if p.b_pictures => 1,
         _ => 0,
     }
     .min(16)
