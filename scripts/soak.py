@@ -88,6 +88,11 @@ class Program:
         c = ["-c", "copy"]
         if encode:
             c = ["-c:v", "libx264", "-preset", "veryfast", "-b:v", "4M", "-maxrate", "4M", "-bufsize", "8M", "-g", "60"]
+            # A flash makes libx264 predict with weights, and each of its threads fills a picture's memory (1.1 MB)
+            # the first time that happens to it. With 6 threads the flashes, every 120 pictures, would all go to the
+            # same one, until sound and picture have drifted apart by a picture after half an hour: that looks
+            # like a leak, also in ffmpeg. With 7 all have had one after half a minute.
+            c += ["-threads", "7"]
             c += ["-c:a", "libopus" if PROTOCOL == "whip" else "aac", "-b:a", "128k"]
             c += ["-bf", "0"] if PROTOCOL in ("rtsp", "whip") else []
             c += run_over() if self.ours or PROTOCOL not in ("rtsp", "whip") else []
