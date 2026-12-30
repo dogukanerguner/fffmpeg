@@ -24,6 +24,22 @@ pub(super) struct Band<'a> {
     pub planes: [&'a mut [u8]; 3],
     pub stride: [usize; 3],
     pub row: usize,
+    pub room: Room,
+}
+
+/// Where parts of references lie while a block is predicted. It is kept, as clearing it for each
+/// block takes a tenth of the time.
+pub(super) struct Room {
+    /// What is partly beyond the edges.
+    patch: [u8; 24 * 24],
+    /// Rows between which there will be quarter samples.
+    rows: [[u8; 16]; 17],
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        Room { patch: [0; 24 * 24], rows: [[0; 16]; 17] }
+    }
 }
 
 /// A plane of a reference, or one field of it.
@@ -80,6 +96,7 @@ impl<'a> Source<'a> {
             None => (self.stride, self.height),
         };
         if self.width == 0 || height == 0 || self.whole.len() < (height - 1) * stride + self.width {
+            patch.fill(0);
             return;
         }
         for (j, line) in patch.chunks_exact_mut(24).enumerate().take(h) {
@@ -171,14 +188,19 @@ fn across<const N: usize, const DOWN: bool>(
     let down = i16::from(DOWN);
     for (y, out) in out.iter_mut().enumerate().take(h) {
         let from = &from[y * pitch..][..N + 1];
-        let mut s = [0i16; 23];
-        for (i, s) in s.iter_mut().enumerate().take(N + 7) {
-            *s = from[mirrored(i as isize - 3, N)].into();
+        // (the line with three more on both sides)
+        let mut line = [0u8; 24];
+        line[3..N + 4].copy_from_slice(from);
+        for i in 0..3 {
+            line[2 - i] = from[i];
+            line[N + 4 + i] = from[N - i];
         }
-        let near = &from[usize::from(quarter == 3)..][..N];
+        let part = |k: usize| -> &[u8; N] { line[k..].first_chunk().unwrap_or(&[0; N]) };
+        let r: [&[u8; N]; 8] = std::array::from_fn(part);
+        let near = r[3 + usize::from(quarter == 3)];
         for i in 0..N {
-            let v =
-                20 * (s[i + 3] + s[i + 4]) - 6 * (s[i + 2] + s[i + 5]) + 3 * (s[i + 1] + s[i + 6]) - (s[i] + s[i + 7]);
+            let s = |k: usize| i16::from(r[k][i]);
+            let v = 20 * (s(3) + s(4)) - 6 * (s(2) + s(5)) + 3 * (s(1) + s(6)) - (s(0) + s(7));
             let v = ((v + 16 - down) >> 5).clamp(0, 255);
             out[i] = if quarter == 2 { v } else { (v + i16::from(near[i]) + 1 - down) >> 1 } as u8;
         }
@@ -342,11 +364,18 @@ impl Job<'_> {
                     for i in [0, 8] {
                         let to = Target { out: band.planes[0], at: at + i, stride: wide };
                         let place = (px + i as i32, py / 2);
-                        self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, field), place, mv[f], 8, to);
+                        self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, field), place, mv[f], 8, to, &mut band.room);
                     }
                 } else {
                     let to = Target { out: band.planes[0], at, stride: wide };
-                    self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, field), (px, py / 2), mv[f], 8, to);
+                    self.luma::<16, AVERAGE, DOWN>(
+                        self.source(from, 0, field),
+                        (px, py / 2),
+                        mv[f],
+                        8,
+                        to,
+                        &mut band.room,
+                    );
                 }
                 let mut c = mv[f].map(chroma);
                 if quarter {
@@ -358,7 +387,14 @@ impl Job<'_> {
                 }
                 for p in 1..3 {
                     let to = Target { out: band.planes[p], at: f * stride[p] + x * 8, stride: stride[p] * 2 };
-                    half_block::<8, AVERAGE, DOWN>(self.source(from, p, field), (px / 2, py / 4), c, 4, to);
+                    half_block::<8, AVERAGE, DOWN>(
+                        self.source(from, p, field),
+                        (px / 2, py / 4),
+                        c,
+                        4,
+                        to,
+                        &mut band.room,
+                    );
                 }
             }
             return;
@@ -372,7 +408,14 @@ impl Job<'_> {
                 let place = (px + ox as i32 * 8, py + oy as i32 * 8);
                 let parts = if quarter { 4 } else { 2 };
                 let near = kept(place, v.map(i32::from), parts, (self.layer.width, self.layer.height));
-                self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, None), place, near.map(|v| v as i16), 8, to);
+                self.luma::<8, AVERAGE, DOWN>(
+                    self.source(from, 0, None),
+                    place,
+                    near.map(|v| v as i16),
+                    8,
+                    to,
+                    &mut band.room,
+                );
                 for i in 0..2 {
                     sum[i] += if quarter { i32::from(v[i]) / 2 } else { i32::from(v[i]) };
                 }
@@ -389,7 +432,7 @@ impl Job<'_> {
             kept((px / 2, py / 2), mean, 2, (self.layer.width / 2, self.layer.height / 2))
         } else {
             let to = Target { out: band.planes[0], at: x * 16, stride: stride[0] };
-            self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, None), (px, py), m.mv[s][0], 16, to);
+            self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, None), (px, py), m.mv[s][0], 16, to, &mut band.room);
             match self.habits.chroma {
                 1 if quarter => m.mv[s][0].map(|v| {
                     let v = i32::from(v) >> 1 | i32::from(v) & 1;
@@ -404,7 +447,7 @@ impl Job<'_> {
         };
         for p in 1..3 {
             let to = Target { out: band.planes[p], at: x * 8, stride: stride[p] };
-            half_block::<8, AVERAGE, DOWN>(self.source(from, p, None), (px / 2, py / 2), c, 8, to);
+            half_block::<8, AVERAGE, DOWN>(self.source(from, p, None), (px / 2, py / 2), c, 8, to, &mut band.room);
         }
     }
 
@@ -438,23 +481,23 @@ impl Job<'_> {
         mv: Vector,
         h: usize,
         mut to: Target,
+        room: &mut Room,
     ) {
         let [mx, my] = mv.map(i32::from);
         if !self.layer.quarter {
-            return half_block::<N, AVERAGE, DOWN>(from, (x, y), [mx, my], h, to);
+            return half_block::<N, AVERAGE, DOWN>(from, (x, y), [mx, my], h, to, room);
         }
         let (qx, qy) = ((mx & 3) as usize, (my & 3) as usize);
         let (more_x, more_y) = (usize::from(qx > 0), usize::from(qy > 0));
-        let mut patch = [0; 24 * 24];
-        let (s, pitch) = from.window(x + (mx >> 2), y + (my >> 2), N + more_x, h + more_y, &mut patch);
+        let Room { patch, rows } = room;
+        let (s, pitch) = from.window(x + (mx >> 2), y + (my >> 2), N + more_x, h + more_y, patch);
         if qx == 0 {
             if qy == 0 {
                 return halves::<N, AVERAGE, DOWN>(s, pitch, (0, 0), h, &mut to);
             }
             return upright::<N, AVERAGE, DOWN>(s, pitch, qy, h, &mut to);
         }
-        let mut rows = [[0; 16]; 17];
-        across::<N, DOWN>(s, pitch, qx, h + more_y, &mut rows);
+        across::<N, DOWN>(s, pitch, qx, h + more_y, rows);
         if qy == 0 {
             halves::<N, AVERAGE, DOWN>(rows.as_flattened(), 16, (0, 0), h, &mut to)
         } else {
@@ -512,9 +555,9 @@ fn half_block<const N: usize, const AVERAGE: bool, const DOWN: bool>(
     [mx, my]: [i32; 2],
     h: usize,
     mut to: Target,
+    room: &mut Room,
 ) {
     let half = ((mx & 1) as usize, (my & 1) as usize);
-    let mut patch = [0; 24 * 24];
-    let (s, pitch) = from.window(x + (mx >> 1), y + (my >> 1), N + half.0, h + half.1, &mut patch);
+    let (s, pitch) = from.window(x + (mx >> 1), y + (my >> 1), N + half.0, h + half.1, &mut room.patch);
     halves::<N, AVERAGE, DOWN>(s, pitch, half, h, &mut to)
 }

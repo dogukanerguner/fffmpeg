@@ -489,7 +489,12 @@ fn build(t: &mut Task, parallel: bool) {
         let stride = planes.stride;
         let [a, b, c] = &mut planes.data;
         let bands = a.chunks_mut(stride[0] * 16).zip(b.chunks_mut(stride[1] * 8).zip(c.chunks_mut(stride[2] * 8)));
-        let bands = bands.enumerate().map(|(row, (a, (b, c)))| Band { planes: [a, b, c], stride, row });
+        let bands = bands.enumerate().map(|(row, (a, (b, c)))| Band {
+            planes: [a, b, c],
+            stride,
+            row,
+            room: Default::default(),
+        });
         if parallel && t.layer.across() * t.layer.down() >= 400 {
             bands.collect::<Vec<_>>().into_par_iter().for_each(|mut band| job.row(&mut band));
         } else {
