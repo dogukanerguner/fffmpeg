@@ -464,10 +464,19 @@ pub fn psnr_db(a: &[f32], b: &[f32]) -> f64 {
 /// and FMA3, and ours follow the tier (`SumOrder::host`): a lowered tier is the ffmpeg of
 /// such a processor and has to be compared with that one. SSE2 is the least that
 /// x86-64 has, so the scalar tier follows it too.
+///
+/// Every flag has to be named: `sse2` alone takes SSE away, and with it swresample's
+/// kernels for `f32`, which no processor with SSE2 is without.
 fn ffmpeg_cpuflags() -> Option<&'static str> {
     use fffmpeg_core::cpu::{detected, tier, Tier};
-    let lowered = cfg!(target_arch = "x86_64") && tier() < detected();
-    lowered.then(|| tier().max(Tier::Sse2).name())
+    if !cfg!(target_arch = "x86_64") || tier() >= detected() {
+        return None;
+    }
+    Some(match tier() {
+        Tier::Scalar | Tier::Sse2 => "mmx+mmxext+sse+sse2",
+        Tier::Ssse3 => "mmx+mmxext+sse+sse2+sse3+ssse3",
+        Tier::Sse41 | Tier::Avx2 => "mmx+mmxext+sse+sse2+sse3+ssse3+sse4.1",
+    })
 }
 
 /// The raw output bytes (sample format `fmt`, e.g. `f32le`) and stderr of an ffmpeg run.
