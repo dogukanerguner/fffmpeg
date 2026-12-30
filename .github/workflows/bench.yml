@@ -30,9 +30,6 @@ on:
         description: "Run the H.264 decoder probe instead (per-tier timing, kernel timing, profile): true / false"
         required: false
         default: "false"
-  schedule:
-    # Mondays 03:17 UTC
-    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
