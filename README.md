@@ -1231,7 +1231,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
   the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
-* **MPEG-4 part 2 decoder**: the pictures are those of `ffmpeg -threads 1`. In interlaced streams with B pictures ffmpeg's own output
+* **MPEG-4 part 2 decoder**: the pictures are those of `ffmpeg -threads 1`, on x86-64 those of its portable code (`-cpuflags 0`): what ffmpeg takes
+  there by default is off by one in some dark samples, and more often with global motion. In interlaced streams with B pictures ffmpeg's own output
   changes with the number of its threads; ours does not. As in ffmpeg, a stream that names Xvid is decoded with Xvid's transform, and
   some faults of old Xvid and DivX encoders are made up for. Refused, as our pictures would not be ffmpeg's: streams of Xvid before 1.0 (or with
   only the tag `XVID` and no version) and DivX 4 with an odd width or height, or interlaced with a height that is not a multiple of 4; interlaced

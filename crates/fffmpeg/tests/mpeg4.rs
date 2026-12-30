@@ -2,7 +2,9 @@
 //! their times must be ffmpeg's. Skipped (passing) without `ffmpeg`.
 //!
 //! ffmpeg decodes with one thread here: with several, its pictures of interlaced streams with B
-//! pictures depend on their number.
+//! pictures depend on their number. On x86-64 it is ffmpeg's portable code that is compared with
+//! (`-cpuflags 0`): what it takes there by default is off by one in some dark samples, also from its
+//! own `-flags +bitexact`.
 #![cfg(all(feature = "mpeg12", feature = "mp4", feature = "matroska"))]
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,18 +28,17 @@ fn compare(name: &str, ending: &str, opts: &[&str]) {
     let file = file.to_str().unwrap();
     let source = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=354x290:r=25:d=1.2", "-c:v", "mpeg4"];
     run("ffmpeg", &[&source, opts, &[file]].concat());
-    let decode = |bin: &str, threads: &str| {
-        let out = run(
-            bin,
-            &["-v", "error", "-threads", threads, "-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "-"],
-        );
+    let decode = |bin: &str, first: &[&str], threads: &str| {
+        let rest = ["-v", "error", "-threads", threads, "-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "-"];
+        let out = run(bin, &[first, &rest].concat());
         // (the lines before the pictures name the tool)
         out.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")
     };
-    let want = decode("ffmpeg", "1");
+    let portable: &[&str] = if cfg!(target_arch = "x86_64") { &["-cpuflags", "0"] } else { &[] };
+    let want = decode("ffmpeg", portable, "1");
     assert!(want.lines().count() > 25, "{name}: too few pictures");
     for threads in ["1", "4"] {
-        assert_eq!(decode(FFFMPEG, threads), want, "{name}, {threads} threads");
+        assert_eq!(decode(FFFMPEG, &[], threads), want, "{name}, {threads} threads");
     }
     let entries =
         "stream=codec_name,profile,level,width,height,has_b_frames,pix_fmt,sample_aspect_ratio,quarter_sample";
