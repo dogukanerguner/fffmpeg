@@ -443,32 +443,34 @@ fn cabac_block_any<S: BinSink>(s: &mut S, cat: usize, levels: &[i16]) {
 #[inline(always)]
 fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i16]) {
     let max = levels.len();
-    let mut last = max - 1;
-    while levels[last] == 0 {
-        last -= 1;
+    // Bit `i` is set when level `i` is not zero.
+    let (whole, rest) = levels.as_chunks::<16>();
+    let mut mask = whole.iter().rev().fold(0u64, |m, c| m << 16 | crate::pixel::nonzero16(c) as u64);
+    if !rest.is_empty() {
+        // (then there are fewer than 16)
+        let mut c = [0; 16];
+        c[..rest.len()].copy_from_slice(rest);
+        mask = crate::pixel::nonzero16(&c) as u64;
     }
+    if mask == 0 {
+        return;
+    }
+    let last = mask.ilog2() as usize;
     let (sig, lastb) = (SIG_BASE[cat], LAST_BASE[cat]);
     // The contexts of a chroma DC position: those of 4:2:2 share them in pairs.
     let dc8 = |i: usize| if cat == 3 && max == 8 { (i / 2).min(2) } else { i };
-    // The non-zero levels, in scan order.
-    let mut nzl = [0i16; N];
-    let mut n = 0;
-    for (i, &l) in levels[..last].iter().enumerate() {
+    for i in 0..last {
         let (cs, cl) = if N == 64 {
             (sig + SIG_CTX_8X8[i] as usize, lastb + LAST_CTX_8X8[i] as usize)
         } else {
             (sig + dc8(i), lastb + dc8(i))
         };
-        let nz = l != 0;
+        let nz = mask >> i & 1;
         s.bin(cs, nz as u32);
-        if nz {
-            nzl[n] = l;
-            n += 1;
+        if nz != 0 {
             s.bin(cl, 0);
         }
     }
-    nzl[n] = levels[last];
-    n += 1;
     // The last position of the block is implied.
     if last != max - 1 {
         let (cs, cl) = if N == 64 {
@@ -482,7 +484,10 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
     let abs = ABS_BASE[cat];
     let gt1_max = if cat == 3 { 3 } else { 4 };
     let (mut eq1, mut gt1) = (0usize, 0usize);
-    for &l in nzl[..n].iter().rev() {
+    while mask != 0 {
+        let i = mask.ilog2() as usize;
+        mask ^= 1 << i;
+        let l = levels[i];
         let a = l.unsigned_abs() as u32;
         let c1 = abs + if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
         if a == 1 {

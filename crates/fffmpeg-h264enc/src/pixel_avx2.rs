@@ -654,7 +654,7 @@ pub unsafe fn residual8(
 ) -> u64 {
     // SAFETY: both blocks are valid for 8 rows of 8 samples, `out` for 64 values.
     unsafe { crate::pixel::scalar::diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
-    crate::transform::fdct8(out);
+    fdct8(out);
     let (bias, shift) = (_mm256_set1_epi32(q.bias as i32), _mm_cvtsi32_si128(q.shift as i32));
     let mut l = [_mm256_setzero_si256(); 4];
     let (o, _) = out.as_chunks_mut::<16>();
@@ -710,6 +710,21 @@ fn transpose8(m: [__m256i; 8]) -> [__m256i; 8] {
         m = t;
     }
     m
+}
+
+/// `transform::fdct8`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub fn fdct8(b: &mut [i16; 64]) {
+    let (rows, _) = b.as_chunks_mut::<8>();
+    // SAFETY: a row is eight values.
+    let d =
+        std::array::from_fn(|y| unsafe { _mm256_castsi128_si256(_mm_loadu_si128(rows[y].as_ptr() as *const __m128i)) });
+    let v = fwd8(transpose8(fwd8(transpose8(d))));
+    for (row, v) in rows.iter_mut().zip(v) {
+        // SAFETY: as above.
+        unsafe { _mm_storeu_si128(row.as_mut_ptr() as *mut __m128i, _mm256_castsi256_si128(v)) };
+    }
 }
 
 /// [`residual8`] of two blocks side by side.
