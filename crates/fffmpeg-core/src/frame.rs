@@ -58,6 +58,8 @@ pub enum PictureType {
     I,
     P,
     B,
+    /// P with global motion (MPEG-4 part 2).
+    S,
 }
 
 #[derive(Clone, Debug)]

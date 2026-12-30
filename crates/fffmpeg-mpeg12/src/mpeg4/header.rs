@@ -2,7 +2,7 @@
 use super::tables::{INTER_WEIGHTS, INTRA_WEIGHTS};
 use crate::bits::Bits;
 use crate::tables::ZIGZAG;
-use fffmpeg_core::{Error, Rational, Result};
+use fffmpeg_core::{Error, PictureType, Rational, Result};
 
 /// How a video object layer is coded.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,7 +13,8 @@ pub(super) struct Layer {
     /// Ticks of a second, and how many bits it takes to count them.
     pub ticks: u32,
     pub tick_bits: u32,
-    pub low_delay: bool,
+    /// Whether pictures are shown as they come; None if the stream does not say.
+    pub low_delay: Option<bool>,
     pub interlaced: bool,
     /// Pictures can move as a whole: how many points say where to, and in which parts of a
     /// sample (2 to 16).
@@ -128,12 +129,12 @@ impl Layer {
             }
             _ => None,
         };
-        let mut low_delay = false;
+        let mut low_delay = None;
         if b.flag() {
             if b.get(2) != 1 {
                 return Err(unsupported("anything but 4:2:0"));
             }
-            low_delay = b.flag();
+            low_delay = Some(b.flag());
             if b.flag() {
                 b.skip(32);
                 b.skip(32);
@@ -234,6 +235,17 @@ pub(super) enum Kind {
     B,
     /// P with global motion.
     S,
+}
+
+impl Kind {
+    pub fn shown(self) -> PictureType {
+        match self {
+            Kind::I => PictureType::I,
+            Kind::P => PictureType::P,
+            Kind::B => PictureType::B,
+            Kind::S => PictureType::S,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

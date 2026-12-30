@@ -1,6 +1,6 @@
 [package]
 name = "fffmpeg-mpeg12"
-description = "FFFmpeg: MPEG-1 and MPEG-2 video decoder and encoder"
+description = "FFFmpeg: MPEG-1 and MPEG-2 video decoder and encoder, MPEG-4 part 2 video decoder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -7,6 +7,8 @@ mod build;
 mod header;
 mod parse;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod vlc;
 mod warp;
 mod xvid;
@@ -76,6 +78,10 @@ pub struct Mpeg4Decoder {
     free: Vec<(Planes, Parsed)>,
     /// The later reference, which waits for the pictures shown before it.
     held: Option<Frame>,
+    /// The last reference, which was shown already.
+    again: Option<Frame>,
+    /// There are B pictures.
+    reorders: bool,
     /// Packets can hold a B picture that belongs to the next one.
     packed: bool,
     /// A second picture of a packet, which belongs to the time of the next one.
@@ -101,6 +107,94 @@ fn units(data: &[u8]) -> Vec<(u8, usize, usize)> {
     }
     let ends = starts.iter().skip(1).copied().chain([data.len()]);
     starts.iter().zip(ends).map(|(&s, e)| (data[s + 3], s, e.max(s + 4))).collect()
+}
+
+/// What the headers of a stream say about it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mpeg4Headers {
+    /// `profile_and_level_indication`.
+    pub profile: Option<u8>,
+    /// Pictures may be shown in another order than they come.
+    pub reorders: bool,
+    pub sar: Option<Rational>,
+    pub quarter: bool,
+    pub packed: bool,
+}
+
+/// What a decoder would find out from the headers in `parts`, one after the other.
+pub fn mpeg4_headers(parts: &[&[u8]]) -> Option<Mpeg4Headers> {
+    let (mut h, mut found) = (Mpeg4Headers::default(), false);
+    for data in parts {
+        for (code, from, to) in units(data) {
+            let unit = &data[from + 4..to];
+            match code {
+                0xb0 => h.profile = unit.first().copied().or(h.profile),
+                USER => h.packed |= header::packed(unit),
+                0x20..=0x2f => {
+                    if let Ok(l) = Layer::parse(&mut Bits::new(unit)) {
+                        found = true;
+                        h.reorders = l.low_delay == Some(false);
+                        (h.sar, h.quarter) = (l.sar, l.quarter);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found.then_some(h)
+}
+
+/// The pictures of a stream as its packets go by.
+#[derive(Default)]
+pub struct Mpeg4Pictures {
+    layer: Option<Layer>,
+    clock: Clock,
+    packed: bool,
+    left: Vec<u8>,
+}
+
+impl Mpeg4Pictures {
+    /// The picture that a decoder makes of this packet: its type, whether it is interlaced, and
+    /// whether the upper field comes first.
+    pub fn next(&mut self, packet: &[u8]) -> Option<(PictureType, bool, bool)> {
+        let left = std::mem::take(&mut self.left);
+        if left.is_empty() {
+            return self.first(packet);
+        }
+        let found = self.first(&left);
+        let coded = units(packet).iter().find(|u| u.0 == PICTURE).and_then(|u| packet.get(u.1 + 4));
+        if coded.is_some_and(|b| b >> 6 == 2) {
+            self.left = packet.to_vec();
+        }
+        found
+    }
+
+    fn first(&mut self, data: &[u8]) -> Option<(PictureType, bool, bool)> {
+        let mut found = None;
+        let mut pictures = 0;
+        for (code, from, to) in units(data) {
+            let unit = &data[from + 4..to];
+            match code {
+                0x20..=0x2f => self.layer = Layer::parse(&mut Bits::new(unit)).ok().or(self.layer.take()),
+                USER => self.packed |= header::packed(unit),
+                0xb3 => self.clock.group(&mut Bits::new(unit)),
+                PICTURE => {
+                    pictures += 1;
+                    if pictures == 2 {
+                        if self.packed {
+                            self.left = data[from..].to_vec();
+                        }
+                        break;
+                    }
+                    let layer = self.layer.as_ref()?;
+                    let pic = Picture::parse(&mut Bits::new(unit), layer, &mut self.clock).ok()??;
+                    found = Some((pic.kind.shown(), layer.interlaced, pic.top_first));
+                }
+                _ => {}
+            }
+        }
+        found
+    }
 }
 
 const USER: u8 = 0xb2;
@@ -129,6 +223,8 @@ impl Mpeg4Decoder {
             used: Vec::new(),
             free: Vec::new(),
             held: None,
+            again: None,
+            reorders: false,
             packed: false,
             left: Vec::new(),
             out: VecDeque::new(),
@@ -293,13 +389,22 @@ impl Mpeg4Decoder {
                 self.used.remove(0);
             }
             self.used.push(t.built.clone());
-            if t.pic.kind == Kind::B || t.layer.low_delay {
+            self.reorders |= t.pic.kind == Kind::B;
+            let at_once = t.layer.low_delay.unwrap_or(!self.reorders);
+            if at_once && t.layer.low_delay.is_none() {
+                // not known yet: if a B picture comes, ffmpeg shows the reference behind it again
+                self.held = None;
+                self.again = Some(f.clone());
+            } else if let Some(f) = self.again.take() {
+                self.held = Some(f);
+            }
+            if t.pic.kind == Kind::B || at_once {
                 // (which packet a picture was in says little about its time then: it is that of
                 // the packet that brings it out)
                 if let (true, Frame::Video(f)) = (self.packed, &mut f) {
                     f.pts = t.stamp.dts;
                 }
-                self.out.extend(self.held.take_if(|_| t.layer.low_delay).map(Ok));
+                self.out.extend(self.held.take_if(|_| at_once).map(Ok));
                 self.out.push_back(Ok(f));
             } else if let Some(mut before) = self.held.replace(f) {
                 if let (true, Frame::Video(f)) = (self.packed, &mut before) {
@@ -332,11 +437,7 @@ impl Mpeg4Decoder {
         f.pts = t.stamp.pts;
         f.duration = t.stamp.duration;
         f.time_base = t.stamp.time_base;
-        f.pict_type = match t.pic.kind {
-            Kind::I => PictureType::I,
-            Kind::B => PictureType::B,
-            _ => PictureType::P,
-        };
+        f.pict_type = t.pic.kind.shown();
         f.key = t.pic.kind == Kind::I;
         f.field = match (layer.interlaced, t.pic.top_first) {
             (false, _) => 0,

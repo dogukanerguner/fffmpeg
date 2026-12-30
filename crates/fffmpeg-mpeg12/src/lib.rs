@@ -33,7 +33,7 @@ fn wide() -> bool {
 
 pub use decoder::Mpeg12Decoder;
 pub use encoder::Mpeg12Encoder;
-pub use mpeg4::Mpeg4Decoder;
+pub use mpeg4::{mpeg4_headers, Mpeg4Decoder, Mpeg4Headers, Mpeg4Pictures};
 
 pub fn register(reg: &mut Registry) {
     for (id, name, about, pix_fmts, frame_rates) in [

@@ -75,6 +75,7 @@ There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and 
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | MPEG-2 video (4:2:0, 4:2:2 and, decoding only, 4:4:4; frames and fields) and MPEG-1 video; threaded by slice | ✓ | ✓ |
+| MPEG-4 part 2 video (Xvid, DivX 4 to 6, `mpeg4`): Simple and Advanced Simple profile with B pictures, quarter samples, global motion and interlacing; threaded by picture and row | ✓ | – |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
 | MP2 encoder (MPEG-1 / MPEG-2 layer II, 16 to 48 kHz, mono and stereo) | – | ✓ |
@@ -1023,7 +1024,7 @@ This list is long on purpose.
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
-  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
+  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 part 2 video
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -1211,6 +1212,12 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
   the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/idct.rs`; the same goes for JPEG), but not the same on both.
+* **MPEG-4 part 2 decoder**: the pictures are those of `ffmpeg -threads 1`. In interlaced streams with B pictures ffmpeg's own output
+  changes with the number of its threads; ours does not. As in ffmpeg, a stream that names Xvid is decoded with Xvid's transform, and
+  some faults of old Xvid and DivX encoders are made up for. Not the same as ffmpeg's: streams of Xvid before 1.0 and DivX 4 with an odd
+  width or height, or interlaced with a height that is not a multiple of 4, interlaced files with the tag `XVIX`, global motion of early builds of DivX 5, and coefficients far beyond
+  what the transform is made for. Refused: data partitioning, complexity estimation, shapes, scalability, other than 8 bits and 4:2:0.
+  Damaged pictures are reported and not concealed the way ffmpeg does it.
 * **MPEG-1 / MPEG-2 speed**: MPEG-2 jobs of `scripts/bench.py` in 1080p on GitHub's runners with four CPUs, times as fast as ffmpeg 8.0.1.
   Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
   with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C

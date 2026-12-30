@@ -629,12 +629,16 @@ def make_input(name, p, clips=()):
         mk("-i", next(path for l, path in clips if l == label), "-an", "-frames:v", "120")
     elif name.endswith("-mpeg2.ts"):
         mk("-stream_loop", "4", "-i", p(INPUT_FROM[name]), "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2")
+    elif name.endswith(("-mpeg4.avi", "-mpeg4q.avi")):
+        more = ["-flags", "+mv4+qpel", "-mpeg_quant", "1"] if name.endswith("q.avi") else ["-flags", "+mv4"]
+        mk("-stream_loop", "4", "-i", p(INPUT_FROM[name]), "-c:v", "mpeg4", "-q:v", "4", "-bf", "2", *more)
     else:
         raise ValueError(name)
 
 
 # Input files made from another one.
 INPUT_FROM = {"h264.mkv": "h264.mp4", "crowd-mpeg2.ts": "crowd-mpeg2.y4m", "rush-mpeg2.ts": "rush-mpeg2.y4m"}
+INPUT_FROM.update({"%s-mpeg4%s.avi" % (n, q): n + "-mpeg2.y4m" for n in ("crowd", "rush") for q in ("", "q")})
 INPUT_FROM.update({"music" + n: "music.wav" for n in (
     "44.wav", ".m4a", ".mp3", ".flac", "51.ac3", "51.eac3", ".opus", "51.opus", ".ogg", "51.ogg", "_he.m4a", "_hev2.m4a")})
 INPUT_FROM.update({n: "v1080.y4m" for n in (
@@ -847,6 +851,10 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
             J.append(Job("→ MPEG-2 q=4, camera: %s (%s)" % (label, threads),
                          ["-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", *opts], "om2c.ts", "psnr", raw, group=v,
                          takes=yuv(hd, 120), gives="mpeg2video 1920x1080 yuv420p 120f"))
+            for kind, ending in (("B pictures", "-mpeg4.avi"), ("quarter samples", "-mpeg4q.avi")):
+                J.append(Job("MPEG-4 part 2 decode → null, camera: %s, %s (%s)" % (label, kind, threads),
+                             ["-i", coded.replace("-mpeg2.ts", ending), "-an", "-f", "null"], "-", "same-frames",
+                             group=v, fff_pre=opts, ff_pre=opts, takes="mpeg4 1920x1080 yuv420p 600f"))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"],
                  takes=yuv(hd, 300), gives="h264 1920x1080 yuv420p 300f"))

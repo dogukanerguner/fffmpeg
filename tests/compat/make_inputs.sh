@@ -172,3 +172,10 @@ M2=(-f lavfi -i testsrc2=s=352x288:r=25:d=6 -f lavfi -i "sine=f=440:r=48000:d=6"
 "${F[@]}" "${M2[@]}" -c:v mpeg2video -c:a ac3 m2.vob
 "${F[@]}" "${M2[@]}" -c:v mpeg2video -c:a pcm_s16le m2.mxf
 "${F[@]}" -f lavfi -i testsrc2=s=352x288:r=25:d=2,setfield=tff -c:v mpeg2video -pix_fmt yuv422p -flags +ildct+ilme -q:v 3 -bf 2 m2i.ts
+
+# --- MPEG-4 part 2 video -------------------------------------------------------------------
+M4=(-f lavfi -i testsrc2=s=352x288:r=25:d=3 -pix_fmt yuv420p -c:v mpeg4 -q:v 4 -bf 2)
+"${F[@]}" "${M4[@]}" -flags +mv4 m4.avi
+"${F[@]}" "${M4[@]}" -flags +mv4+qpel -mpeg_quant 1 m4q.mp4
+"${F[@]}" "${M4[@]}" -flags +ilme+ildct m4i.mkv
+"${F[@]}" "${M4[@]}" -flags +bitexact -vtag XVID m4x.avi

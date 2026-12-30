@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **MPEG-4 part 2 video is decoded** (Xvid, DivX, `mpeg4`; in AVI, MP4, Matroska and all other containers): Simple and Advanced Simple profile,
+  with packed B pictures. The pictures are ffmpeg's; see the README for the exceptions. `fffprobe` shows profile, level, `quarter_sample`,
+  `divx_packed` and the type of each picture.
 - **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
   time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
   and 1080p took 0.68, 0.59 and 0.53 times the time they took before at `veryfast`, `superfast` and `ultrafast`; that is 0.51, 0.64 and 0.99

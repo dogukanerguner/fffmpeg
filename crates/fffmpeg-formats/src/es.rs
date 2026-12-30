@@ -693,6 +693,8 @@ pub fn parse_vol(data: &[u8]) -> Result<VolInfo> {
             _ => (1, 1),
         };
     }
+    // (without control parameters ffmpeg reckons with no B pictures until there is one)
+    v.low_delay = true;
     if r.read_bit()? {
         r.read(2)?;
         v.low_delay = r.read_bit()?;

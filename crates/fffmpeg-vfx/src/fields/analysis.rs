@@ -202,6 +202,7 @@ pub fn showinfo_lines(f: &VideoFrame, n: u64, checksum: bool) -> (String, String
             PictureType::I => 'I',
             PictureType::P => 'P',
             PictureType::B => 'B',
+            PictureType::S => 'S',
             // Intra-only decoders and sources do not label their frames; ffmpeg's do (`I`).
             PictureType::Unknown if f.key => 'I',
             PictureType::Unknown => '?',
