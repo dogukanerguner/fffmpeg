@@ -480,6 +480,8 @@ ice_description
 ice_genre
 ice_name
 ice_public
+ice_server
+ice_transport_policy
 ice_url
 ichl
 icy

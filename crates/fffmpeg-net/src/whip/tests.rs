@@ -77,7 +77,7 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
             fingerprints: theirs.fingerprints,
             client: active,
         };
-        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, Arc::default(), Instant::now()).unwrap();
+        let mut session = Session::new(ends, c, 64, Arc::default(), Instant::now()).unwrap();
         // (the caller names the way)
         session.obey();
         http.set_nonblocking(true).unwrap();
@@ -152,6 +152,108 @@ fn a_whole_session() {
     }
 }
 
+/// A small TURN server for one caller: how much went each way, and whether the address was given back.
+fn turn_server(tcp: bool) -> (u16, std::thread::JoinHandle<(usize, usize, bool)>) {
+    use ice::{address_of, xor_address, Message, Writer};
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = if tcp { listener.local_addr() } else { udp.local_addr() }.unwrap().port();
+    let relayed = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wait = Some(Duration::from_millis(1));
+    udp.set_read_timeout(wait).unwrap();
+    relayed.set_nonblocking(true).unwrap();
+    let run = move || {
+        let mut stream = tcp.then(|| listener.accept().unwrap().0);
+        stream.iter().for_each(|s| s.set_read_timeout(wait).unwrap());
+        let (mut caller, mut got, mut buf) = (None, Vec::new(), [0; 4096]);
+        let (mut peer, mut up, mut down) = (None, 0, 0);
+        let (key, begun) = (crate::md5::md5(b"me:here:dummy"), Instant::now());
+        while begun.elapsed() < Duration::from_secs(20) {
+            let mut answers: Vec<Vec<u8>> = Vec::new();
+            match &mut stream {
+                Some(s) => match s.read(&mut buf) {
+                    Ok(0) => break,
+                    r => got.extend_from_slice(&buf[..r.unwrap_or(0)]),
+                },
+                None => {
+                    got.clear();
+                    if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                        caller = Some(from);
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+            // (by UDP the padding may be missing)
+            while let Some(n) = turn::length(&got).filter(|n| got.len() >= *n || !tcp) {
+                let one: Vec<u8> = got.drain(..n.min(got.len())).collect();
+                if one[0] == 0x40 {
+                    let n = u16::from_be_bytes([one[2], one[3]]) as usize;
+                    up += relayed.send_to(&one[4..4 + n], peer.unwrap()).is_ok() as usize;
+                    continue;
+                }
+                let m = Message::parse(&one).unwrap();
+                let known = m.is_from(&key);
+                let mut a = Writer::new(m.kind | if known { 0x100 } else { 0x110 }, &m.id);
+                match (known, m.kind) {
+                    (false, _) => {
+                        a.put(9, &[0, 0, 4, 1]);
+                        a.put(0x14, b"here");
+                        a.put(0x15, b"once");
+                    }
+                    (_, 3) => a.put(0x16, &xor_address(relayed.local_addr().unwrap(), &m.id)),
+                    (_, 9) => peer = address_of(m.get(0x12).unwrap(), &m.id),
+                    _ if m.get(0xd) == Some(&[0; 4]) => return (up, down, true),
+                    _ => {}
+                }
+                answers.push(a.done(&key));
+            }
+            while let Ok((n, _)) = relayed.recv_from(&mut buf) {
+                let mut m = [&[0x40, 0][..], &(n as u16).to_be_bytes(), &buf[..n]].concat();
+                m.resize(m.len().next_multiple_of(4), 0);
+                answers.push(m);
+                down += 1;
+            }
+            for a in answers {
+                match &mut stream {
+                    Some(s) => s.write_all(&a).unwrap(),
+                    None => drop(udp.send_to(&a, caller.unwrap())),
+                }
+            }
+        }
+        (up, down, false)
+    };
+    (port, std::thread::spawn(run))
+}
+
+#[test]
+fn through_a_turn_server() {
+    for tcp in [false, true] {
+        let (port, turn) = turn_server(tcp);
+        let (url, thread) = server(!tcp);
+        let place = format!("turn:me:dummy@127.0.0.1:{port}{}", if tcp { "?transport=tcp" } else { "" });
+        let o = options(&[("ice_server", &place), ("ice_transport_policy", "relay")]);
+        let mut m = muxer(Output::null(&url), &o).unwrap();
+        m.write_header(&streams(), &Metadata::new()).unwrap();
+        for i in 0..20 {
+            let data = vec![0xfc; 80 + i as usize];
+            let tb = Rational::new(1, 1000);
+            m.write_packet(&Packet { data, pts: Some(i * 20), stream_index: 1, time_base: tb, ..Default::default() })
+                .unwrap();
+        }
+        m.write_trailer().unwrap();
+        let (heads, offer, got, closed) = thread.join().unwrap();
+        assert!(!offer.contains("a=candidate") && offer.contains("a=ice-options:trickle"), "nobody sees our address");
+        assert!(closed && heads.last().unwrap().starts_with("DELETE "), "{heads:?}");
+        assert_eq!(got.iter().filter(|p| p[1] & 0x7f == AUDIO).count(), 20);
+        let (up, down, given_back) = turn.join().unwrap();
+        assert!(up > 25 && down > 3 && given_back, "tcp {tcp}: {up}, {down}, {given_back}");
+    }
+    let o = options(&[("ice_server", "turn:me:dummy@127.0.0.1:9?transport=tcp"), ("ice_transport_policy", "relay")]);
+    let (url, _thread) = server(false);
+    let e = muxer(Output::null(&url), &o).unwrap().write_header(&streams(), &Metadata::new()).unwrap_err().to_string();
+    assert!(e.contains("127.0.0.1:9") && !e.contains("dummy"), "{e}");
+}
+
 #[test]
 fn refusals() {
     let url = "http://127.0.0.1:9/x";
@@ -162,6 +264,8 @@ fn refusals() {
         ("pkt_size", "x"),
         ("handshake_timeout", "-1"),
         ("cert_file", "x"),
+        ("ice_server", "http://h"),
+        ("ice_transport_policy", "x"),
         ("authorization", "a\r\nb"),
     ] {
         assert!(new(&[bad]).is_err(), "{bad:?}");
@@ -284,8 +388,7 @@ fn handshake_with_openssl() {
             client,
         };
         let begun = Instant::now();
-        let mut s =
-            Session::new(ends, cert::generate().unwrap(), Duration::from_secs(30), 64, Arc::default(), begun).unwrap();
+        let mut s = Session::new(ends, cert::generate().unwrap(), 64, Arc::default(), begun).unwrap();
         s.assume(client.then_some(free));
         let mut buf = [0; 2048];
         while !s.is_ready() && s.failure().is_none() && begun.elapsed() < Duration::from_secs(20) {
@@ -349,7 +452,7 @@ fn watching() {
             client: false,
         };
         let wanted = Arc::new(AtomicBool::new(false));
-        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, wanted.clone(), Instant::now()).unwrap();
+        let mut session = Session::new(ends, c, 64, wanted.clone(), Instant::now()).unwrap();
         session.obey();
         session.agree(vec![Extras { ssrc: 7, again: Some((97, 8)), numbers: None, time: Some(2) }]);
         http.set_nonblocking(true).unwrap();
@@ -392,4 +495,41 @@ fn watching() {
     drop(d);
     let (head, asked, resent) = server.join().unwrap();
     assert!(head.starts_with("DELETE /live/whip/77 ") && asked && resent >= 1);
+}
+
+#[path = "../../tests/common/counting.rs"]
+mod counting;
+
+/// What a session leaves behind when it is over: nothing. Alone in a process of its own, because
+/// what other tests allocate meanwhile would count, too.
+#[test]
+fn sessions_leave_nothing() {
+    if std::env::var_os("WHIP_ALONE").is_none() {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["whip::tests::sessions_leave_nothing", "--exact", "--nocapture"]).env("WHIP_ALONE", "1");
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        eprintln!("{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
+    let session = |n: usize| {
+        let (url, thread) = server(n.is_multiple_of(2));
+        let id = format!("growth {n}");
+        let mut m = muxer(Output::null(&url), &options(&[(force_key::REQUESTS, &id)])).unwrap();
+        m.write_header(&streams(), &Metadata::new()).unwrap();
+        let tb = Rational::new(1, 1000);
+        for i in 0..200 {
+            let data = [&[0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }][..], &[7; 4000]].concat();
+            let (pts, key) = (Some(i * 40), i == 0);
+            m.write_packet(&Packet { data, pts, dts: pts, key, time_base: tb, ..Default::default() }).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        m.write_trailer().unwrap();
+        drop(m);
+        thread.join().unwrap();
+        // nobody there
+        let mut m = muxer(Output::null("http://127.0.0.1:9/x"), &options(&[(force_key::REQUESTS, &id)])).unwrap();
+        assert!(m.write_header(&streams(), &Metadata::new()).is_err());
+    };
+    counting::stays_flat(session);
 }
