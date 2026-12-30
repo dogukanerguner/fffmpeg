@@ -3345,13 +3345,15 @@ fn run_graph(job: GraphJob, balance: &crate::balance::Balance, shared: &Shared) 
     // as the conversion ffmpeg inserts there does.
     for (o, f) in out_fmts.iter().enumerate() {
         if let (Some((req, accepted)), Some(src)) = (f, src_fmt) {
-            graph.set_output_sample_format(o, choose_sample_fmt(req.unwrap_or(src), accepted));
+            let src = graph.sample_format_at(o, src);
+            graph.set_output_sample_format(o, crate::sampfmt::closest(req.unwrap_or(src), accepted));
         }
     }
     graph.configure(&infos)?;
     for (o, tx) in out_tx.iter_mut().enumerate() {
         let info = graph.outputs[o].info.clone().ok_or_else(|| Error::invalid("filtergraph output not configured"))?;
         if let Some(tx) = tx {
+            let src_fmt = src_fmt.map(|f| graph.sample_format_at(o, f));
             let _ = tx.send(EncMsg::Config { info, src_fmt });
         }
     }
@@ -3613,20 +3615,9 @@ impl EncJob {
     }
 }
 
-/// Pick the encoder sample format closest to the source.
-fn choose_sample_fmt(src: SampleFormat, accepted: &[SampleFormat]) -> SampleFormat {
-    use SampleFormat::*;
-    if accepted.is_empty() || accepted.contains(&src) {
-        return src;
-    }
-    let pref: &[SampleFormat] = match src {
-        U8 => &[S16, S32, F32, F64],
-        S16 => &[S32, F32, F64, U8],
-        S32 => &[F64, F32, S16, U8],
-        F32 => &[F64, S32, S16, U8],
-        F64 => &[F32, S32, S16, U8],
-    };
-    pref.iter().copied().find(|f| accepted.contains(f)).unwrap_or(accepted[0])
+/// `-strict -2`, by number or by name.
+fn is_experimental(strict: &str) -> bool {
+    strict == "experimental" || strict.parse::<i32>().is_ok_and(|n| n <= -2)
 }
 
 /// Where the audio given to an encoder lies in time. Encoders count samples from the first
@@ -3890,7 +3881,7 @@ fn create_encoder(
                     )));
                 }
             }
-            let fmt = choose_sample_fmt(want, job.desc.sample_fmts);
+            let fmt = crate::sampfmt::closest(want, job.desc.sample_fmts);
             st.sample_fmt = fmt;
             let mut p = CodecParameters::audio(id, a.sample_rate, a.channels() as u16, fmt);
             p.bit_rate = job.bit_rate;
@@ -4270,7 +4261,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                 if !parts.is_empty() {
                     // one conversion, as in ffmpeg, that knows the format it is for
                     let want = job.sample_fmt_req.or(src_fmt).unwrap_or(a.format());
-                    parts.push(format!("osf={}", choose_sample_fmt(want, job.desc.sample_fmts).name()));
+                    parts.push(format!("osf={}", crate::sampfmt::closest(want, job.desc.sample_fmts).name()));
                     parts = vec![format!("aresample={}", parts.join(":"))];
                 }
                 if !parts.is_empty() {
@@ -6236,6 +6227,17 @@ fn run_plan(
                     if enc.name == "aac_at" && o.fo.get_for("c", st.ident) != Some(enc.name) {
                         // The choice of this build, not of the user: the rate is that of `aac`.
                         options.set("by_default", "1");
+                    }
+                    if enc.name == "flac" && o.fo.get_for("strict", st.ident).is_some_and(is_experimental) {
+                        // FLAC of 32 bits; what is known to have no more than 24 stays at that
+                        options.set("strict", "experimental");
+                        let bits = src
+                            .filter(|_| graph_jobs[graph].graph.keeps_samples())
+                            .filter(|s| s.params.codec_id.is_pcm() || s.params.codec_id == CodecId::Flac)
+                            .map_or(0, |s| s.params.bits_per_sample);
+                        if options.get("bits_per_raw_sample").is_none() && bits > 16 {
+                            options.set("bits_per_raw_sample", bits.to_string());
+                        }
                     }
                     let forced_rate = o.fo.get_for("r", st.ident).and_then(Rational::parse).filter(|r| r.is_valid());
                     let sample_fmt_req = o.fo.get_for("sample_fmt", st.ident).and_then(SampleFormat::from_name);

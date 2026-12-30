@@ -7,6 +7,10 @@
   watch, without TLS and without a password.
 - DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
   that of the first segment.
+  With `-hls_playlist 1` the master playlist has the peak as `BANDWIDTH` and the average as `AVERAGE-BANDWIDTH`, as the HLS specification asks.
+- **FLAC with 32 bits** when `-strict -2` is given, as in ffmpeg: from 32-bit, floating-point and filtered sound. What has 24 bits stays at 24.
+- **Encoders with a choice of sample formats get ffmpeg's**: behind a filter that works in floating point (`volume`, `loudnorm`, `acompressor`, …)
+  FLAC, ALAC and TTA have 24 bits and WavPack floating point, also when the input had 16 bits; they had 16. `aformat=sample_fmts=…` counts, too.
 - **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
   same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
 - The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8

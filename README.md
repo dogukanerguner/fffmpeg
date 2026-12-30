@@ -291,6 +291,10 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
     With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
   * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
   * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * `-f dash -hls_playlist 1`: the master playlist has what the HLS specification asks for, brought up to date with every segment: `BANDWIDTH` is the
+    peak (the largest rate of segments in a row that last 0.5 to 1.5 target durations together) and `AVERAGE-BANDWIDTH` the average of all segments, each with
+    the sound added. ffmpeg writes `BANDWIDTH` once, from the first segment, and no average: 4896055 for a clip with
+    5527612 at its peak and 5235833 on average.
   * The length of the last segment is that of its packets; ffmpeg counts the first packet of the whole stream instead of the segment's
     own first one, which shows when they differ (AAC that ends with a short packet: 0.0232 seconds instead of 0.0185).
   * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.

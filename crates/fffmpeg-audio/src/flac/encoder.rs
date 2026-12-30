@@ -992,9 +992,13 @@ impl FlacEncoder {
             Some(SampleFormat::S32) | Some(SampleFormat::F32) | Some(SampleFormat::F64) => SampleFormat::S32,
             _ => SampleFormat::S16,
         };
+        // (ffmpeg calls FLAC of more than 24 bits experimental)
+        let is_wide = cfg.options.get("strict") == Some("experimental")
+            && !matches!(cfg.options.get_parsed::<u32>("bits_per_raw_sample")?, Some(1..=24));
         let bps = match fmt {
             SampleFormat::S16 => 16,
             _ if (17..=32).contains(&p.bits_per_sample) => p.bits_per_sample,
+            _ if is_wide => 32,
             _ => 24,
         };
         let block = match cfg.options.get_parsed::<usize>("frame_size")? {
