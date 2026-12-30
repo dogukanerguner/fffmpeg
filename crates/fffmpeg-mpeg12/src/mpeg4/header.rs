@@ -26,6 +26,58 @@ pub(super) struct Layer {
     pub partitioned: bool,
 }
 
+/// What encoders did in their own ways, by the name they left in the stream. Each was measured
+/// on what ffmpeg makes of the same stream with other names in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Habits {
+    /// The inverse DCT is the one of Xvid.
+    pub xvid: bool,
+    /// Vectors of quarter samples for the chroma of whole macroblocks: 1 and 2 for two ways to
+    /// round them.
+    pub chroma: u8,
+    /// Vectors of half samples for the chroma of fields are rounded down.
+    pub fields: bool,
+    /// Pictures go on beyond what is shown, not beyond the last macroblock.
+    pub edge: bool,
+}
+
+impl Habits {
+    /// From the tag that a container has for the codec: what calls itself Xvid and does not say
+    /// which one is taken for the first.
+    pub fn of_tag(tag: u32) -> Habits {
+        match &tag.to_le_bytes().map(|c| c.to_ascii_uppercase()) {
+            b"XVID" | b"XVIX" | b"RMP4" => Habits { xvid: true, chroma: 1, fields: false, edge: true },
+            _ => Habits::default(),
+        }
+    }
+
+    /// From user data, if there is a known name in it.
+    pub fn of(user: &[u8]) -> Option<Habits> {
+        let number = |s: &[u8]| {
+            let n = s.iter().take_while(|c| c.is_ascii_digit()).count().min(9);
+            (n > 0).then(|| (s[..n].iter().fold(0u32, |v, c| v * 10 + u32::from(c - b'0')), n))
+        };
+        if let Some(rest) = user.strip_prefix(b"XviD") {
+            let (build, _) = number(rest)?;
+            return Some(Habits { xvid: true, chroma: u8::from(build <= 1), fields: false, edge: build <= 12 });
+        }
+        if let Some(rest) = user.strip_prefix(b"Lavc") {
+            return number(rest).map(|_| Habits::default());
+        }
+        let rest = user.strip_prefix(b"DivX")?;
+        let (version, n) = number(rest)?;
+        let rest = &rest[n..];
+        let (build, _) = number(rest.strip_prefix(b"Build").or(rest.strip_prefix(b"b"))?)?;
+        let chroma = match version {
+            _ if build >= 1814 => 0,
+            500..=502 => 1,
+            503.. => 2,
+            _ => 0,
+        };
+        Some(Habits { xvid: false, chroma, fields: true, edge: version < 500 })
+    }
+}
+
 fn unsupported(what: &str) -> Error {
     Error::unsupported(format!("mpeg4: {what} is not supported"))
 }

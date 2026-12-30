@@ -9,6 +9,7 @@ mod parse;
 mod tables;
 mod vlc;
 mod warp;
+mod xvid;
 
 use crate::bits::Bits;
 use crate::slice::Planes;
@@ -17,7 +18,7 @@ use fffmpeg_core::{
     CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane, Rational, Result,
     Samples, VideoFrame,
 };
-use header::{Clock, Kind, Layer, Picture};
+use header::{Clock, Habits, Kind, Layer, Picture};
 use parse::{Parsed, Parser, Room};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -46,6 +47,7 @@ struct Stamp {
 
 struct Task {
     layer: Arc<Layer>,
+    habits: Habits,
     pic: Picture,
     stamp: Stamp,
     data: Vec<u8>,
@@ -61,6 +63,7 @@ struct Task {
 pub struct Mpeg4Decoder {
     params: CodecParameters,
     layer: Option<Arc<Layer>>,
+    habits: Habits,
     clock: Clock,
     /// The last two references in coding order; the later one is `refs[1]`.
     refs: [Option<Arc<Built>>; 2],
@@ -97,6 +100,7 @@ fn units(data: &[u8]) -> Vec<(u8, usize, usize)> {
     starts.iter().zip(ends).map(|(&s, e)| (data[s + 3], s, e.max(s + 4))).collect()
 }
 
+const USER: u8 = 0xb2;
 const PICTURE: u8 = 0xb6;
 
 fn damaged() -> Error {
@@ -114,6 +118,7 @@ impl Mpeg4Decoder {
         let mut d = Mpeg4Decoder {
             params: params.clone(),
             layer: None,
+            habits: Habits::of_tag(params.codec_tag),
             clock: Clock::default(),
             refs: [None, None],
             tasks: Vec::new(),
@@ -170,6 +175,7 @@ impl Mpeg4Decoder {
                     Ok(l) => trouble = trouble.and(self.layer(l)),
                     Err(e) => return Err(e),
                 },
+                USER => self.habits = Habits::of(unit).unwrap_or(self.habits),
                 0xb3 => self.clock.group(&mut b),
                 PICTURE => {
                     pictures += 1;
@@ -210,6 +216,7 @@ impl Mpeg4Decoder {
         let (planes, parsed) = self.room(&layer);
         self.tasks.push(Task {
             layer,
+            habits: self.habits,
             pic,
             stamp,
             data: data.to_vec(),
@@ -354,7 +361,7 @@ fn build(t: &mut Task, parallel: bool) {
     if let Some(parsed) = t.built.parsed.get() {
         let refs = [0, 1].map(|i| t.refs[i].as_ref().and_then(|r| r.planes.get()));
         let warp = warp::Warp::new(&t.layer, &t.pic);
-        let job = Job { layer: &t.layer, parsed, warp, down: t.pic.down, refs };
+        let job = Job { layer: &t.layer, habits: t.habits, parsed, warp, down: t.pic.down, refs };
         let stride = planes.stride;
         let [a, b, c] = &mut planes.data;
         let bands = a.chunks_mut(stride[0] * 16).zip(b.chunks_mut(stride[1] * 8).zip(c.chunks_mut(stride[2] * 8)));

@@ -1,14 +1,16 @@
 //! From macroblocks to samples: prediction (7.6) and residuals. Nothing here needs what is beside
 //! it in the same picture, so every row can be done on its own.
-use super::header::Layer;
+use super::header::{Habits, Layer};
 use super::parse::{Macroblock, Parsed, Vector, DIRECTION, FIELD, FIELD_BLOCKS, FOUR, GLOBAL, INTRA, THERE};
 use super::warp::Warp;
+use super::xvid;
 use crate::dct;
 use crate::simd::{load, mean, mean4, not, store, sums, Row};
 use crate::slice::Planes;
 
 pub(super) struct Job<'a> {
     pub layer: &'a Layer,
+    pub habits: Habits,
     pub parsed: &'a Parsed,
     pub warp: Option<Warp>,
     /// Means are rounded down.
@@ -37,8 +39,8 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn of(from: &'a Planes, p: usize, field: Option<usize>) -> Source<'a> {
-        let (width, height, stride) = (from.stride[p], from.lines[p], from.stride[p]);
+    fn of(from: &'a Planes, p: usize, (width, height): (usize, usize), field: Option<usize>) -> Source<'a> {
+        let stride = from.stride[p];
         match field {
             None => Source { data: &from.data[p], stride, width, height, whole: &from.data[p], field },
             Some(f) => Source {
@@ -258,7 +260,7 @@ impl Job<'_> {
                 let (place, v) = ((c & 63) as usize, (c >> 16) as i16);
                 block[place] = v;
                 // (1 as the last one is what the transform reckons with)
-                places |= if place == 63 && v == 1 { 0 } else { place as u32 };
+                places |= if place == 63 && v == 1 && !self.habits.xvid { 0 } else { place as u32 };
                 if c & 64 != 0 {
                     break;
                 }
@@ -274,7 +276,13 @@ impl Job<'_> {
                 }
             };
             let out = &mut band.planes[p][at..];
-            if m.flags & INTRA != 0 {
+            if self.habits.xvid {
+                if m.flags & INTRA != 0 {
+                    xvid::reconstruct::<false>(block, places, out, stride);
+                } else {
+                    xvid::reconstruct::<true>(block, places, out, stride);
+                }
+            } else if m.flags & INTRA != 0 {
                 dct::reconstruct_known::<WIDE, false>(block, places, out, stride);
             } else {
                 dct::reconstruct_known::<WIDE, true>(block, places, out, stride);
@@ -334,21 +342,23 @@ impl Job<'_> {
                     for i in [0, 8] {
                         let to = Target { out: band.planes[0], at: at + i, stride: wide };
                         let place = (px + i as i32, py / 2);
-                        self.luma::<8, AVERAGE, DOWN>(Source::of(from, 0, field), place, mv[f], 8, to);
+                        self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, field), place, mv[f], 8, to);
                     }
                 } else {
                     let to = Target { out: band.planes[0], at, stride: wide };
-                    self.luma::<16, AVERAGE, DOWN>(Source::of(from, 0, field), (px, py / 2), mv[f], 8, to);
+                    self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, field), (px, py / 2), mv[f], 8, to);
                 }
                 let mut c = mv[f].map(chroma);
                 if quarter {
                     // (rounded down here, not towards zero)
                     let v = i32::from(mv[f][1]) >> 1;
                     c[1] = v >> 1 | v & 1;
+                } else if self.habits.fields {
+                    c[1] = i32::from(mv[f][1]) >> 1;
                 }
                 for p in 1..3 {
                     let to = Target { out: band.planes[p], at: f * stride[p] + x * 8, stride: stride[p] * 2 };
-                    half_block::<8, AVERAGE, DOWN>(Source::of(from, p, field), (px / 2, py / 4), c, 4, to);
+                    half_block::<8, AVERAGE, DOWN>(self.source(from, p, field), (px / 2, py / 4), c, 4, to);
                 }
             }
             return;
@@ -362,7 +372,7 @@ impl Job<'_> {
                 let place = (px + ox as i32 * 8, py + oy as i32 * 8);
                 let parts = if quarter { 4 } else { 2 };
                 let near = kept(place, v.map(i32::from), parts, (self.layer.width, self.layer.height));
-                self.luma::<8, AVERAGE, DOWN>(Source::of(from, 0, None), place, near.map(|v| v as i16), 8, to);
+                self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, None), place, near.map(|v| v as i16), 8, to);
                 for i in 0..2 {
                     sum[i] += if quarter { i32::from(v[i]) / 2 } else { i32::from(v[i]) };
                 }
@@ -379,13 +389,39 @@ impl Job<'_> {
             kept((px / 2, py / 2), mean, 2, (self.layer.width / 2, self.layer.height / 2))
         } else {
             let to = Target { out: band.planes[0], at: x * 16, stride: stride[0] };
-            self.luma::<16, AVERAGE, DOWN>(Source::of(from, 0, None), (px, py), m.mv[s][0], 16, to);
-            m.mv[s][0].map(chroma)
+            self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, None), (px, py), m.mv[s][0], 16, to);
+            match self.habits.chroma {
+                1 if quarter => m.mv[s][0].map(|v| {
+                    let v = i32::from(v) >> 1 | i32::from(v) & 1;
+                    v >> 1 | v & 1
+                }),
+                2 if quarter => m.mv[s][0].map(|v| {
+                    let v = i32::from(v);
+                    (v >> 3) * 2 + [0, 0, 1, 1, 1, 1, 1, 2][(v & 7) as usize]
+                }),
+                _ => m.mv[s][0].map(chroma),
+            }
         };
         for p in 1..3 {
             let to = Target { out: band.planes[p], at: x * 8, stride: stride[p] };
-            half_block::<8, AVERAGE, DOWN>(Source::of(from, p, None), (px / 2, py / 2), c, 8, to);
+            half_block::<8, AVERAGE, DOWN>(self.source(from, p, None), (px / 2, py / 2), c, 8, to);
         }
+    }
+
+    /// The plane `p` of a reference.
+    #[inline(always)]
+    fn source<'b>(&self, from: &'b Planes, p: usize, field: Option<usize>) -> Source<'b> {
+        let size = if self.habits.edge {
+            let (w, h) = (self.layer.width, self.layer.height);
+            if p == 0 {
+                (w, h)
+            } else {
+                (w / 2, h / 2)
+            }
+        } else {
+            (from.stride[p], from.lines[p])
+        };
+        Source::of(from, p, size, field)
     }
 
     /// Whether the picture has two references (a B picture).
@@ -436,7 +472,7 @@ impl Job<'_> {
                 let place = ((x * n) as i32, (band.row * n) as i32);
                 way.base = kept(place, way.base.map(|v| v as i32), warp.parts, shown).map(i64::from);
             }
-            let s = Source::of(from, p, None);
+            let s = self.source(from, p, None);
             if s.data.len() < s.stride * s.height || s.width == 0 || s.height == 0 {
                 return;
             }
