@@ -54,6 +54,10 @@ struct OutStream {
     max_pts: Option<i64>,
     packets_written: u64,
     bit_rate: u64,
+    /// Whether the encoder or the input named the bit rate.
+    is_rate_declared: bool,
+    /// What was written of the stream: its init segment and all segments, also those since removed.
+    total_bytes: u64,
     codecs: String,
     width: usize,
     height: usize,
@@ -64,6 +68,17 @@ struct OutStream {
 }
 
 impl OutStream {
+    /// What the manifest calls `bandwidth`: a declared rate as it is, else the rate of the first
+    /// segment while it goes on (names with `$Bandwidth$` keep that one), and at the end that of
+    /// everything written.
+    fn bandwidth(&self, last: bool) -> u64 {
+        let ticks = self.max_pts.unwrap_or(0) - self.first_pts.unwrap_or(0);
+        if self.is_rate_declared || !last || ticks <= 0 {
+            return self.bit_rate;
+        }
+        bits_per_second(self.total_bytes, ticks, self.tb)
+    }
+
     /// Unix time in microseconds of the first fragment, and its presentation time in microseconds.
     fn reference_us(&self) -> Option<(i64, i64)> {
         self.reference.map(|(at, pts)| (at, rescale(pts, self.tb, Rational::MICROS)))
@@ -253,6 +268,10 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         max_segment_duration: 0,
         availability_start: None,
     }))
+}
+
+fn bits_per_second(bytes: u64, ticks: i64, tb: Rational) -> u64 {
+    (bytes as i128 * 8 * tb.den as i128 / (ticks as i128 * tb.num.max(1) as i128)) as u64
 }
 
 fn xml_escape(s: &str) -> String {
@@ -493,6 +512,7 @@ impl DashMuxer {
             } else {
                 self.place.store(&path, &init, false)?;
             }
+            os.total_bytes += init.len() as u64;
             os.init_written = true;
         }
         if let Some(o) = os.single.as_mut() {
@@ -558,6 +578,7 @@ impl DashMuxer {
             let start_pts = os.start_pts.unwrap_or(0);
             let max_pts = os.max_pts.unwrap_or(start_pts);
             let range_length = std::mem::take(&mut os.bytes);
+            os.total_bytes += range_length;
             let (file, start_pos, index_length);
             if let Some(o) = os.single.as_mut() {
                 o.flush()?;
@@ -584,8 +605,7 @@ impl DashMuxer {
             os.last_duration = os.last_duration.max(rescale(duration, os.tb, Rational::MICROS));
             if os.bit_rate == 0 && duration > 0 {
                 // the average bit rate of the first segment
-                os.bit_rate = (range_length as i128 * 8 * os.tb.den as i128
-                    / (duration as i128 * os.tb.num.max(1) as i128)) as u64;
+                os.bit_rate = bits_per_second(range_length, duration, os.tb);
             }
             if time < 0 {
                 // a negative start is cut away with an edit list
@@ -812,7 +832,10 @@ impl DashMuxer {
         }
         for &i in &set.streams {
             let os = &self.streams[i];
-            let bandwidth = if os.bit_rate > 0 { format!(" bandwidth=\"{}\"", os.bit_rate) } else { String::new() };
+            let bandwidth = match os.bandwidth(last) {
+                0 => String::new(),
+                rate => format!(" bandwidth=\"{rate}\""),
+            };
             if os.media == MediaType::Video {
                 s.push_str(&format!(
                     "\t\t\t<Representation id=\"{i}\" mimeType=\"video/mp4\" codecs=\"{}\"{bandwidth} width=\"{}\" height=\"{}\"",
@@ -1057,6 +1080,8 @@ impl Muxer for DashMuxer {
                 max_pts: None,
                 packets_written: 0,
                 bit_rate,
+                is_rate_declared: bit_rate > 0,
+                total_bytes: 0,
                 codecs,
                 width: st.params.width,
                 height: st.params.height,
@@ -1253,6 +1278,59 @@ mod tests {
         m.write_trailer().unwrap();
         assert!(dir.join("chunk-stream0-00006.m4s").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Without a declared bit rate the last manifest counts all that was written, the init segment too.
+    #[test]
+    fn bandwidth_at_the_end() {
+        for declared in [0, 64_000] {
+            let dir = std::env::temp_dir().join(format!("fffmpeg-dash-rate-{declared}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let url = dir.join("o.mpd").to_str().unwrap().to_string();
+            let mut o = Options::new();
+            o.set("seg_duration", "1");
+            let mut m = create(Output::null(&url), &o).unwrap();
+            let mut p = fffmpeg_core::CodecParameters::new(fffmpeg_core::CodecId::Aac);
+            (p.sample_rate, p.channels, p.bit_rate, p.extradata) = (48_000, 2, declared, vec![0x11, 0x90]);
+            let time_base = Rational::new(1, 48_000);
+            m.write_header(&[Stream::new(0, p, time_base)], &Metadata::new()).unwrap();
+            let rate = || {
+                let text = std::fs::read_to_string(&url).unwrap();
+                let (_, rest) = text.split_once("bandwidth=\"").unwrap();
+                rest.split_once('"').unwrap().0.parse::<u64>().unwrap()
+            };
+            for i in 0..240 {
+                let pts = Some(i * 1024);
+                // (the packets grow, so that the first segment is not like the rest)
+                let data = vec![1; 50 + i as usize];
+                m.write_packet(&Packet {
+                    data,
+                    pts,
+                    dts: pts,
+                    duration: 1024,
+                    key: true,
+                    time_base,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let size = |name: &str| std::fs::metadata(dir.join(name)).unwrap().len();
+            let running = rate();
+            m.write_trailer().unwrap();
+            if declared > 0 {
+                assert_eq!((running, rate()), (declared, declared));
+            } else {
+                let total: u64 = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|f| f.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| n.ends_with(".m4s"))
+                    .map(|n| size(&n))
+                    .sum();
+                assert_eq!(rate(), total * 8 * 48_000 / (240 * 1024));
+                assert!(running < rate(), "{running}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

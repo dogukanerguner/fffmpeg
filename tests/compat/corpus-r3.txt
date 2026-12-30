@@ -1230,7 +1230,7 @@ ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "conca
 @r3-am-ducking [audio] near:o.wav +majority
 ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1]asplit[s][m];[0][s]sidechaincompress=threshold=0.05:ratio=8[c];[c][m]amix" -t 1.5 -c:a pcm_s16le o.wav
 
-@r3-am-sidegate [audio] near:o.wav
+@r3-am-sidegate [audio] near:o.wav +majority
 ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]sidechaingate" -t 1.5 -c:a pcm_s16le o.wav
 
 @r3-am-amultiply [audio] near:o.wav

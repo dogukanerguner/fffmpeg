@@ -11,6 +11,10 @@
   its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
   cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
   to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
+- **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
+  players need: hls.js about half a second and Shaka 0.2 seconds behind.
+- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
+  that of the first segment.
 
 ## 0.8.0 — 2026-12-30
 

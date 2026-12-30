@@ -267,8 +267,14 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
 * **DASH, low latency:** `-ldash 1 -streaming 1 -use_timeline 0 -utc_timing_url <url>` as in ffmpeg, with `-target_latency`,
   `-min_playback_rate`, `-max_playback_rate` and `-write_prft`. The server has to pass segments on while they come in.
 * **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
-  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. There is no blocking reload and no preload hint,
-  because those need a server that knows them; players ask for the playlist again and again instead.
+  in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. Players get below a second only if the server lets
+  them wait for the next part, which web servers cannot do. **`-hls_serve :8080`** gives the files out itself and can:
+  `http://<this machine>:8080/live.m3u8`, with blocking reload, preload hints and rendition reports. In Chrome on the same machine hls.js
+  stayed 0.35 to 0.55 seconds behind and Shaka 0.2, without a stall (by the date in the playlist; hls.js itself counts 0.8 to 1.05). From another web server the same files play 2.7 seconds behind
+  (segments of 2 seconds).
+  The server is plain HTTP/1.1, without TLS and without passwords: everyone who reaches the port can watch. It gives out the files
+  of this output and no others. Put a proxy with HTTPS in front of it for the internet. Apple's players want HTTP/2 for low latency and
+  were not tried.
 * **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
   needs an account and was **not** run, nor was Safari.
 * **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our
@@ -281,6 +287,8 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
     With `single_file` the subtitles are still one file for each segment (ffmpeg's playlist gives them the byte ranges of the video).
   * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
   * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
+  * The length of the last segment is that of its packets; ffmpeg counts the first packet of the whole stream instead of the segment's
+    own first one, which shows when they differ (AAC that ends with a short packet: 0.0232 seconds instead of 0.0185).
   * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
 * Without `-ldash` the manifest asks players to stay one segment behind (`suggestedPresentationDelay`), as ffmpeg's does. That is
   tight: dash.js stopped now and then with either tool; Shaka did not.
