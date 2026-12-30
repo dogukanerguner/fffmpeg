@@ -39,6 +39,17 @@ PY
   done
   rm -f out/p.data
   ;;
+ab) # fmts presets base-commit runs
+  export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
+  step utest cargo test --release -p fffmpeg-h264enc
+  grep "test result" out/utest.log | tee -a "$sum"
+  cp target/release/examples/h264enc new.bin
+  git worktree add -q base "$4"
+  (cd base && CARGO_TARGET_DIR=../target-base cargo build --release -p fffmpeg-h264enc --example h264enc) > out/base.log 2>&1
+  cp target-base/release/examples/h264enc base.bin
+  sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null
+  python3 scripts/tmp-ab.py "$2" "$presets" "${5:-7}" 2>&1 | tee -a "$sum"
+  ;;
 bench)
   step build cargo build --release -p fffmpeg
   step bench python3 scripts/bench.py --encoder --runs "${4:-3}" --only "$presets" --pix-fmt "$fmt" --out "out/$fmt.md" --json "out/$fmt.json"
