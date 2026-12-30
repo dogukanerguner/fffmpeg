@@ -1,7 +1,7 @@
-// players.mjs FFFMPEG DIR [CASE...]
+// hls-players.mjs FFFMPEG DIR [CASE...]
 //
 // HLS and DASH as FFFmpeg (and ffmpeg, where it has the options) writes them, in hls.js, Shaka and
-// dash.js in a Chrome without a window. scripts/players.sh gets the players. Each case plays for some
+// dash.js in a Chrome without a window. scripts/hls-servers.sh gets the players. Each case plays for some
 // seconds; what counts is that time goes on, pictures and sound are decoded, subtitles come, and for
 // the live ones how far behind the end the player is.
 import { spawn, spawnSync } from "node:child_process";

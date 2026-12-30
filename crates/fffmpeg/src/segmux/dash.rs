@@ -1027,10 +1027,12 @@ impl Muxer for DashMuxer {
             } else {
                 fill_template(&self.init_seg_name.replace("$ext$", ext), i, 0, bit_rate, 0)
             };
+            let mut writer = FragWriter::new(&[one], &Metadata::new(), &self.format_opts)?;
+            writer.dash = self.global_sidx;
             self.streams.push(OutStream {
                 media: st.media_type(),
                 tb: muxer_time_base("mp4", st),
-                writer: FragWriter::new(&[one], &Metadata::new(), &self.format_opts)?,
+                writer,
                 as_idx,
                 seg_duration,
                 last_duration: 0,

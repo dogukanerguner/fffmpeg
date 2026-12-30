@@ -161,6 +161,8 @@ pub(crate) struct Fragment {
 
 #[cfg(feature = "mp4")]
 pub(crate) struct FragWriter {
+    /// One file with an index of all segments: that has the brand `dash`.
+    pub dash: bool,
     mux: fffmpeg_mp4::mux::Mp4Muxer,
     init: Option<Vec<u8>>,
     timescales: Vec<(u32, u32)>,
@@ -177,7 +179,7 @@ impl FragWriter {
         opts.set("movflags", format!("frag_custom+delay_moov+default_base_moof+skip_trailer+{user}"));
         let mut mux = fffmpeg_mp4::mux::Mp4Muxer::new(Output::memory(), &opts)?;
         mux.write_header(streams, metadata)?;
-        Ok(FragWriter { mux, init: None, timescales: Vec::new(), first_pts: vec![None; streams.len()] })
+        Ok(FragWriter { dash: false, mux, init: None, timescales: Vec::new(), first_pts: vec![None; streams.len()] })
     }
 
     pub fn write_packet(&mut self, pkt: &Packet) -> Result<()> {
@@ -213,7 +215,9 @@ impl FragWriter {
             match kind {
                 b"moov" if self.init.is_none() => {
                     let mut init = Vec::with_capacity(28 + end - start);
-                    put_box(&mut init, b"ftyp", b"iso5\0\0\x02\0iso5iso6mp41");
+                    let brands: &[u8] =
+                        if self.dash { b"iso5\0\0\x02\0iso5iso6mp41dash" } else { b"iso5\0\0\x02\0iso5iso6mp41" };
+                    put_box(&mut init, b"ftyp", brands);
                     init.extend_from_slice(&raw[*start..*end]);
                     self.timescales = track_timescales(&raw[*payload..*end]);
                     self.init = Some(init);
@@ -270,7 +274,9 @@ impl FragWriter {
 }
 
 #[cfg(not(feature = "mp4"))]
-pub(crate) struct FragWriter;
+pub(crate) struct FragWriter {
+    pub dash: bool,
+}
 
 #[cfg(not(feature = "mp4"))]
 impl FragWriter {
