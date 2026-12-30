@@ -142,7 +142,7 @@ pub(crate) fn global_sidx(timescale: u32, earliest: u64, segments: &[(u32, u32)]
 /// When the picture with the time `media` was there, by the clock (`prft`, ISO 14496-12, 8.16.5).
 pub(crate) fn prft(track: u32, unix_us: i64, media: u64) -> Vec<u8> {
     let us = unix_us.max(0) as u64;
-    let ntp = (us / 1_000_000 + 2_208_988_800) << 32 | ((us % 1_000_000) << 32) / 1_000_000;
+    let ntp = ((us / 1_000_000 + 2_208_988_800) << 32) | (((us % 1_000_000) << 32) / 1_000_000);
     // (24: a time of capture that all fragments mean the same way)
     let mut p = vec![1, 0, 0, 24];
     p.extend_from_slice(&track.to_be_bytes());
