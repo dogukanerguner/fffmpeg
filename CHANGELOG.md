@@ -12,7 +12,7 @@
   ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
 - **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
   film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
-  has 0.35 dB more PSNR than ffmpeg's second pass (mean over the 15 cases that ffmpeg codes at all).
+  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
 - **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
 - `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
 - AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
