@@ -56,8 +56,7 @@ struct Joined {
     data: Vec<u8>,
     stamps: (Option<i64>, Option<i64>),
     pos: u64,
-    /// PCM with more than 16 bits: `data` is then the beginning of a group that ends in the
-    /// next packet.
+    /// PCM with more than 16 bits. (For PCM `data` is what ends in the next packet.)
     packing: Option<Packing>,
 }
 
@@ -362,21 +361,22 @@ impl PsDemuxer {
             // PCM: one packet each
             let channels = usize::from(cx.st.params.channels.max(1));
             let (mut pts, _) = cx.clock.pes(h.pts, h.dts);
-            let (bytes, samples) = match self.joined[index].packing {
-                None => (channels * 2, data[..data.len() - data.len() % (channels * 2)].to_vec()),
-                Some(packing) => {
-                    let rest = &mut self.joined[index].data;
-                    let block = packing.block(channels);
-                    let early = (rest.len() * Packing::moments(channels) / block) as i64 * 90_000
-                        / i64::from(cx.st.params.sample_rate.max(1));
-                    pts = pts.map(|t| t - early);
-                    rest.extend_from_slice(data);
-                    let whole = rest.len() - rest.len() % block;
-                    let samples = packing.unpack(&rest[..whole], channels);
-                    rest.drain(..whole);
-                    (channels * 3, samples)
-                }
+            let packing = self.joined[index].packing;
+            let (bytes, block, moments) = match packing {
+                None => (channels * 2, channels * 2, 1),
+                Some(p) => (channels * 3, p.block(channels), Packing::moments(channels)),
             };
+            // what is left of the packet before goes on here
+            let rest = &mut self.joined[index].data;
+            let early = (rest.len() * moments / block) as i64 * 90_000 / i64::from(cx.st.params.sample_rate.max(1));
+            pts = pts.map(|t| t - early);
+            rest.extend_from_slice(data);
+            let whole = rest.len() - rest.len() % block;
+            let samples = match packing {
+                None => rest[..whole].to_vec(),
+                Some(p) => p.unpack(&rest[..whole], channels),
+            };
+            rest.drain(..whole);
             if samples.is_empty() {
                 return;
             }

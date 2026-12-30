@@ -727,7 +727,10 @@ impl Demuxer for WavDemuxer {
                 let p = &self.streams[0].params;
                 let samples = |bytes: u64| (bytes as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64;
                 pkt.duration = if p.bit_rate > 0 { samples(pkt.data.len() as u64) } else { 0 };
-                pkt.pts = (p.bit_rate > 0).then(|| samples(offset));
+                // (every packet begins where the one before it ended, in whole samples)
+                let whole = (self.ck.block * self.ck.packet_blocks) as u64;
+                let time = |at: u64| (at / whole) as i64 * samples(whole) + samples(at % whole);
+                pkt.pts = (p.bit_rate > 0).then(|| time(offset));
                 pkt.dts = pkt.pts;
                 Ok(pkt)
             }
