@@ -270,6 +270,10 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   because those need a server that knows them; players ask for the playlist again and again instead.
 * **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
   needs an account and was **not** run, nor was Safari.
+* **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our
+  files what it says about ffmpeg's, no more and no less. (It is not content with either: among others it asks for
+  `avc3`, roles for the sound, and no edit lists. With a `SegmentTimeline` it breaks off at the segments of both, and only
+  the manifests were compared.)
 * The playlists and manifests are the same as ffmpeg's in the cases we compared, except:
   * **WebVTT beside MPEG-TS segments** has the `X-TIMESTAMP-MAP` that says where zero is. Without it (ffmpeg) hls.js and Shaka showed
     the subtitles up to 1.4 seconds too early. A cue that lasts over the end of a segment is in both, as the specification asks.
