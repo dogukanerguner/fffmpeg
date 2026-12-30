@@ -27,7 +27,12 @@ fn compare(name: &str, ending: &str, opts: &[&str]) {
     let source = ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=354x290:r=25:d=1.2", "-c:v", "mpeg4"];
     run("ffmpeg", &[&source, opts, &[file]].concat());
     let decode = |bin: &str, threads: &str| {
-        run(bin, &["-v", "error", "-threads", threads, "-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "-"])
+        let out = run(
+            bin,
+            &["-v", "error", "-threads", threads, "-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "-"],
+        );
+        // (the lines before the pictures name the tool)
+        out.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")
     };
     let want = decode("ffmpeg", "1");
     assert!(want.lines().count() > 25, "{name}: too few pictures");
