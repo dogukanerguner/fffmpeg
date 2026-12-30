@@ -503,8 +503,10 @@ impl Grid {
         let mut last = false;
         while let Some(y) = self.find(&may, |y, row| (!row.busy.swap(true, Ordering::Acquire)).then_some(y)) {
             let row = &self.rows[y];
-            // The row is this thread's: nobody else moves `done` now.
+            // The row is this thread's: nobody else moves `done` now. (Another one may have finished
+            // it since `find` looked at it, and has counted it then.)
             let mut x = row.done.load(Ordering::Acquire);
+            let left = x < self.w;
             let mut lim = self.ready(y, &may);
             while x < lim {
                 f(x, y);
@@ -521,7 +523,7 @@ impl Grid {
             }
             row.busy.store(false, Ordering::Release);
             nudge();
-            if x == self.w {
+            if left && x == self.w {
                 last |= self.left.fetch_sub(1, Ordering::AcqRel) == 1;
             }
         }
@@ -875,9 +877,9 @@ mod tests {
 
     #[test]
     fn a_flow_respects_dependencies() {
-        for round in 0..20 {
-            let flow = Flow::new(3 + round % 4).unwrap();
-            let size = (9 + round % 7, 8 + round % 5);
+        for round in 0..100 {
+            let flow = Flow::new(3 + round % 6).unwrap();
+            let size = (3 + round % 13, 8 + round % 5);
             let mut under_way: std::collections::VecDeque<Arc<Layer>> = Default::default();
             for _ in 0..30 {
                 let layer = Arc::new(Layer {
