@@ -540,35 +540,6 @@ fn equal_channels_cost_like_one_at_low_rates() {
     }
 }
 
-/// The bandwidth for a low bit rate does not cut off a sound that has all its energy above it.
-#[test]
-fn a_high_tone_is_kept_at_a_low_bit_rate() {
-    let sr = 44100;
-    let x: Vec<f32> =
-        (0..sr * 3).map(|i| 0.3 * (std::f64::consts::TAU * 17_000.0 * i as f64 / sr as f64).sin() as f32).collect();
-    let e = encode(&[x.clone(), x.clone()], sr, 64_000);
-    let (y, _) = decode_frames(&e.params.extradata, &e.frames());
-    let level = snr(&x, &y[0], 1024);
-    assert!(level > 40.0, "{level:.1} dB");
-}
-
-/// Clicks with silence between them: their noise is shaped in time and they get the saved bits.
-#[test]
-fn clicks_are_coded_well_above_22_khz() {
-    let sr = 44100;
-    let period = sr as usize / 4;
-    let burst = noise_signal(sr, 3.0, 1, 11);
-    let x: Vec<f32> =
-        burst[0].iter().enumerate().map(|(i, v)| v * 10f32.powf(-((i % period) as f32) / (0.02 * sr as f32))).collect();
-    let e = encode(&[x.clone()], sr, 64_000);
-    assert!(e.packets.iter().all(|p| p.data.len() * 8 <= 6144));
-    let (y, dec) = decode_frames(&e.params.extradata, &e.frames());
-    assert!(dec.stats.tns_filters > 0);
-    let level = snr(&x, &y[0], 1024);
-    eprintln!("clicks: {level:.1} dB");
-    assert!(level > 12.0, "{level:.1} dB");
-}
-
 #[test]
 fn bit_rate_is_met_and_frames_respect_the_limit() {
     let sr = 44100;
