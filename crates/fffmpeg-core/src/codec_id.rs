@@ -106,6 +106,10 @@ codec_ids! {
     FfvHuff, "ffvhuff", Video, "Huffyuv FFmpeg variant";
     Ffv1, "ffv1", Video, "FFmpeg video codec #1";
     UtVideo, "utvideo", Video, "Ut Video";
+    Msmpeg4v2, "msmpeg4v2", Video, "MPEG-4 part 2 Microsoft variant version 2";
+    Msmpeg4v3, "msmpeg4v3", Video, "MPEG-4 part 2 Microsoft variant version 3";
+    Wmv1, "wmv1", Video, "Windows Media Video 7";
+    Wmv2, "wmv2", Video, "Windows Media Video 8";
     Wmv3, "wmv3", Video, "Windows Media Video 9";
     Vc1, "vc1", Video, "SMPTE VC-1";
     Flv1, "flv1", Video, "FLV / Sorenson Spark";

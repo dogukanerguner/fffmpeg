@@ -892,6 +892,8 @@ fn cannot_store(format: &str, codec: CodecId, media: MediaType, index: usize) ->
         ),
         "wav" => (format!("Codec {codec} not supported in WAVE format"), "Function not implemented", 178),
         "avi" => (String::new(), "Operation not permitted", 255),
+        "asf" | "asf_stream" if media == MediaType::Audio => (String::new(), "Operation not permitted", 255),
+        "asf" | "asf_stream" => (String::new(), "Invalid argument", 234),
         "gif" => (String::from("gif muxer supports only codec gif for type video"), "Invalid argument", 234),
         "adts" => (String::from("adts muxer supports only codec aac for type audio"), "Invalid argument", 234),
         "h264" | "hevc" | "ac3" | "eac3" => {
@@ -1453,6 +1455,17 @@ fn build_plan(
                 if let Some(line) = bad_stream_option(fo, ident, plan.encoder.is_none(), &c) {
                     say(line, false);
                     return Err(Error::arg(""));
+                }
+                // the second pass of an encoder of our own needs what the first one wrote
+                let pass = fo.get_for("pass", ident).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+                if pass & 2 != 0 && matches!(name, "mpeg1video" | "mpeg2video") {
+                    let prefix = fo.get_for("passlogfile", ident).unwrap_or("ffmpeg2pass");
+                    let file = format!("{prefix}-{}.log", streams.len());
+                    if std::fs::File::open(&file).is_err() {
+                        say(format!("Error opening file {file}."), false);
+                        say(format!("{c} Error reading log file '{file}' for pass-2 encoding"), false);
+                        return Err(Error::Io(std::io::Error::other("Input/output error")));
+                    }
                 }
             }
             // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
@@ -5658,6 +5671,10 @@ fn run_plan(
                 }
                 None => inp.demuxer.metadata().clone(),
             };
+            if map_md.is_none() {
+                // copied unasked: the new file was not made when the old one was
+                metadata.swap_remove("creation_time");
+            }
         }
         for m in o.fo.all("metadata") {
             if m.spec.is_empty() || m.spec == "g" {
@@ -5811,6 +5828,7 @@ fn run_plan(
     let stream_meta =
         |o: &OutputPlan, st: &OutStreamPlan, src: Option<&Stream>| -> (Metadata, fffmpeg_core::Disposition) {
             let mut md = src.map(|s| s.metadata.clone()).unwrap_or_default();
+            md.swap_remove("creation_time");
             let mut disp = match st.source {
                 Source::Graph { graph, .. } if graph_origin[graph].is_none() => Default::default(),
                 _ => src.map(|s| s.disposition).unwrap_or_default(),
@@ -6069,7 +6087,10 @@ fn run_plan(
                         if tag.len() == 4 {
                             params.codec_tag = fffmpeg_core::fourcc(tag.as_bytes().try_into().unwrap());
                         }
-                    } else if inputs[file].format.name != o.format.name {
+                    } else if inputs[file].format.name != o.format.name
+                        && !matches!(o.format.name, "avi" | "asf" | "asf_stream")
+                    {
+                        // (those three keep a tag that means the same codec to them)
                         params.codec_tag = 0;
                     }
                     if let Some(a) = o.fo.get_for("aspect", st.ident).filter(|_| params.is_video()) {

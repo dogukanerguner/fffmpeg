@@ -14,6 +14,7 @@ mod encoder;
 mod header;
 mod mc;
 mod motion;
+mod passes;
 mod rate;
 mod simd;
 mod slice;

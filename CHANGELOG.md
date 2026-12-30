@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
+  prediction. Where nothing near matches it also looks far up and down. A test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
+- **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
+  film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
+  where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
+- AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
+- **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
+  its side: ffmpeg rounds in a shorter way there, and now so do we (68 to 70 dB PSNR against it before). With `accurate_rnd` or `bitexact`
+  in the flags of `scale` the result is the one of AArch64.
+- **`scripts/bench.py` checks that every job is what its label says**: codec, rate, size, frames and channels of what it reads and of what
+  both tools write, that nothing is copied where a transcode is claimed, and that neither tool uses the system's codecs unasked. A job
+  that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
+  decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
+  timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+  Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
+  table needs less than 3 GB of disk at a time.
+- `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
+  mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
+  stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
+- WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
+  more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
+- **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
+  same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532).
+- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8
+  to 24 kHz the lower rates had cost quality: a noise-to-mask ratio of +0.5 dB at 16 kHz mono, now −3.4 (ffmpeg, with 18 % more bits: −10.5). From 22 kHz
+  up ours is the better one of the two in that measure, with 4 to 12 % fewer bits.
+- **H.265 decoding on Ice Lake** (Xeon 8370C) no longer uses 512-bit registers: the processor lowers its clock for them, and the whole
+  decoder took 6 % longer. Later ones keep them: on a Xeon 6975P-C and an EPYC 9V45 they save up to 2 %.
+
+## 0.7.1 — 2026-12-30
+
+- WHIP: when the server begins the DTLS handshake, the first pictures could overtake our last message of it and were lost.
 - **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
   at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
@@ -29,9 +64,6 @@
   ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
 - Damaged MPEG-1/2 streams give the same pictures with any number of threads.
 - JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
-- **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
-  its side: ffmpeg rounds in a shorter way there, and now so do we (68 to 70 dB PSNR against it before). With `accurate_rnd` or `bitexact`
-  in the flags of `scale` the result is the one of AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
@@ -55,17 +87,7 @@
   that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
   decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
   timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
-  Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
-  table needs less than 3 GB of disk at a time.
 - `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
-- **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
-  same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532).
-- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8
-  to 24 kHz the lower rates had cost quality: a noise-to-mask ratio of +0.5 dB at 16 kHz mono, now −3.4 (ffmpeg, with 18 % more bits: −10.5). From 22 kHz
-  up ours is the better one of the two in that measure, with 4 to 12 % fewer bits.
-- `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
-  mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
-  stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
 - `-c:v libdav1d` before `-i` (and any other name of a library) takes the decoder in software; it could end up with VideoToolbox. The
   "Stream mapping" lines name the decoder that is used, `av1 (av1_videotoolbox)`, instead of always `native`.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:

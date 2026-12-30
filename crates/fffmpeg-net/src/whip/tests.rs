@@ -60,7 +60,15 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
     let run = move || {
         let mut heads = Vec::new();
         let (mut s, _) = http.accept().unwrap();
-        let (head, offer) = request(&mut s);
+        let (mut head, mut offer) = request(&mut s);
+        if active {
+            // It wants to begin, and says so.
+            assert!(offer.contains("a=setup:active"));
+            let no = "HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(no.as_bytes()).unwrap();
+            s = http.accept().unwrap().0;
+            (head, offer) = request(&mut s);
+        }
         heads.push(head);
         let theirs = offer::parse(&offer);
         let (login, c) = (Login::new(), cert::generate().unwrap());
@@ -123,7 +131,6 @@ fn a_whole_session() {
         m.write_header(&streams(), &Metadata::new()).unwrap();
         assert_eq!(m.time_base(1), Some(Rational::new(1, 48_000)));
         let wanted = force_key::requests(&id);
-        let mut asked = false;
         for i in 0..30 {
             let mut data = vec![0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }];
             data.resize(3000, i as u8 | 1);
@@ -132,10 +139,14 @@ fn a_whole_session() {
             m.write_packet(&Packet { data, pts, dts: pts, key, time_base: tb, ..Default::default() }).unwrap();
             let sound = Packet { data: vec![0xfc; 80], pts, stream_index: 1, time_base: tb, ..Default::default() };
             m.write_packet(&sound).unwrap();
-            std::thread::sleep(Duration::from_millis(50));
-            asked |= wanted.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(asked, "the wish for a key picture arrives after the pause");
+        // The server asks once, right at the beginning, and is heard a second after the key picture.
+        let begun = Instant::now();
+        while !wanted.load(Ordering::Relaxed) {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the wish for a key picture did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         m.write_trailer().unwrap();
         let (heads, offer, got, closed) = thread.join().unwrap();
         assert!(heads[0].starts_with("POST /live/whip HTTP/1.1") && heads[1].starts_with("DELETE /live/whip/77 "));
@@ -143,7 +154,10 @@ fn a_whole_session() {
             assert!(h.contains("\r\nAuthorization: Bearer not-a-token\r\n"), "{h}");
         }
         assert!(heads[0].to_ascii_lowercase().contains("content-type: application/sdp"));
-        assert!(offer.contains("profile-level-id=42c01e") && offer.contains("a=setup:actpass"));
+        assert!(
+            offer.contains("profile-level-id=42c01e")
+                && offer.contains(if active { "a=setup:actpass" } else { "a=setup:active" })
+        );
         let count = |t: u8| got.iter().filter(|p| p[1] & 0x7f == t).count();
         // (parameter sets apart, then three pieces of each picture)
         assert_eq!((count(VIDEO), count(AUDIO)), (91, 30));

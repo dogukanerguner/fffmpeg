@@ -769,11 +769,11 @@ impl EsParser for Mpeg4Parser {
     }
     fn stream_info(&self, first_unit: &[u8]) -> Option<StreamInfo> {
         let vol = self.vol?;
-        // Everything in front of the first VOP is configuration.
+        // Everything in front of the first VOP and its GOP header is configuration.
         let mut extradata = Vec::new();
         let mut from = 0;
         while let Some(i) = find_start_code(first_unit, from) {
-            if first_unit.get(i + 3) == Some(&0xb6) {
+            if matches!(first_unit.get(i + 3), Some(0xb3 | 0xb6)) {
                 extradata = first_unit[..i].to_vec();
                 break;
             }

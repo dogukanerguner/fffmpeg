@@ -44,6 +44,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
+| ASF / WMV (stream copy and the codecs above) | – | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
 | FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
@@ -54,7 +55,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | `concat` lists, `lavfi` virtual inputs | ✓ | – |
 | `segment`, `framemd5`, `framecrc`, `md5`, `hash`, `null` | – | ✓ |
 
-There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`, `.ogv`) cannot be written. They are not planned.
+There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and `.wmv` only with `-c copy` or another codec. They are not planned.
 
 ### Codecs
 
@@ -220,9 +221,11 @@ The protocol is implemented here, in Rust, from the published specifications; TL
 * **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
   came back every time, sound and picture were never more than 33 ms apart, and the memory hardly grew once the heap had found its
-  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). SRT and WHIP, with 15 restarts in 140 minutes, ten of them in the first
-  20: from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded), 0.03 to 0.3 MB by WHIP copied. The encoded stream by WHIP
-  still takes 1.8 to 1.9 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). With 15 restarts
+  in 130 to 140 minutes, ten of them in the first 20, it was from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded) and by WHIP
+  encoded, 0.03 to 0.3 MB by WHIP copied. (libx264 fills 1.1 MB for each of its threads when that one first meets a flash; in ffmpeg, too.
+  That can come late: with 6 threads the last of these steps came after 153 minutes, and nothing in the two hours after it.)
+  In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
@@ -379,7 +382,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
 | `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
 | `pkt_size` | largest packet, default 1200 bytes |
-| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `whip_flags dtls_active` | begin the DTLS handshake whatever the server says. Without a flag that is offered, and left to the server if it refuses (RFC 9725) |
+| `whip_flags dtls_actpass` | leave it to the server from the start |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
 | `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
@@ -417,9 +421,9 @@ picture needs, then all up to the next key picture. In the same test about a qua
 seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
 leave nothing out.
 
-**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
-takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
-does not wait for that (5 of 100 above a second), but not every server may allow it.
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections to MediaMTX came about, half of them within 0.11 s,
+9 of 10 within 0.46 s, and one took more than a second (1.23 s). For that FFFmpeg begins the DTLS handshake itself, unless the server
+refuses. With `-whip_flags dtls_actpass`, MediaMTX begins it and sends a lost message again only after a second: then it is one in five.
 
 **Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
 tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP
@@ -648,6 +652,8 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
 | 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
 
+**On synthetic and screen-like pictures 4:2:2 and 4:4:4 need more bits than libx264**: a test pattern in 1080p at `medium`, CRF 23 came out 16 % (4:2:2) and 43 % (4:4:4) larger at the same PSNR, where 4:2:0 was level and 10-bit 4:2:0 was 20 % smaller. The figures above are of camera pictures.
+
 So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
@@ -834,6 +840,7 @@ prebuilt binaries are (`--no-x264`).
 | `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
 | `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
+| `corpus-r12.txt`: ASF, two passes for MPEG-1/2, codec tags in AVI, `creation_time` | 17 | 17 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -859,29 +866,34 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.58× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.88× |
+| Intel Xeon Platinum 8370C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 71 | 9 | 0 | 1.81× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 80 | 0 | 0 | 2.17× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
-(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
-**The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
-two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
-SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
-1.97× and 2.24×.
-Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
-a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs. The two Linux tables
+are of the code of 0.7.1, measured just before the version number changed.)
+**The nine ties on x86-64 are seven H.265 decoding jobs and the native H.264 encoder at `veryfast` and `medium`** (0.97–1.08×). H.265
+decoding on x86-64 depends on the processor: on this Xeon 8370C it is level with ffmpeg, on the AMD EPYC runners that
+other runs got it was 1.12–1.17×. MPEG-2, which took two to four times as long as ffmpeg's in 0.7.0, is ahead in every
+row now (1.1–1.6× on x86-64 in this run, 1.2–2.0× on AArch64).
+**Corrections in 0.7.1:** the row "WAV 44.1k → 48k resample" of earlier tables did not resample (its input was 48 kHz
+already); the real job is 1.85× on x86-64 and 2.66× on AArch64. The PSNR figures of the MJPEG and SVT-AV1 rows were
+computed against the wrong pictures. Every job is now checked for doing what its label says, and one that does not gets
+no ratio.
 
-**The slowest and the closest jobs on x86-64:**
+**The closest jobs on x86-64:**
 
 | Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 1080p → MPEG-2 (8 Mbit/s, 2 B pictures) | 0.819 s | 3.081 s | 0.27× |
-| MPEG-2 1080p decode → null | 0.154 s | 0.315 s | 0.49× |
-| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.574 s | 1.406 s | 1.12× |
-| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 2.064 s | 1.836 s | 1.12× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 2.465 s | 2.192 s | 1.12× |
-| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.173 s | 2.796 s | 1.13× |
-| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 5.846 s | 5.079 s | 1.15× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (one thread) | 10.075 s | 10.404 s | 0.97× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (one thread) | 11.709 s | 11.922 s | 0.98× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (one thread) | 9.066 s | 8.904 s | 1.02× |
+| H.265 decode → null, camera: rush hour 1080p25, 10-bit CRF 25 (one thread) | 11.471 s | 11.223 s | 1.02× |
+| H.265 decode → null, camera: crowd run 1080p50, 10-bit CRF 25 (all cores) | 5.148 s | 4.991 s | 1.03× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 2.720 s | 2.591 s | 1.05× |
+| H.265 decode → null, camera: crowd run 1080p50, 8-bit CRF 25 (all cores) | 4.786 s | 4.537 s | 1.05× |
+| H.265 decode → null, camera: rush hour 1080p25, 8-bit CRF 25 (all cores) | 3.987 s | 3.715 s | 1.07× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 5.648 s | 5.244 s | 1.08× |
 
 **H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
 macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
@@ -989,8 +1001,7 @@ This list is long on purpose.
   HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
   ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
-* Two-pass rate control for encoders other than
-  libx264.
+* Two-pass rate control for encoders other than libx264, our own H.264 encoder, `mpeg1video` and `mpeg2video`.
 
 **Known differences from the ffmpeg command line**
 
@@ -1170,15 +1181,18 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
   with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C
   1.33–1.34; with one thread 1.14–1.38, 1.19–1.38 and 1.08–1.14; at 8 Mbit/s 1.42–1.45, 1.48 and 1.14. With `-q:v 4 -bf 2` our files of
-  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 2 % larger with
-  0.06 dB less, because the search misses some of its fast moving stripes.
+  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 5 % smaller
+  with the same PSNR.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
-  `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no
-  `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
+  `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset`, `-force_key_frames` and two passes (`-pass`, `-passlogfile`, `-qcomp`) work. The log of the
+  first pass is a text of our own; one that ffmpeg wrote is refused. No `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
   becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
   the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
   (ffmpeg: bottom).
+* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`) is written, not read. There are no encoders for the codecs that ffmpeg
+  takes there by itself (MS-MPEG-4, Windows Media Audio), so name others or copy. AAC from a transport stream is
+  written with the header that ASF wants (ffmpeg refuses it).
 * **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`

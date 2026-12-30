@@ -98,7 +98,7 @@ Y
     }
     u=http://127.0.0.1:8889
     for f in h264-opus baseline-opus; do to "" $f.mkv $u live/$f 8554; judge "mediamtx, $f" $f.mkv $? tx.log anysync hole; noted tx.log; done
-    to "" h264-opus.mkv $u live/active 8554 -whip_flags dtls_active; judge "mediamtx, we begin the handshake" h264-opus.mkv $? tx.log anysync hole; noted tx.log
+    to "" h264-opus.mkv $u live/active 8554 -whip_flags dtls_actpass; judge "mediamtx, it begins the handshake" h264-opus.mkv $? tx.log anysync hole; noted tx.log
     to "" h264-opus.mkv $u live/rtx 8554 -whip_flags rtx; judge "mediamtx, room for a stream of repetitions" h264-opus.mkv $? tx.log anysync hole; noted tx.log
     to "" h264-opus.mkv "http://camera:dummypassword@127.0.0.1:8889" closed 8554; judge "mediamtx, user and password" h264-opus.mkv $? tx.log anysync hole
     to "" h264-opus.mkv $u closed 8554 -authorization camera:dummypassword; judge "mediamtx, the same as a token" h264-opus.mkv $? tx.log anysync hole
@@ -169,7 +169,7 @@ Y
   gstreamer)
     gst-inspect-1.0 --version | head -1; port=18100
     cc -o whip-gst "$HERE/whip-gst.c" $(pkg-config --cflags --libs gstreamer-webrtc-1.0 gstreamer-sdp-1.0) || { bad "whip-gst.c"; continue; }
-    for x in "h264-opus" "baseline-opus" "h264-opus -whip_flags dtls_active" "baseline-opus -map 0:v"; do
+    for x in "h264-opus" "baseline-opus" "h264-opus -whip_flags dtls_actpass" "baseline-opus -map 0:v"; do
       set -- $x; port=$((port + 1)); rm -f got.mkv
       GST_DEBUG=2 timeout -k 5 60 python3 "$HERE/whip-gst.py" $port ./whip-gst got.mkv > $s-$port.log 2>&1 & g=$!
       for _ in $(seq 50); do grep -q ready $s-$port.log && break; sleep 0.2; done
