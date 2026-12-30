@@ -794,7 +794,8 @@ impl Encoder for Mpeg12Encoder {
             if self.pic.plain {
                 // no fields
             } else {
-                self.pic.top_first = v.field != 2;
+                // (ffmpeg takes the bottom field when it does not know)
+                self.pic.top_first = v.field == 1;
             }
         }
         self.stamps.push_back(pts);

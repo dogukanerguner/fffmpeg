@@ -1,4 +1,4 @@
-//! ASF (Advanced Systems Format): the container of .wmv and .wma files, writing only.
+//! ASF (Advanced Systems Format): the container of .wmv and .wma files, writing it.
 //!
 //! After the ASF specification (Microsoft, revision 01.20.03) and with the choices ffmpeg
 //! makes, as its files show: packets of 3200 bytes that a picture may be spread over, a
@@ -59,29 +59,29 @@ pub static CODECS: &[CodecId] = &[
 ];
 
 /// The names of the objects, as the bytes in the file.
-type Guid = [u8; 16];
-const fn guid(v: u128) -> Guid {
+pub(crate) type Guid = [u8; 16];
+pub(crate) const fn guid(v: u128) -> Guid {
     v.to_be_bytes()
 }
-const HEADER: Guid = guid(0x3026b2758e66cf11a6d900aa0062ce6c);
-const DATA: Guid = guid(0x3626b2758e66cf11a6d900aa0062ce6c);
-const FILE_PROPERTIES: Guid = guid(0xa1dcab8c47a9cf118ee400c00c205365);
-const STREAM_PROPERTIES: Guid = guid(0x9107dcb7b7a9cf118ee600c00c205365);
-const HEADER_EXTENSION: Guid = guid(0xb503bf5f2ea9cf118ee300c00c205365);
+pub(crate) const HEADER: Guid = guid(0x3026b2758e66cf11a6d900aa0062ce6c);
+pub(crate) const DATA: Guid = guid(0x3626b2758e66cf11a6d900aa0062ce6c);
+pub(crate) const FILE_PROPERTIES: Guid = guid(0xa1dcab8c47a9cf118ee400c00c205365);
+pub(crate) const STREAM_PROPERTIES: Guid = guid(0x9107dcb7b7a9cf118ee600c00c205365);
+pub(crate) const HEADER_EXTENSION: Guid = guid(0xb503bf5f2ea9cf118ee300c00c205365);
 const RESERVED_1: Guid = guid(0x11d2d3abbaa9cf118ee600c00c205365);
-const METADATA: Guid = guid(0xeacbf8c5af5b77488467aa8c44fa4cca);
-const LANGUAGES: Guid = guid(0xa946437ce0effc4bb229393ede415c85);
-const EXTENDED_STREAM: Guid = guid(0xcba5e61472c632438399a96952065b5a);
+pub(crate) const METADATA: Guid = guid(0xeacbf8c5af5b77488467aa8c44fa4cca);
+pub(crate) const LANGUAGES: Guid = guid(0xa946437ce0effc4bb229393ede415c85);
+pub(crate) const EXTENDED_STREAM: Guid = guid(0xcba5e61472c632438399a96952065b5a);
 const MUTUAL_EXCLUSION: Guid = guid(0x405a46d1795a3843b71be36b8fd6c249);
 const EXCLUSIVE_LANGUAGE: Guid = guid(0x002ae2d6da35d111903400a0c90349be);
-const CONTENT_DESCRIPTION: Guid = guid(0x3326b2758e66cf11a6d900aa0062ce6c);
-const EXTENDED_CONTENT: Guid = guid(0x40a4d0d207e3d21197f000a0c95ea850);
-const MARKERS: Guid = guid(0x01cd87f451a9cf118ee600c00c205365);
+pub(crate) const CONTENT_DESCRIPTION: Guid = guid(0x3326b2758e66cf11a6d900aa0062ce6c);
+pub(crate) const EXTENDED_CONTENT: Guid = guid(0x40a4d0d207e3d21197f000a0c95ea850);
+pub(crate) const MARKERS: Guid = guid(0x01cd87f451a9cf118ee600c00c205365);
 const RESERVED_4: Guid = guid(0x20dbfe4cf675cf119c0f00a0c90349cb);
-const VIDEO: Guid = guid(0xc0ef19bc4d5bcf11a8fd00805f5c442b);
-const AUDIO: Guid = guid(0x409e69f84d5bcf11a8fd00805f5c442b);
+pub(crate) const VIDEO: Guid = guid(0xc0ef19bc4d5bcf11a8fd00805f5c442b);
+pub(crate) const AUDIO: Guid = guid(0x409e69f84d5bcf11a8fd00805f5c442b);
 const NO_CORRECTION: Guid = guid(0x0057fb20555bcf11a8fd00805f5c442b);
-const AUDIO_SPREAD: Guid = guid(0x50cdc3bf8f61cf118bb200aa00b4e220);
+pub(crate) const AUDIO_SPREAD: Guid = guid(0x50cdc3bf8f61cf118bb200aa00b4e220);
 const CODEC_LIST: Guid = guid(0x4052d1861d31d011a3a400a0c90348f6);
 const RESERVED_2: Guid = guid(0x4152d1861d31d011a3a400a0c90348f6);
 const SIMPLE_INDEX: Guid = guid(0x90080033b1e5cf1189f400a0c90349cb);
@@ -206,30 +206,43 @@ fn tag_name(key: &str) -> &str {
     }
 }
 
+/// The languages of ISO 639-2 and their two letters in ISO 639-1.
+#[rustfmt::skip]
+const CODES: &[(&str, &str)] = &[
+    ("aar", "aa"), ("abk", "ab"), ("afr", "af"), ("aka", "ak"), ("alb", "sq"), ("amh", "am"), ("ara", "ar"),
+    ("arg", "an"), ("arm", "hy"), ("asm", "as"), ("aze", "az"), ("baq", "eu"), ("bel", "be"), ("ben", "bn"),
+    ("bos", "bs"), ("bre", "br"), ("bul", "bg"), ("bur", "my"), ("cat", "ca"), ("ces", "cs"), ("chi", "zh"),
+    ("cos", "co"), ("cym", "cy"), ("cze", "cs"), ("dan", "da"), ("deu", "de"), ("dut", "nl"), ("ell", "el"),
+    ("eng", "en"), ("epo", "eo"), ("est", "et"), ("eus", "eu"), ("fao", "fo"), ("fas", "fa"), ("fin", "fi"),
+    ("fra", "fr"), ("fre", "fr"), ("fry", "fy"), ("geo", "ka"), ("ger", "de"), ("gla", "gd"), ("gle", "ga"),
+    ("glg", "gl"), ("gre", "el"), ("guj", "gu"), ("hau", "ha"), ("heb", "he"), ("hin", "hi"), ("hrv", "hr"),
+    ("hun", "hu"), ("hye", "hy"), ("ibo", "ig"), ("ice", "is"), ("ind", "id"), ("isl", "is"), ("ita", "it"),
+    ("jav", "jv"), ("jpn", "ja"), ("kan", "kn"), ("kat", "ka"), ("kaz", "kk"), ("khm", "km"), ("kir", "ky"),
+    ("kor", "ko"), ("kur", "ku"), ("lao", "lo"), ("lat", "la"), ("lav", "lv"), ("lit", "lt"), ("ltz", "lb"),
+    ("mac", "mk"), ("mal", "ml"), ("mar", "mr"), ("may", "ms"), ("mkd", "mk"), ("mlt", "mt"), ("mon", "mn"),
+    ("msa", "ms"), ("mya", "my"), ("nep", "ne"), ("nld", "nl"), ("nno", "nn"), ("nob", "nb"), ("nor", "no"),
+    ("oci", "oc"), ("ori", "or"), ("pan", "pa"), ("per", "fa"), ("pol", "pl"), ("por", "pt"), ("pus", "ps"),
+    ("roh", "rm"), ("ron", "ro"), ("rum", "ro"), ("rus", "ru"), ("san", "sa"), ("sin", "si"), ("slk", "sk"),
+    ("slo", "sk"), ("slv", "sl"), ("som", "so"), ("spa", "es"), ("sqi", "sq"), ("srp", "sr"), ("swa", "sw"),
+    ("swe", "sv"), ("tam", "ta"), ("tat", "tt"), ("tel", "te"), ("tgk", "tg"), ("tha", "th"), ("tib", "bo"),
+    ("tuk", "tk"), ("tur", "tr"), ("uig", "ug"), ("ukr", "uk"), ("urd", "ur"), ("uzb", "uz"), ("vie", "vi"),
+    ("wel", "cy"), ("xho", "xh"), ("yid", "yi"), ("yor", "yo"), ("zho", "zh"), ("zul", "zu"),
+];
+
 /// The two letters of ISO 639-1 for the three of ISO 639-2.
 fn short_language(code: &str) -> Option<&'static str> {
-    #[rustfmt::skip]
-    const CODES: &[(&str, &str)] = &[
-        ("aar", "aa"), ("abk", "ab"), ("afr", "af"), ("aka", "ak"), ("alb", "sq"), ("amh", "am"), ("ara", "ar"),
-        ("arg", "an"), ("arm", "hy"), ("asm", "as"), ("aze", "az"), ("baq", "eu"), ("bel", "be"), ("ben", "bn"),
-        ("bos", "bs"), ("bre", "br"), ("bul", "bg"), ("bur", "my"), ("cat", "ca"), ("ces", "cs"), ("chi", "zh"),
-        ("cos", "co"), ("cym", "cy"), ("cze", "cs"), ("dan", "da"), ("deu", "de"), ("dut", "nl"), ("ell", "el"),
-        ("eng", "en"), ("epo", "eo"), ("est", "et"), ("eus", "eu"), ("fao", "fo"), ("fas", "fa"), ("fin", "fi"),
-        ("fra", "fr"), ("fre", "fr"), ("fry", "fy"), ("geo", "ka"), ("ger", "de"), ("gla", "gd"), ("gle", "ga"),
-        ("glg", "gl"), ("gre", "el"), ("guj", "gu"), ("hau", "ha"), ("heb", "he"), ("hin", "hi"), ("hrv", "hr"),
-        ("hun", "hu"), ("hye", "hy"), ("ibo", "ig"), ("ice", "is"), ("ind", "id"), ("isl", "is"), ("ita", "it"),
-        ("jav", "jv"), ("jpn", "ja"), ("kan", "kn"), ("kat", "ka"), ("kaz", "kk"), ("khm", "km"), ("kir", "ky"),
-        ("kor", "ko"), ("kur", "ku"), ("lao", "lo"), ("lat", "la"), ("lav", "lv"), ("lit", "lt"), ("ltz", "lb"),
-        ("mac", "mk"), ("mal", "ml"), ("mar", "mr"), ("may", "ms"), ("mkd", "mk"), ("mlt", "mt"), ("mon", "mn"),
-        ("msa", "ms"), ("mya", "my"), ("nep", "ne"), ("nld", "nl"), ("nno", "nn"), ("nob", "nb"), ("nor", "no"),
-        ("oci", "oc"), ("ori", "or"), ("pan", "pa"), ("per", "fa"), ("pol", "pl"), ("por", "pt"), ("pus", "ps"),
-        ("roh", "rm"), ("ron", "ro"), ("rum", "ro"), ("rus", "ru"), ("san", "sa"), ("sin", "si"), ("slk", "sk"),
-        ("slo", "sk"), ("slv", "sl"), ("som", "so"), ("spa", "es"), ("sqi", "sq"), ("srp", "sr"), ("swa", "sw"),
-        ("swe", "sv"), ("tam", "ta"), ("tat", "tt"), ("tel", "te"), ("tgk", "tg"), ("tha", "th"), ("tib", "bo"),
-        ("tuk", "tk"), ("tur", "tr"), ("uig", "ug"), ("ukr", "uk"), ("urd", "ur"), ("uzb", "uz"), ("vie", "vi"),
-        ("wel", "cy"), ("xho", "xh"), ("yid", "yi"), ("yor", "yo"), ("zho", "zh"), ("zul", "zu"),
-    ];
     CODES.iter().find(|c| c.0 == code).map(|c| c.1)
+}
+
+/// The other way round, with the names libraries use where there are two. What follows the
+/// language (a country) does not count.
+pub(crate) fn long_language(code: &str) -> Option<&'static str> {
+    const NATIVE: &[&str] = &[
+        "bod", "ces", "cym", "deu", "ell", "eus", "fas", "fra", "hye", "isl", "kat", "mkd", "mri", "msa", "mya", "nld",
+        "ron", "slk", "sqi", "zho",
+    ];
+    let short = code.get(..2)?;
+    CODES.iter().find(|c| c.1 == short && !NATIVE.contains(&c.0)).map(|c| c.0)
 }
 
 /// What stands for the codec of a stream: four letters, or the number of a WAVE format.

@@ -29,6 +29,8 @@ pub struct PacketState {
     pts_buffer: Vec<Option<i64>>,
     resume_at: Option<i64>,
     sought: bool,
+    /// Video packets since the beginning or the last seek (counted for old codecs only).
+    pictures: u32,
 }
 
 const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -83,6 +85,7 @@ impl PacketState {
             pts_buffer: vec![None; s.has_b_frames.clamp(0, 16) as usize + 1],
             resume_at: None,
             sought: false,
+            pictures: 0,
         }
     }
 
@@ -90,6 +93,7 @@ impl PacketState {
     pub fn after_seek(&mut self, s: &StreamInfo, target: i64, has_video: bool) {
         // ffmpeg's MOV demuxer primes the decoder again when it resumes with the first sample
         self.sought = true;
+        self.pictures = 0;
         let reprime = self.format.starts_with("mov") && s.media == MediaType::Audio;
         self.first = reprime;
         self.start_skip = if reprime { s.start_skip } else { 0 };
@@ -150,6 +154,19 @@ impl PacketState {
                 i += 1;
             }
             p.dts = b[0];
+            // the first two pictures, before there is anything to go by
+            let old = matches!(s.codec_id, CodecId::Mpeg1Video | CodecId::Mpeg2Video | CodecId::Mpeg4);
+            if old && s.has_b_frames == 1 {
+                let after = |t: i64, n: i64| Some(t + n * p.duration.max(0));
+                match (self.pictures, p.dts, p.pts) {
+                    (0, None, Some(t)) if self.sought => p.dts = Some(t),
+                    (0, None, Some(t)) if s.codec_id == CodecId::Mpeg1Video => p.dts = Some(t),
+                    (0, None, Some(t)) => p.dts = after(t, -1),
+                    (1, Some(t), _) if s.codec_id == CodecId::Mpeg1Video && !self.sought => p.dts = after(t, 1),
+                    _ => {}
+                }
+                self.pictures = self.pictures.saturating_add(1);
+            }
         }
         side.discard = p.discard;
         if s.media == MediaType::Audio {

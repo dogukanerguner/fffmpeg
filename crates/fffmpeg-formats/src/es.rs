@@ -1213,6 +1213,18 @@ impl PtsGenerator {
         Some(g)
     }
 
+    /// For MPEG-4 with its header outside of the packets. The header may say that there are no
+    /// B pictures where there are some.
+    pub fn with_header(codec: CodecId, header: &[u8], b_pictures: bool) -> Option<PtsGenerator> {
+        let mut g = PtsGenerator::new(codec)?;
+        g.parser.analyze(header);
+        if let AnyParser::Mpeg4(Mpeg4Parser { vol: Some(vol), .. }) = &mut g.parser {
+            vol.low_delay &= !b_pictures;
+        }
+        g.reset();
+        Some(g)
+    }
+
     /// Parameters found in the bitstream, once known.
     pub fn info(&self) -> Option<&BitstreamInfo> {
         self.info.as_ref()

@@ -56,6 +56,42 @@ struct Joined {
     data: Vec<u8>,
     stamps: (Option<i64>, Option<i64>),
     pos: u64,
+    /// PCM with more than 16 bits: `data` is then the beginning of a group that ends in the
+    /// next packet.
+    packing: Option<Packing>,
+}
+
+/// How PCM with more than 16 bits lies in a program stream: the upper 16 bits of all
+/// channels at two moments, then the lower bits in the same order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Packing {
+    Bits20,
+    Bits24,
+}
+
+impl Packing {
+    /// Bytes of a group with this many channels.
+    fn group(self, channels: usize) -> usize {
+        channels * if self == Packing::Bits20 { 5 } else { 6 }
+    }
+
+    /// Whole groups as samples of 24 bits, one after the other.
+    fn unpack(self, data: &[u8], channels: usize) -> Vec<u8> {
+        let group = self.group(channels);
+        let mut out = Vec::with_capacity(data.len() / group * channels * 6);
+        for g in data.chunks_exact(group) {
+            let (high, low) = g.split_at(channels * 4);
+            for (i, h) in high.chunks_exact(2).enumerate() {
+                let l = match self {
+                    Packing::Bits24 => low[i],
+                    Packing::Bits20 if i % 2 == 0 => low[i / 2] & 0xf0,
+                    Packing::Bits20 => low[i / 2] << 4,
+                };
+                out.extend_from_slice(&[h[0], h[1], l]);
+            }
+        }
+        out
+    }
 }
 
 pub struct PsDemuxer {
@@ -314,9 +350,26 @@ impl PsDemuxer {
                 return;
             }
             // PCM: one packet each
-            let bytes = usize::from(cx.st.params.channels.max(1)) * 2;
-            let (pts, _) = cx.clock.pes(h.pts, h.dts);
-            let mut p = Packet::new(es.stream, data[..data.len() - data.len() % bytes].to_vec());
+            let channels = usize::from(cx.st.params.channels.max(1));
+            let (mut pts, _) = cx.clock.pes(h.pts, h.dts);
+            let (bytes, samples) = match self.joined[index].packing {
+                None => (channels * 2, data[..data.len() - data.len() % (channels * 2)].to_vec()),
+                Some(packing) => {
+                    let rest = &mut self.joined[index].data;
+                    let group = packing.group(channels);
+                    let early = (rest.len() * 2 / group) as i64 * 90_000 / i64::from(cx.st.params.sample_rate.max(1));
+                    pts = pts.map(|t| t - early);
+                    rest.extend_from_slice(data);
+                    let whole = rest.len() - rest.len() % group;
+                    let samples = packing.unpack(&rest[..whole], channels);
+                    rest.drain(..whole);
+                    (channels * 3, samples)
+                }
+            };
+            if samples.is_empty() {
+                return;
+            }
+            let mut p = Packet::new(es.stream, samples);
             p.duration = (p.data.len() / bytes) as i64 * 90_000 / i64::from(cx.st.params.sample_rate.max(1));
             p.pts = pts.or(es.end_ts);
             (p.dts, p.pos, p.key, p.time_base) = (p.pts, Some(pos), true, TS_TIME_BASE);
@@ -325,7 +378,7 @@ impl PsDemuxer {
         }
         let j = &mut self.joined[index];
         if h.pts.is_some() || j.data.is_empty() {
-            *j = Joined { data: Vec::new(), stamps: cx.clock.pes(h.pts, h.dts), pos };
+            *j = Joined { data: Vec::new(), stamps: cx.clock.pes(h.pts, h.dts), pos, packing: None };
         }
         j.data.extend_from_slice(data);
         let size = j.data.get(..2).map_or(usize::MAX, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
@@ -378,29 +431,37 @@ impl PsDemuxer {
             0xbd00 | 0xbd80..=0xbd87 | 0xbdc0..=0xbdcf => (Framing::Ac3, Ac3),
             0xbd88..=0xbd8f | 0xbd98..=0xbd9f => (Framing::Dts, Dts),
             0xbd20..=0xbd3f => (Framing::Whole, DvdSubtitle),
-            0xbda0..=0xbdaf => (Framing::Whole, PcmS16be),
+            0xbda0..=0xbdaf => (Framing::Whole, if pcm?[1] >> 6 == 0 { PcmS16be } else { PcmS24be }),
             _ => return None,
         };
         let mut params = CodecParameters::new(codec);
-        if codec == PcmS16be {
+        let mut joined = Joined::default();
+        if matches!(codec, PcmS16be | PcmS24be) {
             let [_, form, _] = pcm?;
-            if form >> 6 != 0 {
-                if !std::mem::replace(&mut self.warned, true) {
-                    flog::warning("mpeg", "PCM with more than 16 bits is not supported in program streams: left out");
+            // (20 bits lie in 24)
+            let packing = match form >> 6 {
+                0 => None,
+                1 => Some(Packing::Bits20),
+                2 => Some(Packing::Bits24),
+                _ => {
+                    if !std::mem::replace(&mut self.warned, true) {
+                        flog::warning("mpeg", "PCM of an unknown sample size: left out");
+                    }
+                    return None;
                 }
-                return None;
-            }
+            };
             params.sample_rate = [48_000, 96_000, 44_100, 32_000][usize::from(form >> 4 & 3)];
             params.channels = u16::from(form & 7) + 1;
-            params.bits_per_sample = 16;
-            params.block_align = u32::from(params.channels) * 2;
+            params.bits_per_sample = if packing.is_some() { 24 } else { 16 };
+            params.block_align = u32::from(params.channels) * params.bits_per_sample / 8;
+            joined.packing = packing;
             params.bit_rate = u64::from(params.sample_rate) * u64::from(params.block_align) * 8;
         }
         let mut st = Stream::new(self.streams.len(), params, TS_TIME_BASE);
         // as ffprobe shows them
         st.id = u64::from(if key >= 0xbd00 { key & 0xff } else { 0x100 | key });
         self.es.push(Es::of_program(self.streams.len(), framing));
-        self.joined.push(Joined::default());
+        self.joined.push(joined);
         self.keys.push(key);
         self.streams.push(st);
         Some(self.es.len() - 1)
@@ -428,7 +489,7 @@ impl PsDemuxer {
         self.queue.clear();
         for (e, j) in self.es.iter_mut().zip(&mut self.joined) {
             e.reset();
-            *j = Joined::default();
+            *j = Joined { packing: j.packing, ..Joined::default() };
         }
         Ok(())
     }
@@ -610,5 +671,21 @@ impl Demuxer for PsDemuxer {
             e.wait_key = e.framing.is_video();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_pcm() {
+        // two channels at two moments: the upper 16 bits of all, then the lower ones
+        let b = [1, 2, 3, 4, 5, 6, 7, 8, 0xa1, 0xb2, 0xc3, 0xd4];
+        let all = Packing::Bits24.unpack(&b, 2);
+        assert_eq!(all, [1, 2, 0xa1, 3, 4, 0xb2, 5, 6, 0xc3, 7, 8, 0xd4]);
+        let all = Packing::Bits20.unpack(&b[..10], 2);
+        assert_eq!(all, [1, 2, 0xa0, 3, 4, 0x10, 5, 6, 0xb0, 7, 8, 0x20]);
+        assert_eq!((Packing::Bits24.group(2), Packing::Bits20.group(2)), (12, 10));
     }
 }

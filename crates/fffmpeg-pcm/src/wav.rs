@@ -537,6 +537,11 @@ fn finish_open(
     };
     let mut ck = Chunker::new(input, data_start, data_end, &params);
     ck.keep_tail = true;
+    if let (Mode::Raw, true) = (&mode, params.bit_rate > 0) {
+        // the largest power of two of blocks that lasts a tenth of a second at most
+        let most = params.bit_rate / 80 / ck.block as u64;
+        ck.packet_blocks = 1 << most.clamp(1, 1 << 16).ilog2();
+    }
     let total = match mode {
         Mode::Blocks => {
             let t = ck.total_samples();
@@ -721,9 +726,9 @@ impl Demuxer for WavDemuxer {
                 let offset = self.ck.pos - self.ck.start;
                 let mut pkt = self.ck.read_packet()?;
                 let p = &self.streams[0].params;
-                pkt.duration = 0;
-                pkt.pts =
-                    (p.bit_rate > 0).then(|| (offset as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64);
+                let samples = |bytes: u64| (bytes as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64;
+                pkt.duration = if p.bit_rate > 0 { samples(pkt.data.len() as u64) } else { 0 };
+                pkt.pts = (p.bit_rate > 0).then(|| samples(offset));
                 pkt.dts = pkt.pts;
                 Ok(pkt)
             }

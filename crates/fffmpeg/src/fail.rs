@@ -111,6 +111,8 @@ pub fn describe(e: &Error) -> (String, u8) {
         {
             (String::from("Operation not permitted"), 255)
         }
+        // (what ffmpeg makes of a log of the first pass that cannot be written)
+        Error::InvalidArgument(m) if m == "Inappropriate ioctl for device" => (m.clone(), 231),
         Error::InvalidData(_) => (String::from("Invalid data found when processing input"), 183),
         Error::InvalidArgument(_) => (String::from("Invalid argument"), 234),
         Error::Eof => (String::from("End of file"), 187),

@@ -44,7 +44,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
 | MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
-| ASF / WMV (stream copy and the codecs above) | – | ✓ |
+| ASF / WMV / WMA (the codecs above; Windows Media Video and Audio are copied, not decoded) | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
 | FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
@@ -836,6 +836,7 @@ prebuilt binaries are (`--no-x264`).
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
 | `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
 | `corpus-r12.txt`: ASF, two passes for MPEG-1/2, codec tags in AVI, `creation_time` | 17 | 17 |
+| `corpus-r13.txt`: reading ASF, sources of colours, 24-bit PCM in program streams, MPEG-2 in Matroska | 15 | 15 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -1175,12 +1176,13 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset`, `-force_key_frames` and two passes (`-pass`, `-passlogfile`, `-qcomp`) work. The log of the
   first pass is a text of our own; one that ffmpeg wrote is refused. No `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
   becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
-  the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
-  (ffmpeg: bottom).
-* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`) is written, not read. There are no encoders for the codecs that ffmpeg
+  the picture before), so the two do not always agree.
+* **ASF** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`): there are no encoders for the codecs that ffmpeg
   takes there by itself (MS-MPEG-4, Windows Media Audio), so name others or copy. AAC from a transport stream is
-  written with the header that ASF wants (ffmpeg refuses it).
-* **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
+  written with the header that ASF wants (ffmpeg refuses it). When read, pictures that wait for B pictures get the presentation time
+  that the file does not have (ffmpeg gives none, and cannot copy such a file to Matroska, MPEG-TS or NUT). Windows Media Video and Audio
+  can be copied, not decoded, and `-f asf_stream` files not be read.
+* **Program streams**: PCM is named `pcm_s16be` or `pcm_s24be` when read (ffmpeg: `pcm_dvd`, whose packets have a header) and written with 16 bits only. H.264 and HEVC get
   a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
   a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
   format are placeholders, as in ffmpeg. A seek in a program stream starts at the picture asked for (ffmpeg started
@@ -1217,11 +1219,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the audio visualisers, `noise` and `anoisesrc` (statistically alike; the generator starts elsewhere) are
   independent implementations with the same options, not clones.
 * **Sources**: `color`, `testsrc`, `testsrc2`, `rgbtestsrc`, `yuvtestsrc`, `smptebars`, `smptehdbars`, `pal75bars`, `pal100bars`,
-  `nullsrc`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
+  `nullsrc`, `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum`, `zoneplate`, `sine`, `aevalsrc` and `anullsrc` give ffmpeg's samples. `gradients` does when colours and points are given (a few
   samples in 100,000 off by one); chosen by `seed` they are others. `mandelbrot`: the first picture is ffmpeg's but for 0.3 % of
   the pixels; every later one is computed exactly here and approximated by ffmpeg (21 to 22 dB apart), and `convergence` and the
-  `morph` options are refused. Not there: `allrgb`, `allyuv`, `cellauto`, `colorchart`, `colorspectrum`, `haldclutsrc`, `life`,
-  `mptestsrc`, `perlin`, `sierpinski`, `zoneplate`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
+  `morph` options are refused. Not there: `cellauto`, `life`, `mptestsrc`, `perlin`, `sierpinski`, `hilbert`, `sinc`, `afirsrc`, `afireqsrc`, `afdelaysrc`.
 * **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
   ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus
