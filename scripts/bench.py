@@ -630,7 +630,8 @@ def make_input(name, p, clips=()):
     elif name.endswith("-mpeg2.ts"):
         mk("-stream_loop", "4", "-i", p(INPUT_FROM[name]), "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2")
     elif name.endswith(("-mpeg4.avi", "-mpeg4q.avi")):
-        more = ["-flags", "+mv4+qpel", "-mpeg_quant", "1"] if name.endswith("q.avi") else ["-flags", "+mv4"]
+        # (the tag of most files there are; without the name of ffmpeg in it, both decode it as Xvid does)
+        more = ["-flags", "+mv4+qpel", "-mpeg_quant", "1"] if name.endswith("q.avi") else ["-flags", "+mv4+bitexact", "-vtag", "XVID"]
         mk("-stream_loop", "4", "-i", p(INPUT_FROM[name]), "-c:v", "mpeg4", "-q:v", "4", "-bf", "2", *more)
     else:
         raise ValueError(name)
@@ -851,7 +852,7 @@ def jobs(d, clips=(), hevc=(), mpeg2=()):
             J.append(Job("→ MPEG-2 q=4, camera: %s (%s)" % (label, threads),
                          ["-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", *opts], "om2c.ts", "psnr", raw, group=v,
                          takes=yuv(hd, 120), gives="mpeg2video 1920x1080 yuv420p 120f"))
-            for kind, ending in (("B pictures", "-mpeg4.avi"), ("quarter samples", "-mpeg4q.avi")):
+            for kind, ending in (("XVID", "-mpeg4.avi"), ("quarter samples", "-mpeg4q.avi")):
                 J.append(Job("MPEG-4 part 2 decode → null, camera: %s, %s (%s)" % (label, kind, threads),
                              ["-i", coded.replace("-mpeg2.ts", ending), "-an", "-f", "null"], "-", "same-frames",
                              group=v, fff_pre=opts, ff_pre=opts, takes="mpeg4 1920x1080 yuv420p 600f"))
