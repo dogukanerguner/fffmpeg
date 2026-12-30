@@ -95,7 +95,7 @@ class Program:
         self.command = [tool, "-nostdin", "-v", "warning", "-re", "-stream_loop", "-1", "-i", "source.mkv"]
         self.command += ["-map", "0:v", "-map", "0:a", *c, *again, *to]
         self.process, self.starts, self.cpu, self.alive, self.before = None, 0, 0.0, 0.0, (0.0, 0.0)
-        self.memory, self.drift, self.threads, self.files = [], [], 0, 0
+        self.memory, self.mapped, self.drift, self.threads, self.files = [], [], [], 0, 0
         self.start()
 
     def start(self):
@@ -122,6 +122,8 @@ class Program:
         self.before = (cpu, now)
         self.threads = int(re.search(r"Threads:\s+(\d+)", status)[1])
         self.memory.append((minutes(), int(re.search(r"VmRSS:\s+(\d+)", status)[1])))
+        # (that of the program itself and its libraries, which is only read from the disk)
+        self.mapped.append(int(re.search(r"RssFile:\s+(\d+)", status)[1]))
 
     def pull(self):
         out = self.name + ".mkv"
@@ -192,7 +194,7 @@ def report(programs, whole, restarts):
                     steps.append(f"{t:.1f}':+{m - top}")
                 top = max(top, m)
             say(f"   steps of more than 200 KB after that: {' '.join(steps) or 'none'}")
-            say(f"   from the start until then: {m0:.1f} to {m1:.1f} MB; at the end {late[-1][1] / 1024:.1f}")
+            say(f"   from the start until then: {m0:.1f} to {m1:.1f} MB; at the end {late[-1][1] / 1024:.1f}; mapped files in that: {p.mapped[0] / 1024:.1f}, {p.mapped[-len(late)] / 1024:.1f}, {p.mapped[-1] / 1024:.1f}")
             half = len(late) // 2
             grown = (sum(k for _, k in late[half:]) / (len(late) - half) - sum(k for _, k in late[:half]) / half) / 1024
             if grown > max(2, y / 1024 * 0.05):
