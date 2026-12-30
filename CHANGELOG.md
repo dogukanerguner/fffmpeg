@@ -58,6 +58,9 @@
   Every job that writes raw video has a second row without the file (`-f null`), which leaves out the time of the disk, and the whole
   table needs less than 3 GB of disk at a time.
 - `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
+- `-c:a aac_at` without `-b:a` takes ffmpeg's default for every rate, channel count and profile: 128 kb/s, or the nearest AudioToolbox has (it was 64 for
+  mono and 320 for 5.1). `-profile:a aac_he_v2` with one channel gives HE-AAC as in ffmpeg, instead of an error. Where nobody asked for `aac_at` the rate
+  stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
 - `-c:v libdav1d` before `-i` (and any other name of a library) takes the decoder in software; it could end up with VideoToolbox. The
   "Stream mapping" lines name the decoder that is used, `av1 (av1_videotoolbox)`, instead of always `native`.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:

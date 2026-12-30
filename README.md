@@ -1031,7 +1031,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   version lines (`libavutil …`) are not printed.
 * **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
-  encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
+  encoder. The default bit rate is next to that of `aac` (72 kb/s mono, 128 stereo, 320 for 5.1), and with
+  `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
   `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
