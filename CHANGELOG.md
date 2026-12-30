@@ -7,10 +7,13 @@
 - **The built-in AAC encoder is better below 22 kHz**, where a block lasts up to 256 ms: it has temporal noise shaping now, keeps its noise out
   of the silence after a sound, and gives the narrow critical bands less noise than the wide ones. Speech, music and drums at 8, 11.025, 12 and
   16 kHz, one and two channels, 20 to 69 kb/s per channel (90 settings): the noise-to-mask ratio is lower than that of ffmpeg's `aac` at the
-  same bits in all of them, by 5.5 dB on average (it was higher by 2.4). With sounds that were not used for the tuning it is lower by 4.2 dB on
-  average and higher in none of 89. ffmpeg's plain signal-to-noise ratio is often the higher one at the highest rates. The CPU time is 1.7 to
-  1.8 times that of before, 0.18 to 0.28 times ffmpeg's. From 22.05 kHz up the streams are the same as before.
-- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41).
+  same bits in all of them, by 4.9 dB on average (it was higher by 2.4). With sounds that were not used for the tuning (89 settings) it is
+  lower by 3.9 dB on average and at most 0.3 dB higher. ffmpeg's plain signal-to-noise ratio is often the higher one at the highest rates. The
+  CPU time is 1.7 to 1.8 times that of before, 0.18 to 0.28 times ffmpeg's. From 22.05 kHz up the streams are the same as before.
+- The built-in AAC encoder's default bit rate below 44.1 kHz is no longer lowered with the sample rate (16 kHz mono had 41 kb/s): it is 69 kb/s for one
+  channel and 128 for two, as in ffmpeg. Below 22 kHz that is a limit: no more is spent than brings the noise 12 dB below the masking thresholds, or
+  than fills frames to 85 %. Speech and music then take 0.87 to 1.15 times the bits of ffmpeg's default, a plain tone a quarter to a third,
+  but two equal channels 1.4 to 1.7 times.
 - **H.265 decoding on Ice Lake** (Xeon 8370C) takes 4 to 7 % less time: it no longer uses 512-bit registers, for which this processor lowers
   its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
   cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up

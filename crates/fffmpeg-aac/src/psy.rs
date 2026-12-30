@@ -22,9 +22,9 @@ const FULL_SCALE_SPL: f32 = 100.0;
 /// The hearing threshold formula explodes towards 20 kHz; it is capped here so that
 /// high frequency content is still coded when the bit rate allows.
 const ATH_CAP_SPL: f32 = 40.0;
-/// Below 22 kHz the hearing threshold is taken this much lower: noise that it alone would hide is
-/// heard as soon as somebody turns up the volume, and there are bits enough to avoid it.
-const LOW_RATE_ATH_DB: f32 = 40.0;
+/// The cap below 22 kHz: noise in the lowest bands that only the hearing threshold would hide costs
+/// few bits to avoid. (Not less: that would be the level of 16-bit rounding noise.)
+const LOW_RATE_ATH_CAP_SPL: f32 = 0.0;
 /// Post-echo control: a threshold may be this many times that of the next block ...
 const POST_ELEV: f32 = 2.0;
 /// ... and is never pushed below this fraction of its own value.
@@ -84,8 +84,8 @@ impl PsyTable {
                 for i in 0..=lines {
                     db = db.min(ath_db((off[b] as f32 + i as f32) * hz_per_line));
                 }
-                let lower = if low_rate { LOW_RATE_ATH_DB } else { 0.0 };
-                let p = fs_power * 10f32.powf((db.min(ATH_CAP_SPL) - FULL_SCALE_SPL - lower) / 10.0);
+                let cap = if low_rate { LOW_RATE_ATH_CAP_SPL } else { ATH_CAP_SPL };
+                let p = fs_power * 10f32.powf((db.min(cap) - FULL_SCALE_SPL) / 10.0);
                 2.0 * (m * m) as f32 * p
             })
             .collect();

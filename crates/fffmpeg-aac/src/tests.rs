@@ -501,6 +501,30 @@ fn low_rates_keep_the_silence_after_a_sound() {
     }
 }
 
+/// A tone with the rounding noise of 16 bits: the bits belong to the tone, not to that noise. And
+/// without a bit rate only those are spent that improve anything.
+#[test]
+fn low_rates_do_not_spend_bits_on_rounding_noise() {
+    for sr in [8000u32, 11025, 16000] {
+        let x: Vec<f32> = (0..sr * 8)
+            // (in f64: the phase has to be exact)
+            .map(|i| std::f64::consts::TAU * 440.0 * i as f64 / sr as f64)
+            .map(|phase| ((0.125 * phase.sin() * 32768.0).round() / 32768.0) as f32)
+            .collect();
+        let coded = |rate: u64| {
+            let e = encode(&[x.clone()], sr, rate);
+            let (y, _) = decode_frames(&e.params.extradata, &e.frames());
+            let from = sr as usize;
+            let kbps = e.bits() as f64 * sr as f64 / (e.packets.len() * 1024) as f64 / 1000.0;
+            (snr(&x[from..7 * from], &y[0][from..8 * from], 1024), kbps)
+        };
+        let (full, _) = coded(32_000);
+        assert!(full > 60.0, "{sr}: {full:.1} dB at 32 kb/s");
+        let (by_default, kbps) = coded(0);
+        assert!(by_default > 35.0 && kbps < 30.0, "{sr}: {by_default:.1} dB at {kbps:.1} kb/s");
+    }
+}
+
 #[test]
 fn bit_rate_is_met_and_frames_respect_the_limit() {
     let sr = 44100;

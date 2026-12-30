@@ -63,6 +63,9 @@ const AVOID_HOLE: f32 = 0.79;
 /// So other thresholds apply, and the noise is shaped in time.
 const LOW_RATE: u32 = 22050;
 
+/// Where nobody asked for a bit rate, frames are planned to take this much of their limit at most.
+const DEFAULT_FILL: f64 = 0.85;
+
 struct QuantTables {
     /// `q^(4/3)`
     pow43: Vec<f32>,
@@ -568,6 +571,8 @@ pub struct AacEncoder {
     z: Vec<f32>,
     // rate control
     vbr_u: Option<f32>,
+    /// The lowest threshold scaling: more bits than it takes are not spent.
+    u_min: f32,
     avg_bits: f64,
     max_frame_bits: u32,
     reservoir: f64,
@@ -606,8 +611,14 @@ impl AacEncoder {
         let vbr_q: Option<f32> =
             cfg.options.get_parsed::<f32>("q")?.or(cfg.options.get_parsed::<f32>("global_quality")?);
         let mut bit_rate = cfg.params.bit_rate as f64;
+        let mut u_min = U_MIN;
         if bit_rate <= 0.0 {
             bit_rate = default_bit_rate(channels) as f64;
+            if low_rate {
+                // the noise is far below the masking thresholds before the bits are used up
+                bit_rate = bit_rate.min(DEFAULT_FILL * max_rate);
+                u_min = U_MARGIN;
+            }
         }
         bit_rate = bit_rate.clamp(1000.0 * channels as f64, max_rate * 0.98);
         let vbr_u = match vbr_q {
@@ -669,6 +680,7 @@ impl AacEncoder {
             tns_bands: max_sfb_long.min(TNS_MAX_BANDS_LONG[sr_idx]),
             z: vec![0.0; 2 * FRAME],
             vbr_u,
+            u_min,
             avg_bits,
             max_frame_bits,
             reservoir: 0.0,
@@ -1073,7 +1085,7 @@ impl AacEncoder {
     fn search(&mut self, target: u32, rref: f32) -> (f32, i32) {
         let (accept, close) = if self.low_rate { (target - target / 50, 0.1) } else { (target - target / 14, 0.3) };
         let mut evals = 1;
-        let u0 = self.u_prev.clamp(U_MIN, U_MAX);
+        let u0 = self.u_prev.clamp(self.u_min, U_MAX);
         let mut last = u0;
         let b0 = self.eval_frame(u0, rref, 0);
         let (mut lo, mut hi, mut b_hi);
@@ -1109,10 +1121,10 @@ impl AacEncoder {
             if b_hi < accept {
                 let mut step = 1.0f32;
                 loop {
-                    if hi <= U_MIN {
+                    if hi <= self.u_min {
                         break;
                     }
-                    lo = (hi - step).max(U_MIN);
+                    lo = (hi - step).max(self.u_min);
                     let b = self.eval_frame(lo, rref, 0);
                     last = lo;
                     evals += 1;
