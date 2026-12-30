@@ -974,15 +974,12 @@ impl Demuxer for AsfDemuxer {
             }
         }
         let mut from = i64::MIN;
-        while hi > 0 {
-            if let Some(t) = entry(lo, false)?.filter(|t| *t <= target) {
+        for n in (0..=lo).rev().take_while(|_| packets > 0) {
+            lo = n;
+            if let Some(t) = entry(n, false)?.filter(|t| *t <= target) {
                 from = t - self.preroll;
                 break;
             }
-            if lo == 0 {
-                break;
-            }
-            lo -= 1;
         }
         self.jump(start + lo * size)?;
         self.tracks[main].from = from;
