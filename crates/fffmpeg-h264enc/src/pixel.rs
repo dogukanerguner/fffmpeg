@@ -815,6 +815,30 @@ pub unsafe fn residual8(
     }
 }
 
+/// [`residual8`] of two blocks side by side.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 16 samples.
+#[inline(always)]
+pub unsafe fn residual8_pair(
+    src: *const Px,
+    ss: usize,
+    pred: *const Px,
+    ps: usize,
+    out: &mut [[Coef; 64]; 2],
+    q: Quant<64>,
+) -> [u64; 2] {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if super::pixel_avx2::available() {
+            return super::pixel_avx2::residual8_pair(src, ss, pred, ps, out, q);
+        }
+        let [a, b] = out;
+        [residual8_base(src, ss, pred, ps, a, q), residual8_base(src.add(8), ss, pred.add(8), ps, b, q)]
+    }
+}
+
 /// # Safety
 /// As [`residual8`].
 #[inline(always)]
@@ -1024,6 +1048,15 @@ mod tests {
                     // SAFETY: as above.
                     let r = unsafe { residual8(pa, 64, pb, 64, &mut got, q8) };
                     assert_eq!((got, r), (want, mask), "residual8 qp {qp}");
+                    let mut two = [[0; 64]; 2];
+                    // SAFETY: the buffers are larger than 16 rows of 16 samples.
+                    let rs = unsafe {
+                        let mut right = [0; 64];
+                        let r = residual8(pa.add(8), 64, pb.add(8), 64, &mut right, q8);
+                        assert_eq!(residual8_pair(pa, 64, pb, 64, &mut two, q8), [mask, r], "residual8_pair qp {qp}");
+                        right
+                    };
+                    assert_eq!(two, [want, rs], "residual8_pair qp {qp}");
                 }
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
                     for extreme in [false, true] {

@@ -654,7 +654,7 @@ pub unsafe fn residual8(
 ) -> u64 {
     // SAFETY: both blocks are valid for 8 rows of 8 samples, `out` for 64 values.
     unsafe { crate::pixel::scalar::diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
-    crate::transform::fdct8(out);
+    fdct8(out);
     let (bias, shift) = (_mm256_set1_epi32(q.bias as i32), _mm_cvtsi32_si128(q.shift as i32));
     let mut l = [_mm256_setzero_si256(); 4];
     let (o, _) = out.as_chunks_mut::<16>();
@@ -667,4 +667,123 @@ pub unsafe fn residual8(
         }
     }
     nonzero(l[0], l[1]) as u64 | (nonzero(l[2], l[3]) as u64) << 32
+}
+
+/// One dimension of the 8x8 forward transform (`transform::fwd8_v`), on sixteen columns.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn fwd8(x: [__m256i; 8]) -> [__m256i; 8] {
+    let (add, sub) = (|a, b| _mm256_add_epi16(a, b), |a, b| _mm256_sub_epi16(a, b));
+    let half = |a| _mm256_srai_epi16::<1>(a);
+    let quarter = |a| _mm256_srai_epi16::<2>(a);
+    let [a0, a1, a2, a3] = [0, 1, 2, 3].map(|i| add(x[i], x[7 - i]));
+    let [a4, a5, a6, a7] = [0, 1, 2, 3].map(|i| sub(x[i], x[7 - i]));
+    let (b0, b1, b2, b3) = (add(a0, a3), add(a1, a2), sub(a0, a3), sub(a1, a2));
+    let b4 = add(add(a5, a6), add(half(a4), a4));
+    let b5 = sub(sub(a4, a7), add(half(a6), a6));
+    let b6 = sub(add(a4, a7), add(half(a5), a5));
+    let b7 = add(sub(a5, a6), add(half(a7), a7));
+    [
+        add(b0, b1),
+        add(b4, quarter(b7)),
+        add(b2, half(b3)),
+        add(b5, quarter(b6)),
+        sub(b0, b1),
+        sub(b6, quarter(b5)),
+        sub(half(b2), b3),
+        sub(quarter(b4), b7),
+    ]
+}
+
+/// Transpose the 8x8 matrix in each half.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose8(m: [__m256i; 8]) -> [__m256i; 8] {
+    let mut m = m;
+    // Three rounds of interleaving the first and the second half.
+    for _ in 0..3 {
+        let mut t = m;
+        for i in 0..4 {
+            t[2 * i] = _mm256_unpacklo_epi16(m[i], m[i + 4]);
+            t[2 * i + 1] = _mm256_unpackhi_epi16(m[i], m[i + 4]);
+        }
+        m = t;
+    }
+    m
+}
+
+/// `transform::fdct8`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub fn fdct8(b: &mut [i16; 64]) {
+    let (rows, _) = b.as_chunks_mut::<8>();
+    // SAFETY: a row is eight values.
+    let d =
+        std::array::from_fn(|y| unsafe { _mm256_castsi128_si256(_mm_loadu_si128(rows[y].as_ptr() as *const __m128i)) });
+    let v = fwd8(transpose8(fwd8(transpose8(d))));
+    for (row, v) in rows.iter_mut().zip(v) {
+        // SAFETY: as above.
+        unsafe { _mm_storeu_si128(row.as_mut_ptr() as *mut __m128i, _mm256_castsi256_si128(v)) };
+    }
+}
+
+/// [`residual8`] of two blocks side by side.
+///
+/// # Safety
+/// AVX2 is available; both blocks must be valid for 8 rows of 16 samples.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub unsafe fn residual8_pair(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [[i16; 64]; 2],
+    q: Quant<64>,
+) -> [u64; 2] {
+    // SAFETY: rows below 8 of both blocks are readable for 16 samples.
+    let d = [0, 1, 2, 3, 4, 5, 6, 7]
+        .map(|y| unsafe { _mm256_sub_epi16(wide16(src.add(y * ss)), wide16(pred.add(y * ps))) });
+    let v = fwd8(transpose8(fwd8(transpose8(d))));
+    let (bias, shift) = (_mm256_set1_epi32(q.bias as i32), _mm_cvtsi32_si128(q.shift as i32));
+    let [a, b] = out;
+    let mut mask = [0; 2];
+    for y in (0..8).step_by(2) {
+        let row = |y: usize| {
+            let mf: &[u16; 8] = q.mf[8 * y..8 * y + 8].try_into().expect("eight values");
+            // SAFETY: `mf` holds eight values.
+            let mf = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(mf.as_ptr() as *const __m128i)) };
+            quant(v[y], mf, bias, shift)
+        };
+        let (l0, l1) = (row(y), row(y + 1));
+        let pair = [_mm256_permute2x128_si256::<0x20>(l0, l1), _mm256_permute2x128_si256::<0x31>(l0, l1)];
+        for (o, l) in [&mut *a, &mut *b].into_iter().zip(pair) {
+            let o: &mut [i16; 16] = (&mut o[8 * y..8 * y + 16]).try_into().expect("sixteen values");
+            // SAFETY: `o` holds sixteen values.
+            unsafe { _mm256_storeu_si256(o.as_mut_ptr() as *mut __m256i, l) };
+        }
+        let nz = nonzero(pair[0], pair[1]);
+        mask[0] |= (nz as u16 as u64) << (8 * y);
+        mask[1] |= (nz as u64 >> 16) << (8 * y);
+    }
+    mask
+}
+
+/// `scalar::var_sums` for `w` 16.
+///
+/// # Safety
+/// AVX2 is available; the block is valid for `h` rows of 16 samples.
+#[target_feature(enable = "avx2")]
+pub unsafe fn var_sums16(a: *const u8, sa: usize, h: usize) -> (u32, u32) {
+    debug_assert!(h.is_multiple_of(2));
+    let (z, ones) = (_mm256_setzero_si256(), _mm256_set1_epi16(1));
+    let (mut s, mut ss) = (z, z);
+    for y in (0..h).step_by(2) {
+        // SAFETY: rows `y` and `y + 1` are below `h`.
+        let v = unsafe { stack::<16>(a, sa, y) };
+        let (lo, hi) = (_mm256_unpacklo_epi8(v, z), _mm256_unpackhi_epi8(v, z));
+        // (a lane gets at most 16 sums of two samples)
+        s = _mm256_add_epi16(s, _mm256_add_epi16(lo, hi));
+        ss = _mm256_add_epi32(ss, _mm256_add_epi32(_mm256_madd_epi16(lo, lo), _mm256_madd_epi16(hi, hi)));
+    }
+    (hsum32(fold128(_mm256_madd_epi16(s, ones))), hsum32(fold128(ss)))
 }
