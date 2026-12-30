@@ -72,7 +72,7 @@ const EXT_SBR_DATA: u32 = 0xd;
 const EXT_SBR_DATA_CRC: u32 = 0xe;
 
 /// Highest scalefactor band TNS may touch, by sampling frequency index (AAC-LC).
-const TNS_MAX_BANDS_LONG: [usize; 13] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39];
+pub(crate) const TNS_MAX_BANDS_LONG: [usize; 13] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39];
 const TNS_MAX_BANDS_SHORT: [usize; 13] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14];
 const TNS_MAX_ORDER_LONG: usize = 12;
 const TNS_MAX_ORDER_SHORT: usize = 7;

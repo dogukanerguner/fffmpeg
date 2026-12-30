@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
+  same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
+- **The built-in AAC encoder is better below 22 kHz**, where a block lasts up to 256 ms: it has temporal noise shaping now, keeps its noise out
+  of the silence after a sound, and gives the narrow critical bands less noise than the wide ones. Speech, music and drums at 8, 11.025, 12 and
+  16 kHz, one and two channels, 20 to 69 kb/s per channel (90 settings): the noise-to-mask ratio is lower than that of ffmpeg's `aac` at the
+  same bits in all of them, by 5.5 dB on average (it was higher by 2.4). With sounds that were not used for the tuning it is lower by 4.2 dB on
+  average and higher in none of 89. ffmpeg's plain signal-to-noise ratio is often the higher one at the highest rates. The CPU time is 1.7 to
+  1.8 times that of before, 0.18 to 0.28 times ffmpeg's. From 22.05 kHz up the streams are the same as before.
+- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41).
+- **H.265 decoding on Ice Lake** (Xeon 8370C) takes 4 to 7 % less time: it no longer uses 512-bit registers, for which this processor lowers
+  its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
+  cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
+  to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
+
 ## 0.8.0 — 2026-12-30
 
 - **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
@@ -52,15 +68,6 @@
   stays next to that of ffmpeg's `aac`, now below 32 kHz as well.
 - WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
   more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
-- **Less memory for transcoding AV1**: decoded in software in front of an encoder that takes longer than the decoder, 1080p needs 45 to 50 MB less, at the
-  same speed (on an Apple M5: to H.264 with VideoToolbox 171 instead of 217 MB, ffmpeg 176; with x264 `veryfast` 534 instead of 578, ffmpeg 532); with four CPUs on Linux it is 15 MB less.
-- The built-in AAC encoder's default bit rate is ffmpeg's below 44.1 kHz as well: 69 kb/s for one channel, 128 for two (16 kHz mono had 41). On speech at 8
-  to 24 kHz the lower rates had cost quality: a noise-to-mask ratio of +0.5 dB at 16 kHz mono, now −3.4 (ffmpeg, with 18 % more bits: −10.5). From 22 kHz
-  up ours is the better one of the two in that measure, with 4 to 12 % fewer bits.
-- **H.265 decoding on Ice Lake** (Xeon 8370C) takes 4 to 7 % less time: it no longer uses 512-bit registers, for which this processor lowers
-  its clock. Two camera clips in 1080p with 8 and 10 bits, on three such machines with four CPUs, against ffmpeg: 1.09 to 1.19 times as fast on all
-  cores, 1.00 to 1.07 times with one thread. Later processors keep them: they save up to 2 % on a Xeon 6975P-C and an EPYC 9V45 and up
-  to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
 
 ## 0.7.1 — 2026-12-30
 

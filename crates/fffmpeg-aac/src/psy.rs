@@ -22,6 +22,13 @@ const FULL_SCALE_SPL: f32 = 100.0;
 /// The hearing threshold formula explodes towards 20 kHz; it is capped here so that
 /// high frequency content is still coded when the bit rate allows.
 const ATH_CAP_SPL: f32 = 40.0;
+/// Below 22 kHz the hearing threshold is taken this much lower: noise that it alone would hide is
+/// heard as soon as somebody turns up the volume, and there are bits enough to avoid it.
+const LOW_RATE_ATH_DB: f32 = 40.0;
+/// Post-echo control: a threshold may be this many times that of the next block ...
+const POST_ELEV: f32 = 2.0;
+/// ... and is never pushed below this fraction of its own value.
+const POST_MIN: f32 = 0.01;
 
 fn bark(f: f32) -> f32 {
     13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0) * (f / 7500.0)).atan()
@@ -40,13 +47,19 @@ pub struct PsyTable {
     mask_hi: Vec<f32>,
     /// Spreading factor from band `b+1` down into band `b`.
     mask_lo: Vec<f32>,
+    /// Factor on the masking threshold where the bands do not all get the same signal-to-mask
+    /// ratio. A decibel less noise costs a wide critical band many times the bits it costs a
+    /// narrow one, so the least noise above the mask on the whole is had with thresholds in
+    /// proportion to the lines per Bark.
+    share: Option<Vec<f32>>,
     /// Threshold in quiet as band energy.
     ath: Vec<f32>,
 }
 
 impl PsyTable {
     /// `m` = number of MDCT coefficients of the window (1024 or 128).
-    pub fn new(off: &'static [u16], sample_rate: u32, m: usize) -> PsyTable {
+    /// `low_rate`: with the thresholds for sample rates below 22 kHz.
+    pub fn new(off: &'static [u16], sample_rate: u32, m: usize, low_rate: bool) -> PsyTable {
         let nb = off.len() - 1;
         let hz_per_line = sample_rate as f32 / (2.0 * m as f32);
         let centre: Vec<f32> = (0..nb).map(|b| bark((off[b] + off[b + 1]) as f32 * 0.5 * hz_per_line)).collect();
@@ -71,11 +84,18 @@ impl PsyTable {
                 for i in 0..=lines {
                     db = db.min(ath_db((off[b] as f32 + i as f32) * hz_per_line));
                 }
-                let p = fs_power * 10f32.powf((db.min(ATH_CAP_SPL) - FULL_SCALE_SPL) / 10.0);
+                let lower = if low_rate { LOW_RATE_ATH_DB } else { 0.0 };
+                let p = fs_power * 10f32.powf((db.min(ATH_CAP_SPL) - FULL_SCALE_SPL - lower) / 10.0);
                 2.0 * (m * m) as f32 * p
             })
             .collect();
-        PsyTable { off, mask_hi, mask_lo, ath }
+        // (1 at 1 kHz)
+        let lines_per_bark = |f: f32| 10.0 / (hz_per_line * (bark(f + 5.0) - bark(f - 5.0)));
+        let share = low_rate.then(|| {
+            let middle = |b: usize| (off[b] + off[b + 1]) as f32 * 0.5 * hz_per_line;
+            (0..nb).map(|b| lines_per_bark(middle(b)) / lines_per_bark(1000.0)).collect()
+        });
+        PsyTable { off, mask_hi, mask_lo, share, ath }
     }
 }
 
@@ -119,6 +139,11 @@ fn window_thresholds(tab: &PsyTable, coef: &[f32], nb: usize, en: &mut [f32], th
             thr[b] = s;
         }
     }
+    if let Some(share) = &tab.share {
+        for (t, s) in thr[..nb].iter_mut().zip(share) {
+            *t *= s;
+        }
+    }
     for b in 0..nb {
         if thr[b] < tab.ath[b] {
             thr[b] = tab.ath[b];
@@ -141,6 +166,16 @@ pub fn psy_long(tab: &PsyTable, st: &mut PsyState, coef: &[f32], nb: usize, en: 
     }
     st.prev_long_valid = true;
     st.prev_short_valid = false;
+}
+
+/// Post-echo control: the noise in a sound that ends is heard in the silence after it, so the
+/// thresholds are held near those of the block that follows, with the coefficients `next`.
+pub fn limit_by_next(tab: &PsyTable, next: &[f32], nb: usize, thr: &mut [f32]) {
+    let (mut en, mut after) = ([0.0; MAX_SFB], [0.0; MAX_SFB]);
+    window_thresholds(tab, next, nb, &mut en, &mut after);
+    for b in 0..nb {
+        thr[b] = thr[b].min(POST_ELEV * after[b]).max(POST_MIN * thr[b]).max(tab.ath[b]);
+    }
 }
 
 /// Analyse an eight-short block. `coef` holds 8 × 128 coefficients window after window.

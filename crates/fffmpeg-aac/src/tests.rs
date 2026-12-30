@@ -469,6 +469,38 @@ fn transients_switch_to_short_blocks_and_limit_pre_echo() {
     assert!(e.short_blocks <= 1, "short blocks on a stationary tone: {}", e.short_blocks);
 }
 
+/// At 8 to 16 kHz a block lasts 64 to 256 ms: its noise must not fill the silence after a sound.
+#[test]
+fn low_rates_keep_the_silence_after_a_sound() {
+    for (sr, rate, limit) in [(8000u32, 32_000u64, -70.0), (11025, 32_000, -75.0), (16000, 48_000, -85.0)] {
+        // 0.3 s of three tones that end within 30 ms, then 0.3 s of nothing
+        let period = (sr as f32 * 0.6) as usize;
+        let x: Vec<f32> = (0..period * 10)
+            .map(|i| {
+                let (t, at) = (i as f32 / sr as f32, (i % period) as f32 / sr as f32);
+                let level = (at / 0.01).min(1.0) * 10f32.powf(-((at - 0.27) / 0.03).max(0.0) * 3.0);
+                let tone = |f: f32| (std::f32::consts::TAU * f * t).sin();
+                0.2 * level * (tone(180.0) + tone(700.0) + 0.5 * tone(2100.0))
+            })
+            .collect();
+        let e = encode(&[x.clone()], sr, rate);
+        assert!(e.packets.iter().all(|p| p.data.len() * 8 <= 6144));
+        let (y, dec) = decode_frames(&e.params.extradata, &e.frames());
+        assert!(dec.stats.tns_filters > 0, "{sr}: no noise shaping");
+        // the tenth of a second after the end
+        let (mut noise, mut n) = (0.0f64, 0);
+        for k in 1..9 {
+            let from = k * period + (sr as f32 * 0.32) as usize;
+            for i in from..from + sr as usize / 10 {
+                noise += ((x[i] - y[0][i + 1024]) as f64).powi(2);
+                n += 1;
+            }
+        }
+        let level = 10.0 * (noise / n as f64).log10();
+        assert!(level < limit, "{sr}: noise after the sound {level:.1} dBFS");
+    }
+}
+
 #[test]
 fn bit_rate_is_met_and_frames_respect_the_limit() {
     let sr = 44100;

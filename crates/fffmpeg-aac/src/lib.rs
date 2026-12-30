@@ -25,6 +25,7 @@ mod sbr_tables;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod tns;
 mod vlc;
 
 /// Sample rates of the MPEG-4 sampling frequency table.
