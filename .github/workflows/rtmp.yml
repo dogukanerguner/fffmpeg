@@ -109,7 +109,9 @@ jobs:
         if: always() && matrix.protocol == 'hls'
         continue-on-error: true
         timeout-minutes: 50
-        run: timeout -k 10 2800 scripts/dash-conformance.sh target/release/fffmpeg conformance 2>&1 | tee -a servers.txt || true
+        run: |
+          for i in 1 2 3; do sudo apt-get install -y libxml2-utils && break; sleep 30; done
+          timeout -k 10 2800 scripts/dash-conformance.sh target/release/fffmpeg conformance 2>&1 | tee -a servers.txt || true
       - if: always() && matrix.protocol == 'hls'
         uses: actions/upload-artifact@v4
         with:

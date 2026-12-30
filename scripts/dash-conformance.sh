@@ -4,6 +4,7 @@
 # ffmpeg's, and the other way round. Needs ffmpeg, xmllint, docker, python3.
 set -uo pipefail
 ff=$(realpath "$1"); mkdir -p "$2"; cd "$2" || exit 1
+command -v xmllint > /dev/null || { echo "FAIL xmllint is missing"; exit 1; }
 get() { for i in 1 2 3 4; do curl -fsSL --max-time 120 "$1" -o "$2" && return; sleep $((i * 10)); done; return 1; }
 schema=https://raw.githubusercontent.com/MPEGGroup/DASHSchema/6th-Ed
 get $schema/DASH-MPD.xsd DASH-MPD.xsd; get $schema/DASH-MPD-UP.xsd DASH-MPD-UP.xsd; get https://www.w3.org/XML/2008/06/xlink.xsd xlink.xsd
@@ -36,10 +37,13 @@ for i in 1 2; do docker build -q -t dash-checker checker > build.txt 2>&1 && bre
 docker image inspect dash-checker > /dev/null 2>&1 || { echo "  could not be built:"; tail -5 build.txt; exit 0; }
 python3 -m http.server 8941 --bind 127.0.0.1 > http.txt 2>&1 & http=$!
 for f in ours/*/o.mpd theirs/*/o.mpd; do
-  docker run --rm --network host --entrypoint php dash-checker artisan app:analyze-manifest --all "http://127.0.0.1:8941/$f" > "$(echo "$f" | tr / - | sed 's/-o.mpd//').json" 2> err.txt \
+  # (twice: it fetches the segments in jobs, here at once, and looks at those that it has)
+  docker run --rm --network host -e QUEUE_CONNECTION=sync --entrypoint sh dash-checker -c \
+    'php artisan app:analyze-manifest --all "$1" > /dev/null; php artisan app:analyze-manifest --all "$1"' sh "http://127.0.0.1:8941/$f" > "$(echo "$f" | tr / - | sed 's/-o.mpd//').json" 2> err.txt \
     || { echo "  no answer for $f:"; tail -3 err.txt; }
 done
 kill $http
+echo "  segments fetched: $(grep -c 'GET .*m4s\|GET .*stream[01].mp4' http.txt)"
 python3 -I - <<'P'
 import glob, json, re
 def walk(x, path, out):
@@ -52,6 +56,7 @@ def walk(x, path, out):
         for v in x: walk(v, path, out)
 for f in sorted(glob.glob("ours-*.json")):
     name, said = f[5:-5], []
+    if "No segments" in open(f).read(): print(f"  {name}: the checker says that it has no segments, only the manifest counts")
     for g in (f, "theirs-" + f[5:]):
         text = open(g).read(); out = set()
         try: walk(json.loads(text[text.index("{"):]), [], out)
