@@ -12,6 +12,8 @@ aformat sample_fmts/f sample_rates/r channel_layouts/cl
 agate level_in mode range threshold ratio attack release makeup knee detection link level_sc
 alimiter level_in level_out limit attack release asc asc_level level latency
 allpass frequency/f width_type/t width/w mix/m channels/c normalize/n order/o transform/a precision/r
+allrgb rate/r duration/d sar
+allyuv rate/r duration/d sar
 aloop loop size start time
 alphaextract
 alphamerge eof_action shortest repeatlast ts_sync_mode
@@ -63,12 +65,14 @@ chromashift cbh cbv crh crv edge
 color color/c size/s rate/r duration/d sar
 colorbalance rs gs bs rm gm bm rh gh bh pl
 colorchannelmixer rr rg rb ra gr gg gb ga br bg bb ba ar ag ab aa pc pa
+colorchart rate/r duration/d sar patch_size preset
 colorhold color similarity blend
 colorize hue saturation lightness mix
 colorkey color similarity blend
 colorlevels rimin gimin bimin aimin rimax gimax bimax aimax romin gomin bomin aomin romax gomax bomax aomax preserve
 colormatrix src dst
 colorspace all space range primaries trc format fast dither wpadapt clipgamut iall ispace irange iprimaries itrc
+colorspectrum size/s rate/r duration/d sar type
 colortemperature temperature mix pl
 compand attacks decays points soft-knee gain volume delay
 concat n v a unsafe
@@ -120,6 +124,7 @@ geq lum_expr/lum cb_expr/cb cr_expr/cr alpha_expr/a red_expr/r green_expr/g blue
 gradients size/s rate/r c0 c1 c2 c3 c4 c5 c6 c7 x0 y0 x1 y1 nb_colors/n seed duration/d speed type/t
 haas level_in level_out side_gain middle_source middle_phase left_delay left_balance left_gain left_phase right_delay right_balance right_gain right_phase
 haldclut clut interp eof_action shortest repeatlast ts_sync_mode
+haldclutsrc level rate/r duration/d sar
 hflip
 highpass frequency/f width_type/t width/w poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
 highshelf frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
@@ -260,4 +265,5 @@ xfade transition duration offset expr
 xstack inputs layout grid shortest fill
 yadif mode parity deint
 yuvtestsrc size/s rate/r duration/d sar
+zoneplate size/s rate/r duration/d sar precision xo yo to k0 kx ky kt kxt kyt kxy kx2 ky2 kt2 ku kv
 zoompan zoom/z x y d s fps

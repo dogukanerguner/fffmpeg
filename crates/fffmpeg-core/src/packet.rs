@@ -109,6 +109,8 @@ pub struct CodecParameters {
     /// field first, 6 bottom, 9 top stored and bottom shown first, 14 the reverse; 0 progressive
     /// or not known.
     pub field_order: u8,
+    /// The demuxer saw B pictures in an MPEG-4 stream (whose header need not tell).
+    pub b_pictures: bool,
 }
 
 /// Where the encoder delay of a stream is stored. Decoders do not care (they drop
@@ -154,6 +156,7 @@ impl CodecParameters {
             initial_padding: 0,
             padding_source: PaddingSource::Codec,
             field_order: 0,
+            b_pictures: false,
         }
     }
     pub fn video(codec_id: CodecId, width: usize, height: usize, pix_fmt: PixelFormat) -> CodecParameters {

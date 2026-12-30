@@ -1039,7 +1039,7 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
             w.int("interlaced_frame", f.interlaced as i64);
             w.int("top_field_first", f.top_field_first as i64);
             w.int("lossless", 0);
-            w.int("repeat_pict", 0);
+            w.int("repeat_pict", f.repeat_pict);
             let named = |w: &mut Writer, key: &str, v: Option<&str>, none: &str| match v {
                 Some(v) => w.str(key, v),
                 None => w.opt(key, none),

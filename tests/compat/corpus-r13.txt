@@ -1,0 +1,65 @@
+# sources of colours, reading ASF, PCM of 24 bits in program streams, old video in Matroska
+
+@r13-allrgb [lavfi] stdout
+ffmpeg -v error -f lavfi -i allrgb -frames:v 1 -f framemd5 - | grep -v '^#'
+
+@r13-allyuv [lavfi] stdout
+ffmpeg -v error -f lavfi -i allyuv -frames:v 1 -f framemd5 - | grep -v '^#'
+
+@r13-haldclutsrc [lavfi] stdout
+for l in 2 4 8; do ffmpeg -v error -f lavfi -i haldclutsrc=level=$l -frames:v 1 -f framemd5 - | grep -v '^#'; done
+ffmpeg -v error -f lavfi -i haldclutsrc=5 -frames:v 1 -pix_fmt rgb48le -f framemd5 - | grep -v '^#'
+
+@r13-colorchart [lavfi] stdout
+for p in reference skintones; do ffmpeg -v error -f lavfi -i colorchart=preset=$p:patch_size=32x20 -frames:v 1 -pix_fmt rgb24 -f framemd5 - | grep -v '^#'; done
+
+@r13-colorspectrum [lavfi] stdout
+for t in all black white; do ffmpeg -v error -f lavfi -i colorspectrum=s=333x201:type=$t -frames:v 1 -pix_fmt rgb24 -f framemd5 - | grep -v '^#'; done
+
+@r13-zoneplate [lavfi] stdout
+ffmpeg -v error -f lavfi -i zoneplate=s=350x201:ku=512:kv=100:kt=7:kt2=3:kx2=9:ky2=11:kxt=3:kyt=5:xo=20:yo=-5:kxy=6:k0=33 -frames:v 5 -f framemd5 - | grep -v '^#'
+ffmpeg -v error -f lavfi -i zoneplate=kx2=256:ky2=256 -frames:v 1 -pix_fmt yuv420p -f framemd5 - | grep -v '^#'
+
+@r13-asf-read-packets [asf] stdout
+ffmpeg -y -v error -i $IN/src.mkv -map 0:v -map 0:a -c copy o.asf; ffprobe -v error -show_entries packet=stream_index,dts,flags,size,pos -of csv=p=0 o.asf | sort
+
+@r13-asf-read-mjpeg [asf] stdout
+ffmpeg -y -v error -i $IN/mjpeg.avi -c copy o.asf; ffmpeg -v error -i o.asf -map 0:v -f framemd5 - | grep -v '^#'
+
+@r13-asf-read-pcm [asf] stdout
+ffmpeg -y -v error -i $IN/audio.wav -c copy o.wma; ffmpeg -v error -i o.wma -f md5 -
+
+@r13-asf-read-mp3 [asf] stdout
+ffmpeg -y -v error -i $IN/audio.mp3 -map 0:a -c copy o.wma; ffmpeg -v error -i o.wma -c copy -f md5 -; ffprobe -v error -show_entries packet=pts,size,duration,pos -of csv=p=0 o.wma
+
+@r13-asf-read-tags [asf] stdout
+ffmpeg -y -v error -i $IN/audio.mp3 -map 0:a -c copy -map_metadata -1 -fflags +bitexact -metadata title=T -metadata artist=A -metadata album=B -metadata track=3 -metadata comment=C -metadata rating=5 -metadata:s:a language=fra o.wma
+for t in title artist album track comment rating; do ffprobe -v error -show_entries format_tags=$t -of csv=p=0 o.wma; done; ffprobe -v error -show_entries stream_tags=language -of csv=p=0 o.wma
+
+@r13-asf-remux [asf] stdout
+ffmpeg -y -v error -i $IN/mjpeg.avi -c copy o.asf; ffmpeg -y -v error -i o.asf -map 0:v -c copy o.mkv; ffprobe -v error -show_entries packet=pts,dts,flags,size -of csv=p=0 o.mkv
+
+@r13-pcm-dvd-24 [ps] stdout
+PATH="${PATH#*:}" ffmpeg -y -v error -f lavfi -i "aevalsrc=0.5*sin(440*2*PI*t)|0.3*sin(900*2*PI*t):s=48000:d=1" -sample_fmt s32 -c:a pcm_dvd o.vob
+ffmpeg -v error -i o.vob -f md5 -; ffmpeg -v error -i o.vob -c:a pcm_s24le -f md5 -
+
+@r13-field-order [mpeg2] stdout
+for f in "+ildct" "+ilme" "+ildct+ilme"; do ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=0.4 -c:v mpeg2video -flags $f -q:v 4 o.m2v; ffprobe -v error -show_entries frame=pict_type,interlaced_frame,top_field_first,repeat_pict -of default=nw=1:nk=1 o.m2v; done
+
+@r13-mkv-mpeg2-dts [matroska] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -c:v mpeg2video -bf 2 -q:v 4 a.mpg; ffmpeg -y -v error -i a.mpg -c copy o.mkv
+ffprobe -v error -show_entries packet=pts,dts,flags -of csv=p=0 o.mkv
+
+@r13-wav-wma [wav] stdout
+PATH="${PATH#*:}" ffmpeg -y -v error -f lavfi -i sine=d=2:r=44100 -c:a wmav2 -b:a 64k o.wav; ffprobe -v error -show_entries packet=pts,size,duration,pos -of csv=p=0 o.wav
+
+@r13-asf-mpeg2-mkv [asf] exact:o.asf
+PATH="${PATH#*:}" ffmpeg -y -v error -f lavfi -i testsrc2=s=352x288:r=25:d=1 -c:v mpeg2video -bf 2 -q:v 4 a.mkv
+ffmpeg -y -v error -i a.mkv -c copy -map_metadata -1 o.asf
+
+@r13-pass-log-missing [two-pass] stdout
+ffmpeg -y -v quiet -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -passlogfile no/such -pass 1 -f null -; echo $?
+ffmpeg -y -v error -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -passlogfile no/such -pass 1 -f null - 2>/dev/null; echo $?
+
+@r13-asf-packing [asf] stdout
+for w in 3151 3152 3153 3154 3173 3174 6328 6347; do ffmpeg -y -v error -f lavfi -i testsrc2=s=${w}x2:d=1,crop=${w}:1,setsar=1 -pix_fmt gray -c:v rawvideo -fflags +bitexact -flags +bitexact o.asf; cksum < o.asf; done

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-30
 
 - **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
   time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
@@ -27,7 +27,14 @@
 - **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
   film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
   where both files have the same size within 3 % (8 cases) ours has 0.46 dB more luma PSNR on average (−0.13 to +1.59).
-- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index.
+- **ASF files can be written** (`.asf`, `.wmv`, `.wma`, `-f asf`, `-f asf_stream`), with tags, languages, chapters and the index, **and read**:
+  every codec that is decoded in other containers, and Windows Media Video and Audio for copies.
+- New sources: `allrgb`, `allyuv`, `haldclutsrc`, `colorchart`, `colorspectrum` and `zoneplate`, with ffmpeg's samples.
+- PCM with 20 and 24 bits in program streams (DVD) is read; before, it was left out.
+- MPEG-4 and MPEG-1 video with B pictures from a Matroska file keeps its order when it is copied to another container.
+- Interlaced MPEG-2 without a known field order is coded bottom field first, as by ffmpeg.
+- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in
+  Matroska, and the picture types and field order of MPEG-1/2 frames.
 - `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
 - AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
 - **Scaled and converted YUV and gray with 8 bits are ffmpeg's to the last bit on x86-64, too**, without `-sws_flags bitexact` on
