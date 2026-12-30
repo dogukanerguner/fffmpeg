@@ -12,11 +12,11 @@ Speed-up > 1 means fffmpeg finished sooner. The *check* column is measured with 
 
 ## Summary
 
-* 80 jobs ran with both tools; 0 failed in fffmpeg, 0 failed in ffmpeg.
-* fffmpeg was at least 10 % faster in **70**, within ±10 % in **0**, and at least 10 % slower in **10**.
-* Geometric mean of the speed-up over all jobs: **1.59×**.
+* 79 jobs ran with both tools; 0 failed in fffmpeg, 0 failed in ffmpeg.
+* fffmpeg was at least 10 % faster in **69**, within ±10 % in **0**, and at least 10 % slower in **10**.
+* Geometric mean of the speed-up over all jobs: **1.58×**.
 * 5 jobs were skipped because a codec they name is not available on this platform: WAV → AAC, Apple AudioToolbox both sides (ffmpeg: aac_at); H.264 → H.264 720p + AAC (hardware) (ffmpeg: h264_videotoolbox); H.264 → HEVC 1080p (hardware) (ffmpeg: hevc_videotoolbox); 720p 8 s → AV1 (SVT-AV1 preset 10 on both sides) (fffmpeg: libsvtav1); 720p 8 s → AV1, fffmpeg with -chunks auto (fffmpeg: libsvtav1).
-  * Audio: 2.58× over 21 jobs
+  * Audio: 2.57× over 20 jobs
   * Container: 3.51× over 4 jobs
   * Video: 1.25× over 55 jobs
 * Largest wins: WAV → AAC (m4a, 128k) (8.18×); eq + hue + unsharp filters (1080p) (5.58×); two inputs → MKV remux (-c copy) (4.31×).
@@ -69,7 +69,7 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | H.264 decode → null, synthetic static pattern 1080p (all cores) | 2.076 s | 1.170 s | **1.77×** | 6.72 / 4.11 s | – | frames identical ✓ |
 | 1080p → 720p bicubic scale (raw) | 0.380 s | 0.130 s | **2.92×** | 1.09 / 0.46 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 70.080332 dB |
 | 1080p → 720p lanczos scale (raw) | 0.480 s | 0.152 s | **3.16×** | 1.34 / 0.55 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 68.657389 dB |
-| 1080p → MJPEG (q=3) | 0.725 s | 0.209 s | **3.47×** | 2.54 / 0.67 s | 29.8 MiB / 29.8 MiB | PSNR 27.469791 dB (ffmpeg 27.471664 dB) |
+| 1080p → MJPEG (q=3) | 0.725 s | 0.209 s | **3.47×** | 2.54 / 0.67 s | 29.8 MiB / 29.8 MiB | – ² |
 | 1080p → FFV1 (lossless) | 1.592 s | 0.612 s | **2.60×** | 5.55 / 2.22 s | 31.5 MiB / 31.5 MiB | bit-exact ✓ |
 | 1080p → FFV1, range coder | 2.158 s | 1.138 s | **1.90×** | 7.35 / 3.96 s | 31.0 MiB / 31.0 MiB | bit-exact ✓ |
 | H.265 1080p 8-bit decode → null | 0.588 s | 0.421 s | **1.39×** | 1.77 / 1.39 s | – | frames identical ✓ |
@@ -126,4 +126,6 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | xfade of two clips (720p) | 0.206 s | 0.097 s | **2.12×** | 0.48 / 0.30 s | 237.3 MiB / 237.3 MiB | PSNR vs ffmpeg output: 71.985590 dB |
 | thumbnail: seek 30 s → 1 JPEG | 0.074 s | 0.025 s | **2.92×** | 0.12 / 0.05 s | 76.3 KiB / 76.1 KiB | – |
 
-¹ This row was called "WAV 44.1k → 48k resample" up to 0.7.0, but its input already had 48 kHz, so that it measured a copy. `scripts/bench.py` now resamples a file of 44.1 kHz.
+¹ This row was called "WAV 44.1k → 48k resample" up to 0.7.0, but its input already had 48 kHz, so that it measured a copy. `scripts/bench.py` now resamples a file of 44.1 kHz. The row is not in the figures of the summary.
+
+² The PSNR printed here up to 0.7.0 (27 to 28 dB) compared pictures with their neighbours, because Matroska rounds their times, and for MJPEG also the full range of values with the limited one. It said nothing about the encoders; `scripts/bench.py` now compares picture by picture. The times are not affected.

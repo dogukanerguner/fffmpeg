@@ -459,12 +459,35 @@ pub fn psnr_db(a: &[f32], b: &[f32]) -> f64 {
     -10.0 * (e / a.len().max(1) as f64).log10()
 }
 
+/// The `-cpuflags` that hold ffmpeg to the kernels of our tier when `FFFMPEG_SIMD`
+/// lowers it, `None` otherwise. The sums of swresample round differently with SSE, AVX
+/// and FMA3, and ours follow the tier (`SumOrder::host`): a lowered tier is the ffmpeg of
+/// such a processor and has to be compared with that one. SSE2 is the least that
+/// x86-64 has, so the scalar tier follows it too.
+///
+/// Every flag has to be named: `sse2` alone takes SSE away, and with it swresample's
+/// kernels for `f32`, which no processor with SSE2 is without.
+fn ffmpeg_cpuflags() -> Option<&'static str> {
+    use fffmpeg_core::cpu::{detected, tier, Tier};
+    if !cfg!(target_arch = "x86_64") || tier() >= detected() {
+        return None;
+    }
+    Some(match tier() {
+        Tier::Scalar | Tier::Sse2 => "mmx+mmxext+sse+sse2",
+        Tier::Ssse3 => "mmx+mmxext+sse+sse2+sse3+ssse3",
+        Tier::Sse41 | Tier::Avx2 => "mmx+mmxext+sse+sse2+sse3+ssse3+sse4.1",
+    })
+}
+
 /// The raw output bytes (sample format `fmt`, e.g. `f32le`) and stderr of an ffmpeg run.
 fn ffmpeg_raw(af: &str, inputs: &[(u32, &[Vec<f32>])], extra: &[&str], fmt: &str) -> Option<(Vec<u8>, String)> {
     let ff = ffmpeg_path()?;
     let dir = temp_dir();
     let mut cmd = Command::new(ff);
     cmd.args(["-hide_banner", "-nostdin", "-y", "-v", "info", "-nostats"]);
+    if let Some(flags) = ffmpeg_cpuflags() {
+        cmd.args(["-cpuflags", flags]);
+    }
     for (i, (rate, pl)) in inputs.iter().enumerate() {
         let path = dir.join(format!("in{i}.f32"));
         let inter = fffmpeg_core::sample::interleave(pl);
