@@ -339,6 +339,10 @@ struct Geometry {
 
 /// A visualiser that turns blocks of audio into pictures on a persistent canvas.
 trait Scope: Send + 'static {
+    /// The only number of channels it works with, if there is one (see [`Filter::fixed_audio_input`]).
+    fn channels(&self) -> Option<u16> {
+        None
+    }
     /// Called once; returns the picture size and frame rate.
     fn setup(&mut self, rate: u32, channels: usize) -> Result<Geometry>;
     /// Number (in frames) of the first picture relative to the first audio pts.
@@ -406,6 +410,9 @@ impl<S: Scope> Filter for Vis<S> {
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
+    }
+    fn fixed_audio_input(&self) -> (Option<u32>, Option<u16>) {
+        (None, self.scope.channels())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "audio visualisation")?;
@@ -1668,6 +1675,9 @@ impl AVectorScope {
 }
 
 impl Scope for AVectorScope {
+    fn channels(&self) -> Option<u16> {
+        Some(2)
+    }
     fn setup(&mut self, _rate: u32, channels: usize) -> Result<Geometry> {
         if channels != 2 {
             return Err(Error::arg(format!("avectorscope: input must be stereo (got {channels} channel(s))")));

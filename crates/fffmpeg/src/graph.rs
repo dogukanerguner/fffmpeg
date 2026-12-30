@@ -1620,8 +1620,14 @@ impl Graph {
             // (to a planar integer format swresample goes through floating point, which
             // is what the converter does when it is told nothing)
             let pref = self.nodes[i].filter.audio_format_pref();
-            let keep_fmt = pref == fffmpeg_core::AudioFormatPref::Input;
-            if pref == fffmpeg_core::AudioFormatPref::Float {
+            let only = match self.nodes[i].sample_fmts[..] {
+                [f @ (SampleFormat::F32 | SampleFormat::F64)] => Some(f),
+                _ => None,
+            };
+            let keep_fmt = only.is_none() && pref == fffmpeg_core::AudioFormatPref::Input;
+            if let Some(f) = only {
+                args.push_str(&format!(":osf={}", f.name()));
+            } else if pref == fffmpeg_core::AudioFormatPref::Float {
                 args.push_str(":osf=flt");
             }
             let have = have.clone();
