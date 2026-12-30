@@ -37,7 +37,8 @@ pub struct LowRes {
     /// more information. Empty without adaptive quantisation.
     pub weight: Vec<f32>,
     pub display: i64,
-    /// Only every other macroblock is looked at, see [`copies_left`].
+    /// Only every other macroblock is looked at, see [`copies_left`], and the search is short and
+    /// leaves out half samples.
     pub sparse: bool,
     /// Brightness and contrast, if weighted prediction wants them.
     pub stats: Option<Stats>,
@@ -263,7 +264,7 @@ impl Search<'_> {
     /// `cur` must be valid for 8 rows of 8 samples; the limits keep the reference
     /// block inside the padded planes.
     #[inline(always)]
-    unsafe fn run<K: Kernels>(&self, cands: &[[i16; 2]; 5], iters: usize) -> ([i16; 2], u32) {
+    unsafe fn run<K: Kernels>(&self, cands: &[[i16; 2]; 5], iters: usize, quick: bool) -> ([i16; 2], u32) {
         // SAFETY: all positions are clamped to the limits.
         unsafe {
             let clampf = |mv: [i16; 2]| {
@@ -280,7 +281,7 @@ impl Search<'_> {
                 mv[0] >= self.lo[0] * 2 && mv[0] <= self.hi[0] * 2 && mv[1] >= self.lo[1] * 2 && mv[1] <= self.hi[1] * 2
             };
             // A match this good needs no search.
-            if best.1 >= 96 {
+            if best.1 >= if quick { 192 } else { 96 } {
                 // Hexagon steps, then the four neighbours.
                 for _ in 0..iters {
                     let c = best.0;
@@ -303,7 +304,7 @@ impl Search<'_> {
                 }
                 // Half-sample step.
                 let c = best.0;
-                for d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                for d in [[1, 0], [-1, 0], [0, 1], [0, -1]].into_iter().filter(|_| !quick) {
                     let v = [c[0] + d[0], c[1] + d[1]];
                     if let (p, Some(q)) = block(self.r, self.x, self.y, v) {
                         let cost = K::sad_avg::<8>(self.cur, self.stride, p, q, self.stride, 8) + self.bits(v);
@@ -334,7 +335,7 @@ fn global_motion(cur: &LowRes, r: &Plane, est: &Est) -> Option<[i16; 2]> {
     let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
     let bad = |i: &usize| cur.intra[*i] >= 200 && est.mb_cost[*i] as u32 * 2 > cur.intra[*i] as u32;
     let count = (0..mb_w * mb_h).filter(bad).count();
-    if count < (mb_w * mb_h / 32).max(8) {
+    if count < (mb_w * mb_h / if cur.sparse { 8 } else { 32 }).max(8) {
         return None;
     }
     let step = count.div_ceil(32);
@@ -537,7 +538,8 @@ fn estimate_row<K: Kernels>(
                 cands[3] = sc(h.mv[0][(i + 1).min(n - 1)]);
                 cands[4] = sc(h.global);
             }
-            let (mv, c) = unsafe { s.run::<K>(&cands, if hint.is_some_and(|h| h.1[0] != 1) { 3 } else { 16 }) };
+            let few = cur.sparse || hint.is_some_and(|h| h.1[0] != 1);
+            let (mv, c) = unsafe { s.run::<K>(&cands, if few { 3 } else { 16 }, cur.sparse) };
             mvs[l] = mv;
             blocks[l] = block(r, x, y, [mv[0] as i32, mv[1] as i32]);
             bits[l] = s.bits([mv[0] as i32, mv[1] as i32]);

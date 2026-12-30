@@ -1045,7 +1045,7 @@ impl<'a> MbEnc<'a> {
             return;
         }
         // ---- intra
-        let i16 = self.i16_decide();
+        let i16 = if self.intra_rivals() { self.i16_decide() } else { (0, u32::MAX) };
         if i16.1 < best.cost + best.cost / 4 {
             if let Some(c) = self.encode_intra(md, i16, best.cost) {
                 self.cost_sum += c as u64;
@@ -1059,6 +1059,14 @@ impl<'a> MbEnc<'a> {
         if md.class == SKIP {
             self.n_skip += 1;
         }
+    }
+
+    /// Is intra coding worth a try, as far as the look-ahead can tell?
+    #[inline(always)]
+    fn intra_rivals(&self) -> bool {
+        let Some((inter, intra)) = self.f.look.filter(|_| self.f.p.intra_look > 0) else { return true };
+        let k = self.mby * self.f.st.g.mb_w + self.mbx;
+        inter[k] as u32 * self.f.p.intra_look >= intra[k] as u32 * 64
     }
 
     /// Code a macroblock of a P picture that must be small: intra coded with nothing but DC levels,

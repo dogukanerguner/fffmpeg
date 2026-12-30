@@ -93,6 +93,8 @@ pub struct FrameEnc<'a> {
     /// What the look-ahead vectors are multiplied by (1 when they were estimated
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
+    /// The look-ahead's costs per macroblock: as `hint` predicts it, and intra coded.
+    pub look: Option<(&'a [u16], &'a [u16])>,
     pub contexts: &'a Contexts,
     /// How many macroblock rows below its own a macroblock may look at in the references.
     pub reach: usize,
@@ -677,7 +679,7 @@ impl<'a> MbEnc<'a> {
             return None;
         }
         let mut best = (I16X16, c16.min(limit));
-        let whole = p.quick_intra && self.f.slice_type != SLICE_I && c16 <= self.lambda * 300;
+        let whole = self.f.slice_type != SLICE_I && (!p.i4_inter || p.quick_intra && c16 <= self.lambda * 300);
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if self.f.bare > 0 {

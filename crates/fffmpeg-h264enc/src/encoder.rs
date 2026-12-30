@@ -287,6 +287,7 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
             j.hint.as_ref().filter(|_| j.slice_type == SLICE_B).map(|e| &e.mv[scaled as usize ^ 1][..]),
         ],
         hint_scale: j.hint_scale,
+        look: j.hint.as_ref().zip(j.inp.low.as_ref()).map(|(e, l)| (&e.mb_cost[..], &l.intra[..])),
         contexts,
         reach: j.reach,
         weights: if p.weightb && j.slice_type == SLICE_B {
