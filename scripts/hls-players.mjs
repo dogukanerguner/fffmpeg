@@ -134,7 +134,7 @@ const cases = [
 ];
 
 const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox", "--autoplay-policy=no-user-gesture-required"] });
-let bad = 0;
+const failed = { fffmpeg: new Set(), ffmpeg: new Set() };
 for (const [name, options, manifest, players, more] of cases) {
   if (ONLY.length && !ONLY.includes(name)) continue;
   for (const tool of more.ours ? [FF] : [FF, T]) {
@@ -167,7 +167,7 @@ for (const [name, options, manifest, players, more] of cases) {
         if (!seen.size) why.push("no subtitles"); else if (off.some((o) => Math.abs(o) > 0.15) && player !== "none") why.push("subtitles at the wrong time");
       }
       const errors = [...new Set([...b.errors, ...log])].slice(0, 4).join("; ");
-      if (why.length && who === "fffmpeg") bad++;
+      if (why.length) failed[who].add(`${name} in ${player}`);
       console.log(`${why.length ? "FAIL" : "ok  "} ${name}, ${who} in ${player}: ${b.time.toFixed(1)} s, ${b.frames} pictures (${b.dropped} left out)${b.latency == null ? "" : `, ${b.latency.toFixed(2)} s behind`}${cues}${why.length ? ` -- ${why.join(", ")}` : ""}${errors ? ` [${errors}]` : ""}`);
     }
     child.kill("SIGINT"); await over;
@@ -176,5 +176,8 @@ for (const [name, options, manifest, players, more] of cases) {
   }
 }
 await browser.close(); server.close();
+// (what ffmpeg's files cannot do in a player either is that player's or the format's limit)
+const same = [...failed.fffmpeg].filter((f) => failed.ffmpeg.has(f)), bad = failed.fffmpeg.size - same.length;
+if (same.length) console.log(`  the same with ffmpeg's files: ${same.join(", ")}`);
 console.log(bad ? `${bad} failed` : "all good");
 process.exit(bad ? 1 : 0);

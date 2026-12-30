@@ -277,6 +277,8 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   * `-hls_segment_size`: byte ranges and the number of the first segment fit the files; ffmpeg's ranges run over their ends.
   * `-hls_key_info_file`: `BANDWIDTH` counts the padding of the encrypted segments.
   * `-frag_type duration` with B pictures: the times in the `sidx` boxes are the earliest shown in each fragment.
+* Without `-ldash` the manifest asks players to stay one segment behind (`suggestedPresentationDelay`), as ffmpeg's does. That is
+  tight: dash.js stopped now and then with either tool; Shaka did not.
 * Not supported: `-lhls`, `-index_correction`, `-frag_type pframes`, WebM segments in DASH. Our own HLS *input* does not
   read subtitle playlists.
 

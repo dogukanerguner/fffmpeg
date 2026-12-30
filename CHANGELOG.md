@@ -11,6 +11,8 @@
   1.4 seconds too early beside MPEG-TS segments.
 - HLS: `-hls_segment_size`, `-hls_flags iframes_only` and `periodic_rekey`, `-hls_fmp4_init_resend`, `-cc_stream_map`, `-master_pl_publish_rate`.
   `-hls_start_number_source` had `datetime` and `epoch_us` the wrong way round when given as numbers.
+- WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
+  more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
 
 ## 0.7.1 — 2026-12-30
 
@@ -132,9 +134,6 @@
 - **WHIP: when the network has less room, the encoder makes fewer bits** (libx264, libfffh264, VideoToolbox), and goes up again
   afterwards. `-whip_flags rtx` sends lost packets again in a stream of their own.
   With `-c copy`, pictures are left out instead: those that no other one needs, or all up to the next key picture.
-- WHIP and WHEP begin the DTLS handshake themselves if the server lets them: with 10 % of the packets lost, 1 of 200 connections took
-  more than a second (39 before). `-whip_flags dtls_actpass` leaves it to the server.
-- WHIP: when the server begins the DTLS handshake, the first pictures could overtake our last message of it and were lost.
 - **WHIP and WHEP through TURN servers** (UDP, TCP, TLS), for networks that let no UDP through: `-ice_server`, or those that the server
   names; `-ice_transport_policy relay` uses nothing else. Candidates that are found later are sent on (trickle ICE).
 - **`-f whep -i https://server/live/whep`** watches a stream of a WebRTC server.
