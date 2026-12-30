@@ -724,6 +724,12 @@ libx264 at `veryfast` and `medium` on the EPYC 9V45. On x86-64 `ultrafast` is sl
 in every format, for about a third fewer bits; `superfast` is about level (0.78 to 1.06 times with all threads of an EPYC 9V74;
 0.83 to 0.89 with one thread of a Xeon 6975P-C, where `ultrafast` takes 1.22 to 1.35 times as long). `-preset ultrafast -subq 0` searches
 whole samples only: on an EPYC 7763 with all threads it took 1.11 times libx264's time instead of 1.28, with 15 instead of 32 % fewer bits at equal PSNR (4:2:0).
+Without the deblocking filter as well (`-x264-params subq=0:no-deblock=1`), which libx264's `ultrafast` does not have either, about 3 % fewer bits are left; on an EPYC 9V74 that
+took 0.95 times libx264's time with all threads and 1.08 times the CPU time with one.
+
+**Where it is behind libx264 on x86-64:** `ultrafast` with its defaults (4:2:0: 1.2 to 1.6 times the time with one thread, depending on the processor, 1.2 to 1.4 with four; more in 4:2:2 and 4:4:4), and `superfast` with one
+thread, which on some processors takes up to 5 % longer, in 4:2:2 and 4:4:4 up to 15 % (with four 5 to 6 %). With `-b:v` or `-maxrate` pictures are still coded one after the
+other, so that more threads help less than at a constant quality.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.

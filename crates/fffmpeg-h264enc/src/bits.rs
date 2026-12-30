@@ -43,10 +43,18 @@ impl BitWriter {
         self.put(1, bit as u32);
     }
 
-    /// The writer's state in registers, for a run of [`Bits::put`].
+    /// Write the low `n` bits of `v`, which has no others (`1 <= n <= 64`).
     #[inline(always)]
-    pub fn bits(&mut self) -> Bits<'_> {
-        Bits { acc: self.acc, n: self.n, w: self }
+    pub fn put_long(&mut self, n: u32, v: u64) {
+        debug_assert!((1..=64).contains(&n) && (n == 64 || v >> n == 0));
+        let all = (self.acc as u128) << n | v as u128;
+        let bits = self.n + n;
+        // The bits there are, from the top on: all of these bytes go into the buffer, and it keeps the whole words.
+        let kept = self.buf.len() + (bits / 32 * 4) as usize;
+        self.buf.extend_from_slice(&(all << (128 - bits)).to_be_bytes());
+        self.buf.truncate(kept);
+        self.acc = all as u64;
+        self.n = bits % 32;
     }
 
     /// Unsigned Exp-Golomb code.
@@ -115,33 +123,6 @@ impl BitWriter {
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.flush();
         self.buf
-    }
-}
-
-/// See [`BitWriter::bits`]. What is written counts after [`Bits::done`].
-pub struct Bits<'a> {
-    w: &'a mut BitWriter,
-    acc: u64,
-    n: u32,
-}
-
-impl Bits<'_> {
-    /// As [`BitWriter::put`].
-    #[inline(always)]
-    pub fn put(&mut self, n: u32, v: u32) {
-        debug_assert!(n <= 32 && (n == 32 || v >> n == 0));
-        self.acc = (self.acc << n) | v as u64;
-        self.n += n;
-        if self.n >= 32 {
-            self.n -= 32;
-            let w = (self.acc >> self.n) as u32;
-            self.w.buf.extend_from_slice(&w.to_be_bytes());
-        }
-    }
-
-    #[inline(always)]
-    pub fn done(self) {
-        (self.w.acc, self.w.n) = (self.acc, self.n);
     }
 }
 
