@@ -905,6 +905,10 @@ In H.264 on x86-64, CABAC residual parsing takes between 9 % (rush hour) and 41 
 in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.2× ffmpeg's
 (131 MB against 112 MB at 1080p on the ten cores of the M5).
 
+**Resampling 44.1 → 48 kHz**, 16-bit stereo, output bit-identical to that of ffmpeg 8.0.1: 1.9–2.0× on x86-64 (EPYC 7763, EPYC 9V74,
+Xeon 6973P-C, Xeon 8573C), 2.3× on a Neoverse-V3, 2.7× on a Neoverse-N2. (The tables up to 0.7.0 had a row with this name whose
+input already was 48 kHz: it measured a copy.) **AC-3 5.1 → stereo 16 kHz**: 1.9–2.4× on the same machines.
+
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
 1.5–1.7×, float stereo 44.1 → 96 kHz 1.8–1.9×, with less processor time than ffmpeg (these were
@@ -933,7 +937,6 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 2.09 s | 0.82 s | 2.6× |
 | `eq` + `hue` + `unsharp`, 1080p | 0.98 s | 0.40 s | 2.5× |
 | E-AC-3 5.1 decode | 0.38 s | 0.16 s | 2.3× |
-| 44.1 → 48 kHz resample (bit-identical output) | 0.12 s | 0.05 s | 2.2× |
 | `atempo=1.25` | 0.24 s | 0.11 s | 2.2× |
 | MJPEG decode, PNG decode, 1080p → 720p lanczos, thumbnail from a seek | | | 2.0–2.1× |
 | 720p → GIF ³ | 0.06 s | 0.03 s | 1.9× |

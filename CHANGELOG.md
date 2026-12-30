@@ -32,8 +32,19 @@
   times on the EPYC 7763, 1.27–1.28 on the 9V45, 1.08–1.12 on the Xeon 8573C.
 - Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
   about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
+- **AC-3 and E-AC-3 on x86-64 are faster**: the transforms are written for SSE and AVX, the block decoder is compiled for AVX2 and BMI2
+  as well. Five minutes of 5.1 against ffmpeg 8.0.1 on GitHub's runners with four CPUs (EPYC 7763, EPYC 9V74, Xeon 6973P-C, Xeon 8573C):
+  AC-3 decodes 2.5 to 2.6 times as fast (2.0 to 2.2 before), with one thread 1.24 to 1.39 times (0.97 to 1.09 before). Encoding takes
+  10 to 13 % less time. The samples are the same as before.
+- **AC-3 5.1 to stereo at 16 kHz**, against ffmpeg 8.0.1: 1.9 to 2.2 times as fast on those four (1.6 to 1.8 before), 2.2 times on a
+  Neoverse-V3 (1.6 before), where the channels are now resampled by several threads.
+- Resampling in 16 bits (8-bit audio, or `internal_sample_fmt=s16p`) takes 31 to 46 % less time. All of it stays bit-identical to ffmpeg's.
+- **Correction: the benchmark "44.1 → 48 kHz resample" did not resample.** Its input already had 48 kHz, so the figures of up to 4.9 times
+  (20 times against ffmpeg 6.1.1) were those of a copy. Real ones, against ffmpeg 8.0.1: 1.9 to 2.0 times as fast on x86-64, 2.3 times on a
+  Neoverse-V3, 2.7 times on a Neoverse-N2.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
-  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator.
+  112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator,
+  `FFFMPEG_BLOCKS=check` looks for memory errors.
 - `fffprobe` on HEIC and AVIF: pictures in tiles are stream groups (`-show_stream_groups`, `nb_stream_groups`, and one line instead of
   one for every tile), and ICC profile, EXIF metadata, cropping and light level are listed as side data, as in ffprobe.
 - `fffprobe` on AV1, in every container: profile, level, pixel format, colours, aspect ratio and `mime_codec_string`.
