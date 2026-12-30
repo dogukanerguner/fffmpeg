@@ -2,22 +2,50 @@
 use crate::ctx::{Ctx, R};
 use crate::vlc::tables;
 
+/// What the number of coefficients of a block is predicted from.
+#[derive(Clone, Copy)]
+pub enum Nc {
+    /// The neighbours of this entry of `nnz_cache`.
+    Near(usize),
+    /// The same in `nnzc_cache` of Cb (0) or Cr (1).
+    NearC(usize, usize),
+    /// Nothing: chroma DC of 4:2:0, of 4:2:2.
+    Dc420,
+    Dc422,
+}
+
+/// Store a coefficient: `X` as `i32`, else as `i16`.
+///
+/// # Safety
+/// `out` must be valid for a write of that type at index `pos`.
+#[inline(always)]
+pub unsafe fn put_coef<const X: bool>(out: *mut i16, pos: usize, v: i32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if X {
+            *(out as *mut i32).add(pos) = v;
+        } else {
+            *out.add(pos) = v as i16;
+        }
+    }
+}
+
 impl Ctx {
     /// Parse one residual block.
     ///
-    /// * `nc`: `Some(idx)` to predict the VLC table from the neighbours of nnz cache
-    ///   entry `idx`, `None` for chroma DC.
+    /// * `nc`: selects the VLC table.
     /// * `scan`: positions for coefficients `0..max_coeff`.
     /// * `qmul`: dequantisation factors by position, or null to store raw levels.
     ///
     /// Returns the number of non-zero coefficients.
     ///
     /// # Safety
-    /// `out` must be valid for every position in `scan`; `qmul` (if not null) too.
+    /// `out` must be valid for every position in `scan`; `qmul` (if not null) too. With
+    /// `X` it points to `i32` values.
     #[inline(always)]
-    pub unsafe fn cavlc_residual(
+    pub unsafe fn cavlc_residual<const X: bool>(
         &mut self,
-        nc: Option<usize>,
+        nc: Nc,
         out: *mut i16,
         scan: &[u8],
         qmul: *const i32,
@@ -25,9 +53,14 @@ impl Ctx {
     ) -> R<usize> {
         let t = tables();
         let br = &mut self.br;
-        let token = match nc {
-            Some(idx) => {
-                let s = self.nnz_cache[idx - 1] as usize + self.nnz_cache[idx - 8] as usize;
+        let near = |c: &[u8], idx: usize| Some(c[idx - 1] as usize + c[idx - 8] as usize);
+        let sum = match nc {
+            Nc::Near(idx) => near(&self.nnz_cache, idx),
+            Nc::NearC(p, idx) => near(&self.nnzc_cache[p], idx),
+            _ => None,
+        };
+        let token = match sum {
+            Some(s) => {
                 let n = (if s < 64 { (s + 1) >> 1 } else { s }) & 31;
                 let tab = match n {
                     0 | 1 => 0,
@@ -37,6 +70,7 @@ impl Ctx {
                 };
                 t.coeff_token[tab].get(br)
             }
+            None if matches!(nc, Nc::Dc422) => t.chroma422_dc_token.get(br),
             None => t.chroma_dc_token.get(br),
         }
         .ok_or("invalid coeff_token")? as usize;
@@ -95,7 +129,11 @@ impl Ctx {
         }
 
         let mut zeros_left = if total < max_coeff {
-            let vlc = if nc.is_none() { &t.chroma_dc_total_zeros[total - 1] } else { &t.total_zeros[total - 1] };
+            let vlc = match nc {
+                Nc::Dc420 => &t.chroma_dc_total_zeros[total - 1],
+                Nc::Dc422 => &t.chroma422_dc_total_zeros[total - 1],
+                _ => &t.total_zeros[total - 1],
+            };
             vlc.get(br).ok_or("invalid total_zeros")? as usize
         } else {
             0
@@ -110,8 +148,8 @@ impl Ctx {
             // SAFETY: `pos < max_coeff <= scan.len()`; the caller vouches for `out` / `qmul`.
             unsafe {
                 let p = *scan.get_unchecked(pos) as usize;
-                *out.add(p) =
-                    if qmul.is_null() { v as i16 } else { (v.wrapping_mul(*qmul.add(p)).wrapping_add(32) >> 6) as i16 };
+                let v = if qmul.is_null() { v } else { v.wrapping_mul(*qmul.add(p)).wrapping_add(32) >> 6 };
+                put_coef::<X>(out, p, v);
             }
         };
         store(pos, level[0]);

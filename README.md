@@ -69,7 +69,7 @@ There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`,
 | TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
-| H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
+| H.264 / AVC decoder: Baseline, Main, High, High 10, High 4:2:2 and High 4:4:4 Predictive; 4:2:0, 4:2:2, 4:4:4, RGB and gray with 8 and 10 bits; lossless; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
 | AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
@@ -542,8 +542,17 @@ picture is 0.4 to 1.6 dB better than libx264's in the first three rows and 0.2 t
 some of these pictures at 1 and 2 Mbit/s even with the coarsest quantiser: they are coded without most of their residual, so that none is
 late. The worst one was 2.4 dB lower than libx264's at 1 Mbit/s, where that one's buffer ran empty 52 times.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
-are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
+10 bits (High 10, `-pix_fmt yuv420p10le`) work with every preset and option above except `ultrafast`'s Constrained Baseline. As with libx264, a source
+with 10 bits is encoded with 10 bits unless `-pix_fmt yuv420p` asks for 8 (WHIP outputs always get 8), `-crf` means the same as
+with 8 bits, and `-qp` runs from 0 to 63: 12 more than with 8 bits for the same quantiser.
+
+4:2:2 (High 4:2:2, `-pix_fmt yuv422p` or `yuv422p10le`) and 4:4:4 (High 4:4:4 Predictive, `yuv444p` or `yuv444p10le`) work in the same way, with
+every preset. As with libx264 a 4:2:2 source stays 4:2:2, and 4:4:4 and RGB sources (PNG and GIF pictures, many filters) become 4:4:4; most
+browsers and hardware decoders play only 4:2:0, which `-pix_fmt yuv420p` gives (WHIP outputs always get it).
+
+`-crf 0` with 8 bits and `-qp 0` are lossless, as with libx264 (High 4:4:4 Predictive, which few players take).
+
+Not there: interlaced coding, RGB without conversion to YUV (`libx264rgb`).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
 clips; negative is better), overall PSNR / SSIM:
@@ -613,6 +622,39 @@ machines; above 1 is slower), ours / x264:
 | `slow` | 6.29 / 7.38 | 4.67 / 5.63 | 5.44 / 8.44 | 3.44 / 6.19 |
 | `slower` | 12.03 / 13.54 | 8.63 / 9.91 | 10.30 / 15.39 | 6.11 / 10.72 |
 | `veryslow` | 16.66 / 24.15 | 11.68 / 18.34 | 14.34 / 27.43 | 8.30 / 20.45 |
+
+With 10 bits (High 10) against libx264 with 10 bits at the same preset: bits at equal quality (CRF 18–33, 14 clips reduced to 640x360 and
+960x540, PSNR / SSIM), and encoding time as above (geometric mean of five clips in 720p and 1080p at CRF 25):
+
+| | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---|---|---|---|---|---|
+| bits | −35 / −36 % | −15 / −12 % | −5 / −5 % | −1 / −3 % | −3 / +1 % | −7 / −4 % | −11 / −7 % |
+| x86-64 (EPYC 7763), one thread / all | 1.84 / 1.63 | 1.21 / 1.05 | 0.98 / 0.94 | 0.90 / 0.83 | 0.87 / 0.78 | 0.94 / 0.84 | 0.98 / 0.90 |
+| arm64 (Neoverse N2), one thread / all | 1.04 / 1.03 | 0.73 / 0.76 | 0.64 / 0.67 | 0.58 / 0.57 | 0.55 / 0.52 | 0.59 / 0.55 | 0.61 / 0.54 |
+
+4:2:2 and 4:4:4 against libx264 in the same format and preset: bits at equal quality (CRF 18–33, 13 clips of these sizes, luma PSNR / PSNR of
+all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that clip needs 9 % (8 bits) and 27 % (10 bits) more than with libx264.
+
+| | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---|---|---|---|---|---|
+| 4:2:2, 8 bits | −37 / −38 / −39 % | −14 / −14 / −12 % | −4 / −5 / −7 % | −1 / 0 / −1 % | −5 / −3 / 0 % | −10 / −7 / −4 % | −12 / −10 / −7 % |
+| 4:2:2, 10 bits | −38 / −39 / −40 % | −14 / −14 / −12 % | −3 / −4 / −5 % | 0 / +1 / +1 % | −4 / −2 / +2 % | −8 / −6 / −1 % | −12 / −9 / −4 % |
+| 4:4:4, 8 bits | −35 / −43 / −54 % | −11 / −16 / −11 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
+| 4:4:4, 10 bits | −36 / −45 / −56 % | −11 / −16 / −12 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
+
+Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slow`, four CPUs, all threads, five clips in 720p and 1080p, 8 bits):
+
+| | CPU | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4:2:2 | Neoverse-N2 | 1.29 | 1.01 | 0.78 | 0.67 | 0.62 | 0.62 | 0.61 |
+| 4:2:2 | EPYC 7763 | 1.58 | 1.17 | 0.91 | 0.86 | 0.83 | 0.87 | 0.91 |
+| 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
+| 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
+
+So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
+
+Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
+with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
 
 ### Things ffmpeg does not have
 
@@ -781,7 +823,7 @@ where ffmpeg works, (b) the output differs materially, or (c) the stdout / stder
 differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
 any row that is not in that list.
 `tests/compat/known_failures_no_x264.txt` has the rows that fail on top of these in a build without libx264, as the
-prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` writes as 4:2:0.
+prebuilt binaries are (`--no-x264`).
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
@@ -819,16 +861,16 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
-| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.59× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 80 | 70 | 0 | 10 | 1.90× |
+| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 37 | 32 | 5 | 0 | 1.89× |
+| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.58× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 8.0.1 | 79 | 69 | 0 | 10 | 1.88× |
 
 The Linux tables have more jobs than that of the M5, among them 18 that decode H.264 and H.265 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 5 runs.)
 **The ten slower jobs on each machine are all MPEG-2**, the video codec that is new in 0.7.0: encoding and decoding take
 two to four times as long as ffmpeg's on x86-64 (0.27–0.49×) and up to three times on AArch64 (0.37–0.81×); it has no
 SIMD yet. Without those ten rows the slowest job is 1.12× on x86-64 and 1.19× on AArch64, and the geometric means are
-1.98× and 2.26×.
+1.97× and 2.24×.
 Up to 0.6.1 the AArch64 table was measured against ffmpeg 6.1.1, the newest one on that runner, and said 2.92×; against
 a current ffmpeg nearly every row of audio, remuxing, FFV1 and MJPEG is closer.
 
@@ -881,8 +923,12 @@ and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](
 are in place and those jobs win. There is no hardware codec path on Linux (no VAAPI /
 NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
-**39 jobs: fffmpeg at least 10 % faster in 34, within ±10 % in 5, at least 10 % slower in none.**
-Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1.87×.
+**37 jobs on the M5: fffmpeg at least 10 % faster in 32, within ±10 % in 5, at least 10 % slower in none.**
+Geometric mean speed-up: audio 2.48×, container 1.49×, video 1.58×, overall 1.89×. (Measured with fffmpeg 0.1.0. Two
+rows of that table are left out here because the two tools did not do the job on the label: a "resampling" of 48 kHz to
+48 kHz, and an AudioToolbox encode at a constant bit rate on one side and a variable one on the other. `scripts/bench.py`
+now probes what every job reads and writes and which codecs both tools use, and refuses to print a ratio when it is not
+what the label says; `--audit` runs only these checks.)
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---|---|---|
@@ -908,7 +954,7 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | FLAC decode, EQ + compressor chain | | | 1.4× |
 | 1080p → H.264 software (OpenH264 vs libx264 veryfast) ², PNG encode | | | 1.25× |
 | **H.264 decode of a static test pattern, all cores** (bit-exact output) | 0.90 s | 0.74 s | 1.22× |
-| AudioToolbox AAC encode, upscale, `hstack` graph | | | 1.12–1.16× |
+| Upscale, `hstack` graph | | | 1.12–1.16× |
 
 | A tie | |
 |---|---|
@@ -918,7 +964,6 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | H.264 encoding with libx264 (not in the table) | a tie — the same library, byte-identical output |
 
 ¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Output is bit-identical to ffmpeg's in this job (ffmpeg 8.1.2, macOS arm64).
-The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
 the OpenH264 encode is 1.3 dB below x264 at the same size).
@@ -939,12 +984,13 @@ This list is long on purpose.
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
-  no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
-  monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
+  no VP8/VP9 encoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
+  FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC (unless `-c:v hevc` is given before `-i`) and ProRes use VideoToolbox. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
+  ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control for encoders other than
   libx264.
@@ -1078,8 +1124,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   (131 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
-  does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
-  not bit-exact with ffmpeg on B-frames.
+  does not take (separately coded colour planes, 9 or 14 bits, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
+  not bit-exact with ffmpeg on B-frames. Streams with 10 bits decode faster than with ffmpeg on arm64, but on x86-64 they take 1.2 to 1.4 times
+  as long with four threads and 1.4 to 1.6 times with one (EPYC 7763, 1080p).
 * **macOS: blocks of 256 KB and more** (pictures, mostly) come from an allocator of our own, which makes decoding on all cores take
   less memory. `FFFMPEG_BLOCKS=off` in the environment turns it off, to rule it out when something looks wrong;
   `FFFMPEG_BLOCKS=check` looks for memory errors in such blocks and ends the program with a message when there is one (slower,

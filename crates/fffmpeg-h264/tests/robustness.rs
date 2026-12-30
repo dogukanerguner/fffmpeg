@@ -12,7 +12,7 @@
 //! in front).
 mod common;
 use common::*;
-use fffmpeg_core::{CodecParameters, Decoder, Packet, VideoFrame};
+use fffmpeg_core::{CodecParameters, Decoder, Packet, PixelKind, VideoFrame};
 use fffmpeg_h264::H264Decoder;
 
 struct Rng(u64);
@@ -106,13 +106,13 @@ impl Round<'_> {
                 return Err(format!("{} frames from {} packets", frames.len(), damaged.len()));
             }
             for (i, f) in frames.iter().enumerate() {
-                let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
-                let fits = f.planes.len() == 3
+                // (a damaged parameter set may ask for another chroma format or bit depth)
+                let bytes = |p: usize| f.format.plane_row_bytes(p, f.width) * f.format.plane_height(p, f.height);
+                let planes = if f.format.desc().kind == PixelKind::Gray { 1 } else { 3 };
+                let fits = f.planes.len() == planes
                     && f.width > 0
                     && f.height > 0
-                    && f.planes[0].data.len() == f.width * f.height
-                    && f.planes[1].data.len() == cw * ch
-                    && f.planes[2].data.len() == cw * ch;
+                    && f.planes.iter().enumerate().all(|(i, p)| p.data.len() == bytes(i));
                 if !fits {
                     return Err(format!("frame {i}: planes do not fit {}x{}", f.width, f.height));
                 }
@@ -238,7 +238,7 @@ const THREADS: [usize; 5] = [1, 4, 2, 16, 3];
 
 #[test]
 fn damaged_streams_do_not_panic() {
-    with_watchdog("damaged streams", 900, damaged_streams);
+    with_watchdog("damaged streams", 1800, damaged_streams);
 }
 
 fn damaged_streams() {
@@ -260,6 +260,18 @@ fn damaged_streams() {
         // Many more rows than the decoder keeps the motion of in pictures that nothing
         // predicts from, with slices that get lost at the start, middle and end.
         ("tall.mp4", "-s 96x416 -c:v libx264 -profile:v high -bf 4 -refs 2 -slices 4 -x264-params b-pyramid=none"),
+        // The kernels and the storage for other formats.
+        (
+            "high10.mp4",
+            "-pix_fmt yuv420p10le -c:v libx264 -bf 3 -refs 4 -x264-params b-pyramid=normal:weightp=2:weightb=1",
+        ),
+        ("high444.mp4", "-pix_fmt yuv444p -c:v libx264 -bf 2 -refs 3 -slices 2"),
+        ("high422.mp4", "-pix_fmt yuv422p10le -c:v libx264 -coder 0 -bf 2 -refs 3 -slices 2"),
+        (
+            "mbaff422.mp4",
+            "-pix_fmt yuv422p -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4 -x264-params weightb=1:direct=temporal",
+        ),
+        ("gray10.mp4", "-pix_fmt gray10le -c:v libx264 -bf 2"),
     ];
     let tmp = TempDir::new("robust");
     let seed = seed();
@@ -323,7 +335,7 @@ fn damaged_streams() {
 /// macroblock parsers with arbitrary syntax elements.
 #[test]
 fn random_slice_data_does_not_panic() {
-    with_watchdog("random slice data", 900, random_slice_data);
+    with_watchdog("random slice data", 1800, random_slice_data);
 }
 
 fn random_slice_data() {
@@ -340,6 +352,12 @@ fn random_slice_data() {
             "-c:v libx264 -profile:v high -flags +ildct+ilme -bf 2 -refs 3 -x264-params weightb=1:direct=temporal",
         ),
         ("mbaff_cavlc.h264", "-c:v libx264 -profile:v main -coder 0 -flags +ildct+ilme -bf 2 -refs 3"),
+        ("high10.h264", "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -refs 3 -x264-params weightp=2:weightb=1"),
+        ("high10_cavlc.h264", "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -bf 2 -refs 3"),
+        ("mbaff422.h264", "-pix_fmt yuv422p10le -c:v libx264 -flags +ildct+ilme -bf 2 -refs 3"),
+        ("high422_cavlc.h264", "-pix_fmt yuv422p -c:v libx264 -coder 0 -bf 2 -refs 3"),
+        ("mbaff444.h264", "-pix_fmt yuv444p10le -c:v libx264 -flags +ildct+ilme -bf 2 -refs 3"),
+        ("high444_cavlc.h264", "-pix_fmt yuv444p -c:v libx264 -coder 0 -bf 2 -refs 3"),
     ];
     let tmp = TempDir::new("random");
     let seed = seed();
@@ -384,7 +402,7 @@ fn random_slice_data() {
 /// Garbage extradata and packets are rejected or ignored.
 #[test]
 fn garbage_input_is_handled() {
-    with_watchdog("garbage input", 900, garbage_input);
+    with_watchdog("garbage input", 1800, garbage_input);
 }
 
 fn garbage_input() {

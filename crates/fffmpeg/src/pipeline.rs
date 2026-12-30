@@ -1761,13 +1761,18 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
     late
 }
 
+/// An output that browsers watch.
+fn to_browsers(o: &OutputPlan) -> bool {
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
+}
+
 /// An output whose viewers can ask for key pictures.
 fn takes_requests(o: &OutputPlan) -> bool {
     let serves = || {
         let flags = o.fo.get("rtsp_flags").is_some_and(|f| f.contains("listen"));
         o.format.name == "rtsp" && (flags || o.fo.get("listen_timeout").is_some())
     };
-    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip") || serves()
+    to_browsers(o) || serves()
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -5923,6 +5928,10 @@ fn run_plan(
             if o.format.name == "yuv4mpegpipe" {
                 accept = fffmpeg_raw::y4m::Y4M_PIX_FMTS.to_vec();
             }
+            if enc.id == CodecId::H264 && to_browsers(o) && accept.contains(&PixelFormat::Yuv420p) {
+                // Browsers play neither High 10 nor High 4:2:2, whatever the source is.
+                accept = vec![PixelFormat::Yuv420p];
+            }
             if let Some(name) = o.fo.get_for("pix_fmt", st.ident) {
                 let (fmt, full) = PixelFormat::parse(if enc.id == CodecId::Png { big_endian(name) } else { name })
                     .ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
@@ -6292,10 +6301,17 @@ fn run_plan(
     }
     let first_output: Option<(String, &'static str)> = outputs.first().map(|o| (o.url.clone(), o.format.name));
 
+    // True when every output asks for at most a few frames (`-frames:v 1` and friends).
+    let few_frames = !cl.outputs.is_empty()
+        && cl.outputs.iter().all(|o| {
+            let limits = o.all("frames");
+            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().is_ok_and(|n| n <= 8))
+        });
+
     // ---- print the plan ----
     if dry_run {
         // Dry run: show what would happen and stop (an FFFmpeg extension).
-        print!("{}", describe_plan(&inputs, &outputs, &graph_jobs));
+        print!("{}", describe_plan(reg, &inputs, &outputs, &graph_jobs, few_frames));
         // Encoder threads are already waiting for frames: tell them this is a deliberate stop.
         // They are not joined: nothing has been started that could feed them.
         shared.stop.store(true, Ordering::SeqCst);
@@ -6303,7 +6319,7 @@ fn run_plan(
     }
 
     if crate::log::enabled(crate::log::INFO) {
-        crate::log::raw(crate::log::INFO, &describe_plan(&inputs, &outputs, &graph_jobs));
+        crate::log::raw(crate::log::INFO, &describe_plan(reg, &inputs, &outputs, &graph_jobs, few_frames));
     }
 
     // ---- start muxers, graphs, decoders, demuxers ----
@@ -6322,12 +6338,6 @@ fn run_plan(
         let b = balance.clone();
         handles.push(spawn(name, &shared, move |sh| run_graph(job, &b, sh)));
     }
-    // True when every output asks for at most a few frames (`-frames:v 1` and friends).
-    let few_frames = !cl.outputs.is_empty()
-        && cl.outputs.iter().all(|o| {
-            let limits = o.all("frames");
-            !limits.is_empty() && limits.iter().all(|l| l.value.parse::<u64>().is_ok_and(|n| n <= 8))
-        });
     for (f, inp) in inputs.iter().enumerate() {
         for (s, sinks) in dec_sinks[f].iter_mut().enumerate() {
             if sinks.is_empty() {
@@ -6385,20 +6395,7 @@ fn run_plan(
                         (d.decoder.unwrap())(&stream.params, &dopts)
                     }
                 }
-                None => match {
-                    // `-hwaccel none` keeps to software decoders, `-hwaccel videotoolbox` / `auto`
-                    // asks for the hardware one; without the option the registry's order decides.
-                    let id = stream.params.codec_id;
-                    let is_hw = |c: &&fffmpeg_core::registry::CodecDesc| c.name.contains("videotoolbox");
-                    let all = || reg.codecs.iter().filter(move |c| c.id == id && c.decoder.is_some());
-                    match inp.opts.get("hwaccel") {
-                        Some("none") => {
-                            all().filter(|c| !is_hw(c)).max_by_key(|c| c.priority).or_else(|| reg.decoder(id))
-                        }
-                        Some(_) => all().filter(is_hw).max_by_key(|c| c.priority).or_else(|| reg.decoder(id)),
-                        None => reg.decoder(id),
-                    }
-                } {
+                None => match default_decoder(reg, stream.params.codec_id, inp.opts.get("hwaccel")) {
                     Some(d) if gop_parallel(d) => {
                         match crate::gopdec::GopParallelDecoder::new(
                             d.decoder.unwrap(),
@@ -6795,9 +6792,28 @@ impl Report {
     }
 }
 
+/// The decoder for `id` when none is named: `-hwaccel none` keeps to software decoders,
+/// `-hwaccel videotoolbox` / `auto` asks for the hardware one; without the option the
+/// registry's order decides.
+fn default_decoder<'a>(reg: &'a Registry, id: CodecId, hwaccel: Option<&str>) -> Option<&'a CodecDesc> {
+    let is_hw = |c: &&CodecDesc| c.name.contains("videotoolbox");
+    let all = || reg.codecs.iter().filter(move |c| c.id == id && c.decoder.is_some());
+    match hwaccel {
+        Some("none") => all().filter(|c| !is_hw(c)).max_by_key(|c| c.priority).or_else(|| reg.decoder(id)),
+        Some(_) => all().filter(is_hw).max_by_key(|c| c.priority).or_else(|| reg.decoder(id)),
+        None => reg.decoder(id),
+    }
+}
+
 /// The "Stream mapping:" block, in ffmpeg's form: scripts read which stream went where,
 /// and whether it was copied, from these lines.
-fn describe_plan(inputs: &[InputFile], outputs: &[OutputPlan], graphs: &[GraphJob]) -> String {
+fn describe_plan(
+    reg: &Registry,
+    inputs: &[InputFile],
+    outputs: &[OutputPlan],
+    graphs: &[GraphJob],
+    few_frames: bool,
+) -> String {
     // `codec (implementation)`; ffmpeg calls its own implementations "native"
     let named = |codec: CodecId, imp: &str| format!("{codec} ({})", if imp == codec.name() { "native" } else { imp });
     // the first and last filter of a description stand for its pads
@@ -6838,11 +6854,18 @@ fn describe_plan(inputs: &[InputFile], outputs: &[OutputPlan], graphs: &[GraphJo
                         let imp = st.encoder.map_or("?", |e| e.name);
                         s.push_str(&format!("  {last}:default -> Stream #{}:{si} ({imp})\n", o.index));
                     } else if let Some(&(f, i)) = g.in_ids.first() {
-                        let id = inputs[f].streams[i].params.codec_id;
+                        let (inp, stream) = (&inputs[f], &inputs[f].streams[i]);
+                        let id = stream.params.codec_id;
+                        let dec = match inp.opts.get_for("c", ident_of(&inp.streams, i)) {
+                            Some(name) => reg.decoder_by_name(name),
+                            // (a few frames are not worth a session of the hardware)
+                            None if few_frames || stream.nb_frames == Some(1) => default_decoder(reg, id, Some("none")),
+                            None => default_decoder(reg, id, inp.opts.get("hwaccel")),
+                        };
                         s.push_str(&format!(
                             "  Stream #{f}:{i} -> #{}:{si} ({} -> {enc})\n",
                             o.index,
-                            named(id, id.name())
+                            named(id, dec.map_or(id.name(), |d| d.name))
                         ));
                     }
                     if g.desc != "null" && g.desc != "anull" {

@@ -241,3 +241,11 @@ const fn split_scan8(scan: &[u8; 64]) -> [[u8; 16]; 4] {
 /// The 8x8 scans split into the four interleaved 4x4 "blocks" CAVLC transmits.
 pub static ZIGZAG8_CAVLC: [[u8; 16]; 4] = split_scan8(&ZIGZAG8_T);
 pub static FIELD8_CAVLC: [[u8; 16]; 4] = split_scan8(&FIELD8_T);
+
+/// `coded_block_pattern` by code number for video without a chroma part in it
+/// (monochrome and 4:4:4): intra, inter.
+pub static GOLOMB_CBP_LUMA: [[u8; 16]; 2] =
+    [[15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9], [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9]];
+
+/// Positions (two to a row) of the eight chroma DC coefficients of 4:2:2.
+pub static CHROMA422_DC_SCAN: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7];

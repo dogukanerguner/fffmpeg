@@ -36,8 +36,9 @@ fn run(name: &str, ext: &str, src: &str, frames: usize, enc: &str) {
     }
     let tmp = TempDir::new(name);
     let file = tmp.path(&format!("in.{ext}"));
-    encode(src, frames, &format!("-pix_fmt yuv420p {enc}"), &file)
-        .unwrap_or_else(|e| panic!("{name}: encode failed: {e}"));
+    // (4:2:0 with 8 bits unless the case says something else)
+    let format = if enc.contains("-pix_fmt") { "" } else { "-pix_fmt yuv420p " };
+    encode(src, frames, &format!("{format}{enc}"), &file).unwrap_or_else(|e| panic!("{name}: encode failed: {e}"));
     let reference = reference_yuv(&file, &tmp.path("ref.yuv"));
     let (params, packets) = read_packets(&file);
     // Once with the fastest kernels for this machine, once with the scalar reference.
@@ -166,6 +167,60 @@ cases! {
     still_slices_cavlc: "h264", STILL, 60, "-c:v libx264 -profile:v main -coder 0 -bf 2 -x264-params slice-max-mbs=57";
     still_deblock_strong: "mp4", STILL, 60, "-c:v libx264 -profile:v high -bf 2 -qp 40 -x264-params deblock=6,6";
     still_noise: "mp4", STILL_NOISE, 60, "-c:v libx264 -profile:v high -bf 3 -refs 4 -qp 34";
+    // More than 8 bits, 4:2:2 and monochrome.
+    high10_cabac: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 3 -refs 4";
+    high10_cavlc: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -bf 2";
+    high10_no_8x8dct_temporal: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 3 -x264-params 8x8dct=0:direct=temporal:b-pyramid=normal";
+    high10_weighted: "mp4", FADE, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -x264-params weightp=2:weightb=1";
+    high10_weighted_cavlc: "mp4", FADE, 40, "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -bf 0 -x264-params weightp=2";
+    high10_all_partitions: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -preset slower -x264-params partitions=all";
+    high10_scaling_lists: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -x264-params cqm=jvt";
+    high10_low_qp: "mp4", MOTION, 20, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -qp 3";
+    high10_qp_offsets: "mp4", MOTION, 20, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -crf 8 -x264-params chroma-qp-offset=-12:deblock=3,3";
+    high10_strong_deblock: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -qp 45 -x264-params deblock=6,6";
+    high10_pcm_cabac: "mp4", NOISE, 10, "-pix_fmt yuv420p10le -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high10_pcm_cavlc: "mp4", NOISE, 10, "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high10_mbaff: "mp4", I_MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4";
+    high10_mbaff_cavlc: "mp4", I_FADE, 40, "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2 -x264-params weightp=2";
+    high10_constrained_intra_mbaff: "mp4", I_NOISY, 30, "-pix_fmt yuv420p10le -c:v libx264 -flags +ildct+ilme -bf 0 -g 1";
+    high10_slices: "mp4", MOTION, 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -slices 4";
+    high10_crop: "mp4", "testsrc2=s=322x242:r=25", 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2";
+    high10_crop_left: "h264", "testsrc2=s=352x288:r=25", 12, "-pix_fmt yuv420p10le -c:v libx264 -bf 2 -bsf:v h264_metadata=crop_left=8:crop_right=6:crop_top=4:crop_bottom=10";
+    high10_size_16x16: "mp4", "testsrc2=s=16x16:r=25", 40, "-pix_fmt yuv420p10le -c:v libx264 -bf 2";
+    high422_8bit: "mp4", MOTION, 40, "-pix_fmt yuv422p -c:v libx264 -bf 3 -refs 4";
+    high422_8bit_cavlc: "mp4", MOTION, 40, "-pix_fmt yuv422p -c:v libx264 -coder 0 -bf 2";
+    high422_10bit: "mp4", MOTION, 40, "-pix_fmt yuv422p10le -c:v libx264 -bf 3 -refs 4";
+    high422_10bit_cavlc_no_8x8dct: "mp4", MOTION, 40, "-pix_fmt yuv422p10le -c:v libx264 -coder 0 -bf 2 -x264-params 8x8dct=0";
+    high422_weighted: "mp4", FADE, 40, "-pix_fmt yuv422p10le -c:v libx264 -bf 2 -x264-params weightp=2:weightb=1";
+    high422_mbaff: "mp4", I_MOTION, 40, "-pix_fmt yuv422p10le -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4";
+    high422_mbaff_cavlc: "mp4", I_MOTION, 40, "-pix_fmt yuv422p -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2";
+    high422_pcm: "mp4", NOISE, 10, "-pix_fmt yuv422p10le -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high444: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -bf 3 -refs 4";
+    high444_cavlc: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -coder 0 -bf 2";
+    high444_10bit: "mp4", MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 3 -refs 4 -preset slower";
+    high444_10bit_no_8x8dct: "mp4", MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 2 -x264-params 8x8dct=0";
+    high444_matrices: "mp4", MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -bf 2 -x264-params cqm=jvt:cb-qp-offset=4";
+    high444_weighted: "mp4", FADE, 40, "-pix_fmt yuv444p10le -c:v libx264 -bf 2 -x264-params weightp=2:weightb=1";
+    high444_mbaff: "mp4", I_MOTION, 40, "-pix_fmt yuv444p -c:v libx264 -flags +ildct+ilme -bf 3 -refs 4";
+    high444_mbaff_cavlc: "mp4", I_MOTION, 40, "-pix_fmt yuv444p10le -c:v libx264 -coder 0 -flags +ildct+ilme -bf 2";
+    high444_pcm: "mp4", NOISE, 10, "-pix_fmt yuv444p -c:v libx264 -qp 1 -bf 2 -preset slow -x264-params psy=0";
+    high444_rgb: "mp4", MOTION, 40, "-pix_fmt gbrp -c:v libx264rgb -bf 2";
+    lossless: "mp4", MOTION, 30, "-pix_fmt yuv420p -c:v libx264 -qp 0 -bf 3 -refs 3";
+    lossless_intra: "mp4", MOTION, 6, "-pix_fmt yuv420p -c:v libx264 -qp 0 -g 1 -preset veryslow";
+    lossless_ultrafast: "mp4", MOTION, 20, "-pix_fmt yuv420p -c:v libx264 -qp 0 -preset ultrafast";
+    lossless_10bit: "mp4", MOTION, 20, "-pix_fmt yuv420p10le -c:v libx264 -qp 0 -bf 2";
+    lossless_422: "mp4", MOTION, 20, "-pix_fmt yuv422p -c:v libx264 -qp 0 -bf 2 -preset slower";
+    lossless_422_cavlc: "mp4", MOTION, 20, "-pix_fmt yuv422p10le -c:v libx264 -qp 0 -coder 0 -bf 2";
+    lossless_444: "mp4", MOTION, 20, "-pix_fmt yuv444p -c:v libx264 -qp 0 -bf 2 -preset slower";
+    lossless_444_cavlc: "mp4", MOTION, 20, "-pix_fmt yuv444p10le -c:v libx264 -qp 0 -coder 0 -bf 2";
+    lossless_rgb: "mp4", MOTION, 20, "-pix_fmt gbrp -c:v libx264rgb -qp 0 -bf 2";
+    lossless_mbaff: "mp4", I_MOTION, 20, "-pix_fmt yuv420p -c:v libx264 -qp 0 -flags +ildct+ilme -bf 2";
+    lossless_noise: "mp4", NOISE, 6, "-pix_fmt yuv420p -c:v libx264 -qp 0 -bf 2";
+    high444_odd_size: "mp4", "testsrc2=s=323x243:r=25", 20, "-pix_fmt yuv444p -c:v libx264 -bf 2";
+    high422_odd_height: "mp4", "testsrc2=s=322x243:r=25", 20, "-pix_fmt yuv422p -c:v libx264 -bf 2";
+    monochrome: "mp4", MOTION, 40, "-pix_fmt gray -c:v libx264 -bf 2";
+    monochrome_cavlc: "mp4", MOTION, 40, "-pix_fmt gray -c:v libx264 -coder 0 -bf 2";
+    monochrome_10bit: "mp4", MOTION, 40, "-pix_fmt gray10le -c:v libx264 -bf 2";
     // Annex B elementary streams.
     annexb_high: "h264", MOTION, 40, "-c:v libx264 -profile:v high -bf 3 -refs 4";
     annexb_baseline: "h264", MOTION, 40, "-c:v libx264 -profile:v baseline";
@@ -218,24 +273,54 @@ cases! {
 /// Streams outside the supported scope must be refused when the decoder is created.
 #[test]
 fn unsupported_streams_are_rejected_at_construction() {
-    if !have_ffmpeg() || !have_encoder("libx264") {
-        eprintln!("skipping: ffmpeg / libx264 not found");
-        return;
-    }
-    let tmp = TempDir::new("unsupported");
-    let cases = [
-        ("high10", "-pix_fmt yuv420p10le -c:v libx264 -profile:v high10"),
-        ("yuv422", "-pix_fmt yuv422p -c:v libx264 -profile:v high422"),
-        ("yuv444", "-pix_fmt yuv444p -c:v libx264 -profile:v high444"),
-    ];
-    for (name, enc) in cases {
-        let file = tmp.path(&format!("{name}.mp4"));
-        if let Err(e) = encode(MOTION, 5, enc, &file) {
-            eprintln!("skipping {name}: {e}");
-            continue;
+    // High 4:4:4 Predictive parameter sets of a 64x48 picture, by hand: no encoder at hand writes these formats.
+    let sps = |separate_planes: bool, luma_depth: u32, chroma_depth: u32| {
+        let mut bits = String::new();
+        let ue = |bits: &mut String, v: u32| {
+            let code = format!("{:b}", v + 1);
+            bits.push_str(&"0".repeat(code.len() - 1));
+            bits.push_str(&code);
+        };
+        ue(&mut bits, 0); // seq_parameter_set_id
+        ue(&mut bits, 3); // chroma_format_idc
+        bits.push(if separate_planes { '1' } else { '0' });
+        ue(&mut bits, luma_depth - 8);
+        ue(&mut bits, chroma_depth - 8);
+        bits.push_str("00"); // neither lossless nor scaling matrices
+        ue(&mut bits, 0); // log2_max_frame_num_minus4
+        ue(&mut bits, 2); // pic_order_cnt_type
+        ue(&mut bits, 1); // max_num_ref_frames
+        bits.push('0');
+        ue(&mut bits, 3); // width and height in macroblocks, minus 1
+        ue(&mut bits, 2);
+        bits.push_str("1100"); // progressive, direct_8x8_inference, no cropping, no VUI
+        bits.push('1');
+        while bits.len() % 8 != 0 {
+            bits.push('0');
         }
-        let (params, _) = read_packets(&file);
-        match H264Decoder::new(&params) {
+        let mut nal = vec![0, 0, 0, 1, 0x67, 244, 0, 30];
+        nal.extend(bits.as_bytes().chunks(8).map(|b| b.iter().fold(0, |v, b| v << 1 | (b - b'0'))));
+        nal
+    };
+    let open = |extradata: Vec<u8>| {
+        let mut params = fffmpeg_core::CodecParameters::video(
+            fffmpeg_core::CodecId::H264,
+            64,
+            48,
+            fffmpeg_core::PixelFormat::Yuv444p,
+        );
+        params.extradata = extradata.into();
+        H264Decoder::new(&params)
+    };
+    // The same header with a format that is supported, so that the errors below are about the format.
+    open(sps(false, 8, 8)).expect("4:4:4 with 8 bits");
+    for (name, nal) in [
+        ("separate colour planes", sps(true, 8, 8)),
+        ("9 bits", sps(false, 9, 9)),
+        ("14 bits", sps(false, 14, 14)),
+        ("two depths", sps(false, 8, 10)),
+    ] {
+        match open(nal) {
             Err(fffmpeg_core::Error::Unsupported(_)) => {}
             Err(e) => panic!("{name}: expected Unsupported, got {e}"),
             Ok(_) => panic!("{name}: expected Unsupported, got a decoder"),
@@ -433,8 +518,8 @@ fn conformance_streams() {
         let (params, packets) = read_packets(&file);
         let mut supported = true;
         for threads in [1, 2, 4, 16, 0] {
-            // Monochrome, 4:2:2 and high bit depth streams are refused, at construction
-            // or at the first parameter set that says so.
+            // Streams outside the scope are refused, at construction or at the first
+            // parameter set that says so.
             let Ok(mut dec) = H264Decoder::with_threads(&params, threads) else {
                 supported = false;
                 break;

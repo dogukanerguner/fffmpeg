@@ -307,7 +307,8 @@ impl AacEncoder {
                 if q.is_some() {
                     kAudioCodecBitRateControlMode_Variable
                 } else {
-                    kAudioCodecBitRateControlMode_VariableConstrained
+                    // as in ffmpeg: constant unless a quality is asked for
+                    kAudioCodecBitRateControlMode_Constant
                 }
             }
             Some("cbr") | Some("0") => kAudioCodecBitRateControlMode_Constant,

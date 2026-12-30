@@ -1,10 +1,10 @@
 //! The decisions about pictures as a whole that only need the look-ahead: scene cuts and
 //! key pictures, runs of B pictures, and the macroblock tree. They do not depend on how
 //! earlier pictures were coded, so they can be made beside the encoding.
+use super::frame::Picture;
+use super::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 use crate::config::{Params, RateControl};
-use crate::frame::Picture;
 use crate::lookahead::{self, Est, LowRes};
-use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 use crate::par::Pool;
 use crate::ratecontrol::Planned;
 use std::collections::VecDeque;
