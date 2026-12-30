@@ -9,6 +9,8 @@
 - **H.264 with 4:2:2 and 4:4:4, without libx264** (High 4:2:2 and High 4:4:4 Predictive, 8 and 10 bits): `-pix_fmt yuv422p`, `yuv444p` and
   their 10-bit forms work with `libfffh264` in every preset. A 4:2:2 source is now encoded as 4:2:2, and 4:4:4 and RGB sources (PNG and GIF
   pictures, some filters) as 4:4:4, as libx264 does; `-pix_fmt yuv420p` gives 4:2:0, which every player takes.
+  From `veryfast` to `slow`, with four CPUs, 4:2:2 takes 0.61 to 0.78 times libx264's time on a Neoverse-N2 and 0.83 to 0.91 times on an EPYC 7763;
+  4:4:4 takes 0.62 to 0.84 times on a Neoverse-N2, but 0.90 to 1.08 times on an EPYC 9V45.
 - **Lossless H.264 without libx264**: `-qp 0`, and `-crf 0` with 8 bits, give back the source exactly, as with libx264. Before, they were the finest
   quantiser and a warning. With `-profile:v high` and the ones below it they are an error, as there.
 - **The built-in H.264 decoder takes High 10, High 4:2:2 and High 4:4:4 Predictive**, with 4:0:0 to 4:4:4, RGB and lossless, progressive and

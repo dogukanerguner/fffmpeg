@@ -624,6 +624,17 @@ all planes / SSIM). Screen content is the weak spot: in 4:2:2 at `medium` that c
 | 4:4:4, 8 bits | −35 / −43 / −54 % | −11 / −16 / −11 % | −1 / −10 / −12 % | +4 / −1 / −8 % | +1 / −2 / 0 % | −5 / −8 / −9 % | −6 / −11 / −11 % |
 | 4:4:4, 10 bits | −36 / −45 / −56 % | −11 / −16 / −12 % | 0 / −9 / −11 % | +4 / −1 / −6 % | +2 / 0 / +2 % | −4 / −7 / −6 % | −5 / −9 / −9 % |
 
+Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slow`, four CPUs, all threads, five clips in 720p and 1080p, 8 bits):
+
+| | CPU | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4:2:2 | Neoverse-N2 | 1.29 | 1.01 | 0.78 | 0.67 | 0.62 | 0.62 | 0.61 |
+| 4:2:2 | EPYC 7763 | 1.58 | 1.17 | 0.91 | 0.86 | 0.83 | 0.87 | 0.91 |
+| 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
+| 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
+
+So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
+
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
 
