@@ -23,7 +23,7 @@ use fffmpeg_core::{
     AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Orientation,
     Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -816,6 +816,17 @@ fn find_encoder(
         format.name,
         media.letter()
     )))
+}
+
+/// Does this video encoder take longer for a picture than decoding it does (an ordinary stream,
+/// not one with a very high bit rate)? Those not known to are taken for fast ones.
+fn holds_back(encoder: &str, preset: Option<&str>) -> bool {
+    match encoder {
+        "h264_videotoolbox" | "hevc_videotoolbox" => true,
+        "libx264" | "libx265" | "libfffh264" => !matches!(preset, Some("ultrafast" | "superfast" | "0" | "1")),
+        "libsvtav1" => preset.is_none_or(|p| p.parse::<u32>().is_ok_and(|p| p <= 10)),
+        _ => false,
+    }
 }
 
 fn is_text_sub(id: CodecId) -> bool {
@@ -5943,6 +5954,8 @@ fn run_plan(
     let mut graph_jobs: Vec<GraphJob> = Vec::new();
     let mut enc_rx: Vec<Vec<Option<BatchRx<EncMsg>>>> = Vec::new();
     // remember which input stream is the (single) source of each graph for metadata
+    // How many encoders that take longer than a decoder a stream goes to, as it is.
+    let mut held_back: HashMap<(usize, usize), usize> = HashMap::new();
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
     for gp in graphs {
         let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs, .. } = gp;
@@ -6243,6 +6256,11 @@ fn run_plan(
                     {
                         options.set("split", "1");
                     }
+                    if graph_jobs[graph].graph.only_formats() && holds_back(enc.name, options.get("preset")) {
+                        if let Some(src) = graph_src[graph] {
+                            *held_back.entry(src).or_insert(0) += 1;
+                        }
+                    }
                     let mut tx = BatchTx::new(tx);
                     // When this encoder is all that a decoder works for, and the graph in
                     // between only passes frames on, the pictures are dropped at the decoder
@@ -6412,6 +6430,10 @@ fn run_plan(
             };
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
             dopts.set("threads", dec_threads.to_string());
+            // (all that the pictures are for takes longer than decoding them)
+            if stream.params.codec_id == CodecId::Av1 && held_back.get(&(f, s)) == Some(&sinks.len()) {
+                dopts.set("encoder_follows", "1");
+            }
             if inp.key_only {
                 // handled in front of the decoder
                 let _ = dopts.get("skip_frame");
@@ -6938,6 +6960,13 @@ fn log_error_marker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoders_that_hold_a_decoder_back() {
+        assert!(super::holds_back("libx264", None) && super::holds_back("libx264", Some("veryfast")));
+        assert!(!super::holds_back("libx264", Some("ultrafast")) && !super::holds_back("rawvideo", None));
+        assert!(super::holds_back("libsvtav1", Some("8")) && !super::holds_back("libsvtav1", Some("12")));
+    }
 
     #[test]
     fn encoder_time_bases() {

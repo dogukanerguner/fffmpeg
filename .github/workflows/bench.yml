@@ -3,7 +3,7 @@
 # where the Linux figures come from. Shared runners are noisy (2-4 vCPUs, neighbours on
 # the same host), so read the result as an order of magnitude, not as a lab measurement.
 #
-# Run it by hand (Actions -> Bench -> Run workflow) or wait for the weekly run. The
+# Run it by hand (Actions -> Bench -> Run workflow); it has no schedule. The
 # report is written to the job summary and uploaded as the artifact `bench-<arch>`.
 name: Bench
 
@@ -30,9 +30,6 @@ on:
         description: "Run the H.264 decoder probe instead (per-tier timing, kernel timing, profile): true / false"
         required: false
         default: "false"
-  schedule:
-    # Mondays 03:17 UTC
-    - cron: "17 3 * * 1"
 
 permissions:
   contents: read

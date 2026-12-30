@@ -892,7 +892,12 @@ pub fn tier() -> u8 {
 #[cold]
 fn look() -> u8 {
     use std::arch::is_x86_feature_detected as has;
-    if has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2") {
+    let all = has!("avx512vnni") && has!("avx512bw") && has!("avx512vl") && has!("avx512f") && has!("avx2");
+    // Ice Lake lowers its clock for registers of 512 bits, for all that follows as well: a whole
+    // decoder took 6 % longer (Xeon 8370C). With them a Xeon 6975P-C and an EPYC 9V45 gain up to
+    // 2 % and a Xeon 8573C up to 7, a Xeon 6973P-C mostly loses 2 to 5. BF16, which is not used
+    // here, tells these from Ice Lake.
+    if all && has!("avx512bf16") {
         AVX512
     } else if has!("avx2") {
         AVX2
