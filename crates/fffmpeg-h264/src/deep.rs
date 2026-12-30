@@ -8,7 +8,7 @@
 //! of the deblocking filter are those of the 8-bit tables; the kernels scale them.
 //!
 //! The kernels are plain loops that the compiler vectorises. On x86-64 they are compiled
-//! a second time for AVX2.
+//! a second time for AVX2, and most of them have a hand-written version in `deep_avx2`.
 use crate::dsp::{ChromaMcFn, Dsp, QpelFn};
 
 /// A sample type.
@@ -760,6 +760,7 @@ pub fn table(base: &Dsp, depth: u8, tall: bool) -> Option<Dsp> {
     #[cfg(target_arch = "x86_64")]
     if fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Avx2 {
         pick!(avx2);
+        crate::deep_avx2::table(&mut d, depth, tall);
         return Some(d);
     }
     pick!(plain);
@@ -769,6 +770,179 @@ pub fn table(base: &Dsp, depth: u8, tall: bool) -> Option<Dsp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-written kernels compute what the plain loops do, for all depths and formats.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hand_written_kernels_match_the_plain_loops() {
+        if fffmpeg_core::cpu::tier() < fffmpeg_core::cpu::Tier::Avx2 {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed >> 16
+        };
+        const S: usize = 64;
+        const AT: usize = 16 * S + 16;
+        for (depth, tall) in [(8, false), (8, true), (10, false), (10, true), (12, false), (12, true)] {
+            let mut r = Dsp::scalar();
+            match depth {
+                8 => plain::common::<u8, 8>(&mut r, tall),
+                10 => plain::all::<10>(&mut r, tall),
+                _ => plain::all::<12>(&mut r, tall),
+            }
+            let d = table(&Dsp::scalar(), depth, tall).unwrap();
+            let (size, max) = (if depth == 8 { 1usize } else { 2 }, (1u64 << depth) - 1);
+            for round in 0..300 {
+                let base = next() % (max + 1);
+                let mut gen = || -> Vec<u16> {
+                    (0..S * S)
+                        .map(|_| match round % 4 {
+                            // Extremes, small steps around a level, anything.
+                            0 => (next() & 1) * max,
+                            1 | 2 => (base + next() % (12 << (depth - 8))).min(max),
+                            _ => next() % (max + 1),
+                        } as u16)
+                        .collect()
+                };
+                let bytes = |v: Vec<u16>| -> Vec<u16> {
+                    // (Samples of one byte lie two in a word; the buffer stays aligned.)
+                    if size == 2 {
+                        v
+                    } else {
+                        v.chunks(2).map(|c| c[0] | c[1] << 8).collect()
+                    }
+                };
+                let (dst, src) = (bytes(gen()), bytes(gen()));
+                let st = (S * size) as isize;
+                let check = |what: &str, f: &dyn Fn(*mut u8, *const u8), g: &dyn Fn(*mut u8, *const u8)| {
+                    let (mut a, mut b) = (dst.clone(), dst.clone());
+                    let s = (src.as_ptr() as *const u8).wrapping_add(AT * size);
+                    f((a.as_mut_ptr() as *mut u8).wrapping_add(AT * size), s);
+                    g((b.as_mut_ptr() as *mut u8).wrapping_add(AT * size), s);
+                    assert!(a == b, "{what}, {depth} bits, tall {tall}, round {round}");
+                };
+                // SAFETY (all calls below): the blocks and their margins of at most 8 samples lie
+                // inside the buffers of 64x64 samples.
+                let (mx, my) = ((next() % 8) as i32, (next() % 8) as i32);
+                let mut w = || (next() % 256) as i32 - 128;
+                let (w0, w1, o) = (w(), w(), w() << (depth - 8));
+                let de = (next() % 8) as i32;
+                let (al, be) = ((next() % 256) as i32, (next() % 19) as i32);
+                let tc: [i8; 4] = std::array::from_fn(|_| (next() % 27) as i8 - 1);
+                let t = tc.as_ptr();
+                if size == 2 {
+                    for f in 0..16 {
+                        let all = |d: &Dsp| {
+                            [
+                                d.put_qpel[0],
+                                d.put_qpel[1],
+                                d.put_qpel[2],
+                                d.avg_qpel[0],
+                                d.avg_qpel[1],
+                                d.avg_qpel[2],
+                                d.put_qpel_rect[0],
+                                d.put_qpel_rect[1],
+                                d.put_qpel_rect[2],
+                                d.put_qpel_rect[3],
+                                d.avg_qpel_rect[0],
+                                d.avg_qpel_rect[1],
+                                d.avg_qpel_rect[2],
+                                d.avg_qpel_rect[3],
+                            ]
+                        };
+                        for (k, (x, y)) in all(&r).into_iter().zip(all(&d)).enumerate() {
+                            check(&format!("qpel {k} {f}"), &|p, q| unsafe { x[f](p, q, st) }, &|p, q| unsafe {
+                                y[f](p, q, st)
+                            });
+                        }
+                    }
+                    for (x, y) in [(r.put_chroma, d.put_chroma), (r.avg_chroma, d.avg_chroma)] {
+                        for k in 0..3 {
+                            check(
+                                &format!("chroma {k} {mx} {my}"),
+                                &|p, q| unsafe { x[k](p, q, st, 8, mx, my) },
+                                &|p, q| unsafe { y[k](p, q, st, 8, mx, my) },
+                            );
+                        }
+                    }
+                    for k in 0..4 {
+                        check(
+                            &format!("weight {k}"),
+                            &|p, _| unsafe { r.weight[k](p, st, 8, de, w0, o) },
+                            &|p, _| unsafe { d.weight[k](p, st, 8, de, w0, o) },
+                        );
+                        check(
+                            &format!("biweight {k}"),
+                            &|p, q| unsafe { r.biweight[k](p, q, st, 8, de, w0, w1, o) },
+                            &|p, q| unsafe { d.biweight[k](p, q, st, 8, de, w0, w1, o) },
+                        );
+                    }
+                    for (n, x, y) in [
+                        ("luma_v", r.loop_luma_v, d.loop_luma_v),
+                        ("luma_h", r.loop_luma_h, d.loop_luma_h),
+                        ("chroma_v", r.loop_chroma_v, d.loop_chroma_v),
+                    ] {
+                        check(n, &|p, _| unsafe { x(p, st, al, be, t) }, &|p, _| unsafe { y(p, st, al, be, t) });
+                    }
+                    for (n, x, y) in [
+                        ("luma_intra_v", r.loop_luma_intra_v, d.loop_luma_intra_v),
+                        ("luma_intra_h", r.loop_luma_intra_h, d.loop_luma_intra_h),
+                        ("chroma_intra_v", r.loop_chroma_intra_v, d.loop_chroma_intra_v),
+                    ] {
+                        check(n, &|p, _| unsafe { x(p, st, al, be) }, &|p, _| unsafe { y(p, st, al, be) });
+                    }
+                    let cr = 24 * size;
+                    let (x, y) = (r.loop_chroma_pair_v, d.loop_chroma_pair_v);
+                    check("pair_v", &|p, _| unsafe { x(p, p.add(cr), st, al, be, t) }, &|p, _| unsafe {
+                        y(p, p.add(cr), st, al, be, t)
+                    });
+                }
+                if size == 2 || tall {
+                    let (x, y) = (r.loop_chroma_h, d.loop_chroma_h);
+                    check("chroma_h", &|p, _| unsafe { x(p, st, al, be, t) }, &|p, _| unsafe { y(p, st, al, be, t) });
+                    let (x, y) = (r.loop_chroma_intra_h, d.loop_chroma_intra_h);
+                    check("chroma_intra_h", &|p, _| unsafe { x(p, st, al, be) }, &|p, _| unsafe { y(p, st, al, be) });
+                    let cr = 24 * size;
+                    let (x, y) = (r.loop_chroma_pair_h, d.loop_chroma_pair_h);
+                    check("pair_h", &|p, _| unsafe { x(p, p.add(cr), st, al, be, t) }, &|p, _| unsafe {
+                        y(p, p.add(cr), st, al, be, t)
+                    });
+                }
+                // Coefficients as in streams, and any number at all.
+                let wild = round % 5 == 4;
+                let c: Vec<i32> =
+                    (0..64)
+                        .map(|i| {
+                            if wild {
+                                next() as i32
+                            } else {
+                                (next() % (4 << depth)) as i32 - (2 << depth) >> (i / 12)
+                            }
+                        })
+                        .collect();
+                for (n, len, x, y) in [
+                    ("idct4", 16, r.idct4_add_tr, d.idct4_add_tr),
+                    ("idct8", 64, r.idct8_add_tr, d.idct8_add_tr),
+                    ("raster idct4", 16, r.idct4_add, d.idct4_add),
+                    ("raster idct8", 64, r.idct8_add, d.idct8_add),
+                    ("dc4", 1, r.idct4_dc_add, d.idct4_dc_add),
+                    ("dc8", 1, r.idct8_dc_add, d.idct8_dc_add),
+                ] {
+                    let run = |f: crate::dsp::IdctFn, p: *mut u8| {
+                        let mut b = c[..len].to_vec();
+                        // SAFETY: as above; `b` has the coefficients of the block.
+                        unsafe { f(p, st, b.as_mut_ptr() as *mut i16) };
+                        assert!(b.iter().all(|&v| v == 0));
+                    };
+                    check(n, &|p, _| run(x, p), &|p, _| run(y, p));
+                }
+            }
+        }
+    }
 
     /// With 8 significant bits the 16-bit kernels compute what the 8-bit ones do.
     #[test]
