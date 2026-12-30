@@ -47,6 +47,14 @@
 - **Correction: the benchmark "44.1 → 48 kHz resample" did not resample.** Its input already had 48 kHz, so the figures of up to 4.9 times
   (20 times against ffmpeg 6.1.1) were those of a copy. Real ones, against ffmpeg 8.0.1: 1.9 to 2.0 times as fast on x86-64, 2.3 times on a
   Neoverse-V3, 2.7 times on a Neoverse-N2.
+- **`scripts/bench.py` checks that every job is what its label says**: codec, rate, size, frames and channels of what it reads and of what
+  both tools write, that nothing is copied where a transcode is claimed, and that neither tool uses the system's codecs unasked. A job
+  that fails gets no ratio; `--audit` runs only the checks. Found and corrected besides the resampling: on a Mac with a hardware AV1
+  decoder the AV1 job compared that with ffmpeg's software, and the frames compared for H.265 there were not those of the decoder that was
+  timed; the PSNR of MJPEG and AV1 encodes (27 dB) compared pictures with their neighbours (it is 49 and 37 dB).
+- `-c:a aac_at -b:a` encodes at a constant bit rate, ffmpeg's default (it was a constrained variable one, with files 7 % smaller).
+- `-c:v libdav1d` before `-i` (and any other name of a library) takes the decoder in software; it could end up with VideoToolbox. The
+  "Stream mapping" lines name the decoder that is used, `av1 (av1_videotoolbox)`, instead of always `native`.
 - macOS: decoding on all cores takes less memory. H.264 in 1080p on ten cores needs 106, 63 and 105 MB for three camera clips (ffmpeg:
   112, 63 and 109 MB; 129, 75 and 133 MB before). `FFFMPEG_BLOCKS=off` in the environment goes back to the system's allocator,
   `FFFMPEG_BLOCKS=check` looks for memory errors.
