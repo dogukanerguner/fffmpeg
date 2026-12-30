@@ -6207,6 +6207,10 @@ fn run_plan(
                             }
                         }
                     }
+                    if enc.name == "aac_at" && o.fo.get_for("c", st.ident) != Some(enc.name) {
+                        // The choice of this build, not of the user: the rate is that of `aac`.
+                        options.set("by_default", "1");
+                    }
                     let forced_rate = o.fo.get_for("r", st.ident).and_then(Rational::parse).filter(|r| r.is_valid());
                     let sample_fmt_req = o.fo.get_for("sample_fmt", st.ident).and_then(SampleFormat::from_name);
                     if st.media == MediaType::Audio {

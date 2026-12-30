@@ -847,6 +847,19 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// [`v8_high`] or [`v8_high_woven`].
+    pub fn v8_high(&self, tier: Tier, add: &[i16; 8], out: &mut [u8]) {
+        match self {
+            Rows::Plain(l) => v8_high(tier, l.as_slice(), add, out),
+            Rows::Woven(l) => v8_high_woven(tier, l.as_slice(), add, out),
+            Rows::Folded(l) => {
+                let both = l.as_slice().iter().flat_map(|(a, b, c)| [(*a, *c), (*b, *c)]);
+                v8_high(tier, List::collect((&[][..], 0), both).as_slice(), add, out)
+            }
+            Rows::Around(r, l) => v8_high(tier, Rows::spread(r, l).as_slice(), add, out),
+        }
+    }
+
     pub fn v16(&self, tier: Tier, round: i32, out: &mut [i16]) {
         match self {
             Rows::Plain(l) => v16(tier, l.as_slice(), round, out),
@@ -931,6 +944,48 @@ fn v8_portable(taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
             v += r[x] as i32 * *c as i32;
         }
         *o = (v >> 19).clamp(0, 255) as u8;
+    }
+}
+
+/// Vertical pass to 8 bits as swscale's x86 kernels do it: only the high halves of the
+/// products are summed up, `(sum ((row * weight) >> 16) + add[x & 7]) >> 3`, clipped.
+pub fn v8_high(tier: Tier, taps: &[VTap<'_>], add: &[i16; 8], out: &mut [u8]) {
+    let n = out.len();
+    assert!(!taps.is_empty() && taps.iter().all(|t| t.0.len() >= n));
+    let _ = tier;
+    #[cfg(target_arch = "x86_64")]
+    let done = match tier {
+        // SAFETY: every row holds `n` samples (checked above) and the CPU supports `tier`.
+        Tier::Avx2 => unsafe { x86::v8_high_avx2(taps, add, out) },
+        Tier::Scalar => 0,
+        // SAFETY: as above; SSE2 is part of the x86-64 baseline.
+        _ => unsafe { x86::v8_high_sse2(taps, add, out) },
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (x, o) in out.iter_mut().enumerate().skip(done) {
+        let v = taps.iter().fold(add[x & 7] as i32, |v, (r, c)| v + ((r[x] as i32 * *c as i32) >> 16));
+        *o = (v >> 3).clamp(0, 255) as u8;
+    }
+}
+
+/// [`v8_high`] for rows that come in pairs. The rows hold samples for a multiple of 32
+/// outputs.
+pub fn v8_high_woven(tier: Tier, taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
+    let n = out.len();
+    assert!(!taps.is_empty() && taps.iter().all(|t| t.0.len() >= 2 * n.next_multiple_of(32)));
+    let _ = tier;
+    #[cfg(target_arch = "x86_64")]
+    if tier >= Tier::Avx2 {
+        // SAFETY: the rows hold what is read (checked above) and the CPU has AVX2.
+        unsafe { x86::v8_high_woven(taps, add, out) };
+        return;
+    }
+    for (x, o) in out.iter_mut().enumerate() {
+        let v = taps.iter().fold(add[x & 7] as i32, |v, (r, c)| {
+            v + ((r[2 * x] as i32 * c[0] as i32) >> 16) + ((r[2 * x + 1] as i32 * c[1] as i32) >> 16)
+        });
+        *o = (v >> 3).clamp(0, 255) as u8;
     }
 }
 
@@ -2868,6 +2923,123 @@ mod x86 {
         };
     }
 
+    macro_rules! vertical_high {
+        ($name:ident, $feature:literal, $step:literal, $reg:ty, $load:ident, $set:ident, $mulhi:ident, $add:ident,
+         $sra:ident, $packus:ident, $store:ident, $lanes:expr, $fix:expr) => {
+            /// Whole steps of [`super::v8_high`]; returns the samples done.
+            ///
+            /// # Safety
+            /// Every row of `taps` holds `out.len()` samples; the CPU must have the feature.
+            #[target_feature(enable = $feature)]
+            pub unsafe fn $name(taps: &[VTap<'_>], add: &[i16; 8], out: &mut [u8]) -> usize {
+                let whole = out.len() / $step * $step;
+                let add: $reg = $lanes(_mm_loadu_si128(add.as_ptr() as *const __m128i));
+                for x in (0..whole).step_by($step) {
+                    let mut acc = [add; 2];
+                    for (r, c) in taps {
+                        let c = $set(*c);
+                        for (h, acc) in acc.iter_mut().enumerate() {
+                            let v = $load(r.as_ptr().add(x + h * ($step / 2)) as *const $reg);
+                            *acc = $add(*acc, $mulhi(v, c));
+                        }
+                    }
+                    let v = $packus($sra::<3>(acc[0]), $sra::<3>(acc[1]));
+                    $store(out.as_mut_ptr().add(x) as *mut $reg, $fix(v));
+                }
+                whole
+            }
+        };
+    }
+    vertical_high!(
+        v8_high_sse2,
+        "sse2",
+        16,
+        __m128i,
+        _mm_loadu_si128,
+        _mm_set1_epi16,
+        _mm_mulhi_epi16,
+        _mm_add_epi16,
+        _mm_srai_epi16,
+        _mm_packus_epi16,
+        _mm_storeu_si128,
+        |v| v,
+        |v| v
+    );
+    vertical_high!(
+        v8_high_avx2,
+        "avx2",
+        32,
+        __m256i,
+        _mm256_loadu_si256,
+        _mm256_set1_epi16,
+        _mm256_mulhi_epi16,
+        _mm256_add_epi16,
+        _mm256_srai_epi16,
+        _mm256_packus_epi16,
+        _mm256_storeu_si256,
+        |v| _mm256_broadcastsi128_si256(v),
+        |v| _mm256_permute4x64_epi64::<0b11_01_10_00>(v)
+    );
+
+    /// `N`: the number of pairs, 0 for any.
+    #[target_feature(enable = "avx2")]
+    unsafe fn v8_high_woven_fixed<const N: usize>(taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
+        let taps = if N == 0 { taps } else { &taps[..N] };
+        // the weights beside each other, so that the loop below reads nothing else
+        let mut few = [(core::ptr::null(), _mm256_setzero_si256()); N];
+        for (f, (r, c)) in few.iter_mut().zip(taps) {
+            *f = (r.as_ptr(), both(*c));
+        }
+        // (into the sums of the first rows of the pairs, which meet those of the second in the end)
+        let add = _mm256_and_si256(
+            _mm256_cvtepi16_epi32(_mm_loadu_si128(add.as_ptr() as *const __m128i)),
+            _mm256_set1_epi32(0xffff),
+        );
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let sum = |x: usize| {
+            let mut s = add;
+            let mut more = |r: *const i16, c: __m256i| {
+                s = _mm256_add_epi16(s, _mm256_mulhi_epi16(_mm256_loadu_si256(r.add(2 * x) as *const __m256i), c));
+            };
+            if N == 0 {
+                taps.iter().for_each(|(r, c)| more(r.as_ptr(), both(*c)));
+            } else {
+                few.iter().for_each(|(r, c)| more(*r, *c));
+            }
+            s
+        };
+        let block = |x: usize| {
+            let (a, b) = (_mm256_hadd_epi16(sum(x), sum(x + 8)), _mm256_hadd_epi16(sum(x + 16), sum(x + 24)));
+            let v = _mm256_packus_epi16(_mm256_srai_epi16::<3>(a), _mm256_srai_epi16::<3>(b));
+            _mm256_permutevar8x32_epi32(v, order)
+        };
+        let whole = out.len() / 32 * 32;
+        for x in (0..whole).step_by(32) {
+            _mm256_storeu_si256(out.as_mut_ptr().add(x) as *mut __m256i, block(x));
+        }
+        let rest = &mut out[whole..];
+        if !rest.is_empty() {
+            let mut last = [0u8; 32];
+            _mm256_storeu_si256(last.as_mut_ptr() as *mut __m256i, block(whole));
+            rest.copy_from_slice(&last[..rest.len()]);
+        }
+    }
+
+    /// # Safety
+    /// See [`super::v8_high_woven`]; the CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn v8_high_woven(taps: &[VPair<'_>], add: &[i16; 8], out: &mut [u8]) {
+        match taps.len() {
+            1 => v8_high_woven_fixed::<1>(taps, add, out),
+            2 => v8_high_woven_fixed::<2>(taps, add, out),
+            3 => v8_high_woven_fixed::<3>(taps, add, out),
+            4 => v8_high_woven_fixed::<4>(taps, add, out),
+            5 => v8_high_woven_fixed::<5>(taps, add, out),
+            6 => v8_high_woven_fixed::<6>(taps, add, out),
+            _ => v8_high_woven_fixed::<0>(taps, add, out),
+        }
+    }
+
     #[inline(always)]
     unsafe fn dither_sse(d: &[u8; 8]) -> (__m128i, __m128i) {
         let v = |k: usize| (d[k] as i32) << 12;
@@ -3253,6 +3425,15 @@ mod tests {
                     out.fill(0);
                     v8_woven(tier, &pairs, &dither, &mut out);
                     assert_eq!(out, want, "{taps} taps, {n} samples, {tier:?} woven");
+                    let add = [4, 6, 5, 3, 0, 9, 7, 1];
+                    let high = |x: usize| t.iter().map(|(r, c)| (r[x] as i32 * *c as i32) >> 16).sum::<i32>();
+                    let high: Vec<u8> = (0..n).map(|x| ((high(x) + add[x & 7]) >> 3).clamp(0, 255) as u8).collect();
+                    out.fill(0);
+                    v8_high(tier, &t, &add.map(|v| v as i16), &mut out);
+                    assert_eq!(out, high, "{taps} taps, {n} samples, {tier:?} high halves");
+                    out.fill(0);
+                    v8_high_woven(tier, &pairs, &add.map(|v| v as i16), &mut out);
+                    assert_eq!(out, high, "{taps} taps, {n} samples, {tier:?} high halves, woven");
                     let mut other = vec![0i16; n];
                     v16_woven(tier, &pairs, 1 << 18, &mut other);
                     assert_eq!(other, short, "{taps} taps, {n} samples, {tier:?} woven");

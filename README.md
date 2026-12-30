@@ -472,7 +472,7 @@ coded stream is **byte-identical to ffmpeg 8.1.2's** (about 140 compared cases a
 CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / MPEG-TS), so frame
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
-deterministic there), or, against ffmpeg on x86-64, when the command scales or converts pixel formats
+deterministic there), or, against ffmpeg on x86-64, with one of the few conversions that differ there
 (see the scaler under known differences). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
@@ -803,7 +803,7 @@ features, so an x86-64 build stops with a message when `nasm` is missing. To bui
 cargo test --workspace     # unit + interop tests (interop tests need ffmpeg and ffprobe on PATH; they skip otherwise)
 scripts/smoke.sh           # 36 end-to-end conversions, every output is validated by ffmpeg and ffprobe
 python3 scripts/compat.py  # runs the command-line corpus in tests/compat/ through ffmpeg and fffmpeg and compares
-python3 scripts/bench.py   # head-to-head benchmark against ffmpeg, writes the table in docs/BENCHMARKS.md
+python3 scripts/bench.py --runs 15 --out docs/BENCHMARKS.md   # head-to-head benchmark against ffmpeg; needs up to 3 GB of disk
 ```
 
 The test strategy is differential: ffmpeg produces inputs and judges outputs. Typical
@@ -1042,7 +1042,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   version lines (`libavutil …`) are not printed.
 * **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
-  encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
+  encoder. The default bit rate is next to that of `aac` (72 kb/s mono, 128 stereo, 320 for 5.1), and with
+  `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
   `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
@@ -1106,9 +1107,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   16 bits per sample in and out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
   2,393 conversions recorded from ffmpeg 8.1.2). Which ffmpeg that is:
   * On arm64, ffmpeg as it comes (compare with `-filter_threads 1`; its slice threads change some pictures).
-  * On x86-64, ffmpeg with `-sws_flags +bitexact` or `+accurate_rnd`, or with `-cpuflags 0` (checked with 8.0.1 and
-    8.1.4). By default its assembly rounds the vertical pass to 8-bit planes in a shorter way: single
-    samples differ by 1, 56 to 74 dB PSNR. Outputs in RGB, NV12 and with more than 8 bits are equal without flags.
+  * On x86-64, ffmpeg as it comes as well, for scaled YUV and gray with 8 bits: its assembly rounds the vertical pass in a
+    shorter way, and so do we there (`sws_vectors_x86.txt` in the same place: 750 conversions recorded from ffmpeg 8.0.1; 8.1.4, 9.1
+    and a development version of 2026-12-29 give the same, but for packed 4:2:2 whose width is not a multiple of 16 from 9.1 on). The pictures of the two architectures therefore
+    differ in single samples by 1 (56 to 74 dB PSNR). `accurate_rnd` or `bitexact` in the `flags` of `scale` gives the
+    portable result, as in ffmpeg. Not equal on x86-64: `flags=fast_bilinear`, and NV12 and packed or RGB outputs made from more than 8 bits.
   * Two conversions without scaling have one arithmetic in each of ffmpeg's versions; we use the one of
     arm64: `yuv420p` / `yuv422p` to 8-bit RGB (up to 3 from x86-64 or C) and `bgr24` to `yuv420p` (up to 1).
 
