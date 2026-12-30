@@ -1460,6 +1460,10 @@ fn build_plan(
                     let prefix = fo.get_for("passlogfile", ident).unwrap_or("ffmpeg2pass");
                     let file = format!("{prefix}-{}.log", streams.len());
                     if let Err(e) = std::fs::File::create(&file) {
+                        if !fffmpeg_core::flog::enabled(fffmpeg_core::flog::ERROR) {
+                            return Err(Error::Io(e));
+                        }
+                        // the exit status is another one once ffmpeg has written this line
                         let why = crate::fail::describe(&Error::Io(e)).0;
                         say(format!("{c} Cannot write log file '{file}' for pass-1 encoding: {why}"), false);
                         return Err(Error::arg("Inappropriate ioctl for device"));

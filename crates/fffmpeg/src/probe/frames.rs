@@ -243,6 +243,8 @@ pub struct FrameOut {
     pub pict_type: char,
     pub interlaced: bool,
     pub top_field_first: bool,
+    /// Half pictures to show in addition.
+    pub repeat_pict: i64,
     pub nb_samples: i64,
     pub tags: Vec<(String, String)>,
     pub side_data: Vec<SideData>,
@@ -265,6 +267,8 @@ pub struct FrameMaker {
     /// Unregistered user data in the configuration record: ffmpeg's HEVC decoder attaches
     /// it to every frame.
     hevc_user_data: bool,
+    /// MPEG-2: the sequence has no interlaced pictures.
+    progressive_sequence: bool,
 }
 
 impl FrameMaker {
@@ -298,6 +302,7 @@ impl FrameMaker {
             reskip: 0,
             hevc_pps: Default::default(),
             hevc_user_data: false,
+            progressive_sequence: false,
         };
         if s.codec_id == CodecId::Hevc {
             use super::hevc;
@@ -426,6 +431,37 @@ impl FrameMaker {
                 f.key = irap || (p.key && f.pict_type == 'I');
                 if user_data {
                     f.side_data.push(SideData::Other("H.26[45] User Data Unregistered SEI message".into()));
+                }
+            }
+            CodecId::Mpeg1Video | CodecId::Mpeg2Video => {
+                let mut at = 0;
+                while let Some(i) = p.data[at..].windows(4).position(|w| w[..3] == [0, 0, 1]) {
+                    at += i + 4;
+                    match (p.data[at - 1], &p.data[at..]) {
+                        (0x00, [_, b, ..]) => {
+                            f.pict_type = match b >> 3 & 7 {
+                                1 => 'I',
+                                2 => 'P',
+                                3 => 'B',
+                                _ => f.pict_type,
+                            };
+                        }
+                        (0xb5, [a, b, ..]) if a >> 4 == 1 => self.progressive_sequence = b & 8 != 0,
+                        (0xb5, [a, _, c, d, e, ..]) if a >> 4 == 8 => {
+                            let (top, repeat) = (d & 0x80 != 0, d & 2 != 0);
+                            // (a picture that is only a top field)
+                            f.top_field_first = top || c & 3 == 1;
+                            f.interlaced = e & 0x80 == 0 && !self.progressive_sequence;
+                            f.repeat_pict = match (repeat, self.progressive_sequence) {
+                                (false, _) => 0,
+                                (true, true) => 2 + 2 * i64::from(top),
+                                (true, false) => i64::from(!f.interlaced),
+                            };
+                            // the slices follow
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             CodecId::Vp9 => {

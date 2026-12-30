@@ -36,7 +36,8 @@
 - PCM with 20 and 24 bits in program streams (DVD) is read; before, it was left out.
 - MPEG-4 and MPEG-1 video with B pictures from a Matroska file keeps its order when it is copied to another container.
 - Interlaced MPEG-2 without a known field order is coded bottom field first, as by ffmpeg.
-- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in Matroska.
+- WMA in WAV files is read in packets of ffmpeg's size, and `ffprobe` shows ffmpeg's decoding times for MPEG-1, MPEG-2 and MPEG-4 in
+  Matroska, and the picture types and field order of MPEG-1/2 frames.
 - `creation_time` of the input is no longer copied to the output unless `-map_metadata` asks for it, as in ffmpeg.
 - AVI files keep the codec tag of the input (`XVID`, `avc1`, `jpeg`, …) where it means the same codec there, as in ffmpeg.
 - Damaged MPEG-1/2 streams give the same pictures with any number of threads.
