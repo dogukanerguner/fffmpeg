@@ -41,6 +41,7 @@ struct Built {
 #[derive(Clone, Copy, Default)]
 struct Stamp {
     pts: Option<i64>,
+    dts: Option<i64>,
     duration: i64,
     time_base: Rational,
 }
@@ -75,6 +76,8 @@ pub struct Mpeg4Decoder {
     free: Vec<(Planes, Parsed)>,
     /// The later reference, which waits for the pictures shown before it.
     held: Option<Frame>,
+    /// Packets can hold a B picture that belongs to the next one.
+    packed: bool,
     /// A second picture of a packet, which belongs to the time of the next one.
     left: Vec<u8>,
     out: VecDeque<Result<Frame>>,
@@ -126,6 +129,7 @@ impl Mpeg4Decoder {
             used: Vec::new(),
             free: Vec::new(),
             held: None,
+            packed: false,
             left: Vec::new(),
             out: VecDeque::new(),
             pool: (threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()).flatten(),
@@ -153,13 +157,19 @@ impl Mpeg4Decoder {
     }
 
     fn packet(&mut self, packet: &Packet) -> Result<()> {
-        let stamp = Stamp { pts: packet.pts, duration: packet.duration, time_base: packet.time_base };
-        let before = if self.left.is_empty() {
-            Ok(())
-        } else {
-            let left = std::mem::take(&mut self.left);
-            self.units(&left, stamp)
-        };
+        let stamp = Stamp { pts: packet.pts, dts: packet.dts, duration: packet.duration, time_base: packet.time_base };
+        if self.left.is_empty() {
+            return self.units(&packet.data, stamp);
+        }
+        let left = std::mem::take(&mut self.left);
+        let before = self.units(&left, stamp);
+        // a B picture waits in its turn; one that is not coded only fills the place of the one
+        // that was in the packet before
+        let coded = units(&packet.data).iter().find(|u| u.0 == PICTURE).and_then(|u| packet.data.get(u.1 + 4));
+        if coded.is_some_and(|b| b >> 6 == 2) {
+            self.left.extend_from_slice(&packet.data);
+            return before;
+        }
         before.and(self.units(&packet.data, stamp))
     }
 
@@ -175,12 +185,17 @@ impl Mpeg4Decoder {
                     Ok(l) => trouble = trouble.and(self.layer(l)),
                     Err(e) => return Err(e),
                 },
-                USER => self.habits = Habits::of(unit).unwrap_or(self.habits),
+                USER => {
+                    self.habits = Habits::of(unit).filter(|h| h.rank >= self.habits.rank).unwrap_or(self.habits);
+                    self.packed |= header::packed(unit);
+                }
                 0xb3 => self.clock.group(&mut b),
                 PICTURE => {
                     pictures += 1;
                     if pictures == 2 {
-                        self.left = data[from..].to_vec();
+                        if self.packed {
+                            self.left = data[from..].to_vec();
+                        }
                         break;
                     }
                     trouble = trouble.and(self.picture(unit, stamp));
@@ -272,16 +287,24 @@ impl Mpeg4Decoder {
         let mut whole = true;
         for t in tasks {
             whole &= !t.built.parsed.get().is_some_and(|p| p.damaged);
-            let f = self.frame(&t);
+            let mut f = self.frame(&t);
             // (as many as wait to be written somewhere)
             if self.used.len() > 2 * TOGETHER {
                 self.used.remove(0);
             }
             self.used.push(t.built.clone());
             if t.pic.kind == Kind::B || t.layer.low_delay {
+                // (which packet a picture was in says little about its time then: it is that of
+                // the packet that brings it out)
+                if let (true, Frame::Video(f)) = (self.packed, &mut f) {
+                    f.pts = t.stamp.dts;
+                }
                 self.out.extend(self.held.take_if(|_| t.layer.low_delay).map(Ok));
                 self.out.push_back(Ok(f));
-            } else if let Some(before) = self.held.replace(f) {
+            } else if let Some(mut before) = self.held.replace(f) {
+                if let (true, Frame::Video(f)) = (self.packed, &mut before) {
+                    f.pts = t.stamp.dts;
+                }
                 self.out.push_back(Ok(before));
             }
         }
@@ -396,6 +419,9 @@ impl Decoder for Mpeg4Decoder {
             let left = std::mem::take(&mut self.left);
             let last = self.units(&left, Stamp::default());
             let done = self.finish_tasks().and(last);
+            if let (true, Some(Frame::Video(f))) = (self.packed, &mut self.held) {
+                f.pts = None;
+            }
             self.out.extend(self.held.take().map(Ok));
             // (behind the pictures: some stop reading at an error)
             self.out.extend(done.err().map(Err));

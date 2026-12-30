@@ -39,6 +39,8 @@ pub(super) struct Habits {
     pub fields: bool,
     /// Pictures go on beyond what is shown, not beyond the last macroblock.
     pub edge: bool,
+    /// Which name counts if there are several.
+    pub rank: u8,
 }
 
 impl Habits {
@@ -46,7 +48,7 @@ impl Habits {
     /// which one is taken for the first.
     pub fn of_tag(tag: u32) -> Habits {
         match &tag.to_le_bytes().map(|c| c.to_ascii_uppercase()) {
-            b"XVID" | b"XVIX" | b"RMP4" => Habits { xvid: true, chroma: 1, fields: false, edge: true },
+            b"XVID" | b"XVIX" | b"RMP4" => Habits { xvid: true, chroma: 1, fields: false, edge: true, rank: 0 },
             _ => Habits::default(),
         }
     }
@@ -59,10 +61,16 @@ impl Habits {
         };
         if let Some(rest) = user.strip_prefix(b"XviD") {
             let (build, _) = number(rest)?;
-            return Some(Habits { xvid: true, chroma: u8::from(build <= 1), fields: false, edge: build <= 12 });
+            return Some(Habits {
+                xvid: true,
+                chroma: u8::from(build <= 1),
+                fields: false,
+                edge: build <= 12,
+                rank: 3,
+            });
         }
         if let Some(rest) = user.strip_prefix(b"Lavc") {
-            return number(rest).map(|_| Habits::default());
+            return number(rest).map(|_| Habits { rank: 1, ..Habits::default() });
         }
         let rest = user.strip_prefix(b"DivX")?;
         let (version, n) = number(rest)?;
@@ -74,8 +82,15 @@ impl Habits {
             503.. => 2,
             _ => 0,
         };
-        Some(Habits { xvid: false, chroma, fields: true, edge: version < 500 })
+        Some(Habits { xvid: false, chroma, fields: true, edge: version < 500, rank: 2 })
     }
+}
+
+/// Whether the user data are those of DivX with a `p` at the end, for packed B pictures. (Xvid
+/// writes them, too, when it packs.)
+pub(super) fn packed(user: &[u8]) -> bool {
+    let end = user.iter().position(|&c| c == 0).unwrap_or(user.len());
+    user.starts_with(b"DivX") && Habits::of(user).is_some() && user[..end].ends_with(b"p")
 }
 
 fn unsupported(what: &str) -> Error {

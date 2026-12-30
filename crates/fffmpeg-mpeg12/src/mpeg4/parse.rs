@@ -184,7 +184,17 @@ impl<'a> Parser<'a> {
             }
             // go on at the next marker
             match self.next_packet(&mut b, reached) {
-                Some(next) => at = next,
+                Some(next) => {
+                    // (what the picture behind has skipped is not in the stream, not even as such)
+                    if let (Kind::B, Some(behind)) = (self.pic.kind, self.behind) {
+                        for i in reached..next {
+                            if behind[i].flags & (SKIPPED | GLOBAL) == SKIPPED {
+                                self.out.blocks[i].flags = DIRECTION[0] | SKIPPED | THERE;
+                            }
+                        }
+                    }
+                    at = next;
+                }
                 None => break,
             }
         }
