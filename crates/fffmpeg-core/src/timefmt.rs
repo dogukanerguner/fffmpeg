@@ -120,6 +120,34 @@ pub fn strftime_now(fmt: &str) -> String {
     strftime_at(fmt, now, local_offset())
 }
 
+/// `2020-01-02T03:04:05Z` (or with a space, fractions, no zone) → seconds since 1970.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (mut hh, mut mm, mut ss) = (0, 0, 0);
+    if b.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
+        hh = num(11..13)?;
+        mm = num(14..16)?;
+        ss = num(17..19)?;
+    }
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // days from civil (Howard Hinnant's algorithm)
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +165,12 @@ mod tests {
         assert_eq!(strftime_at("%F", -1, 0), "1969-12-31");
         assert_eq!(parse_utc_offset("-0530"), Some(-19800));
         assert_eq!(parse_utc_offset("0530"), None);
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(parse_date("1970-01-02T00:00:00Z"), Some(86400));
+        assert_eq!(parse_date("2020-01-02 03:04:05"), Some(1_577_934_245));
+        assert_eq!(parse_date("yesterday"), None);
     }
 }

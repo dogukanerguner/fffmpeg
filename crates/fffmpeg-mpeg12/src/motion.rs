@@ -142,6 +142,17 @@ impl Search<'_> {
             self.four(v, [0, 1, 2, 3].map(|k| i + k < n), &mut best, &mut cost);
             i += 4;
         }
+        if cost >= 2 * POOR {
+            // nothing near is like it: things that move fast up or down (a little better is chance)
+            let (mut far, mut less) = (best, cost - cost / 4);
+            for d in [[32, 64], [96, 128]] {
+                let v = [[0, d[0]], [0, -d[0]], [0, d[1]], [0, -d[1]]];
+                self.four(v, v.map(inside), &mut far, &mut less);
+            }
+            if far != best {
+                (best, cost) = (far, less);
+            }
+        }
         // downhill: with a poor match by wide crosses as long as they help, then by a narrow one
         for step in [8, 4, 2] {
             if step > 2 && cost < POOR {

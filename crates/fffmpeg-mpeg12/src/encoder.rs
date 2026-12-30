@@ -2,6 +2,7 @@
 use crate::bits::Writer;
 use crate::code::{frame, plan, Found, Settings};
 use crate::header::{Matrices, Picture, Scan, Sequence, FRAME};
+use crate::passes::{self, Limits, Plan, Seen};
 use crate::rate::{Rate, Wishes};
 use crate::slice::{shifts, Planes};
 use crate::tables::{FRAME_RATES, ZIGZAG};
@@ -12,6 +13,7 @@ use fffmpeg_core::{
     Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Arc;
 
 pub static FORMATS: &[PixelFormat] = &[PixelFormat::Yuv420p, PixelFormat::Yuv422p];
@@ -65,6 +67,8 @@ pub struct Mpeg12Encoder {
     headers: Headers,
     settings: Settings,
     rate: Rate,
+    /// Where the first of two passes writes to.
+    notes: Option<std::io::BufWriter<std::fs::File>>,
     time_base: Rational,
     frame_duration: i64,
     /// Distance of the key pictures, B pictures between two others.
@@ -92,6 +96,8 @@ pub struct Mpeg12Encoder {
     first: bool,
     pool: Option<rayon::ThreadPool>,
     out: VecDeque<Packet>,
+    /// What went wrong with the notes.
+    failed: Option<std::io::Error>,
     eof: bool,
     /// What the pictures look like to a decoder.
     #[cfg(test)]
@@ -255,8 +261,28 @@ impl Mpeg12Encoder {
             step: o.get_parsed::<f64>("qdiff")?.unwrap_or(3.0).max(0.0),
             buffer: max_rate.map(|m| (m, buffer * 16384.0)),
             constant,
+            whole: !coarse,
         };
-        let books = Rate::new(wishes);
+        let pass = number("pass", 0..=i64::MAX, 0)?;
+        let file = o.get("stats").unwrap_or("ffmpeg2pass-0.log");
+        let mut plan = None;
+        if pass & 2 != 0 {
+            let text = std::fs::read(file)
+                .map_err(|e| bad(format!("error reading log file '{file}' for pass-2 encoding: {e}")))?;
+            let even = o.get_parsed::<f64>("qcomp")?.unwrap_or(0.5).clamp(0.0, 1.0);
+            let each = bit_rate.min(max_rate.unwrap_or(bit_rate)) / fps;
+            let limits = Limits { each, qmin, qmax, even };
+            plan = Some(Plan::new(&String::from_utf8_lossy(&text), limits).map_err(|e| bad(format!("{file}: {e}")))?);
+        }
+        let notes = if pass & 1 != 0 {
+            let f = std::fs::File::create(file).map_err(|e| bad(format!("cannot write log file '{file}': {e}")))?;
+            let mut f = std::io::BufWriter::new(f);
+            f.write_all(passes::title().as_bytes())?;
+            Some(f)
+        } else {
+            None
+        };
+        let books = Rate::new(wishes, plan);
         let per_second = (fps.round() as u64).max(1);
         let label = o.get("gop_timecode").or_else(|| o.get("timecode"));
         let (time_code, drop) = match label {
@@ -325,6 +351,7 @@ impl Mpeg12Encoder {
                 parallel: workers > 1 && across * down >= 200,
             },
             rate: books,
+            notes,
             frame_duration: rescale(1, Rational::new(rate.den, rate.num), time_base).max(1),
             time_base,
             distance,
@@ -345,6 +372,7 @@ impl Mpeg12Encoder {
             first: true,
             pool: (threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()).flatten(),
             out: VecDeque::new(),
+            failed: None,
             eof: false,
             #[cfg(test)]
             seen: Default::default(),
@@ -489,7 +517,13 @@ impl Mpeg12Encoder {
             return;
         };
         let n = new.number;
-        let due = self.key.is_none_or(|k| n >= k + self.distance);
+        // the second of two passes does as the first one
+        let planned = self.rate.plan().and_then(|p| p.kind(n));
+        if planned == Some(3) {
+            return self.waiting.push_back(new);
+        }
+        let forced = planned.map_or(forced, |k| k == 1);
+        let due = planned.is_none() && self.key.is_none_or(|k| n >= k + self.distance);
         if forced || due && (self.waiting.len() == self.between || self.key.is_none()) {
             if self.closed {
                 // nothing is predicted across the border
@@ -502,7 +536,7 @@ impl Mpeg12Encoder {
             self.group = self.waiting.front().map_or(n, |w| w.number);
             self.code(new, 1);
             self.code_waiting();
-        } else if self.waiting.len() == self.between {
+        } else if planned.is_some() || self.waiting.len() == self.between {
             self.code(new, 2);
             self.code_waiting();
         } else {
@@ -522,7 +556,7 @@ impl Mpeg12Encoder {
         let refs = [self.refs[if kind == 3 { 0 } else { 1 }].clone(), self.refs[1].clone().filter(|_| kind == 3)];
         let mut set = self.settings;
         // the search weighs its vectors with the quantiser that is likely
-        set.quantiser = code_of(self.rate.likely(kind), pic.coarse);
+        set.quantiser = code_of(self.rate.likely(new.number, kind), pic.coarse);
         // (a P picture looks at the last one of its kind only)
         let none = Found::default();
         let before = match kind {
@@ -539,10 +573,10 @@ impl Mpeg12Encoder {
         let run = || {
             let refs = [refs[0].as_deref(), refs[1].as_deref()];
             let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, apart, &set);
-            if kind == 2 && choices.iter().filter(|c| c.strange).count() as f64 > limit {
+            if kind == 2 && self.rate.plan().is_none() && choices.iter().filter(|c| c.strange).count() as f64 > limit {
                 return None;
             }
-            let mut q = self.rate.quantiser(kind, variance);
+            let mut q = self.rate.quantiser(new.number, kind, variance);
             loop {
                 let set = Settings { quantiser: code_of(q, pic.coarse), ..set };
                 let coded = frame(&self.seq, &pic, &self.scan, &new.planes, refs, choices.clone(), &set, room);
@@ -573,7 +607,15 @@ impl Mpeg12Encoder {
         self.picture_header(&mut w, &pic, new.number - self.group);
         w.bytes(&coded.data);
         let mut data = w.finish();
-        let fill = self.rate.coded(kind, q, variance, data.len() as f64 * 8.0);
+        let quantiser = if pic.coarse { q } else { f64::from(code_of(q, false)) };
+        let bits = data.len() as f64 * 8.0;
+        let seen = Seen { number: new.number, kind, quantiser, bits, texture: coded.texture as f64 };
+        if let Some(f) = &mut self.notes {
+            if let Err(e) = f.write_all(passes::line(&seen).as_bytes()) {
+                self.failed.get_or_insert(e);
+            }
+        }
+        let fill = self.rate.coded(&seen, variance);
         // (zeros may stand before any start code)
         data.resize(data.len() + (fill / 8.0).ceil() as usize, 0);
         // (one picture earlier than it is shown even without B pictures, as from ffmpeg)
@@ -731,6 +773,9 @@ impl Encoder for Mpeg12Encoder {
         let Frame::Video(v) = frame else {
             return Err(Error::arg("mpeg2video: expected a video frame"));
         };
+        if self.rate.plan().is_some_and(|p| p.kind(self.count).is_none()) {
+            return Err(Error::arg("mpeg2video: Input is longer than 2-pass log file"));
+        }
         let planes = self.load(v)?;
         let known = v.time_base.num > 0 && v.time_base.den > 0;
         let pts = match v.pts {
@@ -757,7 +802,7 @@ impl Encoder for Mpeg12Encoder {
         let new = Waiting { planes, pts, duration, number: self.count };
         self.count += 1;
         self.arrive(Some((new, forced)));
-        Ok(())
+        self.failed.take().map_or(Ok(()), |e| Err(e.into()))
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
@@ -772,6 +817,9 @@ impl Encoder for Mpeg12Encoder {
         if !self.eof {
             self.arrive(None);
             self.eof = true;
+            if let Some(mut f) = self.notes.take() {
+                f.flush()?;
+            }
         }
         Ok(())
     }
@@ -811,6 +859,9 @@ mod tests {
         let mut cfg = EncoderConfig::new(params, Rational::new(1, 25));
         for o in options.split_whitespace() {
             let (k, v) = o.split_once('=').unwrap();
+            if k == "b" {
+                cfg.params.bit_rate = parse_size(v).unwrap() as u64;
+            }
             cfg.options.set(k, v);
         }
         Mpeg12Encoder::new(&cfg)
@@ -895,6 +946,30 @@ mod tests {
         // smaller than a macroblock, and wider than a skip can reach
         round_trip(Mpeg1Video, Yuv420p, 5, 3, "q=2 bf=2");
         round_trip(Mpeg2Video, Yuv420p, 1000, 18, "q=20 bf=2 flags=+ildct+ilme");
+    }
+
+    #[test]
+    fn the_second_pass_does_as_the_first() {
+        use {CodecId::Mpeg2Video, PixelFormat::Yuv420p};
+        let file = std::env::temp_dir().join(format!("fffmpeg-mpeg12-passes-{}", std::process::id()));
+        let stats = format!("stats={}", file.to_str().unwrap());
+        let kinds =
+            |packets: Vec<Packet>| -> Vec<(Option<i64>, bool)> { packets.iter().map(|p| (p.pts, p.key)).collect() };
+        let one = "q=3 bf=2 force_key_frames=0.2";
+        let first = kinds(round_trip(Mpeg2Video, Yuv420p, 176, 144, one));
+        assert_eq!(kinds(round_trip(Mpeg2Video, Yuv420p, 176, 144, &format!("{one} pass=1 {stats}"))), first);
+        // (the types come from the file, whatever the options say)
+        assert_eq!(kinds(round_trip(Mpeg2Video, Yuv420p, 176, 144, &format!("pass=2 {stats} b=2M"))), first);
+        let mut e = encoder(Mpeg2Video, Yuv420p, 176, 144, &format!("pass=3 {stats} b=2M")).unwrap();
+        for n in 0..15 {
+            e.send_frame(&Frame::Video(picture(Yuv420p, 176, 144, n))).unwrap();
+        }
+        assert!(e.send_frame(&Frame::Video(picture(Yuv420p, 176, 144, 15))).is_err());
+        drop(e);
+        std::fs::write(&file, "something else\n").unwrap();
+        assert!(encoder(Mpeg2Video, Yuv420p, 176, 144, &format!("pass=2 {stats} b=2M")).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(encoder(Mpeg2Video, Yuv420p, 176, 144, &format!("pass=2 {stats} b=2M")).is_err());
     }
 
     #[test]

@@ -103,6 +103,38 @@ fn aac_encode_stereo_matches_source() {
     }
 }
 
+/// Bit rates of ffmpeg 8.1.2's `aac_at` with none asked for, in kbit/s: 128, or the nearest one
+/// that AudioToolbox has for the rate, the channels and the profile.
+#[test]
+fn aac_default_bit_rates_are_ffmpegs() {
+    let reg = registry();
+    let make = reg.encoder_by_name("aac_at").unwrap().encoder.unwrap();
+    let kbit = |rate: u32, ch: u16, opts: &[(&str, &str)]| {
+        let enc = make(&aac_config(rate, ch, opts)).unwrap();
+        (enc.params().bit_rate / 1000, enc.params().profile)
+    };
+    for (rate, profile, want) in [
+        (16000, "aac_low", [(1, 48), (2, 96), (6, 128)]),
+        (44100, "aac_low", [(1, 128), (2, 128), (6, 160)]),
+        (48000, "aac_low", [(1, 128), (2, 128), (6, 160)]),
+        (44100, "aac_he", [(1, 40), (2, 80), (6, 128)]),
+        (48000, "aac_he", [(1, 40), (2, 80), (6, 128)]),
+    ] {
+        for (ch, want) in want {
+            assert_eq!(kbit(rate, ch, &[("profile", profile)]).0, want, "{rate} Hz, {ch} channels, {profile}");
+        }
+    }
+    for rate in [44100, 48000] {
+        assert_eq!(kbit(rate, 2, &[("profile", "aac_he_v2")]), (48, Some(28)));
+        // one channel has no parametric stereo
+        assert_eq!(kbit(rate, 1, &[("profile", "aac_he_v2")]), (40, Some(4)));
+        // in place of the native encoder: next to its 69, 128 and 341
+        for (ch, want) in [(1, 72), (2, 128), (6, 320)] {
+            assert_eq!(kbit(rate, ch, &[("by_default", "1")]).0, want, "{rate} Hz, {ch} channels");
+        }
+    }
+}
+
 #[test]
 fn aac_encode_rates_channels_and_modes() {
     if !have_ffmpeg() {

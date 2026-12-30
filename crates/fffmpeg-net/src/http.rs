@@ -250,6 +250,11 @@ fn status_error(url: &str, code: u16, text: &str) -> io::Error {
     io::Error::new(kind, format!("{url}: server returned HTTP {code}{text}"))
 }
 
+/// Has the server answered with this status?
+pub(crate) fn is_status(e: &io::Error, code: u16) -> bool {
+    e.to_string().contains(&format!("server returned HTTP {code}"))
+}
+
 /// Was this error produced by an HTTP status (as opposed to the transport)?
 fn is_status_error(e: &io::Error) -> bool {
     e.to_string().contains("server returned HTTP")

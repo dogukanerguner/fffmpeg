@@ -66,7 +66,6 @@ fn io_parts(e: &std::io::Error) -> (String, u8) {
 pub fn describe(e: &Error) -> (String, u8) {
     match e {
         Error::Io(io) => io_parts(io),
-        Error::InvalidData(_) => (String::from("Invalid data found when processing input"), 183),
         Error::Unsupported(_) => (String::from("Not yet implemented in FFFmpeg, patches welcome"), 176),
         Error::NotFound(m) => {
             let l = m.to_ascii_lowercase();
@@ -93,6 +92,7 @@ pub fn describe(e: &Error) -> (String, u8) {
         Error::InvalidArgument(m) if m.starts_with("filter '") && m.contains("out of range [") => {
             (String::from("Result too large"), 222)
         }
+        Error::InvalidArgument(m) if m.contains("asf: packet_size") => (String::from("Result too large"), 222),
         // a muxer that refuses its streams (ENOSYS)
         Error::InvalidArgument(m)
             if m.contains("Could not write header") && m.ends_with("Function not implemented") =>
@@ -100,11 +100,18 @@ pub fn describe(e: &Error) -> (String, u8) {
             (String::from("Function not implemented"), 178)
         }
         // (EPERM)
+        Error::InvalidArgument(m) | Error::InvalidData(m)
+            if m.ends_with("Input is longer than 2-pass log file")
+                || m.ends_with("bitrate too low for this video with these parameters") =>
+        {
+            (String::from("Operation not permitted"), 255)
+        }
         Error::InvalidArgument(m)
             if m.contains("mxf: only 48khz") || m.contains("mxf: there must be exactly one video stream") =>
         {
             (String::from("Operation not permitted"), 255)
         }
+        Error::InvalidData(_) => (String::from("Invalid data found when processing input"), 183),
         Error::InvalidArgument(_) => (String::from("Invalid argument"), 234),
         Error::Eof => (String::from("End of file"), 187),
         Error::Again => (String::from("Resource temporarily unavailable"), 221),
