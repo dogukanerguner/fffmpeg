@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
+  time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
+  and 1080p took 0.68, 0.59 and 0.53 times the time they took before at `veryfast`, `superfast` and `ultrafast`; that is 0.51, 0.64 and 0.99
+  times libx264's time (best of five runs, ten threads each). The stream is still the same for every number of threads. It is not the one of the version before.
+- **It is faster on x86-64**: the macroblock code has an AVX2 version, and the 8x8 transform is vector code there, too. With one thread, 4:4:4 takes 7 to
+  9 % less CPU time from `veryfast` to `medium` on an EPYC 7763 and an EPYC 9V74, 10 bits 3 to 4 % less on the latter.
+  With four CPUs of an EPYC 9V45, 4:4:4 now takes 0.94, 0.86 and 0.84 times libx264's time at `veryfast`, `faster` and `medium` (1.08, 1.02 and 1.02 before).
+- **At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures are larger than libx264's, and better**: see the README.
+- **Correction to the README of 0.7.1**: it said that a synthetic pattern in 4:2:2 and 4:4:4 needs 16 and 43 % more bits than with libx264 at the
+  same PSNR. The PSNR was taken from pictures that did not belong together; the larger files were 1.7 and 2.3 dB better.
+
+## 0.7.1 — 2026-12-30
+
+- WHIP: when the server begins the DTLS handshake, the first pictures could overtake our last message of it and were lost.
 - **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
   at 640x360 and 960x540) and, in 720p and 1080p on four CPUs, 0.52 to 0.67 times its time on a Neoverse-N2 and 0.78 to 0.94 times on an EPYC 7763.
@@ -11,14 +25,6 @@
   pictures, some filters) as 4:4:4, as libx264 does; `-pix_fmt yuv420p` gives 4:2:0, which every player takes.
   From `veryfast` to `slow`, with four CPUs, 4:2:2 takes 0.61 to 0.78 times libx264's time on a Neoverse-N2 and 0.83 to 0.91 times on an EPYC 7763;
   4:4:4 takes 0.62 to 0.84 times on a Neoverse-N2, but 0.90 to 1.08 times on an EPYC 9V45.
-- **The built-in H.264 encoder uses many cores better.** At a constant quality (`-crf`, `-qp`, without `-maxrate`) it codes several pictures at a
-  time, each some rows behind the ones it refers to. On a Mac with 10 cores that had other work to do, three clips in 720p
-  and 1080p took 0.68, 0.59 and 0.53 times the time they took before at `veryfast`, `superfast` and `ultrafast`; that is 0.51, 0.64 and 0.99
-  times libx264's time (best of five runs, ten threads each). The stream is still the same for every number of threads. It is not the one of the version before.
-- **It is faster on x86-64**: the macroblock code has an AVX2 version, and the 8x8 transform is vector code there, too. With one thread, 4:4:4 takes 7 to
-  9 % less CPU time from `veryfast` to `medium` on an EPYC 7763 and an EPYC 9V74, 10 bits 3 to 4 % less on the latter.
-  With four CPUs of an EPYC 9V45, 4:4:4 now takes 0.94, 0.86 and 0.84 times libx264's time at `veryfast`, `faster` and `medium` (1.08, 1.02 and 1.02 before).
-- **At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures are larger than libx264's, and better**: see the README.
 - **Lossless H.264 without libx264**: `-qp 0`, and `-crf 0` with 8 bits, give back the source exactly, as with libx264. Before, they were the finest
   quantiser and a warning. With `-profile:v high` and the ones below it they are an error, as there.
 - **The built-in H.264 decoder takes High 10, High 4:2:2 and High 4:4:4 Predictive**, with 4:0:0 to 4:4:4, RGB and lossless, progressive and
