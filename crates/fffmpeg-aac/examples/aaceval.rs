@@ -1,6 +1,9 @@
 //! Development tool: objective comparison of a decoded signal against its reference.
 //!
-//! `aaceval <ref.f32> <test.f32> <channels> <delay_samples> [sample_rate]`
+//! `aaceval <ref.f32> <test.f32> <channels> <delay_samples> [sample_rate] [window]`
+//!
+//! `window` (a power of two, 2048 by default) is the length of the spectra in samples; the default is
+//! 46 ms at 44.1 kHz, but 128 ms at 16 kHz.
 //!
 //! Prints: SNR, band-limited (<15 kHz) segmental SNR, a noise-to-mask ratio proxy
 //! (PEAQ-like Bark-band model, independent of the encoder's own model) and the
@@ -57,7 +60,8 @@ fn main() {
     let delay: usize = a[4].parse().unwrap();
     let sr: f64 = a.get(5).map_or(44100.0, |s| s.parse().unwrap());
     let n = (r.len() / ch).min((t.len() / ch).saturating_sub(delay));
-    const N: usize = 2048;
+    #[allow(non_snake_case)]
+    let N: usize = a.get(6).map_or(2048, |s| s.parse().unwrap());
     let win: Vec<f64> = (0..N).map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64 + 0.5) / N as f64).cos()).collect();
     let nbark = bark(sr / 2.0).ceil() as usize;
     let bin_bark: Vec<usize> = (0..N / 2).map(|k| (bark(k as f64 * sr / N as f64) as usize).min(nbark - 1)).collect();

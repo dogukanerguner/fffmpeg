@@ -2,7 +2,8 @@
 //!
 //! Signal path per 1024-sample frame and channel:
 //! transient detection on a one-frame look-ahead → window sequence (long / start /
-//! eight-short / stop, sine shape) → MDCT → psychoacoustic thresholds → optional
+//! eight-short / stop, sine shape) → MDCT → psychoacoustic thresholds →
+//! temporal noise shaping (long blocks, sample rates below 22 kHz) → optional
 //! M/S per band → rate-distortion loop → Huffman coding.
 //!
 //! Rate-distortion loop ("two loops"): the inner part allocates noise per
@@ -17,10 +18,12 @@
 //! samples first (`initial_padding = 1024`). The look-ahead frame only delays
 //! packets, not the signal.
 
+use crate::decoder::TNS_MAX_BANDS_LONG;
 use crate::huff::{self, band_costs, choose_sections, cost_tables, CostTables, MAX_QUANT};
 use crate::mdct::{sine_window, Mdct};
-use crate::psy::{psy_long, psy_short, PsyState, PsyTable, MAX_SFB};
+use crate::psy::{limit_by_next, psy_long, psy_short, PsyState, PsyTable, MAX_SFB};
 use crate::tables::{SWB_LONG, SWB_SHORT};
+use crate::tns;
 use fffmpeg_core::bits::BitWriter;
 use fffmpeg_core::h26x::{aac_make_asc, AAC_SAMPLE_RATES};
 use fffmpeg_core::{
@@ -54,6 +57,14 @@ const U_MARGIN: f32 = -8.0;
 /// band is zeroed (the bits are worth more elsewhere).
 const HOLE_LIMIT: f32 = 1.4;
 const AVOID_HOLE: f32 = 0.79;
+
+/// Below this sample rate a block lasts so long (128 ms at 16 kHz, 256 ms at 8 kHz) that its noise is
+/// heard before and after the sound that hides it. The bits usually suffice for all bands there.
+/// So other thresholds apply, and the noise is shaped in time.
+const LOW_RATE: u32 = 22050;
+
+/// Where nobody asked for a bit rate, frames are planned to take this much of their limit at most.
+const DEFAULT_FILL: f64 = 0.85;
 
 struct QuantTables {
     /// `q^(4/3)`
@@ -164,6 +175,8 @@ struct Transient {
     hist: [f32; 8],
     hist_pos: usize,
     smooth: f32,
+    /// A sub-block with this many times the energy of those before is an attack.
+    ratio: f32,
     prev: [bool; 8],
     cur: [bool; 8],
     /// Block `k` (ending with the newest frame) needs short windows.
@@ -173,7 +186,7 @@ struct Transient {
 }
 
 impl Transient {
-    fn new() -> Transient {
+    fn new(ratio: f32) -> Transient {
         Transient {
             x1: 0.0,
             y1: 0.0,
@@ -181,6 +194,7 @@ impl Transient {
             hist: [0.0; 8],
             hist_pos: 0,
             smooth: 0.0,
+            ratio,
             prev: [false; 8],
             cur: [false; 8],
             short_next: false,
@@ -189,14 +203,13 @@ impl Transient {
     }
 
     fn sub_block_done(&mut self) -> bool {
-        const ATTACK_RATIO: f32 = 10.0;
         // -66 dBFS high-passed RMS over the sub-block
         const MIN_ENERGY: f32 = 128.0 * 16.0 * 16.0;
         let e = self.acc;
         self.acc = 0.0;
         let mean = self.hist.iter().sum::<f32>() * 0.125;
         let reference = self.smooth.max(0.5 * mean);
-        let attack = e > ATTACK_RATIO * reference && e > MIN_ENERGY;
+        let attack = e > self.ratio * reference && e > MIN_ENERGY;
         self.smooth = 0.7 * self.smooth + 0.3 * e;
         self.hist[self.hist_pos] = e;
         self.hist_pos = (self.hist_pos + 1) & 7;
@@ -264,16 +277,18 @@ struct Chan {
     books: [u8; MAX_BANDS],
     cache: Vec<[f32; NC]>,
     cache_base: [i16; MAX_BANDS],
+    /// Temporal noise shaping of this block.
+    tns: tns::Filter,
     // short block analysis scratch
     en_w: [[f32; 16]; 8],
     thr_w: [[f32; 16]; 8],
 }
 
 impl Chan {
-    fn new() -> Chan {
+    fn new(low_rate: bool) -> Chan {
         Chan {
             hist: vec![0.0; 3 * FRAME],
-            trans: Transient::new(),
+            trans: Transient::new(if low_rate { 4.0 } else { 10.0 }),
             psy: PsyState::default(),
             spec: vec![0.0; FRAME],
             coef: vec![0.0; FRAME],
@@ -292,6 +307,7 @@ impl Chan {
             books: [0; MAX_BANDS],
             cache: vec![[-1.0; NC]; MAX_BANDS],
             cache_base: [i16::MIN; MAX_BANDS],
+            tns: tns::Filter::default(),
             en_w: [[0.0; 16]; 8],
             thr_w: [[0.0; 16]; 8],
         }
@@ -549,9 +565,14 @@ pub struct AacEncoder {
     max_sfb_long: usize,
     max_sfb_short: usize,
     max_sfb_lfe: usize,
+    low_rate: bool,
+    /// Bands with temporal noise shaping.
+    tns_bands: usize,
     z: Vec<f32>,
     // rate control
     vbr_u: Option<f32>,
+    /// The lowest threshold scaling: more bits than it takes are not spent.
+    u_min: f32,
     avg_bits: f64,
     max_frame_bits: u32,
     reservoir: f64,
@@ -584,13 +605,20 @@ impl AacEncoder {
             return Err(Error::arg(format!("aac: unsupported channel count {channels} (1-6 supported)")));
         }
         let elements = element_layout(channels);
+        let low_rate = sample_rate < LOW_RATE;
         let max_frame_bits = 6144 * channels as u32;
         let max_rate = (max_frame_bits as f64 * sample_rate as f64 / FRAME as f64).floor();
         let vbr_q: Option<f32> =
             cfg.options.get_parsed::<f32>("q")?.or(cfg.options.get_parsed::<f32>("global_quality")?);
         let mut bit_rate = cfg.params.bit_rate as f64;
+        let mut u_min = U_MIN;
         if bit_rate <= 0.0 {
             bit_rate = default_bit_rate(channels) as f64;
+            if low_rate {
+                // the noise is far below the masking thresholds before the bits are used up
+                bit_rate = bit_rate.min(DEFAULT_FILL * max_rate);
+                u_min = U_MARGIN;
+            }
         }
         bit_rate = bit_rate.clamp(1000.0 * channels as f64, max_rate * 0.98);
         let vbr_u = match vbr_q {
@@ -636,20 +664,23 @@ impl AacEncoder {
             elements,
             layouts: vec![Layout::new(); n_el],
             prev_seq: vec![SEQ_LONG; n_el],
-            chans: (0..channels).map(|_| Chan::new()).collect(),
+            chans: (0..channels).map(|_| Chan::new(low_rate)).collect(),
             mdct_long: Mdct::new(1024),
             mdct_short: Mdct::new(128),
             win_long: sine_window(1024),
             win_short: sine_window(128),
-            psy_long: PsyTable::new(swb_long, sample_rate, 1024),
-            psy_short: PsyTable::new(swb_short, sample_rate, 128),
+            psy_long: PsyTable::new(swb_long, sample_rate, 1024, low_rate),
+            psy_short: PsyTable::new(swb_short, sample_rate, 128, low_rate),
             swb_long,
             swb_short,
             max_sfb_long,
             max_sfb_short,
             max_sfb_lfe,
+            low_rate,
+            tns_bands: max_sfb_long.min(TNS_MAX_BANDS_LONG[sr_idx]),
             z: vec![0.0; 2 * FRAME],
             vbr_u,
+            u_min,
             avg_bits,
             max_frame_bits,
             reservoir: 0.0,
@@ -781,6 +812,7 @@ impl AacEncoder {
         };
         self.prev_seq[ei] = seq;
         for i in 0..nch {
+            self.chans[el.ch[i]].tns = tns::Filter::default();
             self.transform(el.ch[i], seq);
         }
         let lay = &mut self.layouts[ei];
@@ -878,6 +910,27 @@ impl AacEncoder {
             for i in 0..nch {
                 let ch = &mut self.chans[el.ch[i]];
                 psy_long(&self.psy_long, &mut ch.psy, &ch.spec, max_sfb, &mut ch.en, &mut ch.thr);
+                if self.low_rate && el.kind != ElemKind::Lfe {
+                    let (win, z) = (&self.win_long, &mut self.z);
+                    for n in 0..FRAME {
+                        z[n] = ch.hist[FRAME + n] * win[n];
+                        z[FRAME + n] = ch.hist[2 * FRAME + n] * win[FRAME - 1 - n];
+                    }
+                    let mut next = [0.0; FRAME];
+                    self.mdct_long.forward(z, &mut next);
+                    limit_by_next(&self.psy_long, &next, max_sfb, &mut ch.thr);
+                    let end = self.tns_bands;
+                    ch.tns = tns::find(&ch.spec, swb, &ch.en, 0, end);
+                    if ch.tns.order > 0 {
+                        ch.tns.apply(&mut ch.spec[..swb[end] as usize]);
+                        let gain = ch.tns.noise_gain();
+                        for b in 0..end {
+                            let band = &ch.spec[swb[b] as usize..swb[b + 1] as usize];
+                            ch.en[b] = band.iter().map(|x| x * x).sum();
+                            ch.thr[b] /= gain;
+                        }
+                    }
+                }
                 let n = swb[max_sfb] as usize;
                 ch.coef[..n].copy_from_slice(&ch.spec[..n]);
             }
@@ -935,7 +988,7 @@ impl AacEncoder {
         for (ei, el) in self.elements.iter().enumerate() {
             let lay = &self.layouts[ei];
             let info = if lay.win_seq == SEQ_SHORT { 4 + 4 + 7 } else { 4 + 6 + 1 };
-            bits += 3 + 4;
+            bits += 3 + 4 + (0..el.nch()).map(|i| self.chans[el.ch[i]].tns.bits()).sum::<u32>();
             match el.kind {
                 ElemKind::Cpe => {
                     bits += 1 + info + 2 + if lay.ms_mode == 1 { lay.nb as u32 } else { 0 };
@@ -1013,7 +1066,10 @@ impl AacEncoder {
             self.pe_avg = 0.9 * self.pe_avg + 0.1 * pe;
             let limit = (self.avg_bits + self.reservoir).min(hard_max as f64).floor();
             let base = self.avg_bits + 0.2 * (self.reservoir - 0.7 * self.reservoir_max);
-            let target = ((base * demand as f64).clamp(0.5 * self.avg_bits, limit).max(64.0) as u32) & !7;
+            // (at low rates the limit of a frame is near its share, so nothing may be left over)
+            let least = if self.low_rate { self.avg_bits + self.reservoir - 0.85 * self.reservoir_max } else { 0.0 };
+            let least = least.max(0.5 * self.avg_bits).min(limit);
+            let target = ((base * demand as f64).clamp(least, limit).max(64.0) as u32) & !7;
             self.search(target, rref)
         };
         let _ = (u, g);
@@ -1027,9 +1083,9 @@ impl AacEncoder {
     /// Find the threshold scaling that meets `target` bits; leaves the channels
     /// quantised accordingly.
     fn search(&mut self, target: u32, rref: f32) -> (f32, i32) {
-        let accept = target - target / 14;
+        let (accept, close) = if self.low_rate { (target - target / 50, 0.1) } else { (target - target / 14, 0.3) };
         let mut evals = 1;
-        let u0 = self.u_prev.clamp(U_MIN, U_MAX);
+        let u0 = self.u_prev.clamp(self.u_min, U_MAX);
         let mut last = u0;
         let b0 = self.eval_frame(u0, rref, 0);
         let (mut lo, mut hi, mut b_hi);
@@ -1065,10 +1121,10 @@ impl AacEncoder {
             if b_hi < accept {
                 let mut step = 1.0f32;
                 loop {
-                    if hi <= U_MIN {
+                    if hi <= self.u_min {
                         break;
                     }
-                    lo = (hi - step).max(U_MIN);
+                    lo = (hi - step).max(self.u_min);
                     let b = self.eval_frame(lo, rref, 0);
                     last = lo;
                     evals += 1;
@@ -1085,7 +1141,7 @@ impl AacEncoder {
             }
         }
         // bisect: bits(lo) > target >= bits(hi)
-        while b_hi < accept && hi - lo > 0.3 && evals < 14 {
+        while b_hi < accept && hi - lo > close && evals < 14 {
             let mid = 0.5 * (lo + hi);
             let b = self.eval_frame(mid, rref, 0);
             last = mid;
@@ -1147,7 +1203,8 @@ impl AacEncoder {
         }
     }
 
-    fn write_ics(w: &mut BitWriter, ch: &Chan, lay: &Layout, common_window: bool, used_sfb: usize) {
+    /// `bands`: the number of bands of a long block at this sample rate.
+    fn write_ics(w: &mut BitWriter, ch: &Chan, lay: &Layout, common_window: bool, used_sfb: usize, bands: usize) {
         let nb = lay.nb;
         let max_sfb = lay.max_sfb.max(1);
         let coded = |b: usize| b % max_sfb < used_sfb;
@@ -1194,7 +1251,12 @@ impl AacEncoder {
                 last = sf;
             }
         }
-        w.put(3, 0); // pulse_data_present, tns_data_present, gain_control_data_present
+        w.put(1, 0); // pulse_data_present
+        w.put(1, (ch.tns.order > 0) as u32);
+        if ch.tns.order > 0 {
+            ch.tns.write(w, bands);
+        }
+        w.put(1, 0); // gain_control_data_present
         for b in 0..nb {
             if ch.books[b] != 0 {
                 huff::put_spectrum(w, ch.books[b], &ch.q[lay.off[b] as usize..lay.off[b + 1] as usize]);
@@ -1204,6 +1266,7 @@ impl AacEncoder {
 
     fn write_frame(&self) -> Vec<u8> {
         let mut w = BitWriter::with_capacity(self.max_frame_bits as usize / 8 + 8);
+        let bands = self.swb_long.len() - 1;
         for (ei, el) in self.elements.iter().enumerate() {
             let lay = &self.layouts[ei];
             match el.kind {
@@ -1211,7 +1274,7 @@ impl AacEncoder {
                     w.put(3, if el.kind == ElemKind::Sce { 0 } else { 3 });
                     w.put(4, el.tag);
                     let ch = &self.chans[el.ch[0]];
-                    Self::write_ics(&mut w, ch, lay, false, Self::used_sfb(&[ch], lay));
+                    Self::write_ics(&mut w, ch, lay, false, Self::used_sfb(&[ch], lay), bands);
                 }
                 ElemKind::Cpe => {
                     w.put(3, 1);
@@ -1230,8 +1293,8 @@ impl AacEncoder {
                             }
                         }
                     }
-                    Self::write_ics(&mut w, l, lay, true, used);
-                    Self::write_ics(&mut w, r, lay, true, used);
+                    Self::write_ics(&mut w, l, lay, true, used, bands);
+                    Self::write_ics(&mut w, r, lay, true, used, bands);
                 }
             }
         }
