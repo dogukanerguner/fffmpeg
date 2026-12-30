@@ -225,6 +225,8 @@ pub struct Params {
     pub fast_pskip: bool,
     /// Decide between skip, intra and inter by rate-distortion cost.
     pub rd: bool,
+    /// Pictures may be coded while their references are, see [`Params::reach`].
+    pub flow: bool,
     pub threads: usize,
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
@@ -727,6 +729,7 @@ impl Params {
             qpel_side: pi == 5 || !thorough && pi > 5,
             chroma_me: pi >= 5,
             adapt: pi >= 4,
+            flow: false,
             threads: 0,
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
@@ -1233,6 +1236,8 @@ impl Params {
                 l.0
             }
         };
+        // (Where the size of a picture decides about the next one it has to be known.)
+        p.flow = !p.zerolatency && p.vbv_maxrate == 0 && !matches!(p.rc, RateControl::Abr(_));
         Ok(p)
     }
 
@@ -1255,5 +1260,17 @@ impl Params {
     /// Vertical motion vector limit of the level, in whole samples.
     pub fn mv_range_v(&self) -> i32 {
         LEVELS.iter().find(|l| l.0 == self.level_idc).map_or(512, |l| l.5) - 4
+    }
+
+    /// How many macroblock rows below its own a macroblock may look at in its references where
+    /// the motion of the picture does not ask for more (all: `mb_h`). Several pictures in a row can be
+    /// coded at the same time then, each some rows behind its references. Vectors are
+    /// limited to this however many threads there are.
+    pub fn reach(&self, b: bool) -> usize {
+        if self.flow {
+            (self.mb_h / 11).clamp(3, 12) << b as u8
+        } else {
+            self.mb_h
+        }
     }
 }

@@ -82,9 +82,12 @@ impl Deblock<'_> {
         }
     }
 
+    tuned!(pub fn filter_mb = filter_mb_body, filter_mb_avx2, filter_mb_base(&.self, mbx: usize, mby: usize));
+
     /// Filter all edges of one macroblock. Macroblocks must be filtered in raster order
     /// (or any order in which the left, above and above-right neighbours come first).
-    pub fn filter_mb(&self, mbx: usize, mby: usize) {
+    #[inline(always)]
+    fn filter_mb_body(&self, mbx: usize, mby: usize) {
         let st = self.st;
         let g = st.g;
         let mbi = g.mb(mbx, mby);

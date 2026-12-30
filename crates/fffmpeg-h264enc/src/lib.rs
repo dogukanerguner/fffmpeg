@@ -26,9 +26,11 @@
 //! * Presets `ultrafast` … `veryslow`, `medium` by default as with libx264; `profile`,
 //!   `level`, `tune=zerolatency`, `force_key_frames`, `x264-params` / `x264opts` for the
 //!   parameters that exist here. `ultrafast` writes a Constrained Baseline stream.
-//! * Threads: macroblock rows of a picture are analysed as a wavefront, entropy coding
-//!   runs beside deblocking and reference interpolation. The stream is the same for
-//!   every thread count and on every platform.
+//! * Threads: macroblock rows of a picture are analysed as a wavefront. At a constant quality
+//!   several pictures are under way at a time, each some rows behind its references ([`par::Flow`]);
+//!   motion vectors point no further down than that allows. With a bitrate or a buffer to keep to,
+//!   entropy coding runs beside deblocking and reference interpolation of one picture. The
+//!   stream is the same for every thread count and on every platform.
 //!
 //! ## What it does not do
 //!
@@ -50,13 +52,52 @@
 //! pointers, and so do their callers in the macroblock code. Planes and the
 //! per-picture state are shared between the wavefront's threads through `UnsafeCell`
 //! wrappers in [`frame`] (every element is written by one thread, in an order the
-//! wavefront guarantees), and [`par`] erases a closure's lifetime to hand it to its
+//! wavefront guarantees; other pictures read only the rows that [`frame::Recon::ready`] counts), and [`par`] erases a closure's lifetime to hand it to its
 //! worker threads. Each of these states its invariant where it happens; the kernels
 //! are tested against their scalar references, the encoder against the decoder.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::manual_clamp)]
 // Sample and coefficient types are aliases that stand for others in `deep`.
 #![allow(clippy::unnecessary_cast, clippy::modulo_one)]
+
+/// Defines the function `$name` for a `$body` that is `#[inline(always)]`: on x86-64 the body is compiled
+/// twice, and processors with AVX2 run the version that may use it and the bit manipulation
+/// instructions. The kernels of `pixel_avx2` can be inlined there.
+macro_rules! tuned {
+    ($(#[$m:meta])* $v:vis fn $name:ident $([$($g:tt)*][$($p:tt)*])? = $body:ident, $fast:ident, $base:ident
+     (&$($mu:ident)? . $s:ident $(, $a:ident: $t:ty)* $(,)?) $(-> $r:ty)?) => {
+        $(#[$m])*
+        #[cfg_attr(target_arch = "x86_64", inline(always))]
+        $v fn $name $(<$($g)*>)? (&$($mu)? $s $(, $a: $t)*) $(-> $r)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if super::pixel_avx2::available() {
+                    // SAFETY: the processor has the features.
+                    unsafe { $s.$fast $(::<$($p)*>)? ($($a),*) }
+                } else {
+                    $s.$base $(::<$($p)*>)? ($($a),*)
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            $s.$body $(::<$($p)*>)? ($($a),*)
+        }
+
+        /// # Safety
+        /// `pixel_avx2::available` must hold.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        unsafe fn $fast $(<$($g)*>)? (&$($mu)? $s $(, $a: $t)*) $(-> $r)? {
+            $s.$body $(::<$($p)*>)? ($($a),*)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[inline(never)]
+        fn $base $(<$($g)*>)? (&$($mu)? $s $(, $a: $t)*) $(-> $r)? {
+            $s.$body $(::<$($p)*>)? ($($a),*)
+        }
+    };
+}
+
 pub mod bits;
 pub mod cabac;
 pub mod config;

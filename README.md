@@ -603,8 +603,8 @@ below 1 is faster; `scripts/bench.py --encoder` measures it):
 | `slower` | 0.88–0.90 | 0.86–0.88 | 0.67 | 0.57 |
 | `veryslow` | 0.68–0.70 | 0.63–0.65 | 0.52 | 0.41 |
 
-From `veryfast` on libx264 takes longer, for more bits. An EPYC 9V45 gave 0.89–0.95 from `veryfast` to `slow` with one thread and
-0.78–0.85 with all. Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
+From `veryfast` on libx264 takes longer, for more bits. With several pictures coded at a time (the table is from before that)
+an EPYC 9V45 gave 0.85–0.90 from `veryfast` to `slow` with one thread and 0.72–0.81 with all (before: 0.89–0.95 and 0.78–0.85). Single clips differ: with all threads the two clips with much motion (a crowd, ducks on water) take 0.74 to 1.04
 times as long as with libx264 from `veryfast` to `slow`; with one thread up to 1.03 times on the EPYC 9V74 and up to 1.12 times on the 9V45. A video conference takes
 0.52 to 0.68 times as long from `faster` to `slow`. `medium -tune psnr` takes 1.22 to 1.29 times as long as libx264 with the same tune on x86-64
 (one thread; EPYC 7763 and 9V45).
@@ -648,13 +648,18 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | | CPU | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 4:2:2 | Neoverse-N2 | 1.29 | 1.01 | 0.78 | 0.67 | 0.62 | 0.62 | 0.61 |
-| 4:2:2 | EPYC 7763 | 1.58 | 1.17 | 0.91 | 0.86 | 0.83 | 0.87 | 0.91 |
+| 4:2:2 | EPYC 9V45 | 1.52 | 1.08 | 0.85 | 0.78 | 0.77 | 0.80 | 0.76 |
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
-| 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
+| 4:4:4 | EPYC 7763 | 1.71 | 1.07 | 0.91 | 0.82 | 0.77 | 0.83 | 0.78 |
+| 4:4:4 | EPYC 9V45 | – | – | 0.94 | 0.86 | 0.78 | 0.84 | 0.74 |
+| 4:4:4 | Xeon 6975P-C | – | – | 0.92 | 0.80 | 0.75 | 0.82 | 0.75 |
 
-**On synthetic and screen-like pictures 4:2:2 and 4:4:4 need more bits than libx264**: a test pattern in 1080p at `medium`, CRF 23 came out 16 % (4:2:2) and 43 % (4:4:4) larger at the same PSNR, where 4:2:0 was level and 10-bit 4:2:0 was 20 % smaller. The figures above are of camera pictures.
+At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures can be a good deal larger than libx264's, and better: a moving test pattern
+in 1080p (`medium`, CRF 23) took 14 % more bits in 4:2:2 and 36 % more in 4:4:4 (4:2:0: 2 %), with 1.4 and 2.0 dB more PSNR. At equal PSNR
+(CRF 18 to 33) it took 6 and 8 % fewer. For files of the same size choose a higher `-crf` there.
 
-So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
+(The Neoverse-N2 rows are from the version before, which coded one picture after the other.) With one thread 4:4:4 takes 1.07 and 1.02 times as long as
+libx264 at `veryfast` and `medium` on the EPYC 9V45. `ultrafast` and `superfast` are slower than libx264 on x86-64 in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
