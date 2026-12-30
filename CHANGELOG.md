@@ -25,8 +25,6 @@
   to 7 % on a Xeon 8573C, though on a Xeon 6973P-C they mostly cost 2 to 5 %.
 - **Low-latency HLS without a web server**: `-hls_part_time 0.2 -hls_serve :8080` gives the output out with the blocking reload that
   players need: hls.js about half a second and Shaka 0.2 seconds behind.
-- DASH: `bandwidth` in the last manifest is the average of the whole stream where the encoder declared no rate, as in ffmpeg; it was
-  that of the first segment.
 - **`ultrafast` and `superfast` take less time on x86-64.** They look less closely where it seldom pays (partitions, intra modes, the
   look-ahead), and CAVLC, half samples, the scan and the reconstruction of 4x4 blocks are faster. With one thread of a Xeon
   6975P-C they take 14 and 8 % less CPU time than 0.8.0 in 4:2:0, 13 and 8 % in 4:2:2, 11 and 7 % in 4:4:4, 20 and 17 % in 4:2:0 with 10 bits; `veryfast` writes the same
