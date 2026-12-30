@@ -786,7 +786,10 @@ jobs:
   # that a registry problem cannot hold back the release; this job can be re-run alone.
   publish-image:
     name: push the container image
-    if: github.event_name == 'push'
+    # Switched off: nothing is pushed to GitHub Packages any more (the owner wants no GitHub
+    # feature in use that can be billed; storage of packages is one, for private ones).
+    # The image is still built and tested by the job above.
+    if: false
     needs: [plan, image, release]
     runs-on: ubuntu-latest
     timeout-minutes: 20

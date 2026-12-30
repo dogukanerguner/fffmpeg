@@ -740,7 +740,7 @@ platform from the release page and check it against `SHA256SUMS` yourself. A sys
 | cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive of the version in `Cargo.toml` on `main`; when that version has no release yet, cargo-binstall compiles from source instead. |
 | Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | 0.2.0 and later. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
 | Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | 0.2.0 and later. Same contents and limits as the `.deb`. No yum repository. |
-| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | 0.2.0 and later. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
+| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | 0.2.0 to 0.8.0; later versions are not pushed to the registry (build it from `packaging/docker`). amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
 
 The crates are not on crates.io (`cargo install fffmpeg` does not work; use the `--git` forms on this
 page), and FFFmpeg is not in homebrew-core, the Scoop main bucket, winget's community repository or
