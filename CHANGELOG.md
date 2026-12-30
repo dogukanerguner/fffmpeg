@@ -9,6 +9,13 @@
 - **It is faster on x86-64**: the macroblock code has an AVX2 version, and the 8x8 transform is vector code there, too. With one thread, 4:4:4 takes 7 to
   9 % less CPU time from `veryfast` to `medium` on an EPYC 7763 and an EPYC 9V74, 10 bits 3 to 4 % less on the latter.
   With four CPUs of an EPYC 9V45, 4:4:4 now takes 0.94, 0.86 and 0.84 times libx264's time at `veryfast`, `faster` and `medium` (1.08, 1.02 and 1.02 before).
+- **`ultrafast` and `superfast` take less time on x86-64.** They look less closely where it seldom pays (partitions, intra modes, the
+  look-ahead), and CAVLC, half samples, the scan and the reconstruction of 4x4 blocks are faster. Against libx264 with one thread and with all of four
+  CPUs of an EPYC 9V74, `ultrafast` takes 1.58 and 1.39 times as long in 4:2:0 (1.70 and 1.45 before), 1.54 and 1.25 in 10 bits; `superfast`
+  1.04 and 0.96 (1.10 and 1.07 before), 0.98 and 0.78 in 10 bits. `ultrafast` is still behind. The price: against libx264 they save 32 and 14 % of the bits at equal PSNR instead of
+  34 and 15 % (14 clips).
+- **H.264 with 10 bits decodes in half the time on x86-64 with AVX2**: 0.54 times the time of before in 4:2:0 and 0.51 in 4:2:2, which is 0.84 and 0.85
+  times ffmpeg's (one thread, Xeon 6973P-C). 4:2:2 with 8 bits takes 6 % less.
 - **At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures are larger than libx264's, and better**: see the README.
 - **Correction to the README of 0.7.1**: it said that a synthetic pattern in 4:2:2 and 4:4:4 needs 16 and 43 % more bits than with libx264 at the
   same PSNR. The PSNR was taken from pictures that did not belong together; the larger files were 1.7 and 2.3 dB better.
