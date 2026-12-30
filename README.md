@@ -1238,8 +1238,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   made for, and the times in packed files with misplaced pictures. Also refused: data partitioning, complexity estimation, shapes, scalability, other than 8 bits and 4:2:0.
   Damaged pictures are reported and not concealed the way ffmpeg does it.
 * **MPEG-4 part 2 speed**: two camera clips in 1080p that ffmpeg coded with `-q:v 4 -bf 2 -flags +mv4`, `scripts/bench.py` on GitHub's runners with four
-  CPUs, times as fast as ffmpeg 8.0.1. With one thread: Neoverse-V3 1.18 and 1.27, Xeon 6975P-C 1.21 and 1.19; on all cores 1.23 and 1.47, 1.07 and
-  1.26. With quarter samples (`+qpel`, `-mpeg_quant 1`) 1.65–1.72 and 1.59–1.75.
+  CPUs, times as fast as ffmpeg 8.0.1. With the tag `XVID`: Neoverse-N2 1.28 and 1.31 with one thread, 1.32 and 1.45 on all cores; EPYC 9V45 1.04 and 1.15,
+  on all cores 0.96, so slightly slower than ffmpeg. As ffmpeg's own files: Neoverse-V3 1.18–1.47, Xeon 6975P-C 1.07–1.26. With quarter samples
+  (`+qpel`, `-mpeg_quant 1`) 1.65–1.90 on AArch64 and 1.23–1.75 on x86-64.
 * **MPEG-1 / MPEG-2 speed**: MPEG-2 jobs of `scripts/bench.py` in 1080p on GitHub's runners with four CPUs, times as fast as ffmpeg 8.0.1.
   Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
   with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C
