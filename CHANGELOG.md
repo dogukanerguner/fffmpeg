@@ -8,8 +8,8 @@
   times. Encoding is 1.42–1.93 times as fast on all cores and 1.14–1.38 times with one thread on AArch64, 1.48–1.79 and 1.19–1.38 times
   on an EPYC 7763, 1.14–1.34 and 1.08–1.14 times on a Xeon 8573C. In 0.7.0 all of these were below 1.
 - The MPEG-1/2 encoder begins its search with vectors scaled by the distance in time, and chroma has a say in the choice of the
-  prediction. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
-  ffmpeg's file with 0.24 dB less PSNR and is now 2 % larger with 0.06 dB less.
+  prediction. Where nothing near matches it also looks far up and down. That helps where colours move that differ little in brightness: a test pattern with `-q:v 4 -bf 2` was 3 % larger than
+  ffmpeg's file with 0.24 dB less PSNR and is now 5 % smaller with the same PSNR.
 - **Two passes for `mpeg1video` and `mpeg2video`** (`-pass 1`, `-pass 2`, `-passlogfile`, `-qcomp`). Five clips of 60 pictures and a
   film of 1060 at 1, 2 and 5 Mbit/s: the second pass is within 1.6 % of the size asked for wherever `-qmin` does not end the search, and
   has 0.35 dB more PSNR than ffmpeg's second pass (mean over the 15 cases that ffmpeg codes at all).

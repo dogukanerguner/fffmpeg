@@ -1120,8 +1120,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   Decoding on all cores: AArch64 (Neoverse-N2, V3) 1.71–2.34, x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and Platinum 8573C) 1.34–1.81;
   with one thread 1.27–1.55 and 1.24–1.49. Encoding with `-q:v 4` on all cores: AArch64 1.63–1.93, EPYC 7763 1.54–1.79, Xeon 8573C
   1.33–1.34; with one thread 1.14–1.38, 1.19–1.38 and 1.08–1.14; at 8 Mbit/s 1.42–1.45, 1.48 and 1.14. With `-q:v 4 -bf 2` our files of
-  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 2 % larger with
-  0.06 dB less, because the search misses some of its fast moving stripes.
+  two camera clips are 4 and 6 % smaller with 0.10 and 0.06 dB less PSNR; that of a test pattern (`testsrc2`) is 5 % smaller
+  with the same PSNR.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset`, `-force_key_frames` and two passes (`-pass`, `-passlogfile`, `-qcomp`) work. The log of the
