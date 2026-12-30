@@ -5,7 +5,7 @@ use super::parse::{Macroblock, Parsed, Vector, DIRECTION, FIELD, FIELD_BLOCKS, F
 use super::warp::Warp;
 use super::xvid;
 use crate::dct;
-use crate::simd::{load, mean, mean4, not, store, sums, Row};
+use crate::simd::{between, load, mean, mean4, not, pair, store, sums, windows, Row};
 use crate::slice::Planes;
 
 pub(super) struct Job<'a> {
@@ -32,13 +32,11 @@ pub(super) struct Band<'a> {
 pub(super) struct Room {
     /// What is partly beyond the edges.
     patch: [u8; 24 * 24],
-    /// Rows between which there will be quarter samples.
-    rows: [[u8; 16]; 17],
 }
 
 impl Default for Room {
     fn default() -> Room {
-        Room { patch: [0; 24 * 24], rows: [[0; 16]; 17] }
+        Room { patch: [0; 24 * 24] }
     }
 }
 
@@ -175,58 +173,54 @@ const fn mirrored(i: isize, n: usize) -> usize {
     }
 }
 
-/// The half samples between nine or 17 in each row, or with `quarter` 1 or 3 the means with the
-/// one before or behind.
+/// `N` columns and `h` rows with quarter samples between them.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn across<const N: usize, const DOWN: bool>(
+fn quarters<const N: usize, const AVERAGE: bool, const DOWN: bool, const WIDE: bool>(
     from: &[u8],
     pitch: usize,
-    quarter: usize,
-    h: usize,
-    out: &mut [[u8; 16]; 17],
-) {
-    let down = i16::from(DOWN);
-    for (y, out) in out.iter_mut().enumerate().take(h) {
-        let from = &from[y * pitch..][..N + 1];
-        // (the line with three more on both sides)
-        let mut line = [0u8; 24];
-        line[3..N + 4].copy_from_slice(from);
-        for i in 0..3 {
-            line[2 - i] = from[i];
-            line[N + 4 + i] = from[N - i];
-        }
-        let part = |k: usize| -> &[u8; N] { line[k..].first_chunk().unwrap_or(&[0; N]) };
-        let r: [&[u8; N]; 8] = std::array::from_fn(part);
-        let near = r[3 + usize::from(quarter == 3)];
-        for i in 0..N {
-            let s = |k: usize| i16::from(r[k][i]);
-            let v = 20 * (s(3) + s(4)) - 6 * (s(2) + s(5)) + 3 * (s(1) + s(6)) - (s(0) + s(7));
-            let v = ((v + 16 - down) >> 5).clamp(0, 255);
-            out[i] = if quarter == 2 { v } else { (v + i16::from(near[i]) + 1 - down) >> 1 } as u8;
-        }
-    }
-}
-
-/// The same between rows.
-#[inline(always)]
-fn upright<const N: usize, const AVERAGE: bool, const DOWN: bool>(
-    from: &[u8],
-    pitch: usize,
-    quarter: usize,
+    (qx, qy): (usize, usize),
     h: usize,
     to: &mut Target,
 ) {
-    let down = i16::from(DOWN);
-    let row = |i: isize| -> &[u8; N] { from[mirrored(i, h) * pitch..][..N].try_into().unwrap_or(&[0; N]) };
-    for (y, out) in to.out[to.at..].chunks_mut(to.stride).enumerate().take(h) {
-        let r: [&[u8; N]; 8] = std::array::from_fn(|k| row(y as isize + k as isize - 3));
-        let near = r[3 + usize::from(quarter == 3)];
-        for (i, out) in out[..N].iter_mut().enumerate() {
-            let s = |k: usize| i16::from(r[k][i]);
-            let v = 20 * (s(3) + s(4)) - 6 * (s(2) + s(5)) + 3 * (s(1) + s(6)) - (s(0) + s(7));
-            let v = ((v + 16 - down) >> 5).clamp(0, 255);
-            let v = if quarter == 2 { v } else { (v + i16::from(near[i]) + 1 - down) >> 1 };
-            *out = if AVERAGE { (v + i16::from(*out) + 1) >> 1 } else { v } as u8;
+    let (out, stride) = (&mut to.out[to.at..], to.stride);
+    let lines = h + usize::from(qy > 0);
+    assert!((1..=16).contains(&h) && pitch.max(stride) < 1 << 24);
+    assert!(from.len() >= (lines - 1) * pitch + N + usize::from(qx > 0) && out.len() >= (h - 1) * stride + N);
+    let middle = |a: Row, b: Row| if DOWN { not(mean(not(a), not(b))) } else { mean(a, b) };
+    // Of the half sample and the whole ones on both sides of it: what is a quarter from the
+    // first one, the half, or a quarter from the second.
+    let part = |half: Row, near: [Row; 2], quarter: usize| match quarter {
+        1 => middle(half, near[0]),
+        3 => middle(half, near[1]),
+        _ => half,
+    };
+    let mut rows = [pair(0, 0); 17];
+    for (y, row) in rows.iter_mut().enumerate().take(lines) {
+        // SAFETY: `y` is below `lines`, for which the length was checked, and one more column
+        // is read only if `qx` is not 0. `WIDE` is only asked for where there is AVX2.
+        *row = unsafe {
+            let from = from.as_ptr().add(y * pitch);
+            if qx == 0 {
+                load::<N>(from)
+            } else {
+                let w = windows::<N, WIDE>(from);
+                part(between::<WIDE, DOWN>(w), [w[3], w[4]], qx)
+            }
+        };
+    }
+    for y in 0..h {
+        let v = if qy == 0 {
+            rows[y]
+        } else {
+            let r = std::array::from_fn(|k| rows[mirrored(y as isize + k as isize - 3, h)]);
+            // SAFETY: as above.
+            part(unsafe { between::<WIDE, DOWN>(r) }, [rows[y], rows[y + 1]], qy)
+        };
+        // SAFETY: `y` is below `h`, for which the length was checked.
+        unsafe {
+            let to = out.as_mut_ptr().add(y * stride);
+            store::<N>(to, if AVERAGE { mean(load::<N>(to), v) } else { v });
         }
     }
 }
@@ -258,9 +252,9 @@ impl Job<'_> {
             let m = if m.flags & THERE == 0 { &missing } else { m };
             if m.flags & INTRA == 0 {
                 if self.down {
-                    self.predict::<true>(band, x, m);
+                    self.predict::<true, WIDE>(band, x, m);
                 } else {
-                    self.predict::<false>(band, x, m);
+                    self.predict::<false, WIDE>(band, x, m);
                 }
             }
             if m.blocks != 0 {
@@ -277,16 +271,20 @@ impl Job<'_> {
             if m.blocks >> i & 1 == 0 {
                 continue;
             }
-            let mut places = 0;
+            let (mut places, mut end) = (0, 0);
             for &c in rest.by_ref() {
-                let (place, v) = ((c & 63) as usize, (c >> 16) as i16);
-                block[place] = v;
-                // (1 as the last one is what the transform reckons with)
-                places |= if place == 63 && v == 1 && !self.habits.xvid { 0 } else { place as u32 };
+                block[(c & 63) as usize] = (c >> 16) as i16;
+                places |= end;
+                end = c;
                 if c & 64 != 0 {
                     break;
                 }
             }
+            // (1 as the last one is what the transform reckons with)
+            if end >> 16 != 1 || end & 63 != 63 || self.habits.xvid {
+                places |= end;
+            }
+            let places = places & 63;
             let (p, at, stride) = if i > 3 {
                 (i - 3, x * 8, band.stride[1])
             } else {
@@ -314,7 +312,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn predict<const DOWN: bool>(&self, band: &mut Band, x: usize, m: &Macroblock) {
+    fn predict<const DOWN: bool, const WIDE: bool>(&self, band: &mut Band, x: usize, m: &Macroblock) {
         if let (true, Some(warp), Some(from)) = (m.flags & GLOBAL != 0, &self.warp, self.refs[0]) {
             return self.global::<DOWN>(warp, from, band, x);
         }
@@ -326,9 +324,9 @@ impl Job<'_> {
             // (without a reference the picture stays what it was)
             let Some(from) = self.refs[s] else { continue };
             if average {
-                self.toward::<true, DOWN>(from, band, x, m, s);
+                self.toward::<true, DOWN, WIDE>(from, band, x, m, s);
             } else {
-                self.toward::<false, DOWN>(from, band, x, m, s);
+                self.toward::<false, DOWN, WIDE>(from, band, x, m, s);
             }
             average = true;
         }
@@ -336,7 +334,7 @@ impl Job<'_> {
 
     /// The prediction from one reference.
     #[inline(always)]
-    fn toward<const AVERAGE: bool, const DOWN: bool>(
+    fn toward<const AVERAGE: bool, const DOWN: bool, const WIDE: bool>(
         &self,
         from: &Planes,
         band: &mut Band,
@@ -364,11 +362,18 @@ impl Job<'_> {
                     for i in [0, 8] {
                         let to = Target { out: band.planes[0], at: at + i, stride: wide };
                         let place = (px + i as i32, py / 2);
-                        self.luma::<8, AVERAGE, DOWN>(self.source(from, 0, field), place, mv[f], 8, to, &mut band.room);
+                        self.luma::<8, AVERAGE, DOWN, WIDE>(
+                            self.source(from, 0, field),
+                            place,
+                            mv[f],
+                            8,
+                            to,
+                            &mut band.room,
+                        );
                     }
                 } else {
                     let to = Target { out: band.planes[0], at, stride: wide };
-                    self.luma::<16, AVERAGE, DOWN>(
+                    self.luma::<16, AVERAGE, DOWN, WIDE>(
                         self.source(from, 0, field),
                         (px, py / 2),
                         mv[f],
@@ -408,7 +413,7 @@ impl Job<'_> {
                 let place = (px + ox as i32 * 8, py + oy as i32 * 8);
                 let parts = if quarter { 4 } else { 2 };
                 let near = kept(place, v.map(i32::from), parts, (self.layer.width, self.layer.height));
-                self.luma::<8, AVERAGE, DOWN>(
+                self.luma::<8, AVERAGE, DOWN, WIDE>(
                     self.source(from, 0, None),
                     place,
                     near.map(|v| v as i16),
@@ -432,7 +437,14 @@ impl Job<'_> {
             kept((px / 2, py / 2), mean, 2, (self.layer.width / 2, self.layer.height / 2))
         } else {
             let to = Target { out: band.planes[0], at: x * 16, stride: stride[0] };
-            self.luma::<16, AVERAGE, DOWN>(self.source(from, 0, None), (px, py), m.mv[s][0], 16, to, &mut band.room);
+            self.luma::<16, AVERAGE, DOWN, WIDE>(
+                self.source(from, 0, None),
+                (px, py),
+                m.mv[s][0],
+                16,
+                to,
+                &mut band.room,
+            );
             match self.habits.chroma {
                 1 if quarter => m.mv[s][0].map(|v| {
                     let v = i32::from(v) >> 1 | i32::from(v) & 1;
@@ -474,7 +486,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn luma<const N: usize, const AVERAGE: bool, const DOWN: bool>(
+    fn luma<const N: usize, const AVERAGE: bool, const DOWN: bool, const WIDE: bool>(
         &self,
         from: Source,
         (x, y): (i32, i32),
@@ -489,20 +501,12 @@ impl Job<'_> {
         }
         let (qx, qy) = ((mx & 3) as usize, (my & 3) as usize);
         let (more_x, more_y) = (usize::from(qx > 0), usize::from(qy > 0));
-        let Room { patch, rows } = room;
-        let (s, pitch) = from.window(x + (mx >> 2), y + (my >> 2), N + more_x, h + more_y, patch);
-        if qx == 0 {
-            if qy == 0 {
-                return halves::<N, AVERAGE, DOWN>(s, pitch, (0, 0), h, &mut to);
-            }
-            return upright::<N, AVERAGE, DOWN>(s, pitch, qy, h, &mut to);
+        let (w, h_all) = (N + more_x, h + more_y);
+        let (s, pitch) = from.window(x + (mx >> 2), y + (my >> 2), w, h_all, &mut room.patch);
+        if qx | qy == 0 {
+            return halves::<N, AVERAGE, DOWN>(s, pitch, (0, 0), h, &mut to);
         }
-        across::<N, DOWN>(s, pitch, qx, h + more_y, rows);
-        if qy == 0 {
-            halves::<N, AVERAGE, DOWN>(rows.as_flattened(), 16, (0, 0), h, &mut to)
-        } else {
-            upright::<N, AVERAGE, DOWN>(rows.as_flattened(), 16, qy, h, &mut to)
-        }
+        quarters::<N, AVERAGE, DOWN, WIDE>(s, pitch, (qx, qy), h, &mut to)
     }
 
     #[inline(never)]

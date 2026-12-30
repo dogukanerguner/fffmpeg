@@ -89,6 +89,8 @@ pub(super) struct Parser<'a> {
     /// The last vectors in this row (B pictures): forward and backward, of both fields.
     last: [[Vector; 2]; 2],
     out: &'a mut Parsed,
+    /// How many of `out.coefficients` are in use.
+    used: usize,
     edges: &'a mut [Edge],
 }
 
@@ -112,9 +114,36 @@ fn clipped(v: i32) -> i32 {
     v.clamp(-2048, 2047)
 }
 
+/// The most coefficients of a block, with the one that makes the sum odd.
+const MOST: usize = 65;
+
+/// Room for the coefficients of a block from `used` on.
 #[inline(always)]
-fn push(to: &mut Vec<u32>, place: usize, v: i32, last: bool) {
-    to.push(place as u32 | if last { LAST } else { 0 } | (v as u32) << 16);
+fn space(of: &mut Vec<u32>, used: usize) -> &mut [u32; MOST] {
+    if of.len() < used + MOST {
+        of.resize((used + MOST).next_power_of_two().max(1 << 16), 0);
+    }
+    match of[used..].first_chunk_mut() {
+        Some(s) => s,
+        None => unreachable!("it was just made"),
+    }
+}
+
+/// A coefficient as it is in the stream.
+struct Coded {
+    /// How far to go on in the scan.
+    go: usize,
+    level: i32,
+    /// -1 if it is negative, else 0.
+    sign: i32,
+    last: bool,
+}
+
+impl Coded {
+    #[inline(always)]
+    fn signed(&self, v: i32) -> i32 {
+        (v ^ self.sign) - self.sign
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -128,7 +157,6 @@ impl<'a> Parser<'a> {
         let (across, down) = (layer.across(), layer.down());
         out.blocks.clear();
         out.blocks.resize(across * down, Macroblock::default());
-        out.coefficients.clear();
         out.damaged = false;
         room.edges.resize(across * down, Edge::default());
         let weights = layer.weights.unwrap_or([[0; 64]; 2]);
@@ -146,6 +174,7 @@ impl<'a> Parser<'a> {
             last: Default::default(),
             pic: pic.clone(),
             out,
+            used: 0,
             edges: &mut room.edges,
         }
     }
@@ -287,13 +316,13 @@ impl<'a> Parser<'a> {
             if self.layer.resync && at > self.start && self.at_marker(b) {
                 return (at, true);
             }
-            self.out.blocks[at].at = self.out.coefficients.len() as u32;
+            self.out.blocks[at].at = self.used as u32;
             let done = match self.pic.kind {
                 Kind::B => self.block_b::<WEIGHTS>(b, at),
                 _ => self.block_p::<WEIGHTS>(b, at),
             };
             if done.is_err() || b.overrun() {
-                self.out.coefficients.truncate(self.out.blocks[at].at as usize);
+                self.used = self.out.blocks[at].at as usize;
                 self.out.blocks[at] = Macroblock::default();
                 return (at, false);
             }
@@ -466,26 +495,30 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The next coefficient: how far to go on in the scan, the level, and whether it is the last.
+    /// The next coefficient, of which there must be 32 bits. `long` is set for one that has no
+    /// code of its own (its level can be any).
     #[inline(always)]
-    fn coefficient(b: &mut Bits, t: &Coefficients) -> Halt<(usize, i32, bool)> {
-        b.fill();
-        let code = t.codes[b.peek(12) as usize];
-        if code != 0 {
-            let len = code >> 24;
-            let negative = b.peek(len) & 1 != 0;
-            b.drop(len);
-            let level = (code >> 8 & 0xff) as i32;
-            return Ok(((code & 0xff) as usize, if negative { -level } else { level }, code >> 16 & 1 != 0));
+    fn coefficient(b: &mut Bits, t: &Coefficients, long: &mut bool) -> Option<Coded> {
+        let code = t.codes[b.peek(12) as usize & 4095];
+        if code == 0 {
+            *long = true;
+            let (rest, coded) = Self::escaped(*b, t)?;
+            *b = rest;
+            return Some(coded);
         }
-        Self::escaped(b, t)
+        let len = code >> 24;
+        b.drop(len - 1);
+        let sign = -(b.peek(1) as i32);
+        b.drop(1);
+        Some(Coded { go: (code & 0xff) as usize, level: (code >> 8 & 0xff) as i32, sign, last: code >> 16 & 1 != 0 })
     }
 
     #[inline(never)]
-    fn escaped(b: &mut Bits, t: &Coefficients) -> Halt<(usize, i32, bool)> {
+    fn escaped<'b>(mut b: Bits<'b>, t: &Coefficients) -> Option<(Bits<'b>, Coded)> {
         if b.peek(ESCAPE.1) != ESCAPE.0 {
-            return Err(Damaged);
+            return None;
         }
+        b.fill();
         b.drop(ESCAPE.1);
         let kind = b.peek(2);
         if kind == 3 {
@@ -493,17 +526,19 @@ impl<'a> Parser<'a> {
             b.skip(23);
             let level = ((v >> 1 & 0xfff) as i32) << 20 >> 20;
             if v & 1 == 0 || v >> 13 & 1 == 0 || level == 0 {
-                return Err(Damaged);
+                return None;
             }
-            return Ok(((v >> 14 & 63) as usize + 1, level, v >> 20 & 1 != 0));
+            let (go, last) = ((v >> 14 & 63) as usize + 1, v >> 20 & 1 != 0);
+            b.fill();
+            return Some((b, Coded { go, level: level.abs(), sign: level >> 31, last }));
         }
         b.drop(if kind == 2 { 2 } else { 1 });
         let code = t.codes[b.peek(12) as usize];
         if code == 0 {
-            return Err(Damaged);
+            return None;
         }
         let len = code >> 24;
-        let negative = b.peek(len) & 1 != 0;
+        let sign = -((b.peek(len) & 1) as i32);
         b.skip(len);
         let (mut go, mut level, last) = ((code & 0xff) as usize, (code >> 8 & 0xff) as i32, code >> 16 & 1 != 0);
         if kind == 2 {
@@ -511,58 +546,67 @@ impl<'a> Parser<'a> {
         } else {
             level += i32::from(t.most_level[usize::from(last)][(go - 1) & 63]);
         }
-        Ok((go, if negative { -level } else { level }, last))
+        b.fill();
+        Some((b, Coded { go, level, sign, last }))
     }
 
     /// A block that is not intra.
     #[inline(always)]
-    fn other<const WEIGHTS: bool>(&mut self, b: &mut Bits) -> Halt<()> {
+    fn other<const WEIGHTS: bool>(&mut self, from: &mut Bits) -> Halt<()> {
         let scan = &self.scans[if self.pic.vertical { 2 } else { 0 }];
         let t = &self.codes.coefficients[1];
         let (twice, odd) = (self.quant as i32 * 2, (self.quant as i32 - 1) | 1);
-        let mut at = usize::MAX;
-        let mut sum = 0;
-        loop {
-            let (go, level, last) = Self::coefficient(b, t)?;
-            at = at.wrapping_add(go);
-            let place = usize::from(*scan.get(at).ok_or(Damaged)?);
-            let v = if WEIGHTS {
-                let v = (2 * level.abs() + 1) * self.weights[1][place] * self.quant as i32 >> 4;
-                clipped(if level < 0 { -v } else { v })
-            } else {
-                clipped(level * twice + if level < 0 { -odd } else { odd })
-            };
-            sum ^= v;
-            self.push(place, v, last && !WEIGHTS);
-            if last {
-                break;
+        let to = space(&mut self.out.coefficients, self.used);
+        // (a copy, which can stay in registers)
+        let mut b = *from;
+        let (mut at, mut n, mut sum, mut long) = (usize::MAX, 0, 0, false);
+        let done = 'all: loop {
+            b.fill();
+            // (two of the short codes are 26 bits at most, and behind a long one it is filled up)
+            for _ in 0..2 {
+                let Some(c) = Self::coefficient(&mut b, t, &mut long) else { break 'all false };
+                at = at.wrapping_add(c.go);
+                if at > 63 {
+                    break 'all false;
+                }
+                let place = usize::from(scan[at]);
+                let v = if WEIGHTS {
+                    clipped(c.signed((2 * c.level + 1) * self.weights[1][place & 63] * self.quant as i32 >> 4))
+                } else {
+                    // (levels with a code of their own are far from the ends of the range)
+                    let v = c.signed(c.level * twice + odd);
+                    if long {
+                        clipped(v)
+                    } else {
+                        v
+                    }
+                };
+                sum ^= v;
+                to[n & 63] = place as u32 | (v as u32) << 16;
+                n += 1;
+                if c.last {
+                    break 'all true;
+                }
             }
+        };
+        *from = b;
+        if !done {
+            return Err(Damaged);
         }
-        if WEIGHTS {
-            self.matched(sum);
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn push(&mut self, place: usize, v: i32, last: bool) {
-        push(&mut self.out.coefficients, place, v, last);
-    }
-
-    /// The sum of the coefficients has to be odd, which the last one takes care of.
-    #[inline(always)]
-    fn matched(&mut self, sum: i32) {
-        let Some(end) = self.out.coefficients.last_mut() else { return };
-        if sum & 1 == 0 {
+        // the sum of the coefficients has to be odd, which the last one takes care of
+        let end = &mut to[(n - 1) & 63];
+        if WEIGHTS && sum & 1 == 0 {
             if *end & 63 == 63 {
-                *end ^= 1 << 16;
+                *end ^= 1 << 16 | LAST;
             } else {
-                *end &= !LAST;
-                self.push(63, 1, true);
-                return;
+                to[n] = 63 | LAST | 1 << 16;
+                n += 1;
             }
+        } else {
+            *end |= LAST;
         }
-        *end |= LAST;
+        self.used += n;
+        Ok(())
     }
 
     /// An intra macroblock; `pattern` has a bit for every block with more than a DC coefficient.
@@ -662,15 +706,13 @@ impl<'a> Parser<'a> {
             if WEIGHTS {
                 let v = 2 * level.abs() * weights[place] * q >> 4;
                 clipped(if level < 0 { -v } else { v })
-            } else if level == 0 {
-                0
             } else {
                 clipped(level * twice + if level < 0 { -odd } else { odd })
             }
         };
         // the DC coefficient comes first, but it may be known last
-        let first = self.out.coefficients.len();
-        push(&mut self.out.coefficients, 0, 0, false);
+        let to = space(&mut self.out.coefficients, self.used);
+        let mut n = 1;
         let mut edge = [0i16; 16];
         if coded {
             let scan = match (self.pic.vertical, predicted, vertical) {
@@ -679,52 +721,84 @@ impl<'a> Parser<'a> {
                 _ => 0,
             };
             let (scan, t) = (&self.scans[scan], &self.codes.coefficients[0]);
-            let mut at = place.wrapping_sub(1);
-            loop {
-                let (go, level, last) = Self::coefficient(b, t)?;
-                at = at.wrapping_add(go);
-                let place = usize::from(*scan.get(at).ok_or(Damaged)?);
-                if place == 0 {
-                    dc += level;
-                } else if place < 8 {
-                    edge[place] = level as i16;
-                } else if place & 7 == 0 {
-                    edge[8 + (place >> 3)] = level as i16;
-                } else {
-                    let v = coefficient(level, place);
-                    push(&mut self.out.coefficients, place, v, false);
+            let (mut at, mut long) = (place.wrapping_sub(1), false);
+            let mut levels = [0i16; 64];
+            let mut c = *b;
+            let done = 'all: loop {
+                c.fill();
+                // (as in `other`)
+                for _ in 0..2 {
+                    let Some(coded) = Self::coefficient(&mut c, t, &mut long) else { break 'all false };
+                    at = at.wrapping_add(coded.go);
+                    if at > 63 {
+                        break 'all false;
+                    }
+                    let place = usize::from(scan[at]);
+                    levels[place & 63] = coded.signed(coded.level) as i16;
+                    let v = if WEIGHTS {
+                        clipped(coded.signed(2 * coded.level * weights[place & 63] * q >> 4))
+                    } else {
+                        let v = coded.signed(coded.level * twice + odd);
+                        if long {
+                            clipped(v)
+                        } else {
+                            v
+                        }
+                    };
+                    to[n & 63] = place as u32 | (v as u32) << 16;
+                    n += 1;
+                    if coded.last {
+                        break 'all true;
+                    }
                 }
-                if last {
-                    break;
-                }
+            };
+            *b = c;
+            if !done {
+                return Err(Damaged);
+            }
+            if !separate && to[1] & 63 == 0 {
+                // the DC coefficient was among them
+                dc += i32::from(levels[0]);
+                n -= 1;
+                to[1] = to[n & 63];
+            }
+            for k in 1..8 {
+                edge[k] = levels[k];
+                edge[8 + k] = levels[k << 3];
             }
         }
-        if predicted {
-            if let (Some(m), i) = from {
-                let (theirs, half) = (i32::from(self.out.blocks[m].quant), q / 2);
-                let part = if vertical { 8..16 } else { 0..8 };
-                for (e, p) in edge[part.clone()].iter_mut().zip(self.edges[m].ac[i][part].iter()).skip(1) {
-                    let v = i32::from(*p) * theirs;
-                    let v = if theirs == q { i32::from(*p) } else { (v + if v < 0 { -half } else { half }) / q };
-                    *e = clipped(i32::from(*e) + v) as i16;
+        if let (true, (Some(m), i)) = (predicted, from) {
+            let (theirs, half) = (i32::from(self.out.blocks[m].quant), q / 2);
+            let part = if vertical { 8..16 } else { 0..8 };
+            // (the coefficients on this edge once more)
+            let mut kept = 1;
+            for k in 1..n {
+                let c = to[k & 63];
+                if c & if vertical { 7 } else { 0b111000 } != 0 {
+                    to[kept & 63] = c;
+                    kept += 1;
                 }
             }
-        }
-        if coded || predicted {
-            for (k, &level) in edge.iter().enumerate().filter(|e| *e.1 != 0) {
-                let place = if k < 8 { k } else { (k - 8) << 3 };
-                let v = coefficient(level.into(), place);
-                push(&mut self.out.coefficients, place, v, false);
+            n = kept;
+            for (k, p) in part.zip(self.edges[m].ac[i][if vertical { 8 } else { 0 }..].iter()).skip(1) {
+                let v = i32::from(*p) * theirs;
+                let v = if theirs == q { i32::from(*p) } else { (v + if v < 0 { -half } else { half }) / q };
+                let level = clipped(i32::from(edge[k]) + v);
+                edge[k] = level as i16;
+                if level != 0 {
+                    let place = if k < 8 { k } else { (k - 8) << 3 };
+                    to[n & 63] = place as u32 | (coefficient(level, place) as u32) << 16;
+                    n += 1;
+                }
             }
         }
         let dc = (dc * scale).clamp(0, 2047);
-        self.out.coefficients[first] |= (dc as u32) << 16;
+        to[0] = (dc as u32) << 16;
+        to[(n - 1) & 63] |= LAST;
+        self.used += n;
         self.edges[at].dc[i] = dc as i16;
         self.edges[at].ac[i] = edge;
         // (ISO has the sum made odd here, too; ffmpeg does not do so)
-        if let Some(end) = self.out.coefficients.last_mut() {
-            *end |= LAST;
-        }
         Ok(())
     }
 

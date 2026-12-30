@@ -304,6 +304,69 @@ mod arm {
         unsafe { vrshrn_high_n_u16::<2>(vrshrn_n_u16::<2>(vaddq_u16(a.0, b.0)), vaddq_u16(a.1, b.1)) }
     }
 
+    /// The samples from three before to four behind each of `N`, of the `N + 1` at `p`; beyond
+    /// both ends they are mirrored.
+    ///
+    /// # Safety
+    /// `N + 1` bytes at `p` can be read.
+    #[inline(always)]
+    pub(crate) unsafe fn windows<const N: usize, const WIDE: bool>(p: *const u8) -> [Row; 8] {
+        unsafe {
+            if N == 16 {
+                let (a, b) = (vld1q_u8(p), vld1q_u8(p.add(1)));
+                let turned = |v: Row| {
+                    let v = vrev64q_u8(v);
+                    vextq_u8::<8>(v, v)
+                };
+                let (l, r) = (turned(a), turned(b));
+                [
+                    vextq_u8::<13>(l, a),
+                    vextq_u8::<14>(l, a),
+                    vextq_u8::<15>(l, a),
+                    a,
+                    b,
+                    vextq_u8::<1>(b, r),
+                    vextq_u8::<2>(b, r),
+                    vextq_u8::<3>(b, r),
+                ]
+            } else {
+                let (a, b) = (vld1_u8(p), vld1_u8(p.add(1)));
+                let (l, r) = (vcombine_u8(vrev64_u8(a), a), vcombine_u8(b, vrev64_u8(b)));
+                [
+                    vextq_u8::<5>(l, l),
+                    vextq_u8::<6>(l, l),
+                    vextq_u8::<7>(l, l),
+                    vextq_u8::<8>(l, l),
+                    r,
+                    vextq_u8::<1>(r, r),
+                    vextq_u8::<2>(r, r),
+                    vextq_u8::<3>(r, r),
+                ]
+            }
+        }
+    }
+
+    /// `(20 (d + e) - 6 (c + f) + 3 (b + g) - (a + h) + 16 - down) / 32` of eight rows.
+    ///
+    /// # Safety
+    /// None is asked for here.
+    #[inline(always)]
+    pub(crate) unsafe fn between<const WIDE: bool, const DOWN: bool>([a, b, c, d, e, f, g, h]: [Row; 8]) -> Row {
+        unsafe {
+            let part = |s: [uint16x8_t; 4]| {
+                let v = vmlaq_n_u16(vmulq_n_u16(s[0], 20), s[2], 3);
+                let v = vsubq_u16(vmlsq_n_u16(v, s[1], 6), s[3]);
+                let v = vreinterpretq_s16_u16(v);
+                vqrshrun_n_s16::<5>(if DOWN { vsubq_s16(v, vdupq_n_s16(1)) } else { v })
+            };
+            let low = |a: Row, b: Row| vaddl_u8(vget_low_u8(a), vget_low_u8(b));
+            vcombine_u8(
+                part([low(d, e), low(c, f), low(b, g), low(a, h)]),
+                part([vaddl_high_u8(d, e), vaddl_high_u8(c, f), vaddl_high_u8(b, g), vaddl_high_u8(a, h)]),
+            )
+        }
+    }
+
     /// Differences that were added up, of up to 16 rows.
     pub(crate) type Total = (uint16x8_t, uint16x8_t);
 
@@ -530,6 +593,87 @@ mod x86 {
         unsafe {
             let lost = _mm_and_si128(_mm_or_si128(a.1, b.1), _mm_xor_si128(a.0, b.0));
             _mm_sub_epi8(_mm_avg_epu8(a.0, b.0), _mm_and_si128(lost, _mm_set1_epi8(1)))
+        }
+    }
+
+    /// The samples from three before to four behind each of `N`, of the `N + 1` at `p`; beyond
+    /// both ends they are mirrored. `WIDE` where there is AVX2.
+    ///
+    /// # Safety
+    /// `N + 1` bytes at `p` can be read, and the processor has AVX2 if `WIDE`.
+    #[inline(always)]
+    pub(crate) unsafe fn windows<const N: usize, const WIDE: bool>(p: *const u8) -> [Row; 8] {
+        unsafe {
+            if !WIDE {
+                let mut line = [0u8; 32];
+                std::ptr::copy_nonoverlapping(p, line.as_mut_ptr().add(3), N + 1);
+                for i in 0..3 {
+                    line[2 - i] = line[3 + i];
+                    line[N + 4 + i] = line[N + 3 - i];
+                }
+                // (up to 7 + 16 of the 32)
+                return std::array::from_fn(|k| load::<N>(line.as_ptr().add(k)));
+            }
+            let turn = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let (a, b) = (load::<N>(p), load::<N>(p.add(1)));
+            // (of eight the turned ones are in the upper half)
+            let (l, r) = (_mm_shuffle_epi8(a, turn), _mm_shuffle_epi8(b, turn));
+            if N == 16 {
+                [
+                    _mm_alignr_epi8::<13>(a, l),
+                    _mm_alignr_epi8::<14>(a, l),
+                    _mm_alignr_epi8::<15>(a, l),
+                    a,
+                    b,
+                    _mm_alignr_epi8::<1>(r, b),
+                    _mm_alignr_epi8::<2>(r, b),
+                    _mm_alignr_epi8::<3>(r, b),
+                ]
+            } else {
+                let r = _mm_or_si128(b, r);
+                [
+                    _mm_alignr_epi8::<13>(a, l),
+                    _mm_alignr_epi8::<14>(a, l),
+                    _mm_alignr_epi8::<15>(a, l),
+                    a,
+                    b,
+                    _mm_srli_si128::<1>(r),
+                    _mm_srli_si128::<2>(r),
+                    _mm_srli_si128::<3>(r),
+                ]
+            }
+        }
+    }
+
+    /// `(20 (d + e) - 6 (c + f) + 3 (b + g) - (a + h) + 16 - down) / 32` of eight rows.
+    ///
+    /// # Safety
+    /// The processor has AVX2 if `WIDE`.
+    #[inline(always)]
+    pub(crate) unsafe fn between<const WIDE: bool, const DOWN: bool>([a, b, c, d, e, f, g, h]: [Row; 8]) -> Row {
+        let half = if DOWN { 15 } else { 16 };
+        unsafe {
+            if WIDE {
+                let sum = |a, b| _mm256_add_epi16(_mm256_cvtepu8_epi16(a), _mm256_cvtepu8_epi16(b));
+                let times = |a, n| _mm256_mullo_epi16(a, _mm256_set1_epi16(n));
+                let v = _mm256_add_epi16(times(sum(d, e), 20), times(sum(b, g), 3));
+                let v = _mm256_sub_epi16(_mm256_sub_epi16(v, times(sum(c, f), 6)), sum(a, h));
+                let v = _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(half)));
+                return _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            }
+            let zero = _mm_setzero_si128();
+            let part = |s: [__m128i; 4]| {
+                let times = |a, n| _mm_mullo_epi16(a, _mm_set1_epi16(n));
+                let v = _mm_add_epi16(times(s[0], 20), times(s[2], 3));
+                let v = _mm_sub_epi16(_mm_sub_epi16(v, times(s[1], 6)), s[3]);
+                _mm_srai_epi16::<5>(_mm_add_epi16(v, _mm_set1_epi16(half)))
+            };
+            let low = |a, b| _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+            let high = |a, b| _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+            _mm_packus_epi16(
+                part([low(d, e), low(c, f), low(b, g), low(a, h)]),
+                part([high(d, e), high(c, f), high(b, g), high(a, h)]),
+            )
         }
     }
 
@@ -826,6 +970,36 @@ mod portable {
         unsafe { std::slice::from_raw_parts_mut(p, N) }.copy_from_slice(&v[..N]);
     }
 
+    /// The samples from three before to four behind each of `N`, of the `N + 1` at `p`; beyond
+    /// both ends they are mirrored.
+    ///
+    /// # Safety
+    /// `N + 1` bytes at `p` can be read.
+    #[inline(always)]
+    pub(crate) unsafe fn windows<const N: usize, const WIDE: bool>(p: *const u8) -> [Row; 8] {
+        let mut line = [0u8; 32];
+        unsafe { std::ptr::copy_nonoverlapping(p, line.as_mut_ptr().add(3), N + 1) };
+        for i in 0..3 {
+            line[2 - i] = line[3 + i];
+            line[N + 4 + i] = line[N + 3 - i];
+        }
+        // SAFETY: up to 7 + 16 of the 32.
+        std::array::from_fn(|k| unsafe { load::<N>(line.as_ptr().add(k)) })
+    }
+
+    /// `(20 (d + e) - 6 (c + f) + 3 (b + g) - (a + h) + 16 - down) / 32` of eight rows.
+    ///
+    /// # Safety
+    /// None is asked for here.
+    #[inline(always)]
+    pub(crate) unsafe fn between<const WIDE: bool, const DOWN: bool>(r: [Row; 8]) -> Row {
+        std::array::from_fn(|i| {
+            let s = |a: usize, b: usize| i16::from(r[a][i]) + i16::from(r[b][i]);
+            let v = 20 * s(3, 4) - 6 * s(2, 5) + 3 * s(1, 6) - s(0, 7);
+            ((v + 16 - i16::from(DOWN)) >> 5).clamp(0, 255) as u8
+        })
+    }
+
     /// 255 less it. (The mean of two such is the mean rounded down.)
     #[inline(always)]
     pub(crate) fn not(a: Row) -> Row {
@@ -1024,6 +1198,64 @@ mod tests {
         }
         let q = m.map(|c| C::quantise(c, C::load(&recip), C::splat(0.375), C::splat(20.0)));
         (f, q.iter().flat_map(|q| C::levels(*q)).collect(), C::occupied(q))
+    }
+
+    /// What the filter of quarter samples does with 17 samples and with eight rows.
+    #[inline(always)]
+    fn filtered<const WIDE: bool>(d: &[u8; 160]) -> [[u8; 16]; 6] {
+        let mut out = [[0; 16]; 6];
+        // SAFETY: ten rows of 16; the caller sees to the processor.
+        unsafe {
+            store::<16>(out[0].as_mut_ptr(), between::<WIDE, false>(windows::<16, WIDE>(d.as_ptr())));
+            store::<16>(out[1].as_mut_ptr(), between::<WIDE, true>(windows::<16, WIDE>(d.as_ptr())));
+            store::<8>(out[2].as_mut_ptr(), between::<WIDE, false>(windows::<8, WIDE>(d.as_ptr())));
+            store::<8>(out[3].as_mut_ptr(), between::<WIDE, true>(windows::<8, WIDE>(d.as_ptr())));
+            let rows = std::array::from_fn(|i| load::<16>(d.as_ptr().add(i * 16)));
+            store::<16>(out[4].as_mut_ptr(), between::<WIDE, false>(rows));
+            store::<16>(out[5].as_mut_ptr(), between::<WIDE, true>(rows));
+        }
+        out
+    }
+
+    #[test]
+    fn quarter_samples_are_exact() {
+        let mut s = 11u32;
+        for round in 0..3000 {
+            let d: [u8; 160] = std::array::from_fn(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                // (black and white now and then, so that both ends are passed)
+                if round % 3 == 0 {
+                    ((s >> 31) * 255) as u8
+                } else {
+                    (s >> 24) as u8
+                }
+            });
+            let value = |v: [u8; 8], down: i32| {
+                let s = |a: usize, b: usize| i32::from(v[a]) + i32::from(v[b]);
+                ((20 * s(3, 4) - 6 * s(2, 5) + 3 * s(1, 6) - s(0, 7) + 16 - down) >> 5).clamp(0, 255) as u8
+            };
+            let across = |n: usize, down: i32| {
+                let at = |i: i32| match i {
+                    i if i < 0 => d[(-1 - i) as usize],
+                    i if i as usize > n => d[2 * n + 1 - i as usize],
+                    i => d[i as usize],
+                };
+                let of = |i: usize| value(std::array::from_fn(|k| at(i as i32 + k as i32 - 3)), down);
+                std::array::from_fn(|i| if i < n { of(i) } else { 0 })
+            };
+            let upright = |down: i32| std::array::from_fn(|i| value(std::array::from_fn(|k| d[k * 16 + i]), down));
+            let right = [across(16, 0), across(16, 1), across(8, 0), across(8, 1), upright(0), upright(1)];
+            assert_eq!(filtered::<false>(&d), right);
+            #[cfg(target_arch = "x86_64")]
+            if crate::wide() {
+                #[target_feature(enable = "avx2")]
+                fn wide(d: &[u8; 160]) -> [[u8; 16]; 6] {
+                    filtered::<true>(d)
+                }
+                // SAFETY: the processor has AVX2.
+                assert_eq!(unsafe { wide(&d) }, right);
+            }
+        }
     }
 
     #[test]

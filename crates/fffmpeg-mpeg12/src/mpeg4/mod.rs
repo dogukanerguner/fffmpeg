@@ -71,6 +71,8 @@ pub struct Mpeg4Decoder {
     /// The last two references in coding order; the later one is `refs[1]`.
     refs: [Option<Arc<Built>>; 2],
     tasks: Vec<Task>,
+    /// Pictures that were read, but not yet built.
+    read: Vec<Task>,
     together: usize,
     /// Pictures that were given out, to use their memory again.
     used: Vec<Arc<Built>>,
@@ -219,7 +221,16 @@ impl Mpeg4Decoder {
             clock: Clock::default(),
             refs: [None, None],
             tasks: Vec::new(),
-            together: if hurry { 1 } else { workers.clamp(1, TOGETHER) },
+            read: Vec::new(),
+            together: if hurry {
+                1
+            } else {
+                if workers > 1 {
+                    (workers * 2).min(TOGETHER)
+                } else {
+                    1
+                }
+            },
             used: Vec::new(),
             free: Vec::new(),
             held: None,
@@ -338,7 +349,7 @@ impl Mpeg4Decoder {
             parsed,
         });
         if self.tasks.len() >= self.together {
-            return self.finish_tasks();
+            return self.advance();
         }
         Ok(())
     }
@@ -363,22 +374,37 @@ impl Mpeg4Decoder {
         }
     }
 
-    /// Decode what was put off.
+    /// Decode all that was put off.
     fn finish_tasks(&mut self) -> Result<()> {
-        let mut tasks = std::mem::take(&mut self.tasks);
-        if tasks.is_empty() {
+        let done = self.advance();
+        done.and(self.advance())
+    }
+
+    /// Read the pictures that were put off, and meanwhile build those that were read before.
+    fn advance(&mut self) -> Result<()> {
+        let mut new = std::mem::take(&mut self.tasks);
+        let mut tasks = std::mem::take(&mut self.read);
+        if new.is_empty() && tasks.is_empty() {
             return Ok(());
         }
         let parallel = self.together > 1;
         let mut go = || {
-            read(&mut tasks, parallel);
-            for t in &mut tasks {
-                build(t, parallel);
+            if parallel {
+                let build = || tasks.iter_mut().for_each(|t| build(t, true));
+                rayon::join(|| read(&mut new, true), build);
+            } else {
+                read(&mut new, false);
+                new.iter_mut().for_each(|t| build(t, false));
             }
         };
         match &self.pool {
             Some(p) => p.install(go),
             None => go(),
+        }
+        if parallel {
+            self.read = new;
+        } else {
+            tasks = new;
         }
         let mut whole = true;
         for t in tasks {
@@ -539,6 +565,7 @@ impl Decoder for Mpeg4Decoder {
     fn reset(&mut self) {
         self.refs = [None, None];
         self.tasks.clear();
+        self.read.clear();
         self.left.clear();
         self.held = None;
         self.out.clear();
