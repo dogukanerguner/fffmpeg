@@ -229,6 +229,25 @@ fn write_slice(p: &Params, st: &MbState, hdr: &SliceHeader) -> Coded {
     (rbsp, Box::new(cabac.states))
 }
 
+/// The average QP a picture will probably end up with, given those of its macroblocks and their average.
+/// Skipped macroblocks take over the QP of the one before them, and those are the ones which the macroblock
+/// tree gives a low one. Which these are is not known yet: probably those that
+/// cost next to nothing in the look-ahead.
+fn expected_qp(qps: &[u8], seen: Option<&Est>, mean: f64) -> f64 {
+    let Some(e) = seen else { return mean };
+    let mut prev = mean.round() as i32;
+    let mut sum = 0i64;
+    for (&q, &cost) in qps.iter().zip(&e.mb_cost) {
+        let q = q as i32 - QP_BD;
+        // (about the quantiser step, measured)
+        if cost as f64 >= crate::fmath::exp2(q as f64 / 6.0) {
+            prev = q;
+        }
+        sum += prev as i64;
+    }
+    sum as f64 / qps.len() as f64
+}
+
 /// What the rate estimates of a picture start from.
 fn contexts(p: &Params, j: &Job) -> Contexts {
     let rows = if p.adapt { p.mb_h } else { 0 };
@@ -979,16 +998,8 @@ impl H264Encoder {
             let [avg, rcq] = [0, 1].map(|i| (a[i] + b[i]) / 2.0);
             let avg = avg * B_FOLLOWS + rcq * (1.0 - B_FOLLOWS);
             let off = self.b_offset();
-            // Skipped macroblocks take over the QP of the one before them, which makes the average that is
-            // known at once a little lower than the one in the end (measured, for equal size).
-            let off = off
-                + if !self.p.flow {
-                    0.0
-                } else if self.p.rd {
-                    0.25
-                } else {
-                    0.5
-                };
+            // (Measured: what [`expected_qp`] is off by, for files as large as with the real average.)
+            let off = off + if self.p.flow { 0.25 } else { 0.0 };
             base_qp = (avg + off).clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
         let base_qp = self.rc.limit(slice_type, cost, base_qp);
@@ -1194,6 +1205,7 @@ impl H264Encoder {
             // B pictures follow the QPs their references were given, not the ones they ended up with (skipped
             // macroblocks have none of their own): then they need not wait for them.
             let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
+            let mean = expected_qp(&job.qp_mb, job.hint.as_deref(), mean);
             job.rec.set_qps([mean - off, job.base_qp - off]);
         }
     }
@@ -2174,7 +2186,7 @@ mod tests {
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0x6671_2781_d738_baea),
-            (&[("preset", "superfast"), ("crf", "30")], 0x6291_c0a8_2820_c737),
+            (&[("preset", "superfast"), ("crf", "30")], 0xc103_f0e4_579c_0657),
             (&[("preset", "veryfast"), ("crf", "26")], 0x8a05_ed9d_d2bd_b4aa),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
@@ -2194,7 +2206,7 @@ mod tests {
             .collect();
         let deep = [
             0xd29a_6e24_e1c9_4a7d,
-            0xa13c_23b6_0d80_36cb,
+            0xb464_d926_973f_5057,
             0xe0d9_4ab6_cdb9_8958,
             0x792c_0e8c_5aa0_2e29,
             0xc7c0_c744_4f26_d2df,

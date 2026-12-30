@@ -648,6 +648,10 @@ Encoding time against libx264 at the same preset and CRF 25 (`ultrafast` to `slo
 | 4:4:4 | Neoverse-N2 | 1.37 | 0.93 | 0.84 | 0.75 | 0.65 | 0.69 | 0.62 |
 | 4:4:4 | EPYC 9V45 | 1.77 | 1.29 | 1.08 | 1.02 | 0.94 | 1.02 | 0.90 |
 
+At the same CRF, 4:2:2 and 4:4:4 files of synthetic pictures can be a good deal larger than libx264's, and better: a moving test pattern
+in 1080p (`medium`, CRF 23) took 14 % more bits in 4:2:2 and 36 % more in 4:4:4 (4:2:0: 2 %), with 1.4 and 2.0 dB more PSNR. At equal PSNR
+(CRF 18 to 33) it took 6 and 8 % fewer. For files of the same size choose a higher `-crf` there.
+
 So on x86-64 4:4:4 takes about as long as with libx264 from `veryfast` on, where 4:2:0 is faster; `ultrafast` and `superfast` are slower there in every format.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
