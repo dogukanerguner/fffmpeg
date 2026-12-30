@@ -269,12 +269,16 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
 * **HLS, low latency** (ffmpeg's `hls` cannot do this): `-hls_segment_type fmp4 -hls_part_time 0.2` writes each segment
   in parts of 0.2 seconds as well (`#EXT-X-PART`), and the playlist after each. Players get below a second only if the server lets
   them wait for the next part, which web servers cannot do. **`-hls_serve :8080`** gives the files out itself and can:
-  `http://<this machine>:8080/live.m3u8`, with blocking reload, preload hints and rendition reports. In Chrome on the same machine hls.js
+  `http://127.0.0.1:8080/live.m3u8`, with blocking reload, preload hints and rendition reports. In Chrome on the same machine hls.js
   stayed 0.35 to 0.55 seconds behind and Shaka 0.2, without a stall (by the date in the playlist; hls.js itself counts 0.8 to 1.05). From another web server the same files play 2.7 seconds behind
   (segments of 2 seconds).
-  The server is plain HTTP/1.1, without TLS and without passwords: everyone who reaches the port can watch. It gives out the files
-  of this output and no others. Put a proxy with HTTPS in front of it for the internet. Apple's players want HTTP/2 for low latency and
-  were not tried.
+  Apple's players want HTTP/2 for low latency and were not tried.
+* **There is no TLS and no password in `-hls_serve`.** `:8080` therefore listens on 127.0.0.1, for this machine only. With
+  `-hls_serve 0.0.0.0:8080` (or `[::]:8080`) everyone who reaches the port can watch, and with `-hls_enc` gets the key as well; for the
+  internet put a proxy with HTTPS in front. Pages of any origin may read the stream (`Access-Control-Allow-Origin: *`), because players
+  need that; so may a page that is open in a browser on this machine. It gives out the files that this output has written and no others: a link or another file
+  put in their place is not found. It takes 100 connections, 32 from one address (a proxy on the same machine may use all),
+  16 KB of request within 10 seconds, `GET`, `HEAD` and `OPTIONS`; what waits for the next part is answered after 30 seconds at the latest.
 * **Players:** `scripts/hls-servers.sh` plays all of this in hls.js, Shaka and dash.js in Chrome. Apple's `mediastreamvalidator`
   needs an account and was **not** run, nor was Safari.
 * **Conformance:** `scripts/dash-conformance.sh`: all manifests are valid by the schema of MPEG-DASH, and the DASH-IF's checker says about our

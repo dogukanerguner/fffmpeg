@@ -402,6 +402,8 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         };
         std::fs::write(&key_file, key_bytes)
             .map_err(|e| super::with_context(format!("hls: Failed to open file '{key_file}': {e}"), e))?;
+        // (whoever may watch needs it)
+        place.put(&key_file);
         let iv = match opts.get("hls_enc_iv") {
             Some(v) => first16("hls_enc_iv", v)?.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             None => String::new(),
@@ -1876,6 +1878,33 @@ mod tests {
         m.write_trailer().unwrap();
         assert!(get("o.m3u8?_HLS_msn=9").ends_with(b"#EXT-X-ENDLIST\n"));
         assert!(get("o1.m4s").ends_with(&std::fs::read(dir.join("o1.m4s")).unwrap()));
+        drop(m);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `-hls_serve` with `-hls_enc`: the key that the playlist names is there, too, and what lay there before is not.
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    #[test]
+    fn key_is_served() {
+        use std::io::{Read, Write};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("fffmpeg-hls-serve-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("older.ts"), "older").unwrap();
+        let mut o = Options::new();
+        for (k, v) in [("hls_enc", "1"), ("hls_enc_key", "0123456789abcdef"), ("hls_serve", &format!(":{port}"))] {
+            o.set(k, v);
+        }
+        let m = create(Output::null(dir.join("o.m3u8").to_str().unwrap()), &o).unwrap();
+        let get = |what: &str| {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(c, "GET /{what} HTTP/1.0\r\n\r\n").unwrap();
+            let mut b = Vec::new();
+            c.read_to_end(&mut b).unwrap();
+            b
+        };
+        assert!(get("o.m3u8.key").ends_with(b"\r\n\r\n0123456789abcdef"));
+        assert!(get("older.ts").starts_with(b"HTTP/1.1 404"));
         drop(m);
         std::fs::remove_dir_all(&dir).unwrap();
     }
