@@ -1,12 +1,13 @@
 //! What happens on the one UDP port of a WebRTC connection, without the port itself and
 //! without a clock: ICE finds the way, DTLS agrees on keys, then SRTP goes out and the
 //! server's wishes come in.
+use super::fit::{Fit, Kind};
 use super::ice::{Ice, Login, Out};
 use super::rate::{self, Rate};
 use super::receive::Receiver;
 use super::srtp::{self, Context, Rollover};
 use super::{cert, crypto};
-use crate::log::verbose;
+use crate::log::{verbose, warning};
 use dimpl::{Config, Dtls, DtlsCertificate, Output, SrtpProfile};
 use fffmpeg_core::rate_wish;
 use std::collections::VecDeque;
@@ -63,8 +64,14 @@ struct Sent {
     times: u32,
 }
 
+/// Enough for an ordinary packet with everything that is added to it.
+const ROOM: usize = 1300;
+
 /// One stream.
 struct Track {
+    /// Buffers for the history, made all at once and used again and again, not hundreds of small
+    /// blocks that come and go.
+    spare: Vec<Vec<u8>>,
     ssrc: u32,
     rollover: Rollover,
     history: VecDeque<Sent>,
@@ -113,6 +120,19 @@ impl Traffic {
     }
 }
 
+/// The longest pause between two tries of the handshake at its beginning.
+const RETRY: Duration = Duration::from_millis(400);
+/// The last message of the handshake goes out again after these.
+const LAST_WORDS: [u64; 4] = [40, 100, 200, 400];
+/// For the clock of DTLS: the longest that it takes, and longer than anything that we wait for.
+const FOREVER: Duration = Duration::from_secs(3650 * 86_400);
+
+/// Something to send at `due`: they are in the order of their time.
+fn later(all: &mut VecDeque<(Instant, SocketAddr, Vec<u8>)>, due: Instant, to: SocketAddr, data: Vec<u8>) {
+    let at = all.partition_point(|(d, ..)| *d <= due);
+    all.insert(at, (due, to, data));
+}
+
 pub struct Session {
     traffic: Traffic,
     /// Copies of lost packets that go out in a moment.
@@ -122,6 +142,9 @@ pub struct Session {
     client: bool,
     started: bool,
     due: Option<Instant>,
+    /// How far the clock of DTLS is ahead, and when it did something the last time.
+    ahead: Duration,
+    tried: Instant,
     /// Where the last message of DTLS came from.
     caller: Option<SocketAddr>,
     fingerprints: Vec<(String, String)>,
@@ -145,6 +168,8 @@ pub struct Session {
     /// The encoder's end, and what it was told last.
     wish: Arc<rate_wish::Shared>,
     said: u64,
+    /// For streams that nobody can make smaller.
+    fit: Fit,
     begun: Instant,
     buf: Vec<u8>,
     #[cfg(test)]
@@ -212,7 +237,6 @@ impl Session {
     pub fn new(
         ends: Ends,
         certificate: DtlsCertificate,
-        limit: Duration,
         keep: usize,
         wanted: Arc<AtomicBool>,
         now: Instant,
@@ -224,11 +248,11 @@ impl Session {
             // (ICE has shown already that the address is the peer's)
             .use_server_cookie(false)
             .mtu(HANDSHAKE_SIZE)
-            // The pauses double. How often it is tried is up to `limit` alone: with the four times
-            // that are usual, bad networks and slow servers were given up on early.
+            // The pauses double without an end, which `retry` does not wait for. When it is over is
+            // up to whoever waits for it.
             .flight_start_rto(Duration::from_millis(100))
             .flight_retries(1000)
-            .handshake_timeout(limit)
+            .handshake_timeout(FOREVER)
             .build()?;
         let mut dtls = Dtls::new_12(Arc::new(config), certificate, now);
         dtls.set_active(ends.client);
@@ -240,6 +264,8 @@ impl Session {
             client: ends.client,
             started: false,
             due: None,
+            ahead: Duration::ZERO,
+            tried: now,
             caller: None,
             fingerprints: ends.fingerprints,
             trusted: false,
@@ -257,11 +283,22 @@ impl Session {
             is_told: false,
             wish: Arc::default(),
             said: 0,
+            fit: Fit::default(),
             begun: now,
             buf: vec![0; 4096],
             #[cfg(test)]
             material: Vec::new(),
         })
+    }
+
+    /// These candidates are reached through other servers.
+    pub fn call(&mut self, names: Vec<(SocketAddr, SocketAddr)>) {
+        self.ice.call(names);
+    }
+
+    /// The way that was chosen.
+    pub fn way(&self) -> Option<SocketAddr> {
+        self.ice.chosen()
     }
 
     /// Media can go out.
@@ -304,7 +341,7 @@ impl Session {
                 if let Err(e) = self.dtls.handle_packet(data) {
                     self.fail(format!("DTLS: {e}"));
                 }
-                self.dtls_output(out);
+                self.dtls_output(now, out);
             }
             // reports: their types, which are not the marker and a payload type (RFC 5761)
             Some(128..=191) if data.get(1).is_some_and(|t| (192..=223).contains(t)) => {
@@ -334,7 +371,7 @@ impl Session {
     fn start(&mut self, now: Instant) {
         if !self.started {
             self.started = true;
-            if let Err(e) = self.dtls.handle_timeout(now) {
+            if let Err(e) = self.dtls.handle_timeout(now + self.ahead) {
                 self.fail(format!("DTLS: {e}"));
             }
         }
@@ -365,17 +402,48 @@ impl Session {
         }
         if self.ice.chosen().is_some() && self.client && !self.started {
             self.start(now);
-            self.dtls_output(out);
+            self.dtls_output(now, out);
         }
-        if self.started && self.due.is_some_and(|d| d <= now) {
-            if let Err(e) = self.dtls.handle_timeout(now) {
-                self.fail(format!("DTLS: {e}"));
+        self.retry(now, out);
+    }
+
+    /// Time for DTLS to do something? With losses its doubling pauses cost seconds (3.4 and 7.4 in
+    /// 2 of 80 sessions with 10 % lost). It knows no clock but ours: that one is put forward.
+    fn retry(&mut self, now: Instant, out: &mut Out) {
+        let Some(due) = self.due.filter(|_| self.started) else { return };
+        let left = due.saturating_duration_since(now + self.ahead);
+        // (longer when nobody has answered for long)
+        let most = RETRY.max(now.saturating_duration_since(self.begun) / 8);
+        let is_late = !self.is_ready() && now.saturating_duration_since(self.tried) >= most && left < FOREVER / 10;
+        if !left.is_zero() && !is_late {
+            return;
+        }
+        self.ahead += left;
+        self.tried = now;
+        if let Err(e) = self.dtls.handle_timeout(now + self.ahead) {
+            self.fail(format!("DTLS: {e}"));
+        }
+        self.dtls_output(now, out);
+    }
+
+    fn dtls_output(&mut self, now: Instant, out: &mut Out) {
+        let (first, was_ready) = (out.len(), self.keys.is_some());
+        self.dtls_messages(out);
+        if out.len() > first {
+            self.tried = now;
+        }
+        // Who has the last word does not hear whether it arrived, and until the other side asks,
+        // a second or more is over. Copies of what did arrive are ignored there (as a replay).
+        if !was_ready && self.keys.is_some() && !self.client {
+            for (to, data) in &out[first..] {
+                for ms in LAST_WORDS {
+                    later(&mut self.later, now + Duration::from_millis(ms), *to, data.clone());
+                }
             }
-            self.dtls_output(out);
         }
     }
 
-    fn dtls_output(&mut self, out: &mut Out) {
+    fn dtls_messages(&mut self, out: &mut Out) {
         let to = self.ice.chosen().or(self.caller);
         loop {
             let mut trouble = None;
@@ -399,6 +467,7 @@ impl Session {
                     #[cfg(test)]
                     self.material.extend_from_slice(&keys);
                     self.keys = Context::pair(profile, &keys, self.client);
+                    self.ice.settle();
                     if self.keys.is_none() {
                         trouble = Some(format!("the server chose {profile:?}, which was not offered"));
                     }
@@ -428,9 +497,10 @@ impl Session {
         let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
         let i = self.tracks.iter().position(|t| t.ssrc == ssrc).unwrap_or_else(|| {
             self.tracks.push(Track {
+                spare: (0..self.keep).map(|_| Vec::with_capacity(ROOM)).collect(),
                 ssrc,
                 rollover: Rollover::default(),
-                history: VecDeque::new(),
+                history: VecDeque::with_capacity(self.keep),
                 extras: self.extras.iter().find(|e| e.ssrc == ssrc).copied().unwrap_or_default(),
                 next: u16::from_be_bytes(super::ice::random()) >> 1,
                 again: Rollover::default(),
@@ -443,11 +513,14 @@ impl Session {
         let mut data = extend(packet, &t.extras, &mut self.rate, now.saturating_duration_since(self.begun), now);
         ours.protect(&mut data, &mut t.rollover);
         if t.history.len() >= self.keep {
-            t.history.pop_front();
+            t.spare.extend(t.history.pop_front().map(|s| s.data));
         }
+        let mut kept = t.spare.pop().unwrap_or_default();
+        kept.clear();
+        kept.extend_from_slice(&data);
         let plain = t.extras.again.map(|_| packet.to_vec());
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
-        t.history.push_back(Sent { seq, data: data.clone(), plain, again: None, times: 0 });
+        t.history.push_back(Sent { seq, data: kept, plain, again: None, times: 0 });
         out.push((to, data));
         self.traffic.sent += 1;
     }
@@ -456,8 +529,37 @@ impl Session {
     /// until so many others have come (MediaMTX: 64) must not get those in one burst. (A quarter
     /// faster than the average: with half as much again fewer pictures came through.)
     pub fn pause(&self) -> Option<Duration> {
+        if let Some(room) = self.room() {
+            // (what may wait does so here, where it is not taken for a queue on the way)
+            return Some(Duration::from_secs_f64((1200.0 * 8.0 / (room * 1.15)).min(0.05)));
+        }
         let t = &self.traffic;
         (t.is_lossy() && t.rate > 1.0).then(|| Duration::from_secs_f64((1.0 / (t.rate * 1.25)).min(0.003)))
+    }
+
+    /// The limit for pictures, if there are too many bits and no encoder can make fewer.
+    fn room(&self) -> Option<f64> {
+        let nobody = self.wish.full.load(Ordering::Relaxed) == 0;
+        self.rate.limit().filter(|_| nobody && self.rate.is_narrow()).map(|l| (l / 1.03 - 100_000.0).max(64_000.0))
+    }
+
+    /// Whether a picture goes out.
+    pub fn takes(&mut self, size: usize, kind: Kind, now: Instant) -> bool {
+        let room = self.room();
+        let first = self.fit.missing.0 == 0;
+        let takes = self.fit.takes(room, size, kind, now);
+        if !takes && first {
+            let (room, rate) = (room.unwrap_or(0.0) / 1000.0, self.fit.rate() / 1000.0);
+            warning!(
+                "whip: the network takes about {room:.0} kbit/s, the pictures have {rate:.0}: some are left out. \
+                 (An encoder would make fewer bits: -c:v libx264 -b:v ...)"
+            );
+        }
+        if room.is_none() && takes && self.fit.missing.0 > 0 {
+            let (missing, all) = std::mem::take(&mut self.fit.missing);
+            warning!("whip: every picture goes out again; {missing} of {all} were left out");
+        }
+        takes
     }
 
     /// A key picture goes out: whoever asked for one gets it.
@@ -532,7 +634,7 @@ impl Session {
             self.rate.sent_again(p.data.len() * copies as usize);
             out.push((to, p.data.clone()));
             for i in 1..copies {
-                self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));
+                later(&mut self.later, now + COPY_PAUSE * i, to, p.data.clone());
             }
             return;
         };
@@ -550,14 +652,17 @@ impl Session {
             ours.protect(&mut data, &mut t.again);
             match i {
                 0 => out.push((to, data)),
-                _ => self.later.push_back((due, to, data)),
+                _ => later(&mut self.later, due, to, data),
             }
         }
     }
 
     /// Tell the encoder what the network can take.
     fn ask_for_less(&mut self) {
-        let full = self.wish.full.load(Ordering::Relaxed);
+        let full = match self.wish.full.load(Ordering::Relaxed) {
+            0 => self.fit.rate() as u64,
+            n => n,
+        };
         // (what else goes out: sound and repetitions)
         let limit = self.rate.limit().map(|l| (l / (1.03 + self.traffic.share)).max(64_000.0) as u64);
         let say = match limit {
@@ -573,7 +678,10 @@ impl Session {
         self.wish.limit.store(say, Ordering::Relaxed);
         // (one line for each real change)
         if say == 0 || self.said == 0 || say.abs_diff(self.said) * 5 > self.said {
-            let who = if full > 0 { "the encoder goes along" } else { "nobody can make fewer bits here" };
+            let who = match self.wish.full.load(Ordering::Relaxed) {
+                0 => "no encoder can make fewer bits",
+                _ => "the encoder goes along",
+            };
             match say {
                 0 => verbose!("whip: the network takes everything again"),
                 n => verbose!("whip: the network takes about {} kbit/s; {who}", n / 1000),
@@ -585,7 +693,7 @@ impl Session {
     /// Say goodbye.
     pub fn close(&mut self, out: &mut Out) {
         if self.started && self.failed.is_none() && self.dtls.close().is_ok() {
-            self.dtls_output(out);
+            self.dtls_output(Instant::now(), out);
         }
         self.fail("closed");
     }
@@ -622,7 +730,6 @@ mod tests {
             s: Session::new(
                 Ends { own: own.clone(), peer: peer.clone(), candidates, fingerprints, client },
                 c,
-                Duration::from_secs(60),
                 70,
                 Arc::default(),
                 now,
@@ -681,7 +788,7 @@ mod tests {
     fn with_loss() {
         for client in [true, false] {
             for k in [10, 5, 3] {
-                let mut late = 0;
+                let (mut late, mut all) = (0, Vec::new());
                 for seed in 1..21u32 {
                     let (mut a, mut b, mut now) = two(client, false);
                     let mut x = seed.wrapping_mul(0x9e37_79b9);
@@ -692,13 +799,16 @@ mod tests {
                         x % k == 0
                     };
                     let mut took = 0;
-                    while !a.s.is_ready() && took < 50_000 {
+                    while !a.s.is_ready() && took < 10_000 {
                         run(&mut a, &mut b, &mut now, 100, &mut lost);
                         took += 100;
                     }
                     late += u32::from(!a.s.is_ready());
+                    all.push(took);
                 }
                 assert!(late <= 2, "client {client}, 1 of {k} lost: {late} of 20 did not finish");
+                all.sort();
+                eprintln!("client {client}, 1 of {k} lost: {all:?}");
             }
         }
     }

@@ -3,7 +3,8 @@
 #
 #   scripts/whip-servers.sh path/to/fffmpeg [mediamtx] [gstreamer] [aiortc]
 #
-# mediamtx    pion: pulled again by RTSP; with TLS, passwords, a restart, and lost packets
+# mediamtx    pion: pulled again by RTSP; with TLS, passwords, a restart, and lost packets; through a
+#             TURN server (coturn) by UDP, TCP and TLS, also while nothing else gets through
 # gstreamer   webrtcbin: libnice, OpenSSL, libsrtp (whip-gst.py, whip-gst.c)
 # aiortc      its own ICE, OpenSSL, libsrtp (whip-server.py); with lost packets
 #
@@ -51,7 +52,10 @@ for s in $PEERS; do
     printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > ext
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.crt 2> /dev/null
     chmod a+r server.key
-    conf() { cat <<Y
+    conf() {
+      local ice="${5:-}"
+      [ -z "$ice" ] || ice="webrtcICEServers2: [{url: '$ice', username: me, password: dummypassword, clientOnly: yes}]"
+      cat <<Y
 logLevel: debug
 rtspAddress: :$1
 rtspTransports: [tcp]
@@ -64,6 +68,7 @@ webrtcEncryption: $3
 webrtcServerKey: /cfg/server.key
 webrtcServerCert: /cfg/server.crt
 webrtcLocalUDPAddress: :$4
+$ice
 authInternalUsers:
 - user: any
   permissions:
@@ -79,7 +84,7 @@ paths:
   all_others:
 Y
     }
-    conf 8554 8889 no 8189 > a.yml; conf 8564 8899 yes 8199 > b.yml
+    conf 8554 8889 no 8189 > a.yml; conf 8564 8899 yes 8199 'turn:127.0.0.1:3478?transport=tcp' > b.yml
     for i in 1 2 3; do docker pull -q bluenviron/mediamtx:latest && break; sleep 20; done
     for x in a b; do docker run -d --name whip-$x --network host -v "$W:/cfg:ro" bluenviron/mediamtx:latest /cfg/$x.yml > /dev/null || bad "mediamtx does not start"; done
     sleep 4; docker logs whip-a 2>&1 | grep -m1 MediaMTX
@@ -132,6 +137,25 @@ Y
     done
     timeout 20 "$FF" -v error -nostdin -f whep -i $u/live/nobody/whep -t 1 -f null - > no.log 2>&1; r=$?
     [ $r != 0 ] && [ $r != 124 ] && say "ok   whep, no such stream: exit $r: $(head -1 no.log | cut -c1-160)" || bad "whep, no such stream: exit $r: $(tail -2 no.log)"
+    # through a TURN server
+    printf '%s\n' listening-ip=127.0.0.1 relay-ip=127.0.0.1 listening-port=3478 tls-listening-port=5349 lt-cred-mech user=me:dummypassword realm=here \
+      allow-loopback-peers cert=/cfg/server.crt pkey=/cfg/server.key verbose log-file=stdout > turn.conf
+    for i in 1 2 3; do docker pull -q coturn/coturn:latest && break; sleep 20; done
+    docker run -d --name whip-turn --network host -v "$W:/cfg:ro" coturn/coturn:latest -c /cfg/turn.conf > /dev/null || bad "coturn does not start"
+    sleep 3; only="-ice_transport_policy relay" login=me:dummypassword@
+    for x in "turn:${login}127.0.0.1:3478" "turn:${login}127.0.0.1:3478?transport=tcp" "turns:${login}localhost:5349"; do
+      to "" h264-opus.mkv $u live/turn 8554 $only -ice_server "$x" -ca_file ca.crt; judge "mediamtx, only through TURN, ${x/$login/}" h264-opus.mkv $? tx.log anysync hole; noted tx.log
+      grep -oE "the way goes through .*|the server (knows about|does not take another).*" tx.log | sed 's/^/     /'
+      grep -q "way goes through the TURN" tx.log || bad "not through the TURN server"
+      grep -q dummypassword tx.log && bad "the password is in the log"
+    done
+    refused "TURN: wrong password" "user name and password" $u/live/no/whip $only -ice_server turn:me:wrongpassword@127.0.0.1:3478
+    # nothing of ours gets to the server by UDP, and the server itself names the TURN server (TCP)
+    sudo iptables -I OUTPUT -p udp --dport 8199 -m owner --uid-owner "$(id -u)" -j DROP || bad "no iptables"
+    to "" h264-opus.mkv https://localhost:8899 live/walled 8564 -ca_file ca.crt; judge "mediamtx, no UDP, the server names a TURN server" h264-opus.mkv $? tx.log anysync hole; noted tx.log
+    grep -q "way goes through the TURN" tx.log || bad "not through the TURN server: $(grep -i turn tx.log | head -3)"
+    sudo iptables -D OUTPUT -p udp --dport 8199 -m owner --uid-owner "$(id -u)" -j DROP
+    docker logs whip-turn > turn.log 2>&1; docker rm -f whip-turn > /dev/null; [ $fail = 0 ] || tail -40 turn.log | cut -c1-200
     # the server goes away and comes back
     "$FF" -v warning -nostdin -re -stream_loop -1 -i h264-opus.mkv -t 60 -map 0 -c copy -reconnect 1 -reconnect_delay_max 2 -f whip "$u/live/again/whip" > tx.log 2>&1 & p=$!
     sleep 5; docker restart -t 1 whip-a > /dev/null; n=0; b=$SECONDS

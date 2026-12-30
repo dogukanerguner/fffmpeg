@@ -38,6 +38,8 @@ pub struct Offer<'a> {
     pub cname: &'a str,
     /// Where we can be reached, as far as we know.
     pub hosts: &'a [SocketAddr],
+    /// More of them may follow.
+    pub more: bool,
 }
 
 impl Offer<'_> {
@@ -83,10 +85,27 @@ impl Offer<'_> {
                 let priority = 126u32 << 24 | (65_535 - n as u32) << 8 | 255;
                 s += &format!("a=candidate:{} 1 udp {priority} {} {} typ host\r\n", n + 1, a.ip(), a.port());
             }
-            s += "a=end-of-candidates\r\n";
+            s += if self.more { "a=ice-options:trickle\r\n" } else { "a=end-of-candidates\r\n" };
         }
         s
     }
+}
+
+/// One more candidate, for `PATCH` (RFC 8840).
+pub fn fragment(login: &Login, tracks: &[Track], own: SocketAddr) -> String {
+    let group: String = (0..tracks.len()).map(|i| format!(" {i}")).collect();
+    let kind = if tracks.first().is_some_and(|t| t.video) { "video" } else { "audio" };
+    let payload = tracks.first().and_then(|t| t.formats.first()).map_or(0, |f| f.payload);
+    // (of the kind `relay`: 0)
+    format!(
+        "a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=group:BUNDLE{group}\r\nm={kind} 9 UDP/TLS/RTP/SAVPF {payload}\r\na=mid:0\r\n\
+         a=candidate:9 1 udp {} {} {} typ relay raddr 0.0.0.0 rport 9\r\n",
+        login.name,
+        login.password,
+        65_535 << 8 | 255,
+        own.ip(),
+        own.port()
+    )
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -234,6 +253,7 @@ mod tests {
             setup: "actpass",
             cname: "c",
             hosts: &["10.0.0.9:77".parse().unwrap()],
+            more: false,
         };
         let text = o.write();
         assert!(text.contains("a=group:BUNDLE 0 1\r\n") && text.lines().all(|l| l.as_bytes()[1] == b'='));

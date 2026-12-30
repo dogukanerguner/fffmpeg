@@ -209,20 +209,35 @@ impl Packer {
         s + more
     }
 
+    /// The NAL units of a picture.
+    fn nals<'a>(&self, p: &'a Packet) -> Result<Vec<&'a [u8]>> {
+        Ok(match self.prefix {
+            // (some sources have start codes although the headers say otherwise)
+            0 => h26x::annexb_nals(&p.data),
+            n => match h26x::length_prefixed_nals(&p.data, n) {
+                Err(_) if h26x::is_annexb(&p.data) => h26x::annexb_nals(&p.data),
+                r => r?,
+            },
+        })
+    }
+
+    /// Whether no other picture is made from this one (H.264: `nal_ref_idc` is 0).
+    pub fn is_free(&self, p: &Packet) -> bool {
+        let Kind::H264 { .. } = self.kind else { return false };
+        let slices = |n: &&[u8]| n.first().is_some_and(|h| matches!(h & 31, 1..=5));
+        self.nals(p).is_ok_and(|all| {
+            let mut all = all.into_iter().filter(slices).peekable();
+            all.peek().is_some() && all.all(|n| n[0] >> 5 & 3 == 0)
+        })
+    }
+
     /// Cut a packet into payloads.
     pub fn pack(&self, p: &Packet, send: &mut dyn FnMut(Part) -> Result<()>) -> Result<()> {
         let size = self.size;
         match &self.kind {
             Kind::H264 { .. } | Kind::Hevc => {
-                let own: Vec<&[u8]> = match self.prefix {
-                    // (some sources have start codes although the headers say otherwise)
-                    0 => h26x::annexb_nals(&p.data),
-                    n => match h26x::length_prefixed_nals(&p.data, n) {
-                        Err(_) if h26x::is_annexb(&p.data) => h26x::annexb_nals(&p.data),
-                        r => r?,
-                    },
-                };
-                let mut nals: Vec<&[u8]> = own.into_iter().filter(|n| n.len() > self.nal_header() - 1).collect();
+                let mut nals: Vec<&[u8]> =
+                    self.nals(p)?.into_iter().filter(|n| n.len() > self.nal_header() - 1).collect();
                 // Whoever joins later has only what is in the stream.
                 if p.key && !nals.iter().any(|n| self.is_set(n)) {
                     let at = nals.iter().position(|n| !self.is_delimiter(n)).unwrap_or(0);

@@ -219,9 +219,10 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   supported.
 * **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
-  came back five times of five, sound and picture were never more than 33 ms apart, and the memory hardly grew after the
-  first half hour: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB), at most 0.6 MB more in an hour (SRT); the encoded
-  stream by WHIP took 1.4 and 2.0 MB more in an hour (two runs). In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  came back every time, sound and picture were never more than 33 ms apart, and the memory hardly grew once the heap had found its
+  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). SRT and WHIP, with 15 restarts in 140 minutes, ten of them in the first
+  20: from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded), 0.03 to 0.3 MB by WHIP copied. The encoded stream by WHIP
+  still takes 1.8 to 1.9 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
@@ -381,6 +382,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
+| `ice_transport_policy` | `all` (default) or `relay`: only through a TURN server, and our own address is not told |
 | `rtp_timestamp` | RTP time of time 0, default: random |
 | `reconnect 1` | come back when the server was away, as for `rtmp://` |
 
@@ -404,20 +407,32 @@ been tried.
 **When the network has less room** the encoder makes fewer bits. The server's reports about arrivals (transport-wide
 congestion control; or its own number, REMB) show that packets wait or get lost, and libx264, libfffh264 and VideoToolbox go
 down to what comes through, never above `-b:v`, and up again afterwards. libx264 can only do that with a buffer: with `-b:v`
-alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself. With
-`-c copy` nothing can be done about it. In the same CI run, 4 Mbit/s of libx264
-through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX, two runs each): 402 and 406 of 420 pictures and 16
-complaints of the decoder, at about 1.0 Mbit/s; without this response 310 and 325 pictures and 674 complaints. Ten seconds after
-the way is free again it sends 3.2 Mbit/s.
+alone it gets a very large one (`-maxrate` four times, `-bufsize` eight times that rate); with `-crf` give both yourself.
+Measured in CI with 4 Mbit/s of libx264 through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX): 402 to 407 of 420
+pictures arrive meanwhile, at about 1.0 Mbit/s; without this response it was 310 and 325. In the seconds 10 to 24 after the way is
+free again it sends 3.8 to 3.9 Mbit/s.
 
-**Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
+With `-c copy` nobody can make fewer bits. When packets wait on the way, pictures are left out with a warning: first those that no other
+picture needs, then all up to the next key picture. In the same test about a quarter of the pictures arrive (100 to 166 of 420 in
+seven runs) with 11 to 61 complaints of the decoder; when all are sent, 252 to 281 arrive with 258 to 303 complaints. Losses alone
+leave nothing out.
+
+**Connecting with losses**: with 10 % of all packets lost, 200 of 200 connections came about, half of them within 0.12 s, but one in five
+takes more than a second: then the first message of the server was lost, which sends it again after a second. `-whip_flags dtls_active`
+does not wait for that (5 of 100 above a second), but not every server may allow it.
+
+**Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
+tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP
+and TLS, and with a firewall rule that drops our UDP to the server. The TURN server has to have an IPv4 address to give.
+
+**Missing**: STUN servers, ICE over TCP without a TURN server, ICE restarts,
 H.265, VP8, VP9 and AV1, and simulcast.
 
 #### WHEP (WebRTC) input
 
 `-f whep -i https://server/path/whep` watches a stream of a WebRTC server (ffmpeg has no such input): H.264 or H.265, and Opus or
 G.711. Missing packets are asked for again and waited for (`-max_delay`, µs, default 400000), and a key picture is asked for at the
-beginning. `authorization`, `handshake_timeout`, `cert_file` and the options of `https://` as for WHIP. Checked in CI
+beginning. `authorization`, `handshake_timeout`, `cert_file`, `ice_server` and the options of `https://` as for WHIP. Checked in CI
 against MediaMTX with H.264, H.265, Opus, PCMU and PCMA; with 5 % of the packets lost every picture still arrived as in the source.
 
 #### Icecast output
