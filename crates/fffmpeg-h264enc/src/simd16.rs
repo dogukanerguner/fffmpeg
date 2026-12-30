@@ -1113,6 +1113,24 @@ mod x86 {
         mask
     }
 
+    /// See `pixel::residual8_pair`.
+    ///
+    /// # Safety
+    /// As that, and [`available`] must hold.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    pub unsafe fn residual8_pair(
+        src: *const u16,
+        ss: usize,
+        pred: *const u16,
+        ps: usize,
+        out: &mut [[i32; 64]; 2],
+        q: Quant<64>,
+    ) -> [u64; 2] {
+        let [a, b] = out;
+        // SAFETY: same contract; the second block begins 8 samples further right.
+        unsafe { [residual8(src, ss, pred, ps, a, q), residual8(src.add(8), ss, pred.add(8), ps, b, q)] }
+    }
+
     /// (There is one form of the filter for each processor here.)
     pub fn hpel_filter_with(planes: [&Plane; 4], y0: isize, y1: isize, _wide: bool) {
         hpel_filter(planes, y0, y1)

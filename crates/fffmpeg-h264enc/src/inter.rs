@@ -330,9 +330,12 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    tuned!(fn bi_satd = bi_satd_body, bi_satd_avx2, bi_satd_base(&mut .self, x: usize, y: usize, w: usize, h: usize, r: [i8; 2], mv: [Mv; 2]) -> u32);
+
     /// SATD of a bi-predicted luma block (`x`, `y`, `w`, `h` in samples within the
     /// macroblock) with reference indices `r` and vectors `mv`.
-    fn bi_satd(&mut self, x: usize, y: usize, w: usize, h: usize, r: [i8; 2], mv: [Mv; 2]) -> u32 {
+    #[inline(always)]
+    fn bi_satd_body(&mut self, x: usize, y: usize, w: usize, h: usize, r: [i8; 2], mv: [Mv; 2]) -> u32 {
         let f = self.f;
         let (px, py) = ((self.mbx * 16 + x) as i32 * 4, (self.mby * 16 + y) as i32 * 4);
         let wt = f.bipred_weight(r[0], r[1]);
@@ -353,8 +356,11 @@ impl<'a> MbEnc<'a> {
         self.mc_planes::<{ LUMA | CHROMA }>(m);
     }
 
+    tuned!(fn mc_planes[const P: u8][P] = mc_planes_body, mc_planes_avx2, mc_planes_base(&mut .self, m: &Motion));
+
     /// [`MbEnc::mc_motion`] for some of the planes only.
-    fn mc_planes<const P: u8>(&mut self, m: &Motion) {
+    #[inline(always)]
+    fn mc_planes_body<const P: u8>(&mut self, m: &Motion) {
         let f = self.f;
         let np = match m.part {
             PART_16X16 => 1,
@@ -382,16 +388,22 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    tuned!(pub(crate) fn enc_luma_inter = enc_luma_inter_body, enc_luma_inter_avx2, enc_luma_inter_base(&mut .self, md: &mut MbData, t8: bool, dry: bool) -> u8);
+
     /// Transform and quantise the luma residual of an inter macroblock (prediction in
     /// the reconstruction plane), drop blocks that are not worth their bits, and
     /// (unless `dry`) reconstruct. Returns the luma coded block pattern; a `dry` run
     /// leaves everything else alone and stops as soon as it is known not to be 0.
-    pub(crate) fn enc_luma_inter(&mut self, md: &mut MbData, t8: bool, dry: bool) -> u8 {
+    #[inline(always)]
+    fn enc_luma_inter_body(&mut self, md: &mut MbData, t8: bool, dry: bool) -> u8 {
         self.enc_plane_inter(0, &mut md.luma, t8, dry)
     }
 
+    tuned!(pub(crate) fn enc_more_inter = enc_more_inter_body, enc_more_inter_avx2, enc_more_inter_base(&mut .self, pl: usize, t8: bool, dry: bool) -> u8);
+
     /// The same for Cb or Cr of 4:4:4 video (`pl` 1 and 2).
-    pub(crate) fn enc_more_inter(&mut self, pl: usize, t8: bool, dry: bool) -> u8 {
+    #[inline(always)]
+    fn enc_more_inter_body(&mut self, pl: usize, t8: bool, dry: bool) -> u8 {
         self.enc_plane_inter(pl, &mut self.more()[pl - 1].luma, t8, dry)
     }
 
@@ -477,6 +489,21 @@ impl<'a> MbEnc<'a> {
         let mut levels = Al([[0 as Coef; 64]; 4]);
         let mut count = [0u8; 16];
         if t8 {
+            let mut masks = [None; 4];
+            if !self.rdoq || dry {
+                for b in [0, 2] {
+                    if sad8[b] > zs8 && sad8[b + 1] > zs8 {
+                        let out = (&mut levels.0[b..b + 2]).try_into().expect("two blocks");
+                        let q = pixel::Quant { mf: &f.qt.mf8[q.m], bias: q.bias << 1, shift: q.shift + 1 };
+                        // SAFETY: the upper or lower half of the macroblock is inside both planes.
+                        let m = unsafe {
+                            let (src, pred) = (self.src[pl].add(b * 4 * self.ss), self.rec[pl].add(b * 4 * self.rs));
+                            pixel::residual8_pair(src, self.ss, pred, self.rs, out, q)
+                        };
+                        (masks[b], masks[b + 1]) = (Some(m[0]), Some(m[1]));
+                    }
+                }
+            }
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
                 if sad8[b] <= zs8 {
@@ -485,10 +512,10 @@ impl<'a> MbEnc<'a> {
                 }
                 let c = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
-                let mask = unsafe {
+                let mask = masks[b].unwrap_or_else(|| unsafe {
                     let src = self.src[pl].add(y * 8 * self.ss + x * 8);
                     self.tq8(src, self.rec[pl].add(y * 8 * self.rs + x * 8), c, &q, self.rdoq && !dry, cats[3])
-                };
+                });
                 let lv = &mut luma[64 * b..64 * b + 64];
                 if mask == 0 {
                     lv.fill(0);
@@ -611,8 +638,11 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    tuned!(pub(crate) fn finish_inter = finish_inter_body, finish_inter_avx2, finish_inter_base(&mut .self, md: &mut MbData, m: &Motion));
+
     /// Write the neighbour arrays of an inter macroblock (motion is already there).
-    pub(crate) fn finish_inter(&mut self, md: &mut MbData, m: &Motion) {
+    #[inline(always)]
+    fn finish_inter_body(&mut self, md: &mut MbData, m: &Motion) {
         let st = self.f.st;
         let g = st.g;
         let mbi = g.mb(self.mbx, self.mby);
@@ -1084,10 +1114,13 @@ impl<'a> MbEnc<'a> {
         self.finish_inter(md, m);
     }
 
+    tuned!(pub(crate) fn rd_cost = rd_cost_body, rd_cost_avx2, rd_cost_base(&mut .self, md: &MbData) -> u64);
+
     /// Rate-distortion cost of the macroblock as it is coded now: squared error plus
     /// lambda times the bits of its syntax elements (estimated with the context
     /// states so far).
-    pub(crate) fn rd_cost(&mut self, md: &MbData) -> u64 {
+    #[inline(always)]
+    fn rd_cost_body(&mut self, md: &MbData) -> u64 {
         let f = self.f;
         // SAFETY: the macroblock is inside all planes.
         let d = unsafe {
@@ -1345,11 +1378,14 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    tuned!(fn skips_early = skips_early_body, skips_early_avx2, skips_early_base(&mut .self, md: &mut MbData, m: &Motion) -> Option<u32>);
+
     /// The early skip test: does the prediction from `m`, of which luma is in the reconstruction
     /// plane, leave no residual? Then it is 0 if nothing else is worth trying. Otherwise
     /// its error is still large enough for another vector to pay, if that brings the SATD cost
     /// down to the result.
-    fn skips_early(&mut self, md: &mut MbData, m: &Motion) -> Option<u32> {
+    #[inline(always)]
+    fn skips_early_body(&mut self, md: &mut MbData, m: &Motion) -> Option<u32> {
         let p = self.f.p;
         if self.enc_luma_inter(md, false, true) != 0 {
             return None;

@@ -18,7 +18,8 @@ pub const MV_MARGIN: i32 = 24;
 /// The encoder's wavefront schedule guarantees that an element is never written by
 /// one thread while another thread reads or writes it: a macroblock only touches its
 /// own entries and reads entries of macroblocks that were completed before it was
-/// started. All accesses are bounds checked.
+/// started. Another picture reads the rows that [`Recon::ready`] counts, which are not written
+/// any more. All accesses are bounds checked.
 pub struct Shared<T>(Box<[UnsafeCell<T>]>);
 
 // SAFETY: see the invariant above; the element type itself is `Send`.
@@ -82,8 +83,9 @@ impl<T: Copy> Shared<T> {
 /// # Invariant
 /// Samples are accessed through raw pointers derived from [`Plane::ptr`]. Writers
 /// (reconstruction, deblocking, border extension) only run on sample rows that no
-/// other thread reads at that time (wavefront schedule), and a plane is immutable
-/// once its picture is used as a reference.
+/// other thread reads at that time (wavefront schedule). Pictures that refer to this one may be
+/// coded at the same time: they read only what [`Recon::ready`] says is final, which
+/// `MbEnc::limits` makes sure of for every motion vector.
 pub struct Plane {
     buf: Box<[UnsafeCell<Px>]>,
     pub stride: usize,
