@@ -34,6 +34,9 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   a fade, without encoding the rest: 11 and 15 times as fast as ffmpeg with `medium` in the [one example measured of each](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart), 1.3 times with `ultrafast`, whose files are 2.5 times as large.
 * Decoders written here give ffmpeg's pictures bit for bit: H.264, H.265 (all 147 conformance streams), MPEG-2, MPEG-4 part 2,
   and are faster on every machine of the tables except where listed under "level" and "behind".
+* Apple ProRes on every platform, written here: on three 1080p clips `prores_ks` gave files 0–8 % smaller than ffmpeg's with 0.9–6.3 dB more PSNR at the same profile, for 0.3 to 0.6 times the
+  processor time (Apple M5). On nearly lossless 4444 material it is up to 0.6 dB behind.
+* `libfffh264 -guided auto` uses what an H.264 source already knows when it is transcoded again: up to a third fewer bits on low bit rate sources, little or nothing on good ones ([details](docs/COMMAND-LINE.md)).
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).
   Single clips can differ: on one of motion graphics, with `-preset faster`, it needs 12 % fewer bits at equal PSNR but 9 % more at equal SSIM.
