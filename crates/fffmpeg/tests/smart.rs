@@ -290,11 +290,6 @@ fn other_streams_and_options_are_refused() {
     let o = run(FFFMPEG, &["-hide_banner", "-y", "-ss", "0.3", "-i", &src, "-c:v", "smart", &out]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("-c:v smart"), "{}", String::from_utf8_lossy(&o.stderr));
-    let list = d.path("l.txt");
-    let h264 = source(&d, "h.mp4", &[], false);
-    std::fs::write(&list, "file h.mp4\nfile h.mp4\n").unwrap();
-    let o = run(FFFMPEG, &["-hide_banner", "-y", "-f", "concat", "-i", &list, "-c:v", "smart", &out]);
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("concat list"), "{h264}");
     let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-vf", "hflip", "-c:v", "smart", &out]);
     assert!(!o.status.success());
 }
@@ -396,4 +391,133 @@ fn delimiters_and_sets_are_in_order_in_a_transport_stream() {
     let (got, all) = (pictures(&out), pictures(&src));
     assert_eq!(got.len(), 50);
     assert!((0..48).all(|i| got[i].1 == all[24 + i].1));
+}
+
+/// Entries of several encoders, whose sets have the same numbers, become one stream.
+#[test]
+fn lists_are_joined_into_one_stream() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("join");
+    let a = source(&d, "a.mp4", &["-bf", "3", "-g", "24", "-sc_threshold", "0"], true);
+    let b = source(&d, "b.mp4", &["-bf", "0", "-g", "24", "-sc_threshold", "0", "-refs", "1", "-qp", "27"], true);
+    let c = source(&d, "c.mp4", &["-profile:v", "baseline", "-g", "24", "-sc_threshold", "0"], true);
+    let list = d.path("l.txt");
+    // keyframes every 0.96 s: parts that begin and end on them, and parts that do not
+    let parts = [(&a, 0.96, 2.88), (&b, 1.0, 2.88), (&c, 0.96, 3.0), (&a, 0.52, 2.0)];
+    let text: String = parts
+        .iter()
+        .map(|(f, from, to)| {
+            let name = std::path::Path::new(f).file_name().unwrap().to_string_lossy().into_owned();
+            format!("file {name}\ninpoint {from}\noutpoint {to}\n")
+        })
+        .collect();
+    std::fs::write(&list, text).unwrap();
+    for out in ["o.mp4", "o.mkv", "o.ts"] {
+        let out = d.path(out);
+        ok(FFFMPEG, &["-v", "error", "-y", "-f", "concat", "-i", &list, "-c:v", "smart", "-c:a", "copy", &out]);
+        let got = pictures(&out);
+        let mut at = 0;
+        for (n, (f, from, to)) in parts.iter().enumerate() {
+            let want: Vec<_> = pictures(f).into_iter().filter(|p| p.0 + 1e-7 >= *from && p.0 + 1e-7 < *to).collect();
+            let same = want.iter().zip(&got[at..]).filter(|(w, g)| w.1 == g.1).count();
+            // the first and the third part hold whole groups, but for their ends
+            assert!(same >= [48, 24, 48, 24][n], "{out}: part {n}: {same} of {} are the source's", want.len());
+            at += want.len();
+        }
+        assert_eq!(got.len(), at, "{out}");
+        assert!(got.windows(2).all(|w| (w[1].0 - w[0].0 - 0.04).abs() < 2e-3), "{out}: steps of a picture");
+        assert_eq!(own_pictures(&out), got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "{out}: our decoder");
+    }
+}
+
+#[test]
+fn lists_that_cannot_be_one_stream_are_refused() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("joinrefuse");
+    source(&d, "a.mp4", &["-g", "24"], false);
+    source(&d, "small.mp4", &["-g", "24", "-vf", "scale=96:54"], false);
+    source(&d, "deep.mp4", &["-g", "24", "-pix_fmt", "yuv420p10le"], false);
+    let (list, out) = (d.path("l.txt"), d.path("o.mp4"));
+    for other in ["small.mp4", "deep.mp4"] {
+        std::fs::write(&list, format!("file a.mp4\nfile {other}\n")).unwrap();
+        let o = run(FFFMPEG, &["-hide_banner", "-y", "-f", "concat", "-i", &list, "-c:v", "smart", &out]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && err.contains(other), "{err}");
+        assert!(!std::path::Path::new(&out).exists(), "nothing is written");
+    }
+    std::fs::write(&list, "file a.mp4\nfile a.mp4\n").unwrap();
+    let o = run(FFFMPEG, &["-hide_banner", "-y", "-f", "concat", "-i", &list, "-t", "3", "-c:v", "smart", &out]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("concat"));
+}
+
+/// Only the groups a filter reaches into are coded anew, from its first picture on.
+#[test]
+fn filters_on_a_part_of_the_time_leave_the_rest() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("range");
+    let src = source(&d, "a.mp4", &["-bf", "3", "-g", "24", "-sc_threshold", "0"], false);
+    let all = pictures(&src);
+    let (out, reference) = (d.path("o.mp4"), d.path("r.mkv"));
+    let logo = "color=red:s=16x16[l];[in][l]overlay=8:8:enable='between(t,1.2,1.5)'[out]";
+    // (filter, pictures it changes, pictures up to the end of the groups it reaches into)
+    for (filter, on, group) in [
+        ("negate=enable='between(t,1.2,1.5)'", 30..38, 30..48),
+        (logo, 30..38, 30..48),
+        ("fade=out:st=4:d=0.8", 100..120, 100..120),
+        ("negate=enable='gt(t,100)'", 0..0, 0..0),
+    ] {
+        ok(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-c:v", "smart", "-vf", filter, &out]);
+        ffmpeg(&[
+            "-i",
+            &src,
+            "-vf",
+            &format!("{filter},format=yuv420p").replace("[out],format=yuv420p", ""),
+            "-c:v",
+            "ffv1",
+            &reference,
+        ]);
+        let got = pictures(&out);
+        assert_eq!(got.len(), 120, "{filter}");
+        for (i, (g, w)) in got.iter().zip(&all).enumerate() {
+            assert!((g.0 - w.0).abs() < 6e-4, "{filter}: time of picture {i}");
+            // (up to three B pictures in front of the first changed one may be coded anew)
+            if i + 3 < group.start || i >= group.end {
+                assert_eq!(g.1, w.1, "{filter}: picture {i} is the source's");
+            }
+        }
+        let o = ok(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-i",
+                &out,
+                "-i",
+                &reference,
+                "-lavfi",
+                "[0:v]settb=1/25,setpts=N[a];[1:v]settb=1/25,setpts=N[b];[a][b]psnr=stats_file=-",
+                "-f",
+                "null",
+                "-",
+            ],
+        );
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let worst = text
+            .lines()
+            .filter_map(|l| l.split("psnr_avg:").nth(1)?.split_whitespace().next()?.parse::<f64>().ok())
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(text.lines().count(), 120, "{filter}");
+        assert!(worst > 36.0, "{filter} (on at {on:?}): {worst} dB");
+    }
+    for filter in ["hflip", "scale=96:54", "tmix=enable='lt(t,1)'", "negate=enable='lt(n,5)'"] {
+        let gone = d.path("no.mp4");
+        let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-c:v", "smart", "-vf", filter, &gone]);
+        assert!(!o.status.success() && !std::path::Path::new(&gone).exists(), "{filter}");
+    }
 }

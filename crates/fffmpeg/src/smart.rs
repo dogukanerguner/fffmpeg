@@ -33,7 +33,7 @@ use fffmpeg_core::rational::rescale;
 use fffmpeg_core::traits::{Decoder, Encoder, EncoderConfig};
 use fffmpeg_core::{CodecId, CodecParameters, Error, Frame, Options, Packet, PixelFormat, Rational, Result};
 use fffmpeg_h264::probe::{Arrival, Sets};
-use fffmpeg_h264::renumber::Renumber;
+use fffmpeg_h264::renumber::{Renumber, Room};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
@@ -63,12 +63,14 @@ pub struct Window {
     pub len_in: Option<i64>,
     /// `-ss` of the output (0: none).
     pub ss_out: i64,
-    /// `-t` / `-to` of the output: counted from the first picture kept.
+    /// `-t` / `-to` of the output: counted from `ss_out`, wherever the first picture lies.
     pub len_out: Option<i64>,
     /// Pictures from here on go, wherever the first one lies.
     until: Option<i64>,
     first_in: Option<i64>,
-    first_out: Option<i64>,
+    /// The first tick that is not in front of the end `len_out` gives.
+    end_out: Option<i64>,
+    tb: Rational,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +82,17 @@ pub enum Verdict {
 
 impl Window {
     pub fn new(trim_in: bool, cut_in: i64, len_in: Option<i64>, ss_out: i64, len_out: Option<i64>) -> Window {
-        Window { trim_in, cut_in, len_in, ss_out, len_out, until: None, first_in: None, first_out: None }
+        Window {
+            trim_in,
+            cut_in,
+            len_in,
+            ss_out,
+            len_out,
+            until: None,
+            first_in: None,
+            end_out: None,
+            tb: Rational::MICROS,
+        }
     }
 
     /// The pictures from `from` on that are shown before `until`.
@@ -97,7 +109,7 @@ impl Window {
     fn in_ticks(mut self, tb: Rational) -> Window {
         let ticks = |us: i64| rescale(us, Rational::MICROS, tb).max((us > 0) as i64);
         self.len_in = self.len_in.map(ticks);
-        self.len_out = self.len_out.map(ticks);
+        self.tb = tb;
         // (the first tick that is not in front of it)
         self.until = self.until.map(|us| {
             let mut t = rescale(us, Rational::MICROS, tb);
@@ -123,17 +135,17 @@ impl Window {
         if self.len_in.is_some_and(|e| ticks - self.first_in.unwrap_or(ticks) >= e) {
             return;
         }
-        if self.ss_out > 0 && t < self.ss_out {
-            return;
+        if let (None, Some(len)) = (self.end_out, self.len_out) {
+            // (`t` is rounded to a microsecond)
+            let ahead = (self.ss_out + len - t - 1) as f64 / 1e6 / self.tb.as_f64();
+            self.end_out = Some(ticks + ahead.ceil() as i64);
         }
-        self.first_out = Some(self.first_out.map_or(ticks, |f| f.min(ticks)));
     }
 
     /// The time the kept part ends at in ticks, as far as it is known.
     pub fn bound(&self) -> Option<i64> {
         let a = self.first_in.zip(self.len_in).map(|(f, e)| f + e);
-        let b = self.first_out.zip(self.len_out).map(|(f, e)| f + e);
-        [a, b, self.until].into_iter().flatten().min()
+        [a, self.end_out, self.until].into_iter().flatten().min()
     }
 
     pub fn judge(&self, t: i64, ticks: i64) -> Verdict {
@@ -253,6 +265,8 @@ pub struct Place {
     /// IDR pictures coded for the parts in front, and `idr_pic_id` of the packet in front if it is one.
     pub idr_count: u32,
     pub last_idr: Option<u32>,
+    /// What all sets of the joined stream say about the pictures a decoder keeps, if they differ.
+    pub room: Option<Room>,
 }
 
 pub struct SmartCut {
@@ -440,7 +454,7 @@ impl SmartCut {
             no_copy = Some(String::from("the stream is monochrome, which libfffh264 does not write"));
         }
         let joined = place.is_some();
-        let Place { own_ids: given_ids, renumber, idr_count, last_idr } = place.unwrap_or_default();
+        let Place { own_ids: given_ids, renumber, idr_count, last_idr, room } = place.unwrap_or_default();
         let own_ids = match sets.free_ids() {
             _ if joined => given_ids,
             Some(ids) if no_copy.is_none() => ids,
@@ -493,6 +507,7 @@ impl SmartCut {
             if let Some([a, b]) = sps.chroma_loc {
                 options.set("vui-chroma-loc", format!("{a}:{b}"));
             }
+            let (reorder, dpb) = room.map_or((reorder, dpb), |r| (r.reorder, r.frames));
             options.set("reorder-frames", reorder.to_string());
             options.set("dpb-frames", dpb.to_string());
         }
@@ -1227,7 +1242,7 @@ mod tests {
         let mut w = Window::new(false, 0, None, 500_000, Some(200_000)).in_ticks(ms);
         note(&mut w, &[0, 480, 600, 520]);
         assert_eq!(judge(&w, 480), Verdict::Before);
-        assert_eq!(w.bound(), Some(720));
+        assert_eq!(w.bound(), Some(700));
         // a length is rounded to the clock of the stream
         for (len, bound) in [(120_400, 120), (120_600, 121), (10, 1)] {
             let mut w = Window::new(true, 0, Some(len), 0, None).in_ticks(ms);

@@ -116,6 +116,10 @@ pub struct Sps {
     pub bitstream_restriction: bool,
     pub num_reorder_frames: u32,
     pub max_dec_frame_buffering: u32,
+    /// Bits in front of `vui_parameters_present_flag`, and of `bitstream_restriction_flag` if the
+    /// set gets that far.
+    pub vui_at: usize,
+    pub restriction_at: Option<usize>,
 }
 
 impl Sps {
@@ -337,6 +341,8 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
     let mut bitstream_restriction = false;
     let mut num_reorder_frames = 0;
     let mut max_dec_frame_buffering = 0;
+    let vui_at = br.pos();
+    let mut restriction_at = None;
     if br.read1() != 0 {
         // VUI
         if br.read1() != 0 {
@@ -395,6 +401,7 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
             br.skip(1);
         }
         br.skip(1);
+        restriction_at = (!br.overrun()).then(|| br.pos());
         // A truncated VUI is common in the wild; only trust the restriction when it is there.
         if !br.overrun() && br.read1() != 0 {
             br.skip(1);
@@ -444,6 +451,8 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
         bitstream_restriction,
         num_reorder_frames,
         max_dec_frame_buffering,
+        vui_at,
+        restriction_at,
     })
 }
 

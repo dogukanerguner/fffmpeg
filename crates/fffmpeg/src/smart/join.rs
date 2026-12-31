@@ -18,8 +18,9 @@ use fffmpeg_core::traits::Part;
 use fffmpeg_core::{CodecId, CodecParameters, Error, Options, Packet, Rational, Result};
 use fffmpeg_h264::probe::{pps_ids, sps_of_nal};
 use fffmpeg_h264::ps::Sps;
-use fffmpeg_h264::renumber::Renumber;
-use std::collections::BTreeMap;
+use fffmpeg_h264::renumber::{with_room, Renumber, Room};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// Sets (NAL units with their header bytes) and the numbers they get.
 type Numbers = Vec<(Vec<u8>, u32)>;
@@ -29,6 +30,9 @@ struct Source {
     params: CodecParameters,
     /// The numbers of its sets in the output, unless they keep their own.
     renumber: Option<(Numbers, Numbers)>,
+    room: Option<Room>,
+    /// How many pictures wait for their turn.
+    reorder: u32,
     /// Those of the sets of its new pictures.
     own_ids: (u32, u32),
 }
@@ -54,9 +58,12 @@ pub struct SmartJoin {
     shift: i64,
     cut: Option<SmartCut>,
     idr: (u32, Option<u32>),
+    /// How many of the sources have sets with new numbers.
+    new_numbers: usize,
     /// Filters that are on for a part of the time (of the joined stream).
     filter: Option<RangeFilter>,
     last: Option<(i64, i64)>,
+    clock: Clock,
     out: Vec<Packet>,
     stats: Stats,
     label: String,
@@ -64,6 +71,28 @@ pub struct SmartJoin {
 
 fn refuse<T>(text: String) -> Result<T> {
     Err(Error::arg(text))
+}
+
+/// Decoding times for the packets of a file that has none (Matroska): the times of its pictures in
+/// their order, as many pictures earlier as wait for their turn.
+#[derive(Default)]
+struct Clock {
+    reorder: usize,
+    waiting: BinaryHeap<Reverse<i64>>,
+    first: Option<i64>,
+    count: usize,
+}
+
+impl Clock {
+    fn next(&mut self, pts: i64, duration: i64) -> i64 {
+        let first = *self.first.get_or_insert(pts);
+        self.waiting.push(Reverse(pts));
+        self.count += 1;
+        if self.count <= self.reorder {
+            return first - (self.reorder + 1 - self.count) as i64 * duration.max(1);
+        }
+        self.waiting.pop().map_or(pts, |t| t.0)
+    }
 }
 
 /// The record of a stream in the MP4 form.
@@ -90,6 +119,8 @@ impl SmartJoin {
         let mut looks: Option<Sps> = None;
         let mut delay_us = 0;
         let mut records: Vec<AvcConfig> = Vec::new();
+        let mut waits_us: Vec<Option<i64>> = Vec::new();
+        let mut new_numbers = 0;
         for part in parts {
             let Some(st) = part.streams.get(stream) else {
                 return refuse(format!("{label} -c:v smart: {} has no stream {stream}.", part.name));
@@ -132,20 +163,58 @@ impl SmartJoin {
             // Where the file does not say how long pictures wait, its pictures do.
             let reorder = match sps.bitstream_restriction {
                 true => sps.num_reorder_frames,
-                false => 0,
-            } as i64;
+                false if sps.poc_type == 2 => 0,
+                false => sps.max_num_ref_frames,
+            };
             let rate = st.params.frame_rate;
-            let guess = if rate.is_valid() { reorder * 1_000_000 * rate.den / rate.num } else { 0 };
+            let guess = if rate.is_valid() { reorder as i64 * 1_000_000 * rate.den / rate.num } else { 0 };
             delay_us = delay_us.max(part.delay_us.unwrap_or(guess));
             let source = match sources.iter().position(|s| s.params.extradata == st.params.extradata) {
                 Some(i) => i,
                 None => {
-                    sources.push(Source { params: st.params.clone(), renumber: None, own_ids: (0, 0) });
+                    sources.push(Source {
+                        params: st.params.clone(),
+                        renumber: None,
+                        room: None,
+                        reorder,
+                        own_ids: (0, 0),
+                    });
                     records.push(avc);
+                    waits_us.push(part.delay_us);
                     sources.len() - 1
                 }
             };
             entries.push(Entry { source, tb: st.time_base, from_us: part.from_us, until_us: part.until_us });
+        }
+        // ---- how many pictures wait: the same all the way, or decoders stumble over the change
+        let mut rooms = Vec::new();
+        for (i, avc) in records.iter().enumerate() {
+            for nal in &avc.sps {
+                let s = sps_of_nal(nal)?;
+                rooms.push(if s.bitstream_restriction {
+                    (s.num_reorder_frames, s.max_dec_frame_buffering.max(s.max_num_ref_frames), s.level_idc, true)
+                } else {
+                    // Not said: as many as fit in the time between decoding and showing.
+                    let rate = sources[i].params.frame_rate;
+                    let waits = match waits_us[i] {
+                        Some(us) if rate.is_valid() => (us * rate.num + 500_000 * rate.den) / (1_000_000 * rate.den),
+                        _ => 16,
+                    };
+                    let waits = if s.poc_type == 2 { 0 } else { waits };
+                    let refs = s.max_num_ref_frames;
+                    ((waits.clamp(0, 16) as u32).min(refs), refs, s.level_idc, false)
+                });
+            }
+        }
+        let room = rooms.iter().any(|r| (r.0, r.3) != (rooms[0].0, rooms[0].3)).then(|| Room {
+            reorder: rooms.iter().map(|r| r.0).max().unwrap_or(0),
+            frames: rooms.iter().map(|r| r.0.max(r.1)).max().unwrap_or(0),
+            level: rooms.iter().map(|r| r.2 as u8).max().unwrap_or(0),
+        });
+        if let Some(r) = room {
+            for avc in &mut records {
+                avc.level = avc.level.max(r.level);
+            }
         }
         // ---- the numbers of the sets
         let full = || {
@@ -168,8 +237,18 @@ impl SmartJoin {
             let fits = |at: &BTreeMap<u32, Vec<u8>>, ids: &[u32], nals: &[Vec<u8>]| {
                 ids.iter().zip(nals).all(|(i, n)| at.get(i).is_none_or(|k| k == n))
             };
-            if fits(&sps_at, &sps, &avc.sps) && fits(&pps_at, &pps, &avc.pps) {
-                sps_at.extend(sps.into_iter().zip(avc.sps.iter().cloned()));
+            let said: Vec<Vec<u8>> = match room {
+                Some(r) => avc.sps.iter().map(|n| with_room(n, r)).collect::<Result<_>>()?,
+                None => avc.sps.clone(),
+            };
+            source.room = room;
+            if fits(&sps_at, &sps, &said) && fits(&pps_at, &pps, &avc.pps) {
+                if said != avc.sps {
+                    let numbers =
+                        |nals: &[Vec<u8>], ids: &[u32]| nals.iter().cloned().zip(ids.iter().copied()).collect();
+                    source.renumber = Some((numbers(&avc.sps, &sps), numbers(&avc.pps, &pps)));
+                }
+                sps_at.extend(sps.into_iter().zip(said));
                 pps_at.extend(pps.into_iter().zip(avc.pps.iter().cloned()));
                 continue;
             }
@@ -183,7 +262,8 @@ impl SmartJoin {
             };
             let sps: Numbers = avc.sps.iter().cloned().zip(free(&sps_at, avc.sps.len(), 32)?).collect();
             let pps: Numbers = avc.pps.iter().cloned().zip(free(&pps_at, avc.pps.len(), 256)?).collect();
-            let map = Renumber::new(&sps, &pps)?;
+            let map = Renumber::new(&sps, &pps)?.with_room(room);
+            new_numbers += 1;
             for (numbers, at) in [(&sps, &mut sps_at), (&pps, &mut pps_at)] {
                 for (nal, to) in numbers {
                     at.insert(*to, map.nal(nal)?.unwrap_or_default());
@@ -196,7 +276,7 @@ impl SmartJoin {
         for i in 0..sources.len() {
             let entry = entries.iter().find(|e| e.source == i).map_or(tb, |e| e.tb);
             let probe = |ids: (u32, u32), quiet: &str| {
-                let place = Place { own_ids: ids, ..Place::default() };
+                let place = Place { own_ids: ids, room, ..Place::default() };
                 let window = Window::default();
                 SmartCut::new_at(&sources[i].params, entry, options.clone(), window, quiet.to_string(), Some(place))
             };
@@ -248,8 +328,10 @@ impl SmartJoin {
             shift: 0,
             cut: None,
             idr: (0, None),
+            new_numbers,
             filter: None,
             last: None,
+            clock: Clock::default(),
             out: Vec::new(),
             stats: Stats::default(),
             label,
@@ -277,14 +359,16 @@ impl SmartJoin {
             };
             let s = &self.sources[e.source];
             let renumber = match &s.renumber {
-                Some((sps, pps)) => Some(Renumber::new(sps, pps)?),
+                Some((sps, pps)) => Some(Renumber::new(sps, pps)?.with_room(s.room)),
                 None => None,
             };
-            let place = Place { own_ids: s.own_ids, renumber, idr_count: self.idr.0, last_idr: self.idr.1 };
+            let place =
+                Place { own_ids: s.own_ids, renumber, idr_count: self.idr.0, last_idr: self.idr.1, room: s.room };
             let window = Window::range(e.from_us, e.until_us);
             let label = self.label.clone();
             self.cut = Some(SmartCut::new_at(&s.params, e.tb, self.options.clone(), window, label, Some(place))?);
             self.at = Some(part.0);
+            self.clock = Clock { reorder: s.reorder as usize, ..Clock::default() };
             self.shift = rescale(part.1, Rational::MICROS, e.tb);
             if let (Some(mut f), Some(cut)) = (self.filter.take(), &mut self.cut) {
                 (f.shift, f.tb) = (self.shift, e.tb);
@@ -295,6 +379,9 @@ impl SmartJoin {
             // back to the time line of the file, on which the list has the in and out points
             p.pts = p.pts.map(|t| t - self.shift);
             p.dts = p.dts.map(|t| t - self.shift);
+            if !stored_dts {
+                p.dts = p.pts.map(|t| self.clock.next(t, p.duration));
+            }
             let more = cut.push(p, stored_dts)?;
             self.collect()?;
             if !more {
@@ -354,8 +441,7 @@ impl SmartJoin {
     }
 
     pub fn summary(&self) -> String {
-        let new = self.sources.iter().filter(|s| s.renumber.is_some()).count();
-        let note = match new {
+        let note = match self.new_numbers {
             0 => String::new(),
             n => format!("; the parameter sets of {n} of {} streams have new numbers", self.sources.len()),
         };

@@ -190,19 +190,33 @@ impl RangeFilter {
         let (duration, sar, color) = (v.duration, v.sar, v.color);
         v.pts = Some(pts + self.shift);
         v.time_base = self.tb;
+        // A filter that joins two streams holds the last picture back while the other goes on. The
+        // same one half a tick later drives it out, and comes out itself with the next: what is
+        // not shown at `t` is not wanted.
+        let mut again = v.clone();
+        again.pts = Some(2 * (pts + self.shift) + 1);
+        again.time_base = Rational::new(self.tb.num, 2 * self.tb.den);
+        let quarter = self.tb.as_f64() / 4.0;
+        let found = |graph: &mut Graph| {
+            graph.take_outputs().into_iter().find_map(|(_, f)| match f {
+                Frame::Video(f) if (f.pts.unwrap_or(0) as f64 * f.time_base.as_f64() - t).abs() < quarter => Some(f),
+                _ => None,
+            })
+        };
         graph.pull_sources_until(t)?;
         graph.push(0, Frame::Video(v))?;
-        let mut ahead = 0.0;
-        let mut out = loop {
-            if let Some((_, Frame::Video(f))) = graph.take_outputs().into_iter().next() {
-                break f;
+        let mut out = found(graph);
+        if out.is_none() {
+            // (the next picture of a source decides which one belongs here)
+            graph.push(0, Frame::Video(again))?;
+            let mut ahead = 0.0;
+            while out.is_none() && ahead < 60.0 {
+                ahead += 0.5;
+                graph.pull_sources(Some(t + ahead))?;
+                out = found(graph);
             }
-            // (a source whose next picture decides which one belongs here)
-            ahead += 0.5;
-            if ahead > 60.0 || !graph.pull_sources(Some(t + ahead))? && !graph.has_output() {
-                return Err(no("holds pictures back"));
-            }
-        };
+        }
+        let Some(mut out) = out else { return Err(no("holds pictures back")) };
         if (out.format, out.width, out.height) != (format, w, h) {
             return Err(no(&format!(
                 "makes pictures of {}x{} {} of {w}x{h} {}; they have to stay as they are",

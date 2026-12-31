@@ -110,16 +110,75 @@ fn set_with(nal: &[u8], skip: usize, ids: &[u32]) -> Vec<u8> {
     out
 }
 
+/// What a sequence parameter set says about the pictures a decoder keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// `max_num_reorder_frames`, `max_dec_frame_buffering`.
+    pub reorder: u32,
+    pub frames: u32,
+    /// `level_idc`, if the one of the set is lower and does not allow as many.
+    pub level: u8,
+}
+
+/// The sequence parameter set with `room` in place of what it says. A stream whose sets differ in
+/// this makes decoders change how long they hold pictures back in the middle of it, and ffmpeg's
+/// loses pictures there; more than a stream needs is always allowed.
+pub fn with_room(nal: &[u8], room: Room) -> Result<Vec<u8>> {
+    let sps = sps_of_nal(nal)?;
+    if sps.bitstream_restriction && (sps.num_reorder_frames, sps.max_dec_frame_buffering) == (room.reorder, room.frames)
+    {
+        return Ok(nal.to_vec());
+    }
+    let (mut buf, len) = rbsp(&nal[1..], usize::MAX);
+    if len < 3 {
+        return Err(Error::invalid("H.264 SPS: truncated"));
+    }
+    if sps.max_dec_frame_buffering.max(sps.max_num_ref_frames) < room.frames {
+        buf[2] = buf[2].max(room.level);
+    }
+    let mut w = Bits::default();
+    match sps.restriction_at {
+        Some(at) => w.copy(&buf, 0, at),
+        None => {
+            w.copy(&buf, 0, sps.vui_at);
+            // Video usability information that says nothing else: eight flags that are off.
+            w.put(1, 1);
+            w.put(8, 0);
+        }
+    }
+    w.put(1, 1);
+    if let Some(at) = sps.restriction_at.filter(|_| sps.bitstream_restriction) {
+        // SAFETY: as in `set_with`.
+        let mut br = unsafe { BitReader::new(buf.as_ptr(), len) };
+        br.set_pos(at + 2);
+        (0..4).for_each(|_| {
+            br.ue();
+        });
+        w.copy(&buf, at + 1, br.pos());
+    } else {
+        // What holds where nothing is said (E.2.1).
+        w.put(1, 1);
+        [2, 1, 16, 16].into_iter().for_each(|v| w.ue(v));
+    }
+    w.ue(room.reorder);
+    w.ue(room.frames);
+    w.put(1, 1);
+    let mut out = vec![nal[0]];
+    escape(&mut out, &w.out);
+    Ok(out)
+}
+
 /// What the numbers of a stream's sets become.
 pub struct Renumber {
     sps: BTreeMap<u32, (u32, Sps)>,
     pps: BTreeMap<u32, (u32, Pps)>,
+    room: Option<Room>,
 }
 
 impl Renumber {
     /// `sps`, `pps`: the sets of the stream (NAL units with their header bytes) and their new numbers.
     pub fn new(sps: &[(Vec<u8>, u32)], pps: &[(Vec<u8>, u32)]) -> Result<Renumber> {
-        let mut r = Renumber { sps: BTreeMap::new(), pps: BTreeMap::new() };
+        let mut r = Renumber { sps: BTreeMap::new(), pps: BTreeMap::new(), room: None };
         for (nal, to) in sps {
             let s = sps_of_nal(nal)?;
             r.sps.insert(s.id as u32, (*to, s));
@@ -135,6 +194,17 @@ impl Renumber {
         Ok(r)
     }
 
+    /// The sequence parameter sets say this as well.
+    pub fn with_room(mut self, room: Option<Room>) -> Renumber {
+        self.room = room;
+        self
+    }
+
+    /// Every set keeps its number.
+    pub fn keeps_numbers(&self) -> bool {
+        self.sps.iter().all(|(id, s)| *id == s.0) && self.pps.iter().all(|(id, p)| *id == p.0)
+    }
+
     /// A NAL unit of the stream with the new numbers. `None`: it goes (a message that is about
     /// a set by its number and nothing else).
     pub fn nal(&self, nal: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -142,8 +212,13 @@ impl Renumber {
         Ok(Some(match nal.first().map_or(0, |b| b & 0x1f) {
             7 => {
                 let id = sps_of_nal(nal)?.id as u32;
-                set_with(nal, 24, &[self.sps.get(&id).ok_or_else(unknown)?.0])
+                let nal = set_with(nal, 24, &[self.sps.get(&id).ok_or_else(unknown)?.0]);
+                match self.room {
+                    Some(r) => with_room(&nal, r)?,
+                    None => nal,
+                }
             }
+            _ if self.keeps_numbers() => nal.to_vec(),
             8 => {
                 let (id, sps) = crate::probe::pps_ids(nal).ok_or_else(unknown)?;
                 let (id, sps) = (self.pps.get(&id).ok_or_else(unknown)?, self.sps.get(&sps).ok_or_else(unknown)?);
@@ -298,6 +373,31 @@ mod tests {
                 let (head, m) = rbsp(&out[..escaped_len(&out, n)], usize::MAX);
                 assert_eq!(&head[..m], &data[..n]);
             }
+        }
+    }
+
+    #[test]
+    fn a_set_says_how_many_pictures_wait() {
+        // Main profile, level 1.3, 176x144; without usability information, then with other values.
+        let mut w = Bits::default();
+        [77, 0, 13].into_iter().for_each(|b| w.put(8, b));
+        [0, 0, 2, 1].into_iter().for_each(|v| w.ue(v));
+        w.put(1, 0);
+        [10, 8].into_iter().for_each(|v| w.ue(v));
+        // frames only, direct inference, no cropping, no usability information; stop bit
+        w.put(5, 0b11001);
+        let mut plain = vec![0x67];
+        escape(&mut plain, &w.out);
+        let before = sps_of_nal(&plain).unwrap();
+        assert!(!before.bitstream_restriction);
+        let mut set = plain;
+        for (reorder, frames, level) in [(2, 4, 30), (0, 1, 30), (3, 9, 40)] {
+            set = with_room(&set, Room { reorder, frames, level }).unwrap();
+            let s = sps_of_nal(&set).unwrap();
+            assert!(s.bitstream_restriction);
+            assert_eq!((s.num_reorder_frames, s.max_dec_frame_buffering), (reorder, frames));
+            assert_eq!((s.width(), s.height(), s.max_num_ref_frames), (176, 144, 1));
+            assert_eq!(s.level_idc, if level == 40 { 40 } else { 30 });
         }
     }
 
