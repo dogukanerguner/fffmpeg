@@ -822,6 +822,7 @@ impl Settings {
     fn code(&self, s: &mut Slice, parts: [(usize, &[i16]); 3], q: &[Quantiser; 2]) {
         let mut w = BitWriter::default();
         w.data = std::mem::take(&mut s.data);
+        w.data.reserve(s.mbs * 256);
         w.data.push((s.fixed << 3) as u8);
         w.data.push(if BETWEEN.iter().any(|b| b.0 == s.quantiser) { 1 } else { s.quantiser });
         w.data.resize(s.fixed, 0);
