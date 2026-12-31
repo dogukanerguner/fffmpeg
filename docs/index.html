@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FFFmpeg: a media toolkit in Rust that speaks the ffmpeg command line</title>
+<meta name="description" content="FFFmpeg is a media toolkit written in Rust that takes ffmpeg's command line. Measured against ffmpeg on three machines, with the losses listed too.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,300..900;1,62..125,300..900&family=Spline+Sans+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --blue:#1226c9; --deep:#0a1470; --ink:#060b3a; --paper:#f2f4ff; --yellow:#ffe600; --white:#fff;
+  --b1:#c0c0c0; --b2:#c0c000; --b3:#00c0c0; --b4:#00c000; --b5:#c000c0; --b6:#c00000; --b7:#0000c0;
+  --sans:"Archivo",system-ui,sans-serif; --mono:"Spline Sans Mono",ui-monospace,Menlo,monospace;
+  --pad:clamp(1.25rem,5vw,5rem);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--blue);color:var(--white);font-family:var(--sans);font-size:1.0625rem;line-height:1.5;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+a:focus-visible,button:focus-visible{outline:3px solid var(--yellow);outline-offset:3px}
+code,pre,.mono{font-family:var(--mono)}
+h1,h2,h3,p{margin:0}
+h2{font-size:clamp(2rem,5.2vw,4.25rem);line-height:.98;font-weight:800;font-stretch:112%;letter-spacing:-.02em;max-width:18ch}
+h3{font-size:1.25rem;font-weight:700;font-stretch:108%}
+.lede{max-width:58ch;margin-top:1.25rem;font-size:1.15rem;opacity:.92}
+section{padding:clamp(4rem,10vw,8.5rem) var(--pad)}
+
+/* scan lines over the blue screen */
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;
+  background:repeating-linear-gradient(to bottom,rgba(255,255,255,.035) 0 1px,transparent 1px 4px);mix-blend-mode:overlay}
+.spot{position:fixed;width:46rem;height:46rem;border-radius:50%;left:0;top:0;pointer-events:none;z-index:0;
+  background:radial-gradient(circle,rgba(120,150,255,.38),transparent 62%);transform:translate(-50%,-50%);will-change:transform}
+
+nav{position:fixed;top:0;left:0;right:0;z-index:40;display:flex;align-items:center;gap:1.5rem;padding:.85rem var(--pad);
+  transition:background .3s,transform .35s}
+nav.solid{background:rgba(10,20,112,.86);backdrop-filter:blur(10px)}
+nav.away{transform:translateY(-110%)}
+nav .logo{font-weight:900;font-stretch:125%;font-style:italic;font-size:1.2rem;text-decoration:none;letter-spacing:-.02em}
+nav ul{display:flex;gap:1.4rem;list-style:none;margin:0 0 0 auto;padding:0}
+nav ul a{text-decoration:none;font-weight:600;font-size:.95rem;position:relative}
+nav ul a::after{content:"";position:absolute;left:0;right:0;bottom:-4px;height:2px;background:var(--yellow);transform:scaleX(0);transform-origin:left;transition:transform .25s}
+nav ul a:hover::after{transform:scaleX(1)}
+.tc{font-family:var(--mono);font-size:.85rem;background:var(--ink);padding:.25rem .6rem;border-radius:3px;color:var(--yellow);min-width:8.2em;text-align:center}
+@media(max-width:760px){nav ul{display:none}.tc{margin-left:auto}}
+
+/* hero */
+.hero{min-height:min(100svh,60rem);display:flex;flex-direction:column;justify-content:flex-end;padding:6rem var(--pad) 3.5rem;position:relative;z-index:1}
+.word{font-size:clamp(3rem,14.4vw,17rem);font-weight:900;font-style:italic;line-height:.8;letter-spacing:-.055em;font-stretch:125%;display:flex;align-items:baseline;white-space:nowrap;margin-left:-.04em;user-select:none}
+.word .f{display:inline-block;position:relative;color:var(--yellow);animation:shoot .9s cubic-bezier(.16,1,.3,1) both;transition:transform .25s cubic-bezier(.3,1.6,.5,1)}
+.word .f:nth-child(1){animation-delay:.05s}.word .f:nth-child(2){animation-delay:.2s}.word .f:nth-child(3){animation-delay:.35s}
+.word .f::before,.word .f::after{content:"F";position:absolute;left:0;top:0;color:var(--yellow);opacity:0;animation:trail .9s ease-out both;animation-delay:inherit}
+.word .f::after{animation-name:trail2}
+.word:hover .f:nth-child(1){transform:translateX(-.12em)}.word:hover .f:nth-child(3){transform:translateX(.1em)}
+.word .rest{animation:widen 1.1s .55s cubic-bezier(.16,1,.3,1) both}
+@keyframes shoot{from{transform:translateX(-110vw) skewX(-28deg)}to{transform:none}}
+@keyframes trail{0%{opacity:.55;transform:translateX(-1.4em)}100%{opacity:0;transform:none}}
+@keyframes trail2{0%{opacity:.3;transform:translateX(-2.8em)}100%{opacity:0;transform:none}}
+@keyframes widen{from{opacity:0;font-stretch:62%;letter-spacing:-.2em}to{opacity:1;font-stretch:125%;letter-spacing:-.055em}}
+.hero-row{display:grid;grid-template-columns:1.1fr 1fr;gap:clamp(1.5rem,5vw,5rem);align-items:end;margin-top:clamp(1.5rem,4vw,3.5rem)}
+.hero-row .pitch{font-size:clamp(1.15rem,1.9vw,1.6rem);line-height:1.3;font-weight:500;max-width:32ch;animation:rise .8s 1s both}
+.motto{display:flex;gap:1.25rem;margin-top:1.25rem;font-weight:800;font-stretch:120%;font-style:italic;animation:rise .8s 1.15s both}
+.motto span::first-letter{color:var(--yellow)}
+@keyframes rise{from{opacity:0;transform:translateY(1.2rem)}to{opacity:1;transform:none}}
+.install{animation:rise .8s 1.3s both;min-width:0}.hero-row>div{min-width:0}.cmd{min-width:0}
+.tabs{display:flex;gap:.25rem}
+.tabs button{font:600 .9rem var(--sans);color:var(--white);background:transparent;border:0;padding:.5rem .9rem;border-radius:6px 6px 0 0;cursor:pointer;opacity:.7}
+.tabs button[aria-selected=true]{background:var(--ink);opacity:1}
+.cmd{background:var(--ink);border-radius:0 8px 8px 8px;padding:1rem 1.1rem;display:flex;gap:1rem;align-items:center;box-shadow:.5rem .5rem 0 var(--deep)}
+.cmd code{font-size:.82rem;overflow-x:auto;white-space:nowrap;flex:1;scrollbar-width:none}
+.cmd code::before{content:"$ ";color:var(--yellow)}
+.copy{font:700 .85rem var(--sans);background:var(--yellow);color:var(--ink);border:0;border-radius:5px;padding:.5rem .85rem;cursor:pointer;transition:transform .15s}
+.copy:active{transform:scale(.94)}
+.fine{font-size:.85rem;opacity:.8;margin-top:.8rem;max-width:52ch}
+@media(max-width:860px){.hero-row{grid-template-columns:1fr}}
+
+/* colour bars */
+.bars{display:flex;height:clamp(2.5rem,6vw,5rem);overflow:hidden;position:relative;z-index:1}
+.bars i{flex:1;transform-origin:bottom;animation:bar 2.8s ease-in-out infinite alternate}
+.bars i:nth-child(1){background:var(--b1)}.bars i:nth-child(2){background:var(--b2);animation-delay:-.4s}
+.bars i:nth-child(3){background:var(--b3);animation-delay:-.8s}.bars i:nth-child(4){background:var(--b4);animation-delay:-1.2s}
+.bars i:nth-child(5){background:var(--b5);animation-delay:-1.6s}.bars i:nth-child(6){background:var(--b6);animation-delay:-2s}
+.bars i:nth-child(7){background:var(--b7);animation-delay:-2.4s}
+@keyframes bar{from{transform:scaleY(.35)}to{transform:scaleY(1)}}
+
+/* race */
+.race{background:var(--ink);position:relative;z-index:1}
+.race-grid{display:grid;grid-template-columns:minmax(15rem,22rem) 1fr;gap:clamp(1.5rem,4vw,4rem);margin-top:3rem}
+.jobs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.25rem}
+.jobs button{width:100%;text-align:left;font:600 1rem var(--sans);color:var(--white);background:transparent;border:0;border-left:4px solid rgba(255,255,255,.18);padding:.7rem 1rem;cursor:pointer;opacity:.6;transition:opacity .2s,border-color .2s,padding .2s}
+.jobs button[aria-current=true]{opacity:1;border-color:var(--yellow);padding-left:1.5rem}
+.jobs button:hover{opacity:1}
+.track{display:flex;flex-direction:column;justify-content:center;gap:1.75rem}
+.lane-head{display:flex;justify-content:space-between;align-items:baseline;font-weight:700;margin-bottom:.45rem}
+.lane-head .t{font-family:var(--mono);font-size:1.35rem}
+.lane{height:3.4rem;background:rgba(255,255,255,.08);position:relative;overflow:hidden;border-radius:4px}
+.lane .fill{position:absolute;inset:0;transform-origin:left;transform:scaleX(0);background:repeating-linear-gradient(90deg,var(--b1) 0 2.6rem,#8f96c4 2.6rem 2.75rem)}
+.lane.us .fill{background:repeating-linear-gradient(90deg,var(--yellow) 0 2.6rem,#d1bc00 2.6rem 2.75rem)}
+.lane .head{position:absolute;top:0;bottom:0;left:0;width:3px;background:var(--white);box-shadow:0 0 18px 4px rgba(255,255,255,.7)}
+.result{font-size:clamp(2.2rem,5vw,4rem);font-weight:900;font-style:italic;font-stretch:120%;line-height:1;min-height:1.1em;color:var(--yellow)}
+.result.pop{animation:pop .5s cubic-bezier(.3,1.7,.5,1)}
+@keyframes pop{from{transform:scale(.6) skewX(-14deg);opacity:0}to{transform:none;opacity:1}}
+.note{font-size:.88rem;opacity:.72;margin-top:1.5rem;max-width:70ch}
+@media(max-width:860px){.race-grid{grid-template-columns:1fr}.jobs{flex-direction:row;overflow-x:auto}.jobs button{white-space:nowrap;border-left:0;border-bottom:4px solid rgba(255,255,255,.18)}.jobs button[aria-current=true]{padding-left:1rem}}
+
+/* score */
+.score{background:var(--paper);color:var(--ink);position:relative;z-index:1}
+.machines{margin-top:3rem;display:grid;gap:2.25rem}
+.m-top{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;flex-wrap:wrap}
+.m-top b{font-size:1.2rem;font-stretch:108%}
+.m-top .gm{font-family:var(--mono);font-weight:600}
+.seg{display:flex;height:2.6rem;margin-top:.6rem;background:#d9ddf5;border-radius:4px;overflow:hidden}
+.seg i{width:0;transition:width 1.4s cubic-bezier(.16,1,.3,1)}
+.seg .w{background:var(--blue)}.seg .d{background:var(--b3)}.seg .l{background:var(--b6)}
+.legend{display:flex;gap:1.5rem;flex-wrap:wrap;margin-top:.6rem;font-size:.92rem}
+.legend span::before{content:"";display:inline-block;width:.75rem;height:.75rem;margin-right:.4rem;border-radius:2px;vertical-align:-1px}
+.legend .w::before{background:var(--blue)}.legend .d::before{background:var(--b3)}.legend .l::before{background:var(--b6)}
+.score .note{opacity:.8}
+
+/* film strip */
+.film{padding:0;height:260vh;position:relative;z-index:1;background:var(--blue)}
+.film-pin{position:sticky;top:0;height:min(100svh,60rem);display:flex;flex-direction:column;justify-content:center;overflow:hidden}
+.film-pin h2{padding:0 var(--pad);margin-bottom:2.5rem}
+.strip{display:flex;gap:0;will-change:transform;padding-left:var(--pad)}
+.frame{flex:0 0 clamp(15rem,26vw,22rem);background:var(--ink);padding:2.1rem 1.4rem;position:relative;min-height:17rem;border-right:2px solid var(--blue)}
+.frame::before,.frame::after{content:"";position:absolute;left:0;right:0;height:1.1rem;
+  background:radial-gradient(circle at .9rem 50%,var(--blue) .32rem,transparent .34rem) 0 0/1.8rem 100%}
+.frame::before{top:.35rem}.frame::after{bottom:.35rem}
+.frame h3{color:var(--yellow);margin:.6rem 0 .6rem}
+.frame p{font-size:.95rem;line-height:1.45}
+.frame .n{font-family:var(--mono);font-size:.8rem;opacity:.6}
+
+/* extras + terminal */
+.extra{background:var(--deep);position:relative;z-index:1}
+.extra-grid{display:grid;grid-template-columns:1fr 1.1fr;gap:clamp(2rem,5vw,5rem);margin-top:3rem;align-items:start}
+.extra dl{margin:0;display:grid;gap:1.6rem}
+.extra dt{font-family:var(--mono);font-weight:600;color:var(--yellow);font-size:1.05rem}
+.extra dd{margin:.3rem 0 0;max-width:46ch}
+.term{background:#02041c;border-radius:10px;overflow:hidden;box-shadow:.75rem .75rem 0 var(--ink);position:sticky;top:5rem}
+.term-bar{display:flex;gap:.4rem;padding:.7rem .9rem;background:#0b1030}
+.term-bar i{width:.7rem;height:.7rem;border-radius:50%}
+.term-bar i:nth-child(1){background:var(--b6)}.term-bar i:nth-child(2){background:var(--b2)}.term-bar i:nth-child(3){background:var(--b4)}
+.term pre{margin:0;padding:1.2rem;font-size:.82rem;line-height:1.7;min-height:17rem;white-space:pre-wrap;word-break:break-word}
+.term .p{color:var(--yellow)}
+.caret{display:inline-block;width:.55em;height:1.05em;background:var(--yellow);vertical-align:-.18em;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+@media(max-width:860px){.extra-grid{grid-template-columns:1fr}.term{position:static}}
+
+/* honest */
+.honest{background:var(--paper);color:var(--ink);position:relative;z-index:1}
+.cols{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-top:3rem;border-top:3px solid var(--ink)}
+.col{padding:1.5rem 1.25rem 0 0}
+.col+.col{padding-left:1.25rem;border-left:1px solid rgba(6,11,58,.25)}
+.col h3{font-size:1.6rem;font-style:italic;font-stretch:120%;font-weight:900}
+.col h3::after{content:"";display:block;height:.5rem;margin-top:.5rem;width:3.5rem}
+.col.a h3::after{background:var(--blue)}.col.t h3::after{background:var(--b3)}.col.b h3::after{background:var(--b6)}.col.m h3::after{background:var(--ink)}
+.col ul{padding-left:1.1rem;margin:1.1rem 0 0;display:grid;gap:.7rem;font-size:.97rem}
+@media(max-width:980px){.cols{grid-template-columns:1fr 1fr}.col:nth-child(3){padding-left:0;border-left:0}.col{padding-bottom:1.5rem}}
+@media(max-width:560px){.cols{grid-template-columns:1fr}.col+.col{padding-left:0;border-left:0}}
+
+/* docs */
+.docs{position:relative;z-index:1}
+.doclist{margin-top:3rem;border-top:2px solid rgba(255,255,255,.35)}
+.doclist a{display:grid;grid-template-columns:minmax(10rem,18rem) 1fr auto;gap:1.5rem;align-items:baseline;padding:1.15rem .25rem;border-bottom:2px solid rgba(255,255,255,.35);text-decoration:none;transition:background .2s,padding .25s,color .2s}
+.doclist a:hover{background:var(--yellow);color:var(--ink);padding-left:1.25rem}
+.doclist b{font-size:1.3rem;font-stretch:112%}
+.doclist i{font-family:var(--mono);font-style:normal;font-size:.8rem;opacity:.7}
+@media(max-width:700px){.doclist a{grid-template-columns:1fr}.doclist i{display:none}}
+
+footer{background:var(--ink);padding:3rem var(--pad);font-size:.9rem;position:relative;z-index:1}
+footer p{max-width:80ch;opacity:.8}
+footer p+p{margin-top:.8rem}
+
+.rv{opacity:0;transform:translateY(2rem);transition:opacity .7s,transform .7s cubic-bezier(.16,1,.3,1)}
+.rv.in{opacity:1;transform:none}
+
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  html{scroll-behavior:auto}
+  .rv{opacity:1;transform:none}
+  .film{height:auto}.film-pin{position:static;height:auto;padding:5rem 0}.strip{overflow-x:auto;transform:none!important}
+  .spot{display:none}
+}
+</style>
+</head>
+<body>
+<div class="spot" aria-hidden="true"></div>
+
+<nav id="nav">
+  <a class="logo" href="#top">FFFmpeg</a>
+  <ul>
+    <li><a href="#race">Speed</a></li>
+    <li><a href="#box">What it does</a></li>
+    <li><a href="#honest">Where it stands</a></li>
+    <li><a href="#docs">Docs</a></li>
+    <li><a href="https://github.com/dogukanerguner/fffmpeg">GitHub</a></li>
+  </ul>
+  <span class="tc" id="tc" aria-hidden="true">00:00:00:00</span>
+</nav>
+
+<header class="hero" id="top">
+  <h1 class="word" aria-label="FFFmpeg"><span class="f" aria-hidden="true">F</span><span class="f" aria-hidden="true">F</span><span class="f" aria-hidden="true">F</span><span class="rest" aria-hidden="true">mpeg</span></h1>
+  <div class="hero-row">
+    <div>
+      <p class="pitch">A media toolkit written in Rust. It takes the ffmpeg command line you already know, and finishes sooner.</p>
+      <div class="motto"><span>Fast</span><span>Forward</span><span>Fearless</span></div>
+    </div>
+    <div class="install">
+      <div class="tabs" role="tablist" aria-label="Install on">
+        <button role="tab" aria-selected="true" data-c="curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh">macOS and Linux</button>
+        <button role="tab" aria-selected="false" data-c="brew install dogukanerguner/fffmpeg/fffmpeg">Homebrew</button>
+        <button role="tab" aria-selected="false" data-c="irm https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.ps1 | iex">Windows</button>
+      </div>
+      <div class="cmd"><code id="cmd">curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh</code><button class="copy" id="copy">Copy</button></div>
+      <p class="fine">Version 1.0.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
+    </div>
+  </div>
+</header>
+
+<div class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+
+<section class="race" id="race">
+  <h2>The same job, run by both.</h2>
+  <p class="lede">Pick a job. The bars replay the measured times of ffmpeg 8.0.1 and FFFmpeg on the same machine, and the output of each job was checked against ffmpeg's.</p>
+  <div class="race-grid">
+    <ul class="jobs" id="jobs"></ul>
+    <div class="track">
+      <div>
+        <div class="lane-head"><span>ffmpeg</span><span class="t" id="t0">0.000 s</span></div>
+        <div class="lane"><div class="fill" id="f0"></div></div>
+      </div>
+      <div>
+        <div class="lane-head"><span>FFFmpeg</span><span class="t" id="t1">0.000 s</span></div>
+        <div class="lane us"><div class="fill" id="f1"></div></div>
+      </div>
+      <div class="result" id="res" aria-live="polite"></div>
+    </div>
+  </div>
+  <p class="note">Intel Xeon 6975P-C, 4 vCPU, Linux x86-64, best of 5 runs. Long jobs are replayed faster than they ran; the ratio is kept. Every row of the run is in the <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/BENCHMARKS-linux-x86_64.md">full table</a>.</p>
+</section>
+
+<section class="score" id="score">
+  <h2>Three machines, 269 measurements.</h2>
+  <p class="lede">A job counts as faster or slower only past 10 %. Anything closer is a tie.</p>
+  <div class="machines">
+    <div class="rv">
+      <div class="m-top"><b>Linux x86-64, Xeon 6975P-C</b><span class="gm">geometric mean <span data-count="1.74">0</span>×</span></div>
+      <div class="seg" data-seg="85,3,0,88"><i class="w"></i><i class="d"></i><i class="l"></i></div>
+      <div class="legend"><span class="w">85 faster</span><span class="d">3 level</span><span class="l">0 slower</span></div>
+    </div>
+    <div class="rv">
+      <div class="m-top"><b>Linux AArch64, Neoverse-N2</b><span class="gm">geometric mean <span data-count="2.10">0</span>×</span></div>
+      <div class="seg" data-seg="88,0,0,88"><i class="w"></i><i class="d"></i><i class="l"></i></div>
+      <div class="legend"><span class="w">88 faster</span><span class="d">0 level</span><span class="l">0 slower</span></div>
+    </div>
+    <div class="rv">
+      <div class="m-top"><b>macOS, Apple M5</b><span class="gm">geometric mean <span data-count="2.06">0</span>×</span></div>
+      <div class="seg" data-seg="85,7,1,93"><i class="w"></i><i class="d"></i><i class="l"></i></div>
+      <div class="legend"><span class="w">85 faster</span><span class="d">7 level</span><span class="l">1 slower</span></div>
+    </div>
+  </div>
+  <p class="note">The M5 was doing other work during its run. Its one slower job, AAC through Apple's own encoder on both sides, measured 1.05× when repeated alone. The Linux machines ran nothing else. <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/PERFORMANCE.md">How to read the numbers</a>.</p>
+</section>
+
+<section class="film" id="box">
+  <div class="film-pin">
+    <h2>What is on the reel.</h2>
+    <div class="strip" id="strip">
+      <div class="frame"><span class="n">01 containers</span><h3>Reads and writes the usual files</h3><p>MP4 and MOV, Matroska and WebM, MPEG-TS, MXF, AVI, FLV, Ogg, WAV, FLAC, MP3, image sequences, GIF, subtitles.</p></div>
+      <div class="frame"><span class="n">02 H.264</span><h3>Decoder and encoder written here</h3><p>The decoder gives ffmpeg's pictures bit for bit. The encoder, <code>libfffh264</code>, needs 3 to 32 % fewer bits than libx264 at the same preset.</p></div>
+      <div class="frame"><span class="n">03 H.265</span><h3>All 147 conformance streams</h3><p>4:0:0 to 4:4:4 with 8, 10 and 12 bits, and HEIC photos. Decoding only.</p></div>
+      <div class="frame"><span class="n">04 older video</span><h3>MPEG-2, MPEG-4 part 2, FFV1</h3><p>Xvid and DivX files decode to the same pictures as ffmpeg. MPEG-2 and FFV1 go both ways.</p></div>
+      <div class="frame"><span class="n">05 audio</span><h3>AAC, AC-3, FLAC, ALAC, Opus</h3><p>Plus E-AC-3, HE-AAC, WavPack, Vorbis, MP3 and PCM. Audio jobs run 2.4 to 3.0 times as fast as in ffmpeg.</p></div>
+      <div class="frame"><span class="n">06 AV1</span><h3>rav1d, rav1e and SVT-AV1</h3><p>Bridged from their own projects. <code>-chunks auto</code> spreads an encode over all cores.</p></div>
+      <div class="frame"><span class="n">07 filters</span><h3>More than 200</h3><p>ffmpeg's graph syntax and expression language: scale, overlay, xfade, drawtext, loudnorm, equalizer and the rest.</p></div>
+      <div class="frame"><span class="n">08 live</span><h3>RTMP, SRT, RTSP, WHIP</h3><p>HLS and DASH outputs, Low-Latency HLS that serves itself with <code>-hls_serve</code>, RTP and SRTP.</p></div>
+      <div class="frame"><span class="n">09 fffprobe</span><h3>ffprobe's options and formats</h3><p>JSON, XML, CSV, flat and ini output, for scripts that already parse ffprobe.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="extra" id="extra">
+  <h2>Five things ffmpeg does not have.</h2>
+  <div class="extra-grid">
+    <dl>
+      <div class="rv"><dt>-plan</dt><dd>A dry run. It prints the stream mapping and what each stream would become, and creates no file.</dd></div>
+      <div class="rv"><dt>-chunks N|auto</dt><dd>Cuts the video into chunks, encodes them on all cores with separate encoders and joins them in order. It helps software AV1 the most.</dd></div>
+      <div class="rv"><dt>Parallel decoding, in order</dt><dd>PNG, JPEG, FLAC, BMP, TIFF and QOI packets are decoded on all cores and still come out in sequence. On by default.</dd></div>
+      <div class="rv"><dt>Chunked audio decoding</dt><dd>MP3 and AAC files are parsed once, then rendered on all cores.</dd></div>
+      <div class="rv"><dt>Parallel PNG</dt><dd>PNG files are compressed in bands by a deflate encoder of our own. Other readers open them as usual.</dd></div>
+    </dl>
+    <div class="term" aria-label="Example commands">
+      <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i></div>
+      <pre id="term"></pre>
+    </div>
+  </div>
+</section>
+
+<section class="honest" id="honest">
+  <h2>Where it stands against ffmpeg.</h2>
+  <p class="lede">ffmpeg is twenty-five years of work by hundreds of people. FFFmpeg covers the common paths, and this is the whole account, not only the wins.</p>
+  <div class="cols">
+    <div class="col a rv"><h3>Ahead</h3><ul>
+      <li>Speed in 258 of 269 measured jobs.</li>
+      <li>H.264, H.265, MPEG-2 and MPEG-4 decoders give the same pictures, sooner.</li>
+      <li><code>libfffh264</code> from <code>veryfast</code> on: fewer bits and 0.55 to 0.86 times libx264's time.</li>
+      <li>Remuxing at 2.5 to 3.9 times the speed.</li>
+    </ul></div>
+    <div class="col t rv"><h3>Level</h3><ul>
+      <li>H.265 decoding on some x86-64 processors.</li>
+      <li>Xvid-style MPEG-4 decoding on x86-64.</li>
+      <li><code>superfast</code> H.264 encoding on x86-64.</li>
+      <li>Jobs where both tools drive the same encoder.</li>
+    </ul></div>
+    <div class="col b rv"><h3>Behind</h3><ul>
+      <li><code>ultrafast</code> H.264 on x86-64 takes 1.4 to 1.6 times as long as libx264, for about a third fewer bits.</li>
+      <li>AAC encoding of castanets and drums.</li>
+      <li>Peak memory: about 1.2 times ffmpeg's when decoding H.264 on many threads.</li>
+      <li>Error concealment in MPEG-4 part 2.</li>
+    </ul></div>
+    <div class="col m rv"><h3>Missing</h3><ul>
+      <li>A software H.265 encoder.</li>
+      <li>An MPEG-4 part 2 encoder.</li>
+      <li>WMV and WMA decoding.</li>
+      <li>About 1.5 % of 4609 checked command lines differ from ffmpeg.</li>
+    </ul></div>
+  </div>
+  <p class="note">The complete list is in <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md">Known limitations</a>.</p>
+</section>
+
+<section class="docs" id="docs">
+  <h2>Read the documentation.</h2>
+  <div class="doclist">
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/INSTALL.md"><b>Install and build</b><span>Scoop, .deb, .rpm, cargo-binstall, platform requirements, building from source.</span><i>INSTALL.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/FORMATS.md"><b>Formats</b><span>Every container, codec and filter, and which codecs are native or bridged.</span><i>FORMATS.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/COMMAND-LINE.md"><b>Command line</b><span>Options, the native H.264 encoder and its measurements, streaming outputs.</span><i>COMMAND-LINE.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/PERFORMANCE.md"><b>Benchmarks</b><span>What was measured, the closest jobs, and results by processor.</span><i>PERFORMANCE.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md"><b>Known limitations</b><span>Everything known not to work or to differ from ffmpeg.</span><i>LIMITATIONS.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/TESTING.md"><b>Testing</b><span>The test suite and the corpus of 4609 command lines compared with ffmpeg.</span><i>TESTING.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/CHANGELOG.md"><b>Changelog</b><span>What changed in each version.</span><i>CHANGELOG.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.0.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
+  </div>
+</section>
+
+<footer>
+  <p>FFFmpeg is an independent project. It is not affiliated with, endorsed by, or derived from the FFmpeg project, and contains no FFmpeg source code. "FFmpeg" is a trademark of Fabrice Bellard. The system ffmpeg binary is used only as a referee in tests.</p>
+  <p>Licensed under Apache-2.0 or MIT, at your option. Third-party libraries keep their own licenses.</p>
+</footer>
+
+<script>
+(() => {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+
+  // running timecode, 25 frames a second
+  const tc = $('#tc'), t0 = performance.now(), p2 = n => String(n).padStart(2, '0');
+  if (!still) setInterval(() => {
+    const f = Math.floor((performance.now() - t0) / 40);
+    tc.textContent = [Math.floor(f / 90000) % 24, Math.floor(f / 1500) % 60, Math.floor(f / 25) % 60, f % 25].map(p2).join(':');
+  }, 40);
+
+  // nav and the light that follows the pointer
+  const nav = $('#nav'), spot = $('.spot'); let lastY = 0;
+  addEventListener('scroll', () => {
+    const y = scrollY;
+    nav.classList.toggle('solid', y > 40);
+    nav.classList.toggle('away', y > lastY && y > 500);
+    lastY = y;
+  }, { passive: true });
+  addEventListener('pointermove', e => { spot.style.transform = `translate(${e.clientX}px,${e.clientY}px) translate(-50%,-50%)`; }, { passive: true });
+
+  // install tabs
+  const cmd = $('#cmd'), copy = $('#copy');
+  $$('.tabs button').forEach(b => b.addEventListener('click', () => {
+    $$('.tabs button').forEach(x => x.setAttribute('aria-selected', x === b));
+    cmd.textContent = b.dataset.c;
+  }));
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(cmd.textContent); copy.textContent = 'Copied'; }
+    catch { copy.textContent = 'Select and copy'; }
+    setTimeout(() => copy.textContent = 'Copy', 1600);
+  });
+
+  // the race: measured seconds, ffmpeg then FFFmpeg
+  const JOBS = [
+    ['WAV to AAC, 128k', 3.608, 0.420],
+    ['Loudness normalisation', 6.119, 2.162],
+    ['eq + hue + unsharp, 1080p', 2.122, 0.582],
+    ['1080p to FFV1, lossless', 1.758, 0.736],
+    ['H.264 decode, video call', 1.085, 0.709],
+    ['H.264 encode, medium', 3.981, 3.101],
+    ['H.265 decode, crowd, 10 bits', 3.449, 2.969],
+    ['MPEG-4 decode, Xvid', 0.959, 0.921],
+  ];
+  const list = $('#jobs'), f = [$('#f0'), $('#f1')], t = [$('#t0'), $('#t1')], res = $('#res');
+  let cur = 0, raf = 0, timer = 0, auto = true;
+  JOBS.forEach((j, i) => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.textContent = j[0]; b.addEventListener('click', () => { auto = false; run(i); });
+    li.append(b); list.append(li);
+  });
+  function show(i, k) { // k: seconds of the job that have passed
+    for (const n of [0, 1]) {
+      const d = JOBS[i][n + 1], x = Math.min(k, d);
+      f[n].style.transform = `scaleX(${x / JOBS[i][1]})`;
+      t[n].textContent = x.toFixed(3) + ' s';
+    }
+  }
+  function done(i) {
+    const r = JOBS[i][1] / JOBS[i][2];
+    res.textContent = r < 1.1 ? `${r.toFixed(2)}×, a tie` : `${r.toFixed(2)}× as fast`;
+    res.classList.remove('pop'); void res.offsetWidth; res.classList.add('pop');
+  }
+  function run(i) {
+    cancelAnimationFrame(raf); clearTimeout(timer); cur = i;
+    [...list.querySelectorAll('button')].forEach((b, n) => b.setAttribute('aria-current', n === i));
+    res.textContent = '';
+    if (still) { show(i, 99); done(i); return; }
+    const speed = Math.max(1, JOBS[i][1] / 3.2), start = performance.now(); let said = false;
+    (function step(now) {
+      const k = (now - start) / 1000 * speed;
+      show(i, k);
+      if (!said && k >= JOBS[i][2]) { said = true; done(i); }
+      if (k < JOBS[i][1]) raf = requestAnimationFrame(step);
+      else if (auto) timer = setTimeout(() => run((i + 1) % JOBS.length), 1700);
+    })(start);
+  }
+
+  // things that start when they come into view
+  const once = (el, fn, th = .35) => new IntersectionObserver((es, o) => es.forEach(e => { if (e.isIntersecting) { o.disconnect(); fn(); } }), { threshold: th }).observe(el);
+  once($('.race-grid'), () => run(0));
+  $$('.rv').forEach(el => once(el, () => el.classList.add('in'), .2));
+  $$('.seg').forEach(el => once(el, () => {
+    const [w, d, l, n] = el.dataset.seg.split(',').map(Number);
+    [w, d, l].forEach((v, i) => el.children[i].style.width = v / n * 100 + '%');
+  }));
+  $$('[data-count]').forEach(el => once(el, () => {
+    const to = +el.dataset.count; if (still) { el.textContent = to.toFixed(2); return; }
+    const s = performance.now();
+    (function up(now) { const p = Math.min(1, (now - s) / 1300), e = 1 - Math.pow(1 - p, 3); el.textContent = (to * e).toFixed(2); if (p < 1) requestAnimationFrame(up); })(s);
+  }, .6));
+
+  // the film strip moves with the page
+  const film = $('.film'), strip = $('#strip');
+  if (!still) {
+    const move = () => {
+      const r = film.getBoundingClientRect(), span = r.height - innerHeight;
+      const p = Math.min(1, Math.max(0, -r.top / span));
+      strip.style.transform = `translateX(${-p * Math.max(0, strip.scrollWidth - innerWidth + 40)}px)`;
+    };
+    addEventListener('scroll', move, { passive: true }); addEventListener('resize', move); move();
+  }
+
+  // the terminal types commands
+  const LINES = [
+    'fffmpeg -i input.mov output.mp4',
+    'fffmpeg -i in.mkv -c copy -ss 10 -t 30 clip.mp4',
+    'fffmpeg -i in.mp4 -vf "scale=1280:-2,eq=contrast=1.1" -c:v h264 -b:v 2M -c:a aac out.mp4',
+    'fffmpeg -i in.mp4 -plan out.webm',
+    'fffmpeg -i in.mp4 -c:v libsvtav1 -chunks auto out.mkv',
+    'fffprobe -v error -show_format -show_streams -of json input.mp4',
+  ];
+  const term = $('#term'), esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const draw = (doneLines, part, caret) => term.innerHTML =
+    doneLines.map(l => `<span class="p">$</span> ${esc(l)}\n`).join('') +
+    (part === null ? '' : `<span class="p">$</span> ${esc(part)}`) + (caret ? '<span class="caret"></span>' : '');
+  if (still) draw(LINES, null, false);
+  else once($('.term'), () => {
+    let li = 0, ci = 0;
+    (function type() {
+      if (li === LINES.length) { setTimeout(() => { li = 0; ci = 0; type(); }, 4500); draw(LINES, '', true); return; }
+      draw(LINES.slice(0, li), LINES[li].slice(0, ci), true);
+      if (ci < LINES[li].length) { ci++; setTimeout(type, 22 + Math.random() * 38); }
+      else { li++; ci = 0; setTimeout(type, 650); }
+    })();
+  });
+})();
+</script>
+</body>
+</html>
