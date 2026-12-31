@@ -23,6 +23,8 @@ pub(crate) struct InFrame {
     pub duration: i64,
     /// The caller wants a key picture here.
     pub force_key: bool,
+    /// How the source stream coded this picture, if it is to guide.
+    pub guide: Option<Arc<fffmpeg_core::hints::MbHints>>,
 }
 
 /// An anchor picture and the B pictures displayed before it, decided and ready to be coded.
@@ -273,6 +275,13 @@ impl Decider {
         if self.anchor.is_none() || self.key_due(0) {
             return Some(self.group(pool, 0, SLICE_I, true));
         }
+        if self.p.guided & crate::config::GUIDE_TYPES != 0 {
+            if let Some((a, slice_type)) = self.source_types() {
+                let idr = slice_type == SLICE_I
+                    && self.queue[a].display - self.last_idr_display >= self.p.min_keyint as i64;
+                return Some(self.group(pool, a, slice_type, idr));
+            }
+        }
         if self.scenecut(0) {
             let idr = self.queue[0].display - self.last_idr_display >= self.p.min_keyint as i64;
             return Some(self.group(pool, 0, SLICE_I, idr));
@@ -311,6 +320,29 @@ impl Decider {
             }
         }
         Some(self.group(pool, nb, SLICE_P, false))
+    }
+
+    /// The next anchor and its type as the source stream had them: the first picture of the
+    /// queue that was no B picture there, as far as runs of B pictures go here. `None` when
+    /// a picture in question has no hints.
+    fn source_types(&self) -> Option<(usize, u8)> {
+        let ty = |k: usize| self.queue[k].guide.as_ref().map(|g| g.pict_type).filter(|&t| t != 0);
+        if ty(0)? == 1 {
+            return Some((0, SLICE_I));
+        }
+        let max_b = self.p.bframes.min(self.queue.len() - 1);
+        for k in 0..=max_b {
+            if k > 0 && self.key_due(k) {
+                return Some((k - 1, SLICE_P));
+            }
+            match ty(k)? {
+                3 => {}
+                // The B pictures before an I picture of the source would predict from it.
+                1 if k > 0 => return Some((k - 1, SLICE_P)),
+                _ => return Some((k, SLICE_P)),
+            }
+        }
+        Some((max_b, SLICE_P))
     }
 
     /// Take queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.

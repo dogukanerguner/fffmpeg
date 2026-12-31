@@ -88,6 +88,9 @@ pub struct VideoFrame {
     /// Per-frame metadata set by analysis filters (`lavfi.scene_score`, ...). `None`
     /// for the usual frame without any.
     pub metadata: Option<Box<Metadata>>,
+    /// How the source stream coded this picture, when the decoder was asked to tell
+    /// (see [`crate::hints`]). A filter that builds new frames leaves this empty.
+    pub hints: Option<std::sync::Arc<crate::hints::MbHints>>,
 }
 
 impl VideoFrame {
@@ -116,6 +119,7 @@ impl VideoFrame {
             hold_us: 0,
             sar: Rational::new(1, 1),
             metadata: None,
+            hints: None,
         }
     }
 

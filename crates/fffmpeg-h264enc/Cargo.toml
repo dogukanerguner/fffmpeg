@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Time the parts of the macroblock analysis (development aid, see src/prof.rs).
+prof = []
+
 [dependencies]
 fffmpeg-core.workspace = true
 fffmpeg-h264 = { path = "../fffmpeg-h264", version = "1.0.0" }

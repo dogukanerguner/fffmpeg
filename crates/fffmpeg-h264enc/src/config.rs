@@ -256,7 +256,33 @@ pub struct Params {
     pub verify: bool,
     /// Write the reconstructed pictures (display order) to this file.
     pub dump_recon: Option<String>,
+    /// What is taken from the hints of the source stream, when the frames carry any
+    /// ([`fffmpeg_core::hints`]): a sum of the `GUIDE_*` flags. 0: nothing, the frames'
+    /// hints are not looked at.
+    pub guided: u32,
 }
+
+/// The source's vectors are starting points of the motion search.
+pub const GUIDE_MV: u32 = 1;
+/// ... and where there are any, the search only looks around the best starting point.
+pub const GUIDE_QUICK: u32 = 2;
+/// Macroblocks the source coded in one piece (or skipped) are not split.
+pub const GUIDE_PART: u32 = 4;
+/// Macroblocks the source predicted from other pictures are not tried intra coded.
+pub const GUIDE_INTER: u32 = 8;
+/// Picture types are the source's.
+pub const GUIDE_TYPES: u32 = 16;
+/// Intra macroblocks of I pictures are coded the way the source's were (16x16, 8x8, 4x4).
+pub const GUIDE_INTRA: u32 = 32;
+/// Only the first reference and those the source's macroblock used are searched.
+pub const GUIDE_REFS: u32 = 64;
+/// Hints of larger pictures are taken for those of these pictures before they were scaled
+/// down (which the caller has to know: whoever scales passes the hints on).
+pub const GUIDE_SCALED: u32 = 128;
+/// As [`GUIDE_PART`], only for macroblocks the source skipped.
+pub const GUIDE_PART_SKIP: u32 = 256;
+/// As [`GUIDE_INTER`], only for macroblocks the source skipped.
+pub const GUIDE_INTER_SKIP: u32 = 512;
 
 impl Params {
     /// `QpBdOffset`: how far quantisers go below 0.
@@ -755,6 +781,7 @@ impl Params {
             full_range: false,
             verify: false,
             dump_recon: None,
+            guided: 0,
         };
         if let Some(a) = tune_aq {
             p.aq_strength = if pi == 0 { 0.0 } else { a };
@@ -901,6 +928,7 @@ impl Params {
         }
         p.verify = flag(o, &["verify"])?.unwrap_or(false);
         p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
+        p.guided = num(o, &["guided"])?.unwrap_or(0);
 
         // ---- entropy coder and profile
         let coder = match opt(o, &["coder"]).map(|s| s.to_ascii_lowercase()).as_deref() {

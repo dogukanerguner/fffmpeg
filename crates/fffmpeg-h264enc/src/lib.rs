@@ -59,6 +59,8 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::manual_clamp)]
 // Sample and coefficient types are aliases that stand for others in `deep`.
 #![allow(clippy::unnecessary_cast, clippy::modulo_one)]
+// The guards of `prof` are nothing without its feature.
+#![allow(clippy::let_unit_value)]
 
 /// Defines the function `$name` for a `$body` that is `#[inline(always)]`: on x86-64 the body is compiled
 /// twice, and processors with AVX2 run the version that may use it and the bit manipulation
@@ -114,6 +116,7 @@ pub mod mbenc;
 pub mod me;
 pub mod par;
 pub mod pixel;
+pub mod prof;
 #[cfg(target_arch = "x86_64")]
 pub mod pixel_avx2;
 #[cfg(target_arch = "aarch64")]

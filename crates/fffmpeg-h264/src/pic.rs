@@ -196,6 +196,47 @@ impl PicBuf {
         self.mb_type.ptr
     }
 
+    /// The coding decisions of this picture, for an encoder that codes it again. Only once
+    /// the picture is completely decoded, and only of a picture coded as a frame.
+    pub fn export_hints(&self, h: &mut fffmpeg_core::hints::MbHints) {
+        let mbs = self.mb_w * self.mb_h;
+        (h.mb_w, h.mb_h) = (self.mb_w, self.mb_h);
+        // SAFETY: the tables hold `mbs` entries (16 vectors and 4 references per list each),
+        // and nobody writes a picture that is complete.
+        let (types, mv, ids) = unsafe {
+            (
+                std::slice::from_raw_parts(self.mb_type.ptr, mbs),
+                std::slice::from_raw_parts(self.mv.ptr, mbs * 32),
+                std::slice::from_raw_parts(self.ref_id.ptr, mbs * 8),
+            )
+        };
+        if types.iter().any(|t| t & (1 << 11) != 0) {
+            // Field macroblocks: their vectors mean something else.
+            return;
+        }
+        h.mb_type = types.to_vec();
+        let w8 = self.mb_w * 2;
+        for l in 0..2 {
+            let mut mvs = vec![[0i16; 2]; mbs * 4];
+            let mut refs = vec![-1i32; mbs * 4];
+            for mb in 0..mbs {
+                let (x, y) = (mb % self.mb_w, mb / self.mb_w);
+                for b in 0..4 {
+                    let to = (y * 2 + (b >> 1)) * w8 + x * 2 + (b & 1);
+                    let id = ids[(l * mbs + mb) * 4 + b];
+                    if id >= 0 && types[mb] & 7 == 0 {
+                        let v = mv[(l * mbs + mb) * 16 + (b >> 1) * 8 + (b & 1) * 2];
+                        mvs[to] = [v.x, v.y];
+                        // (Reference ids are four times the picture's plus its structure.)
+                        refs[to] = id >> 2;
+                    }
+                }
+            }
+            h.mv[l] = mvs;
+            h.ref_id[l] = refs;
+        }
+    }
+
     /// Number of final luma rows of field `f` ([`DONE`] when it is complete).
     #[inline]
     pub fn progress(&self, f: usize) -> i32 {

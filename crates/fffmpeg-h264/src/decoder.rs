@@ -175,6 +175,8 @@ pub struct H264Decoder {
     delayed: Vec<usize>,
     out: VecDeque<Output>,
     next_pic_id: i32,
+    /// Frames carry the coding decisions of their pictures ([`fffmpeg_core::hints`]).
+    hints: bool,
     /// The least number of idle picture buffers seen in the current window of
     /// `idle_window` pictures (see `trim_buffers`).
     idle_min: usize,
@@ -283,6 +285,7 @@ impl H264Decoder {
             delayed: Vec::new(),
             out: VecDeque::new(),
             next_pic_id: 0,
+            hints: false,
             idle_min: usize::MAX,
             idle_window: 0,
             prev_poc_msb: 0,
@@ -312,6 +315,13 @@ impl H264Decoder {
             d.decode_annexb(extra, true)?;
         }
         Ok(d)
+    }
+
+    /// Let the frames carry the coding decisions of their pictures ([`fffmpeg_core::hints`]),
+    /// for an encoder that codes them again. Pictures nothing predicts from are then decoded
+    /// into a buffer like the others and copied, which costs a little.
+    pub fn set_hints(&mut self, on: bool) {
+        self.hints = on;
     }
 
     /// Replace the pixel kernels used by this decoder.
@@ -1048,7 +1058,8 @@ impl H264Decoder {
         let (fp, poc_msb, frame_num_offset) = self.compute_poc(h, sps);
         let second_field = second.is_some();
         // A picture nothing predicts from is decoded straight into its output frame.
-        let direct = !is_ref && !field && !sps.format.ext() && frame_planes_possible(sps.mb_width, sps.crop);
+        let direct =
+            !is_ref && !field && !self.hints && !sps.format.ext() && frame_planes_possible(sps.mb_width, sps.crop);
         // Until a worker is free the picture needs no memory; what the pictures that end
         // meanwhile release is used again.
         if let Some(pool) = &self.pool {
@@ -1589,6 +1600,9 @@ impl H264Decoder {
             }
             let Some((buf, crop)) = source.take() else { continue };
             any = true;
+            if let Some(h) = frame.hints.as_mut().and_then(Arc::get_mut) {
+                buf.export_hints(h);
+            }
             if job.frame_ready() && frame.planes.is_empty() {
                 let mut planes = output_planes(&buf);
                 copy_planes(&buf, crop, &mut planes, true);
@@ -1624,11 +1638,34 @@ impl H264Decoder {
             hold_us: 0,
             sar: self.sar,
             metadata: None,
+            hints: None,
+        };
+        // Pictures coded as fields are told apart from frames by nothing here: no hints.
+        let hinted = self.hints && !p.field_coded && p.buf.is_some();
+        let shell = |filled: Option<&PicBuf>| {
+            let mut h = fffmpeg_core::hints::MbHints {
+                id: p.id,
+                pict_type: match p.pict_type {
+                    PictureType::I => 1,
+                    PictureType::P => 2,
+                    PictureType::B => 3,
+                    _ => 0,
+                },
+                ..Default::default()
+            };
+            if let Some(buf) = filled {
+                buf.export_hints(&mut h);
+            }
+            Some(Arc::new(h))
         };
         match job {
             Some(job) => {
                 // Holding the buffer keeps the slot from being used for another picture.
                 let source = p.buf.as_ref().map(|b| (b.clone(), p.crop));
+                if hinted {
+                    // Filled in when the job is done.
+                    frame.hints = shell(None);
+                }
                 self.out.push_back(Output::Pending(job, frame, source))
             }
             None => {
@@ -1649,6 +1686,9 @@ impl H264Decoder {
                     }
                     (None, None) => return,
                 };
+                if hinted {
+                    frame.hints = shell(p.buf.as_deref());
+                }
                 self.out.push_back(Output::Ready(frame));
             }
         }
@@ -1756,6 +1796,9 @@ impl Decoder for H264Decoder {
                 Some(Output::Pending(job, mut f, source)) => {
                     // The picture of a job that was cut short is lost.
                     if job.frame_ready() {
+                        if let (Some(h), Some((buf, _))) = (f.hints.as_mut().and_then(Arc::get_mut), &source) {
+                            buf.export_hints(h);
+                        }
                         if let Some(planes) = job.take_planes() {
                             f.planes = planes;
                         } else if let Some((buf, crop)) = source {
@@ -1829,5 +1872,8 @@ impl Decoder for H264Decoder {
 /// chosen from the available CPUs, 1 = decode on the calling thread.
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let threads = opts.get("threads").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    Ok(Box::new(H264Decoder::with_threads(params, threads)?))
+    let mut d = H264Decoder::with_threads(params, threads)?;
+    // Set by the pipeline for an encoder that asked for guidance (`-guided`).
+    d.set_hints(opts.get("export_hints") == Some("1"));
+    Ok(Box::new(d))
 }

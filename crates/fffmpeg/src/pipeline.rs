@@ -5948,6 +5948,9 @@ fn run_plan(
     // How many encoders that take longer than a decoder a stream goes to, as it is.
     let mut held_back: HashMap<(usize, usize), usize> = HashMap::new();
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
+    // Input streams whose decoder is to pass on how the pictures were coded: an encoder
+    // asked for it (`-guided`) and gets the pictures as they are decoded.
+    let mut guiding: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for gp in graphs {
         let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs, .. } = gp;
         // pixel format constraints of the consumers
@@ -6263,6 +6266,16 @@ fn run_plan(
                             *held_back.entry(src).or_insert(0) += 1;
                         }
                     }
+                    // The hints of the source stream are about its pictures: a filter that makes
+                    // others of them (another size, another time, other content) ends that.
+                    if enc.name == "libfffh264"
+                        && options.get("guided").is_some_and(|v| v != "0")
+                        && graph_jobs[graph].graph.only_formats()
+                    {
+                        if let Some(src) = graph_src[graph] {
+                            guiding.insert(src);
+                        }
+                    }
                     let mut tx = BatchTx::new(tx);
                     // When this encoder is all that a decoder works for, and the graph in
                     // between only passes frames on, the pictures are dropped at the decoder
@@ -6435,6 +6448,9 @@ fn run_plan(
             // (all that the pictures are for takes longer than decoding them)
             if stream.params.codec_id == CodecId::Av1 && held_back.get(&(f, s)) == Some(&sinks.len()) {
                 dopts.set("encoder_follows", "1");
+            }
+            if stream.params.codec_id == CodecId::H264 && guiding.contains(&(f, s)) {
+                dopts.set("export_hints", "1");
             }
             if inp.key_only {
                 // handled in front of the decoder

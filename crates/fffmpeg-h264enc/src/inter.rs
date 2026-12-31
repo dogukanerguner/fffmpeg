@@ -336,6 +336,7 @@ impl<'a> MbEnc<'a> {
     /// macroblock) with reference indices `r` and vectors `mv`.
     #[inline(always)]
     fn bi_satd_body(&mut self, x: usize, y: usize, w: usize, h: usize, r: [i8; 2], mv: [Mv; 2]) -> u32 {
+        let _prof = crate::prof::guard(crate::prof::BI);
         let f = self.f;
         let (px, py) = ((self.mbx * 16 + x) as i32 * 4, (self.mby * 16 + y) as i32 * 4);
         let wt = f.bipred_weight(r[0], r[1]);
@@ -783,6 +784,120 @@ impl<'a> MbEnc<'a> {
         f.refs[1][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
     }
 
+    // ------------------------------------------------------------------------------
+    // Guidance by the source stream ([`fffmpeg_core::hints`])
+    // ------------------------------------------------------------------------------
+
+    /// Is this picture guided, and that way?
+    #[inline(always)]
+    fn guide_on(&self, stage: u32) -> bool {
+        self.f.guide.as_ref().is_some_and(|g| g.stages & stage != 0)
+    }
+
+    /// The source's type of this macroblock (0: there are no hints). Of a picture that was
+    /// scaled down, where several of the source's macroblocks are under this one: intra if
+    /// one of them is, else in four parts.
+    #[inline(always)]
+    fn guide_type(&self) -> u16 {
+        use fffmpeg_core::hints::*;
+        let Some(g) = &self.f.guide else { return 0 };
+        if !g.scaled() {
+            return g.h.mb_type[self.mby * self.f.st.g.mb_w + self.mbx];
+        }
+        let t = [0, 1, 2, 3].map(|b| g.type_at(g.block(self.mbx * 2 + (b & 1), self.mby * 2 + (b >> 1))));
+        if t.iter().any(|t| t & INTRA != 0) {
+            INTRA_NXN
+        } else if t.contains(&0) {
+            0
+        } else {
+            P8X8
+        }
+    }
+
+    /// The source's vector of 8x8 block `b`, scaled by display distance to reference `r` of
+    /// `list`: of its two lists the one whose picture is nearer to that reference.
+    fn guide_mv(&self, list: usize, r: usize, b: usize) -> Option<Mv> {
+        let f = self.f;
+        let g = f.guide.as_ref()?;
+        let at = g.block(self.mbx * 2 + (b & 1), self.mby * 2 + (b >> 1));
+        let (cur, to) = (f.rec.display, f.refs[list][r].display);
+        // (Of a picture that was scaled down the vectors are shorter.)
+        let size = [(g.size8[0] as i32, g.h.mb_w as i32 * 2), (g.size8[1] as i32, g.h.mb_h as i32 * 2)];
+        let mut best: Option<(i64, Mv)> = None;
+        for l in 0..2 {
+            let Some(d) = g.display(g.h.ref_id[l][at]) else { continue };
+            let off = (d - to).abs();
+            if d == cur || best.is_some_and(|b| b.0 <= off) {
+                continue;
+            }
+            let v = g.h.mv[l][at];
+            let (n, den) = ((cur - to) as i32, (cur - d) as i32);
+            let scale = |k: usize| {
+                let (n, den) = (n * size[k].0, den * size[k].1);
+                if n == den {
+                    v[k]
+                } else {
+                    (v[k] as i32 * n / den).clamp(-8000, 8000) as i16
+                }
+            };
+            best = Some((off, [scale(0), scale(1)]));
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Did the source code this macroblock in one piece, so that splitting it is not tried?
+    fn guide_whole(&self) -> bool {
+        use fffmpeg_core::hints::*;
+        let t = self.guide_type();
+        t & INTRA == 0
+            && (self.guide_on(crate::config::GUIDE_PART) && t & (P16X16 | SKIP | DIRECT) != 0
+                || self.guide_on(crate::config::GUIDE_PART_SKIP) && t & SKIP != 0)
+    }
+
+    /// Did the source predict this macroblock from other pictures, so that intra coding is not tried?
+    fn guide_inter(&self) -> bool {
+        use fffmpeg_core::hints::*;
+        let t = self.guide_type();
+        t & INTRA == 0
+            && (self.guide_on(crate::config::GUIDE_INTER) && t != 0
+                || self.guide_on(crate::config::GUIDE_INTER_SKIP) && t & SKIP != 0)
+    }
+
+    /// The way the source coded this macroblock, if that was intra and is to be taken.
+    pub(crate) fn guide_intra(&self) -> Option<u8> {
+        use fffmpeg_core::hints::*;
+        let p = self.f.p;
+        let on = self.guide_on(crate::config::GUIDE_INTRA) && !self.f.guide.as_ref().is_some_and(|g| g.scaled());
+        if !(on && self.rd && p.rd_level >= 2) {
+            return None;
+        }
+        match self.guide_type() {
+            t if t & INTRA_16 != 0 => Some(I16X16),
+            t if t & INTRA_NXN != 0 && t & T8X8 != 0 && p.i8x8 => Some(I8X8),
+            t if t & INTRA_NXN != 0 && t & T8X8 == 0 && p.i4x4 => Some(I4X4),
+            _ => None,
+        }
+    }
+
+    /// Is reference `r` of `list` one the source's macroblock did without, while it used others?
+    fn guide_skips_ref(&self, list: usize, r: usize) -> bool {
+        let f = self.f;
+        let Some(g) = f.guide.as_ref().filter(|g| g.stages & crate::config::GUIDE_REFS != 0) else { return false };
+        let to = f.refs[list][r].display;
+        let mut any = false;
+        for b in 0..4 {
+            let at = g.block(self.mbx * 2 + (b & 1), self.mby * 2 + (b >> 1));
+            for l in 0..2 {
+                match g.display(g.h.ref_id[l][at]) {
+                    Some(d) if d == to => return false,
+                    Some(_) => any = true,
+                    None => {}
+                }
+            }
+        }
+        any
+    }
+
     /// SATD of both chroma planes for one vector into list 0 reference `r`. The prediction is
     /// made in the reconstruction planes.
     fn chroma_satd(&mut self, at: [usize; 4], r: usize, mv: Mv) -> u32 {
@@ -816,11 +931,32 @@ impl<'a> MbEnc<'a> {
         limit: u32,
         limit_sad: u32,
     ) -> (Mv, u32) {
+        let _prof = crate::prof::guard(crate::prof::ME);
         let f = self.f;
         let p = f.p;
         let (x4, y4, w4, h4) = part_geom(part, i);
         let (x, y) = ((self.mbx * 16 + x4 * 4) as i32, (self.mby * 16 + y4 * 4) as i32);
         let (lo, hi) = self.limits(x, y, w4 * 4, h4 * 4, if list == 0 { r } else { usize::MAX });
+        // The source's vectors of the blocks of this partition are starting points, too.
+        let mut with = [[0i16; 2]; 15];
+        let mut guided = false;
+        let cands = if self.guide_on(crate::config::GUIDE_MV) {
+            let mut n = cands.len().min(11);
+            with[..n].copy_from_slice(&cands[..n]);
+            for by in y4 / 2..(y4 + h4) / 2 {
+                for bx in x4 / 2..(x4 + w4) / 2 {
+                    if let Some(v) = self.guide_mv(list, r, by * 2 + bx) {
+                        with[n] = v;
+                        n += 1;
+                        guided = true;
+                    }
+                }
+            }
+            &with[..n]
+        } else {
+            cands
+        };
+        let guided = guided && self.guide_on(crate::config::GUIDE_QUICK);
         // Where the blocks around had nothing of a wide search it is not worth it, but now and then.
         let mbi = f.st.g.mb(self.mbx, self.mby);
         let mut wide = p.me_wide << MORE;
@@ -846,7 +982,7 @@ impl<'a> MbEnc<'a> {
             mvp,
             lambda: self.lambda,
             wide,
-            quick: p.part_quick && part != PART_16X16,
+            quick: p.part_quick && part != PART_16X16 || guided,
             hpel_sad: p.hpel_sad,
             limit: if p.rd_level >= 2 { limit } else { u32::MAX },
             limit_sad: match limit_sad.checked_div(p.sad_near) {
@@ -925,6 +1061,9 @@ impl<'a> MbEnc<'a> {
         let mut c16s = [u32::MAX; 16];
         let mut bsad = u32::MAX;
         for r in 0..nref {
+            if r > 0 && self.guide_skips_ref(0, r) {
+                continue;
+            }
             if f.refresh.is_some() {
                 // Nothing within reach that is right?
                 let (lo, hi) = self.limits((self.mbx * 16) as i32, (self.mby * 16) as i32, 16, 16, r);
@@ -965,7 +1104,7 @@ impl<'a> MbEnc<'a> {
         let mut all = Cands::default();
         all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
-        if p.p8x8 && best.cost > lambda * p.part_min[0] {
+        if p.p8x8 && best.cost > lambda * p.part_min[0] && !self.guide_whole() {
             let (r16, c16) = (best.refi[0][0], best.cost);
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
@@ -1174,6 +1313,7 @@ impl<'a> MbEnc<'a> {
     /// Choose between skip, intra and the inter candidates by rate-distortion cost, and
     /// leave the macroblock coded as the winner.
     fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
+        let _prof = crate::prof::guard(crate::prof::RD);
         let level = self.f.p.rd_level;
         // (Where skipping is lossless it has been chosen already.)
         let skip = skip.filter(|_| !self.f.p.lossless);
@@ -1185,7 +1325,7 @@ impl<'a> MbEnc<'a> {
         }
         // Intra coding is worth a try when its SATD cost comes near (measured).
         let limit = best.cost.saturating_add(best.cost / self.f.p.intra_near);
-        let i16 = self.i16_decide();
+        let i16 = if self.guide_inter() { (0, u32::MAX) } else { self.i16_decide() };
         // (With several candidates it comes after them: it is given up when it cannot win.)
         let late = level >= 2;
         if !late && i16.1 < limit && self.encode_intra(md, i16, limit).is_some() {
@@ -1305,6 +1445,7 @@ impl<'a> MbEnc<'a> {
     /// Rate-distortion cost of an inter candidate with its better transform size, if it comes near
     /// `least`, that of the best so far.
     fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv, least: u64) -> (u64, bool) {
+        let _prof = crate::prof::guard(crate::prof::RD_INTER);
         self.set_motion_all(m);
         self.mc_motion(m);
         // The luma prediction, for a second attempt.
@@ -1347,6 +1488,7 @@ impl<'a> MbEnc<'a> {
     /// Move the vectors of the winner in quarter-sample steps while that lowers its
     /// rate-distortion cost.
     fn refine_rd(&mut self, md: &mut MbData, win: &mut (u64, Motion, u8, bool), pskip: Mv) {
+        let _prof = crate::prof::guard(crate::prof::RD_REFINE);
         let parts = match win.1.part {
             PART_16X16 => 1,
             PART_8X8 => 4,
@@ -1412,6 +1554,7 @@ impl<'a> MbEnc<'a> {
     /// down to the result.
     #[inline(always)]
     fn skips_early_body(&mut self, md: &mut MbData, m: &Motion) -> Option<u32> {
+        let _prof = crate::prof::guard(crate::prof::SKIP);
         let p = self.f.p;
         if self.enc_luma_inter(md, false, true) != 0 {
             return None;
@@ -1699,6 +1842,9 @@ impl<'a> MbEnc<'a> {
             let nref = if doubt > 0 { 1 } else { f.refs[l].len() };
             let mut bsad = u32::MAX;
             for r in 0..nref {
+                if r > 0 && self.guide_skips_ref(l, r) {
+                    continue;
+                }
                 let mvp = self.part_mvp(l, PART_16X16, 0, r as i8);
                 let cands = [
                     [0, 0],
@@ -1760,7 +1906,7 @@ impl<'a> MbEnc<'a> {
         let least = lbest[0].3.min(lbest[1].3);
         // A list that is much worse for the macroblock hardly helps a part of it.
         let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
-        if f.p.b8x8 && best.cost > lambda * f.p.part_min[1] {
+        if f.p.b8x8 && best.cost > lambda * f.p.part_min[1] && !self.guide_whole() {
             let mv16 = [lbest[0].1, lbest[1].1];
             // As in P pictures; a few more stay candidates when several are compared.
             let give_up = if f.p.rd_level < 2 { f.p.rect_slack.max(64) } else { 80 };
