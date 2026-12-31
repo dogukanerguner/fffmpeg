@@ -1956,6 +1956,7 @@ mod tests {
             let g = f.hints.as_ref().expect("the decoder was asked for hints");
             assert_eq!((g.mb_w, g.mb_h, g.mb_type.len()), (6, 5, 30));
             assert!(g.pict_type != 0);
+            assert!(g.qp.is_some_and(|q| (10.0..45.0).contains(&q)), "mean quantiser {:?}", g.qp);
         }
         assert!(
             frames.iter().any(|f| f.hints.as_ref().unwrap().ref_id[0].iter().any(|&r| r >= 0)),
@@ -1974,7 +1975,7 @@ mod tests {
             // Not asked for: the hints are not looked at.
             assert!(encode_pictures(w, h, frames.iter().cloned(), &base).0 == plain, "{preset}: hints without guided");
             let mut differs = false;
-            for guided in ["1", "3", "67", "127"] {
+            for guided in ["1", "3", "67", "127", "1623"] {
                 let mut o = base.to_vec();
                 o.push(("guided", guided));
                 let (data, meta) = encode_pictures(w, h, frames.iter().cloned(), &o);

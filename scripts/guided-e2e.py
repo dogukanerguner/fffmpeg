@@ -9,7 +9,7 @@ the wall clock time, the instructions retired (best), the size, and PSNR / SSIM 
 the decoded source (pictures matched by number). The load average is printed with it: on
 a busy machine the wall clock says little.
 
-usage: guided-e2e.py [--preset medium] [--crf 23] [--reps 5] [--guided 19 ...]
+usage: guided-e2e.py [--preset medium] [--crf 23] [--reps 5] [--guided 1623 ...]
                      [--threads N] [--fffmpeg PATH] clip.mp4 ...
 """
 import argparse
@@ -45,7 +45,7 @@ def main():
     ap.add_argument('--preset', default='medium')
     ap.add_argument('--crf', default='23')
     ap.add_argument('--reps', type=int, default=5)
-    ap.add_argument('--guided', nargs='+', default=['19'])
+    ap.add_argument('--guided', nargs='+', default=['1623'])
     ap.add_argument('--threads', default='')
     ap.add_argument('--fffmpeg', default='target/release/fffmpeg')
     a = ap.parse_args()
