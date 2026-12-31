@@ -1874,7 +1874,7 @@ impl Mp4Muxer {
                 w.u8(name.len() as u8);
                 w.bytes(name);
                 w.zeros(31 - name.len());
-                w.u16(0x18);
+                w.u16(if p.pix_fmt.is_some_and(|f| f.has_alpha()) && p.codec_id == ProRes { 32 } else { 24 });
                 w.u16(0xffff);
                 match p.codec_id {
                     H264 => w.bx(b"avcC", |w| w.bytes(&t.config)),
@@ -1908,7 +1908,10 @@ impl Mp4Muxer {
                     w.bx(b"fiel", |w| w.u16(fields));
                 }
                 let c = &p.color;
-                if self.flags.write_colr {
+                // ffmpeg writes it when it knows all three
+                let known = |v: u8| !matches!(v, 0 | 2);
+                let matrix = matrix_code(c.matrix);
+                if self.flags.write_colr || (known(c.primaries) && known(c.transfer) && known(matrix)) {
                     w.bx(b"colr", |w| {
                         w.bytes(if mov { b"nclc" } else { b"nclx" });
                         w.u16(c.primaries as u16);

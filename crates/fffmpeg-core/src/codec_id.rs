@@ -100,7 +100,7 @@ codec_ids! {
     Mpeg4, "mpeg4", Video, "MPEG-4 part 2";
     H263, "h263", Video, "H.263";
     Theora, "theora", Video, "Theora";
-    ProRes, "prores", Video, "Apple ProRes";
+    ProRes, "prores", Video, "Apple ProRes (iCodec Pro)";
     DnxHd, "dnxhd", Video, "VC3/DNxHD";
     HuffYuv, "huffyuv", Video, "HuffYUV";
     FfvHuff, "ffvhuff", Video, "Huffyuv FFmpeg variant";
@@ -196,6 +196,7 @@ impl CodecId {
             "libx264" | "libx264rgb" | "libopenh264" | "libfffh264" | "avc" | "avc1" | "h264_videotoolbox" => {
                 CodecId::H264
             }
+            "prores_ks" | "prores_aw" | "prores_videotoolbox" => CodecId::ProRes,
             "libx265" | "h265" | "hvc1" | "hev1" | "hevc_videotoolbox" => CodecId::Hevc,
             "libaom-av1" | "libsvtav1" | "librav1e" | "rav1e" | "libdav1d" | "av01" => CodecId::Av1,
             "libvpx" => CodecId::Vp8,

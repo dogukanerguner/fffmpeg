@@ -566,6 +566,7 @@ dependencies = [
  "fffmpeg-mpegts",
  "fffmpeg-net",
  "fffmpeg-pcm",
+ "fffmpeg-prores",
  "fffmpeg-raw",
  "fffmpeg-svtav1",
  "fffmpeg-vfilters",

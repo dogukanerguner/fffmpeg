@@ -3931,12 +3931,13 @@ fn create_encoder(
             p.bit_rate = job.bit_rate;
             // what a frame says of its fields, or an encoder that is told to code them
             let flags = job.options.get("flags").unwrap_or_default();
-            let coded = p.codec_id == CodecId::Mpeg2Video && (flags.contains("+ildct") || flags.contains("+ilme"));
+            let coded = matches!(p.codec_id, CodecId::Mpeg2Video | CodecId::ProRes)
+                && (flags.contains("+ildct") || flags.contains("+ilme"));
             p.field_order = match (p.codec_id, v.field) {
                 (_, 0) if !coded => 0,
                 (CodecId::Mjpeg, 2) => 6,
                 (CodecId::Mjpeg, _) => 1,
-                (_, 2) => 14,
+                (_, 2) | (CodecId::ProRes, 0) => 14,
                 _ => 9,
             };
             let tb = match (job.enc_tb, known) {
@@ -6674,6 +6675,7 @@ fn run_plan(
                     Some(d)
                         if dec_threads != 1
                             && crate::pardec::is_independent(d.id)
+                            && !(few_frames && d.id == CodecId::ProRes)
                             && !d.name.contains("videotoolbox") =>
                     {
                         crate::pardec::ParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)

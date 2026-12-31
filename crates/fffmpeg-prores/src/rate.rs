@@ -80,4 +80,4 @@ pub enum Size {
 }
 
 /// Of the size measured on noise, what ffmpeg's encoder takes for camera pictures.
-pub const USED: f32 = 0.975;
+pub const USED: f32 = 0.935;

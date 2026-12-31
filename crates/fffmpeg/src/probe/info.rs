@@ -623,6 +623,17 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         CodecId::RawVideo => {
             info.field_order = Some("progressive");
         }
+        #[cfg(feature = "prores")]
+        CodecId::ProRes => {
+            if let Some(d) = fffmpeg_prores::describe(p.codec_tag, data) {
+                info.pix_fmt = Some(d.pix_fmt.name().into());
+                info.bits_per_raw_sample = Some(d.bits.into());
+                info.profile = d.profile.map(String::from);
+                info.codec_sar = info.codec_sar.or(Some((1, 1)));
+                info.field_order = info.field_order.or(Some("progressive"));
+                info.color_range = info.color_range.or(Some("tv"));
+            }
+        }
         #[cfg(feature = "ffv1")]
         CodecId::Ffv1 => {
             info.field_order = Some("progressive");

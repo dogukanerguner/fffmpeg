@@ -209,10 +209,11 @@ impl ProResEncoder {
             if (1..128).contains(&bits) {
                 return Err(bad("too few bits per MB, please set at least 128".into()));
             }
-            let finest = if profile == 0 { 3.0 } else { 1.0 };
+            let finest = if profile == 0 { 4.0 } else { 1.0 };
             // (with an alpha plane ffmpeg's encoder always takes the finest quantiser)
             let bits = match bits {
                 _ if alpha_bits != 0 => f32::INFINITY,
+                0 if profile == 0 => rate::bits_ks(profile, mbs) * rate::USED * 0.98,
                 0 => rate::bits_ks(profile, mbs) * rate::USED,
                 b => b as f32 * rate::USED,
             };
@@ -434,6 +435,20 @@ impl Rows<'_> {
 /// Rounding of the AC coefficients: a level is raised to the next from this fraction on
 /// (less than half a step more: small levels cost more bits than they are worth).
 const ROUND: f32 = 0.40;
+/// Quantiser 1 has levels between it and 2, for pictures that are nearly lossless: more
+/// coefficients are left out. (Numbers behind the last `quantization_index`, with their rounding.)
+const BETWEEN: [(u8, f32); 2] = [(225, 0.2), (226, 0.05)];
+
+/// The number of the quantiser next to `q`.
+fn nearest(q: f32) -> u8 {
+    match q {
+        q if q < 0.9 => 1,
+        q if q < 1.15 => BETWEEN[0].0,
+        q if q < 1.5 => BETWEEN[1].0,
+        q => q.round() as u8,
+    }
+}
+
 /// How strongly the quantiser follows the activity of a slice.
 const FOLLOW: f32 = 0.12;
 
@@ -544,9 +559,13 @@ impl Settings {
 
         // the quantisers
         let mut books: Vec<Option<Box<[Quantiser; 2]>>> = Vec::new();
-        books.resize_with(225, || None);
-        let quantisers =
+        books.resize_with(227, || None);
+        let book =
             |round: f32, q: u8| Box::new(weights.each_ref().map(|w| Quantiser::new(w, code::scale_of(q), round)));
+        let quantisers = |q: u8| match BETWEEN.iter().find(|b| b.0 == q) {
+            Some(&(_, round)) => book(round, 1),
+            None => book(ROUND, q),
+        };
         let parts = |s: &Slice| {
             let c = &coeffs[s.from..][..s.mbs * per_mb];
             let (y, rest) = c.split_at(s.mbs * luma);
@@ -561,16 +580,15 @@ impl Settings {
                 (f32::INFINITY, 0.0)
             }
             Size::Limit { bits, finest, coarsest } => {
-                // as many bits as ffmpeg's encoder takes
-                let cut = quantisers(0.0, finest as u8);
+                // as many bits as ffmpeg's encoder takes, which looks at a row of slices
+                let cut = book(0.0, finest as u8);
+                let most = |s: &Slice| parts(s).iter().map(|&(i, c)| code::estimate(c, &cut[i])).sum::<f32>();
+                let share = |s: &Slice| (bits * s.mbs as f32 - 8.0 * s.fixed as f32).max(0.0);
                 let sum = slices
-                    .iter()
-                    .map(|s| {
-                        let most: f32 = parts(s).iter().map(|&(i, c)| code::estimate(c, &cut[i])).sum();
-                        most.min(bits * s.mbs as f32 - 8.0 * s.fixed as f32)
-                    })
+                    .chunks(row.len())
+                    .map(|r| r.iter().map(most).sum::<f32>().min(r.iter().map(share).sum()))
                     .sum::<f32>();
-                (sum, coarsest)
+                (if bits.is_finite() { sum } else { sum * 0.98 }, coarsest)
             }
         };
         let code_all = |slices: &mut [Slice], books: &[Option<Box<[Quantiser; 2]>>]| {
@@ -587,7 +605,7 @@ impl Settings {
         };
         if budget.is_infinite() {
             let q = slices[0].quantiser;
-            books[usize::from(q)] = Some(quantisers(ROUND, q));
+            books[usize::from(q)] = Some(quantisers(q));
             code_all(&mut slices, &books);
         } else {
             let mut q = 4.0f32;
@@ -596,11 +614,11 @@ impl Settings {
             let mut goal = budget * if self.luma[63] == 63 { 1.045 } else { 0.985 };
             for _ in 0..5 {
                 q = self.solve(&mut slices, goal, coarsest, q, |s, i| {
-                    let book = books[usize::from(i)].get_or_insert_with(|| quantisers(ROUND, i));
+                    let book = books[usize::from(i)].get_or_insert_with(|| quantisers(i));
                     parts(s).iter().map(|&(k, c)| code::estimate(c, &book[k])).sum()
                 });
                 for s in &slices {
-                    books[usize::from(s.quantiser)].get_or_insert_with(|| quantisers(ROUND, s.quantiser));
+                    books[usize::from(s.quantiser)].get_or_insert_with(|| quantisers(s.quantiser));
                 }
                 code_all(&mut slices, &books);
                 let size: f32 = slices.iter().map(|s| 8.0 * (s.data.len() - s.fixed - s.alpha.len()) as f32).sum();
@@ -650,7 +668,7 @@ impl Settings {
         start: f32,
         mut estimate: impl FnMut(&Slice, u8) -> f32,
     ) -> f32 {
-        let index = |s: &Slice, q: f32| (q * s.factor).round().clamp(1.0, coarsest) as u8;
+        let index = |s: &Slice, q: f32| nearest((q * s.factor).min(coarsest));
         let mut size = |q: f32| -> f32 {
             let mut sum = 0.0;
             for s in slices.iter_mut() {
@@ -805,7 +823,7 @@ impl Settings {
         let mut w = BitWriter::default();
         w.data = std::mem::take(&mut s.data);
         w.data.push((s.fixed << 3) as u8);
-        w.data.push(s.quantiser);
+        w.data.push(if BETWEEN.iter().any(|b| b.0 == s.quantiser) { 1 } else { s.quantiser });
         w.data.resize(s.fixed, 0);
         for (i, (k, c)) in parts.into_iter().enumerate() {
             let n = code::write(c, &q[k], &mut w);

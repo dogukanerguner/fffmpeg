@@ -61,11 +61,12 @@ impl ProResDecoder {
         for n in 0..h.pictures() {
             let height = h.picture_height(n);
             if height == 0 {
-                break;
+                // the other field of a single line
+                continue;
             }
             let p = Picture::parse(rest, h.width_in_mb(), height)?;
             rest = &rest[p.len..];
-            pictures.push(p);
+            pictures.push((n, p));
         }
         let format = pixel_format(&h, self.params.codec_tag);
         let desc = format.desc();
@@ -73,7 +74,7 @@ impl ProResDecoder {
         let tables = Tables::new(&h, u32::from(desc.depth));
 
         // One job for each row of macroblocks; those of two fields share their lines.
-        let fields = pictures.len().max(h.pictures());
+        let fields = h.pictures();
         let lines = 16 * fields;
         let mut jobs: Vec<Vec<&mut [u8]>> = (0..h.height.div_ceil(lines)).map(|_| Vec::with_capacity(4)).collect();
         for p in &mut frame.planes {
@@ -85,7 +86,7 @@ impl ProResDecoder {
         let strides: Vec<usize> = (0..jobs[0].len()).map(|p| format.plane_row_bytes(p, h.width)).collect();
         let run = |work: &mut Work, (row, mut planes): (usize, Vec<&mut [u8]>)| -> usize {
             let mut damaged = 0;
-            for (n, picture) in pictures.iter().enumerate() {
+            for &(n, ref picture) in &pictures {
                 if row >= picture.rows {
                     continue;
                 }

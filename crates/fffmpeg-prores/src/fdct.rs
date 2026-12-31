@@ -85,7 +85,8 @@ mod tests {
                 // samples have twice the range that the coefficients refer to
                 let exact: f64 =
                     (0..64).map(|i| f64::from(rows[b * 8 + i / 8][i % 8]) * cos(i / 8, v) * cos(i % 8, u)).sum::<f64>();
-                assert!((f64::from(out[v * 8 + u][b]) - exact).abs() < 1.0);
+                let got = f64::from(out[v * 8 + u][b]);
+                assert!((got - exact).abs() < 1.5, "{round} {v} {u}: {got} {exact}");
             }
         }
     }

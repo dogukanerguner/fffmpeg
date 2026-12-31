@@ -42,3 +42,26 @@ pub fn register(reg: &mut Registry) {
         ..CodecDesc::new(CodecId::ProRes, "prores_ks", "Apple ProRes (iCodec Pro)")
     });
 }
+
+/// What the first frame and the tag of a stream say of it.
+pub struct Description {
+    pub pix_fmt: fffmpeg_core::PixelFormat,
+    pub bits: u8,
+    /// ffprobe's name of the profile, which goes by the tag.
+    pub profile: Option<&'static str>,
+}
+
+pub fn describe(tag: u32, frame: &[u8]) -> Option<Description> {
+    let h = header::FrameHeader::parse(header::strip(frame)).ok()?;
+    let profile = match &tag.to_le_bytes() {
+        b"apco" => Some("Proxy"),
+        b"apcs" => Some("LT"),
+        b"apcn" => Some("Standard"),
+        b"apch" => Some("HQ"),
+        b"ap4h" => Some("4444"),
+        b"ap4x" => Some("XQ"),
+        _ => None,
+    };
+    let bits = if matches!(&tag.to_le_bytes(), b"ap4h" | b"ap4x") { 12 } else { 10 };
+    Some(Description { pix_fmt: decoder::pixel_format(&h, tag), bits, profile })
+}

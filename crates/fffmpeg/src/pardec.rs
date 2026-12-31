@@ -16,7 +16,7 @@ type Done = (u64, Result<Vec<Frame>>);
 /// Codecs where each packet decodes on its own, with no state carried between packets.
 pub fn is_independent(id: CodecId) -> bool {
     use CodecId::*;
-    matches!(id, Mjpeg | Png | Bmp | Ppm | Pgm | Pbm | Pam | Tga | Tiff | Qoi | Flac)
+    matches!(id, Mjpeg | Png | Bmp | Ppm | Pgm | Pbm | Pam | Tga | Tiff | Qoi | ProRes | Flac)
 }
 
 pub struct ParallelDecoder {

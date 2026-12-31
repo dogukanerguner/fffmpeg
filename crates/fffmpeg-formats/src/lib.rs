@@ -42,6 +42,7 @@ pub fn register(reg: &mut Registry) {
             CodecId::Mjpeg,
             CodecId::RawVideo,
             CodecId::Png,
+            CodecId::ProRes,
             CodecId::Mpeg1Video,
             CodecId::Mpeg2Video,
             CodecId::Vp8,
