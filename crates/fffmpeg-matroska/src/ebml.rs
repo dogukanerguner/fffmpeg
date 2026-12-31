@@ -41,6 +41,10 @@ pub mod id {
     pub const REFERENCE_BLOCK: u32 = 0xFB;
     pub const DISCARD_PADDING: u32 = 0x75A2;
     pub const BLOCK_ADDITIONS: u32 = 0x75A1;
+    pub const BLOCK_MORE: u32 = 0xA6;
+    pub const BLOCK_ADD_ID: u32 = 0xEE;
+    pub const BLOCK_ADDITIONAL: u32 = 0xA5;
+    pub const ALPHA_MODE: u32 = 0x53C0;
     pub const CODEC_STATE: u32 = 0xA4;
     pub const ENCRYPTED_BLOCK: u32 = 0xAF;
     pub const SILENT_TRACKS: u32 = 0x5854;

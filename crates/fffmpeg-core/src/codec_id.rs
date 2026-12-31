@@ -199,7 +199,7 @@ impl CodecId {
             "libx265" | "h265" | "hvc1" | "hev1" | "hevc_videotoolbox" => CodecId::Hevc,
             "libaom-av1" | "libsvtav1" | "librav1e" | "rav1e" | "libdav1d" | "av01" => CodecId::Av1,
             "libvpx" => CodecId::Vp8,
-            "libvpx-vp9" => CodecId::Vp9,
+            "libvpx-vp9" | "libfffvp9" => CodecId::Vp9,
             "jpeg" | "jpg" | "mjpg" => CodecId::Mjpeg,
             "libmp3lame" | "mp3float" => CodecId::Mp3,
             "libfdk_aac" | "aac_at" | "mp4a" => CodecId::Aac,

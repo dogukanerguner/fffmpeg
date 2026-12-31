@@ -348,7 +348,10 @@ pub fn planes(pic: &Arc<Picture>) -> Vec<Plane> {
 /// VP9 for the pipeline.
 pub struct Vp9Decoder {
     frames: FrameDecoder,
-    out: VecDeque<(VideoFrame, Arc<Picture>)>,
+    /// Decodes the alpha beside the pictures. There is one if the decoder was asked for as
+    /// `libvpx-vp9`, which gives one picture for a packet at most, too.
+    alpha: Option<FrameDecoder>,
+    out: VecDeque<(VideoFrame, Vec<Arc<Picture>>)>,
     color: ColorInfo,
     sar: Rational,
     eof: bool,
@@ -358,10 +361,10 @@ impl Vp9Decoder {
     pub fn new(params: &CodecParameters, threads: usize) -> Vp9Decoder {
         let mut frames = FrameDecoder::default();
         frames.set_threads(threads);
-        Vp9Decoder { frames, out: VecDeque::new(), color: params.color, sar: params.sar, eof: false }
+        Vp9Decoder { frames, alpha: None, out: VecDeque::new(), color: params.color, sar: params.sar, eof: false }
     }
 
-    fn output(&mut self, o: Output, packet: &Packet) -> Result<()> {
+    fn output(&mut self, o: Output, alpha: Option<Output>, packet: &Packet) -> Result<()> {
         let mut color = self.color;
         let mut rgb = false;
         if let Some((space, full)) = o.color {
@@ -375,7 +378,12 @@ impl Vp9Decoder {
                 _ => {}
             }
         }
-        let format = pixel_format(&o.pic, rgb)?;
+        let mut format = pixel_format(&o.pic, rgb)?;
+        let same_size = |a: &Output| (a.pic.width, a.pic.height) == (o.pic.width, o.pic.height);
+        let alpha = alpha.filter(|a| format == PixelFormat::Yuv420p && a.pic.format.bit_depth == 8 && same_size(a));
+        if alpha.is_some() {
+            format = PixelFormat::Yuva420p;
+        }
         let mut f = VideoFrame::new(format, 0, 0);
         (f.width, f.height) = (o.pic.width, o.pic.height);
         f.planes = Vec::new();
@@ -388,7 +396,7 @@ impl Vp9Decoder {
         f.pict_type = if o.intra { PictureType::I } else { PictureType::P };
         f.color = color;
         f.sar = self.sar;
-        self.out.push_back((f, o.pic));
+        self.out.push_back((f, std::iter::once(o.pic).chain(alpha.map(|a| a.pic)).collect()));
         Ok(())
     }
 }
@@ -397,11 +405,25 @@ impl Decoder for Vp9Decoder {
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         self.eof = false;
         let mut result = Ok(());
+        let mut last = None;
         for part in split_superframe(&packet.data) {
             match self.frames.decode(part) {
-                Ok(Some(o)) => self.output(o, packet)?,
+                Ok(Some(o)) if self.alpha.is_some() => last = Some(o),
+                Ok(Some(o)) => self.output(o, None, packet)?,
                 Ok(None) => {}
                 Err(e) => result = result.and(Err(e)),
+            }
+        }
+        if let Some(frames) = &mut self.alpha {
+            let mut alpha = None;
+            for part in packet.alpha.iter().flat_map(|a| split_superframe(a)) {
+                match frames.decode(part) {
+                    Ok(o) => alpha = o.or(alpha),
+                    Err(e) => result = result.and(Err(e)),
+                }
+            }
+            if let Some(o) = last {
+                self.output(o, alpha, packet)?;
             }
         }
         result
@@ -410,10 +432,13 @@ impl Decoder for Vp9Decoder {
     fn receive_frame(&mut self) -> Result<Frame> {
         // a frame in the making is worth waiting for only at the end, or when enough others are
         let ready = self.eof || self.out.len() > self.frames.threads || self.frames.threads == 1;
-        let next = self.out.front().is_some_and(|(_, p)| ready || p.progress.finished());
+        let next = self.out.front().is_some_and(|(_, p)| ready || p.iter().all(|p| p.progress.finished()));
         match next.then(|| self.out.pop_front()).flatten() {
             Some((mut f, pic)) => {
-                f.planes = planes(&pic);
+                f.planes = planes(&pic[0]);
+                if let Some(alpha) = pic.get(1) {
+                    f.planes.extend(planes(alpha).drain(..1));
+                }
                 Ok(Frame::Video(f))
             }
             None if self.eof => Err(Error::Eof),
@@ -428,9 +453,22 @@ impl Decoder for Vp9Decoder {
 
     fn reset(&mut self) {
         self.frames.reset();
+        if let Some(a) = &mut self.alpha {
+            a.reset();
+        }
         self.out.clear();
         self.eof = false;
     }
+}
+
+/// [`make_decoder`] with alpha: the factory of `libfffvp9`.
+pub fn make_library_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
+    let threads = opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut d = Vp9Decoder::new(params, threads);
+    let mut alpha = FrameDecoder::default();
+    alpha.set_threads(threads);
+    d.alpha = Some(alpha);
+    Ok(Box::new(d))
 }
 
 /// Factory with the signature the registry expects.

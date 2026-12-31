@@ -30,14 +30,20 @@ mod thread;
 pub mod txfm;
 mod txfm_gen;
 
-pub use decoder::{make_decoder, FrameDecoder, Output, Vp9Decoder};
+pub use decoder::{make_decoder, make_library_decoder, FrameDecoder, Output, Vp9Decoder};
 use fffmpeg_core::{CodecDesc, CodecId, Registry};
 
-/// Register the native decoder under the name `vp9`.
+/// Register the native decoder under the name `vp9`, and once more as `libfffvp9`, which answers to
+/// `libvpx-vp9` and like that decoder gives the alpha of WebM files.
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         decoder: Some(make_decoder),
         priority: 12,
         ..CodecDesc::new(CodecId::Vp9, "vp9", "Google VP9 (native)")
+    });
+    reg.add_codec(CodecDesc {
+        decoder: Some(make_library_decoder),
+        priority: 5,
+        ..CodecDesc::new(CodecId::Vp9, "libfffvp9", "FFFmpeg VP9, with alpha")
     });
 }

@@ -112,6 +112,19 @@ struct RawBlock {
     first: Vec<u8>,
     more: Vec<Vec<u8>>,
     pos: u64,
+    alpha: Option<Vec<u8>>,
+}
+
+/// The second picture of a frame, from the content of `BlockAdditions`.
+fn alpha_of(additions: &[u8]) -> Option<Vec<u8>> {
+    for (_, more) in Elements::new(additions).filter(|e| e.0 == id::BLOCK_MORE) {
+        // (1 is what the identifier is if it is not given)
+        let kind = Elements::new(more).find(|e| e.0 == id::BLOCK_ADD_ID).map_or(1, |e| get_uint(e.1));
+        if kind == 1 {
+            return Elements::new(more).find(|e| e.0 == id::BLOCK_ADDITIONAL).map(|e| e.1.to_vec());
+        }
+    }
+    None
 }
 
 struct TagSet {
@@ -667,6 +680,7 @@ impl MatroskaDemuxer {
         let mut uid = 0u64;
         let mut ttype = 0u64;
         let mut codec_id = String::new();
+        let mut alpha_mode = 0;
         let mut private: Vec<u8> = Vec::new();
         let mut default_duration = 0u64;
         let mut name = String::new();
@@ -722,6 +736,7 @@ impl MatroskaDemuxer {
                                     }
                                 }
                             }
+                            id::ALPHA_MODE => alpha_mode = get_uint(v),
                             id::UNCOMPRESSED_FOURCC => raw_fourcc = v.to_vec(),
                             id::COLOUR => {
                                 for (cid, c) in Elements::new(v) {
@@ -922,6 +937,9 @@ impl MatroskaDemuxer {
         }
         if !name.is_empty() {
             st.metadata.set("title", name);
+        }
+        if alpha_mode != 0 {
+            st.metadata.set("alpha_mode", alpha_mode.to_string());
         }
         // (a yaw other than half a turn belongs to pictures of a sphere)
         if yaw == 0.0 {
@@ -1183,11 +1201,11 @@ impl MatroskaDemuxer {
         let lacing = (flags >> 1) & 3;
         let data = self.input.read_vec(rest)?;
         if lacing == 0 {
-            return Ok(Some(RawBlock { track, rel, key, first: data, more: Vec::new(), pos }));
+            return Ok(Some(RawBlock { track, rel, key, first: data, more: Vec::new(), pos, alpha: None }));
         }
         let mut frames = split_laces(&data, lacing)?.into_iter();
         let first = frames.next().unwrap_or_default();
-        Ok(Some(RawBlock { track, rel, key, first, more: frames.collect(), pos }))
+        Ok(Some(RawBlock { track, rel, key, first, more: frames.collect(), pos, alpha: None }))
     }
 
     fn read_uint(&mut self, size: u64) -> Result<u64> {
@@ -1211,6 +1229,7 @@ impl MatroskaDemuxer {
         let mut duration = None;
         let mut has_ref = false;
         let mut discard = 0i64;
+        let mut alpha = None;
         while self.input.tell() + 2 <= end {
             let eid = ebml::read_id(&mut self.input)?;
             let sz = ebml::read_size(&mut self.input)?;
@@ -1231,6 +1250,11 @@ impl MatroskaDemuxer {
                     self.input.read_exact(&mut b[..sz as usize])?;
                     discard = ebml::get_sint(&b[..sz as usize]);
                 }
+                id::BLOCK_ADDITIONS => {
+                    let mut body = vec![0; sz as usize];
+                    self.input.read_exact(&mut body)?;
+                    alpha = alpha_of(&body).or(alpha);
+                }
                 id::REFERENCE_BLOCK => {
                     has_ref = true;
                     self.input.skip(sz)?;
@@ -1242,7 +1266,8 @@ impl MatroskaDemuxer {
         if here < end {
             self.input.skip(end - here)?;
         }
-        if let Some(b) = block {
+        if let Some(mut b) = block {
+            b.alpha = alpha;
             self.emit(b, duration, !has_ref, discard);
         }
         Ok(())
@@ -1250,7 +1275,7 @@ impl MatroskaDemuxer {
 
     /// Turn a raw block into packets on the queue.
     /// `discard_ns` is the group's DiscardPadding (trailing samples to drop).
-    fn emit(&mut self, block: RawBlock, block_duration: Option<u64>, group_key: bool, discard_ns: i64) {
+    fn emit(&mut self, mut block: RawBlock, block_duration: Option<u64>, group_key: bool, discard_ns: i64) {
         let t = &self.tracks[block.track];
         let scale = self.scale.max(1);
         let n = 1 + block.more.len();
@@ -1345,6 +1370,7 @@ impl MatroskaDemuxer {
                 } else {
                     0
                 },
+                alpha: block.alpha.take(),
                 ..Default::default()
             });
         }
