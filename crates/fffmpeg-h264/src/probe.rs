@@ -53,6 +53,38 @@ pub fn pps_ids(nal: &[u8]) -> Option<(u32, u32)> {
     (!br.overrun() && ids.0 <= 255 && ids.1 <= 31).then_some(ids)
 }
 
+/// `recovery_frame_cnt` of the recovery point message in a supplemental enhancement
+/// information NAL unit (D.1.8), if there is one.
+pub fn recovery_frames(nal: &[u8]) -> Option<u32> {
+    if nal.first()? & 0x1f != 6 {
+        return None;
+    }
+    let (buf, len) = rbsp(&nal[1..], usize::MAX);
+    let mut at = 0;
+    // (the last byte holds the stop bit)
+    while at + 2 < len {
+        let mut head = [0usize; 2];
+        for v in &mut head {
+            loop {
+                let b = *buf[..len].get(at)?;
+                at += 1;
+                *v += b as usize;
+                if b != 0xff {
+                    break;
+                }
+            }
+        }
+        if head[0] == 6 && at < len {
+            // SAFETY: as in `sps_of_nal`; the range ends in front of the padding.
+            let mut br = unsafe { BitReader::new(buf.as_ptr().add(at), len - at) };
+            let n = br.ue();
+            return (!br.overrun()).then_some(n);
+        }
+        at += head[1];
+    }
+    None
+}
+
 /// The start of a slice header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceStart {
@@ -130,6 +162,11 @@ impl Sets {
         }
     }
 
+    /// Every set as it was taken in, sequence parameter sets first.
+    pub fn nals(&self) -> Vec<Vec<u8>> {
+        self.sps.values().map(|s| s.0.clone()).chain(self.pps.values().map(|s| s.0.clone())).collect()
+    }
+
     pub fn sps(&self, id: u32) -> Option<&Sps> {
         self.sps.get(&id).map(|s| &s.1)
     }
@@ -190,5 +227,21 @@ impl Sets {
             idr_pic_id,
             nal_ref_idc: nal[0] >> 5 & 3,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_point_message_is_found() {
+        // user data of 3 bytes, then a recovery point 5 pictures on
+        assert_eq!(recovery_frames(&[6, 5, 3, 1, 2, 3, 6, 2, 0x30, 0x40, 0x80]), Some(5));
+        assert_eq!(recovery_frames(&[6, 6, 1, 0x84, 0x80]), Some(0));
+        assert_eq!(recovery_frames(&[6, 5, 3, 1, 2, 3, 0x80]), None);
+        assert_eq!(recovery_frames(&[6, 6]), None);
+        assert_eq!(recovery_frames(&[6, 5, 0xff, 0xff]), None);
+        assert_eq!(recovery_frames(&[]), None);
     }
 }

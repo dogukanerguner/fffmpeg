@@ -14,20 +14,23 @@
 //!
 //! The new pictures name parameter sets of their own, with numbers the source does not use,
 //! and the stream's configuration record holds the sets of both, so one decoder session
-//! plays the file. An IDR picture empties the decoder's buffers, which is what makes it
+//! plays the file. Where the stream goes from one encoder's pictures to the other's, the
+//! packet also carries the sets it needs in front of its slices: some decoders (ffmpeg's
+//! VideoToolbox path) set themselves up again only when they meet a set in the stream.
+//! That is the only change to a copied packet; its slices stay as they are. An IDR picture empties the decoder's buffers, which is what makes it
 //! legal to go from one encoder's pictures to the other's there (ITU-T H.264, 8.2.1 and C.4.4).
 //!
 //! Where copying is not safe the pictures are coded anew instead: a keyframe that is no IDR
 //! picture (open groups of pictures, recovery points) does not start a copy, and neither do
-//! field pictures, slices of sets that are not known, or a stream whose records are not in
-//! the MP4 form.
+//! field pictures, slices of sets that are not known, or a stream that comes without a
+//! record of its sets.
 use crate::log_warn;
-use fffmpeg_core::h26x::{length_prefixed_nals, AvcConfig};
+use fffmpeg_core::h26x::{annexb_to_length_prefixed, is_annexb, length_prefixed_nals, AvcConfig};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::traits::{Decoder, Encoder, EncoderConfig};
 use fffmpeg_core::{CodecId, CodecParameters, Error, Frame, Options, Packet, PixelFormat, Rational, Result};
 use fffmpeg_h264::probe::{Arrival, Sets};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
 pub const DEFAULT_CRF: &str = "14";
@@ -41,7 +44,8 @@ const HELD_LIMIT: usize = 256 << 20;
 const IDR_PIC_ID: u32 = 51966;
 
 /// The part of the time line that is kept, as the decoding path of the pipeline cuts it
-/// (`run_decoder` and `run_encoder`): times are microseconds on the input's shifted time line.
+/// (`run_decoder` and `run_encoder`): times are microseconds on the input's shifted time line,
+/// lengths are rounded to ticks of the stream's clock, as ffmpeg does.
 #[derive(Clone, Debug, Default)]
 pub struct Window {
     /// Pictures in front of `cut_in` go (`-ss` in front of the input, accurate seeking).
@@ -51,8 +55,7 @@ pub struct Window {
     pub len_in: Option<i64>,
     /// `-ss` of the output (0: none).
     pub ss_out: i64,
-    /// `-t` / `-to` of the output: counted from its `-ss`, or from the first picture kept if
-    /// that is earlier.
+    /// `-t` / `-to` of the output: counted from the first picture kept.
     pub len_out: Option<i64>,
     first_in: Option<i64>,
     first_out: Option<i64>,
@@ -75,39 +78,45 @@ impl Window {
         (self.trim_in && t < self.cut_in) || (self.ss_out > 0 && t < self.ss_out)
     }
 
-    /// A packet of the stream has this time. Every packet is told before a picture that is
-    /// shown after it is judged, which holds for packets in decoding order and pictures as a
-    /// decoder puts them out.
-    pub fn note(&mut self, t: i64) {
+    /// Lengths in ticks of `tb`.
+    fn in_ticks(mut self, tb: Rational) -> Window {
+        let ticks = |us: i64| rescale(us, Rational::MICROS, tb).max((us > 0) as i64);
+        self.len_in = self.len_in.map(ticks);
+        self.len_out = self.len_out.map(ticks);
+        self
+    }
+
+    /// A packet of the stream has this time, in microseconds and in ticks. Every packet is
+    /// told before a picture that is shown after it is judged, which holds for packets in
+    /// decoding order and pictures as a decoder puts them out.
+    pub fn note(&mut self, t: i64, ticks: i64) {
         if self.trim_in && t < self.cut_in {
             return;
         }
-        self.first_in = Some(self.first_in.map_or(t, |f| f.min(t)));
-        if self.len_in.is_some_and(|e| t - self.first_in.unwrap_or(t) >= e) {
+        self.first_in = Some(self.first_in.map_or(ticks, |f| f.min(ticks)));
+        if self.len_in.is_some_and(|e| ticks - self.first_in.unwrap_or(ticks) >= e) {
             return;
         }
         if self.ss_out > 0 && t < self.ss_out {
             return;
         }
-        self.first_out = Some(self.first_out.map_or(t, |f| f.min(t)));
+        self.first_out = Some(self.first_out.map_or(ticks, |f| f.min(ticks)));
     }
 
-    /// The time the kept part ends at, as far as it is known.
+    /// The time the kept part ends at in ticks, as far as it is known.
     pub fn bound(&self) -> Option<i64> {
         let a = self.first_in.zip(self.len_in).map(|(f, e)| f + e);
-        // (the encoding path also stops at the first picture whose own time, counted from
-        // the output's start, reaches the length)
-        let b = self.first_out.zip(self.len_out).map(|(f, e)| f.min(self.ss_out) + e);
+        let b = self.first_out.zip(self.len_out).map(|(f, e)| f + e);
         match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
     }
 
-    pub fn judge(&self, t: i64) -> Verdict {
+    pub fn judge(&self, t: i64, ticks: i64) -> Verdict {
         if self.before(t) {
             Verdict::Before
-        } else if self.bound().is_some_and(|b| t >= b) {
+        } else if self.bound().is_some_and(|b| ticks >= b) {
             Verdict::After
         } else {
             Verdict::Keep
@@ -158,6 +167,8 @@ pub struct SmartCut {
     params: CodecParameters,
     tb: Rational,
     nal_len: usize,
+    /// The packets come with start codes and are changed to the MP4 form.
+    start_codes: bool,
     sets: Sets,
     /// Numbers of the parameter sets of the new pictures.
     own_ids: (u32, u32),
@@ -187,6 +198,17 @@ pub struct SmartCut {
     held_idr: Option<u32>,
     /// The sets of the new pictures.
     own_sets: Sets,
+    /// The source's sets as they are at the front of `held`, and as its record gives them.
+    lead: Vec<Vec<u8>>,
+    base: Vec<Vec<u8>>,
+    /// The source's sets as a decoder of the output knows them.
+    told: Vec<Vec<u8>>,
+    /// The packet written last is one of the new pictures.
+    last_own: bool,
+    /// Times of pictures that are there for others only (`Packet::discard`).
+    hidden: BTreeSet<i64>,
+    /// Packets the decoder could not take.
+    errors: u64,
     seen_key: bool,
     out: Vec<Packet>,
     pub stats: Stats,
@@ -195,8 +217,9 @@ pub struct SmartCut {
 
 fn pix_fmt_of(sps: &fffmpeg_h264::ps::Sps) -> Option<PixelFormat> {
     Some(match (sps.format.chroma, sps.format.depth) {
-        (0, 8) => PixelFormat::Gray8,
-        (0, 10) => PixelFormat::Gray10le,
+        // (what the decoder hands out for monochrome)
+        (0, 8) => PixelFormat::Yuv420p,
+        (0, 10) => PixelFormat::Yuv420p10le,
         (1, 8) => PixelFormat::Yuv420p,
         (2, 8) => PixelFormat::Yuv422p,
         (3, 8) => PixelFormat::Yuv444p,
@@ -219,6 +242,25 @@ fn profile_name(idc: u8) -> Option<&'static str> {
     })
 }
 
+/// Does the packet bring a sequence parameter set along?
+fn has_sets(data: &[u8]) -> bool {
+    length_prefixed_nals(data, 4).is_ok_and(|n| n.iter().any(|n| n.first().is_some_and(|b| b & 0x1f == 7)))
+}
+
+/// Put parameter sets in front of a picture, behind its access unit delimiter if it has one.
+fn put_sets(data: &mut Vec<u8>, sets: &[Vec<u8>]) {
+    let at = match length_prefixed_nals(data, 4) {
+        Ok(n) => n.first().filter(|n| n.first().is_some_and(|b| b & 0x1f == 9)).map_or(0, |n| 4 + n.len()),
+        Err(_) => return,
+    };
+    let mut front = Vec::new();
+    for nal in sets {
+        front.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        front.extend_from_slice(nal);
+    }
+    data.splice(at..at, front);
+}
+
 impl SmartCut {
     /// `params`: the source stream. `options`: what the command line says for the encoder of
     /// this output stream (`-crf`, `-preset`, ...).
@@ -235,6 +277,16 @@ impl SmartCut {
                 params.codec_id.name()
             )));
         }
+        // MPEG-TS and raw streams have start codes; from here on everything is in the MP4 form.
+        let mut params = params.clone();
+        let start_codes = is_annexb(&params.extradata);
+        if start_codes {
+            if let Some(avc) = AvcConfig::from_annexb(&params.extradata) {
+                params.extradata = AvcConfig { nal_length_size: 4, ..avc }.to_avcc_full();
+            }
+        }
+        let start_codes = start_codes && !is_annexb(&params.extradata);
+        let params = &params;
         let mut no_copy = None;
         let mut sets = Sets::new();
         let mut nal_len = 4;
@@ -256,6 +308,9 @@ impl SmartCut {
         }
         if sets.all_sps().any(|s| !s.frame_mbs_only) {
             no_copy = Some(String::from("the stream is coded in fields (interlaced)"));
+        }
+        if sets.all_sps().any(|s| s.format.chroma == 0) {
+            no_copy = Some(String::from("the stream is monochrome, which libfffh264 does not write"));
         }
         let own_ids = match sets.free_ids() {
             Some(ids) if no_copy.is_none() => ids,
@@ -280,10 +335,24 @@ impl SmartCut {
                     options.set("profile", p);
                 }
             }
-            let (reorder, dpb) = sets
-                .all_sps()
-                .filter(|s| s.bitstream_restriction)
-                .fold((0, 0), |a, s| (a.0.max(s.num_reorder_frames), a.1.max(s.max_dec_frame_buffering)));
+            // Without a word on it, what the level allows is what a decoder counts on.
+            let (reorder, dpb) = sets.all_sps().fold((0, 0), |a, s| {
+                let (r, d) = match (s.bitstream_restriction, s.poc_type) {
+                    (true, _) => (s.num_reorder_frames, s.max_dec_frame_buffering),
+                    (false, 2) => (0, s.level_dpb_frames()),
+                    (false, _) => (s.level_dpb_frames(), s.level_dpb_frames()),
+                };
+                (a.0.max(r), a.1.max(d))
+            });
+            let signal = match sps.signal {
+                None => String::from("0"),
+                Some((f, r, None)) => format!("{f}:{}", r as u8),
+                Some((f, r, Some([a, b, c]))) => format!("{f}:{}:{a}:{b}:{c}", r as u8),
+            };
+            options.set("vui-signal", signal);
+            if let Some([a, b]) = sps.chroma_loc {
+                options.set("vui-chroma-loc", format!("{a}:{b}"));
+            }
             options.set("reorder-frames", reorder.to_string());
             options.set("dpb-frames", dpb.to_string());
         }
@@ -291,12 +360,13 @@ impl SmartCut {
             params: params.clone(),
             tb,
             nal_len,
+            start_codes,
             sets,
             own_ids,
             extradata: Vec::new(),
             own_extradata: Vec::new(),
             options,
-            window,
+            window: window.in_ticks(tb),
             no_copy,
             state: State::Wait,
             held: Vec::new(),
@@ -311,12 +381,18 @@ impl SmartCut {
             idr_count: 0,
             held_idr: None,
             own_sets: Sets::new(),
+            lead: Vec::new(),
+            base: Vec::new(),
+            told: Vec::new(),
+            last_own: false,
+            hidden: BTreeSet::new(),
+            errors: 0,
             seen_key: false,
             out: Vec::new(),
             stats: Stats::default(),
             label,
         };
-        let fmt = params.pix_fmt.or_else(|| cut.sets.all_sps().next().and_then(pix_fmt_of));
+        let fmt = cut.sets.all_sps().next().and_then(pix_fmt_of).or(params.pix_fmt);
         let Some(fmt) = fmt else {
             return Err(Error::arg(format!("{} -c:v smart: the sample format of the stream is not known", cut.label)));
         };
@@ -354,6 +430,8 @@ impl SmartCut {
             }
             _ => cut.own_extradata.clone(),
         };
+        cut.base = cut.sets.nals();
+        cut.told = cut.base.clone();
         if let Some(why) = &cut.no_copy {
             log_warn!("{} -c:v smart: every picture is coded anew: {why}.", cut.label);
         }
@@ -372,7 +450,11 @@ impl SmartCut {
     fn make_encoder(&self, fmt: PixelFormat, width: usize, height: usize) -> Result<Box<dyn Encoder>> {
         let mut p = CodecParameters::video(CodecId::H264, width, height, fmt);
         p.frame_rate = self.params.frame_rate;
-        p.sar = self.params.sar;
+        // (what the stream says, which the container may override for all of it)
+        p.sar = self.sets.all_sps().next().map_or(self.params.sar, |s| match s.sar_present {
+            true => s.sar,
+            false => Rational::new(0, 1),
+        });
         p.color = self.params.color;
         let mut cfg = EncoderConfig::new(p, self.tb);
         cfg.options = self.options.clone();
@@ -390,13 +472,16 @@ impl SmartCut {
     }
 
     /// Look at a packet of the source: is it an IDR picture, and may it be copied?
-    fn inspect(&mut self, data: &[u8]) -> (bool, Option<u32>) {
+    /// Also how many pictures it takes until everything is right when decoding starts here
+    /// (a recovery point of a stream without IDR pictures).
+    fn inspect(&mut self, data: &[u8]) -> (bool, Option<u32>, u32) {
         let Ok(nals) = length_prefixed_nals(data, self.nal_len) else {
             self.forbid("a packet is not a sequence of NAL units");
-            return (false, None);
+            return (false, None, 0);
         };
         let mut idr = false;
         let mut idr_id = None;
+        let mut recovery = 0;
         let mut slices = 0;
         for nal in nals {
             let Some(&head) = nal.first() else { continue };
@@ -432,10 +517,11 @@ impl SmartCut {
                     }
                 }
                 2..=4 => self.forbid("the stream uses data partitioning"),
+                6 => recovery = recovery.max(fffmpeg_h264::probe::recovery_frames(nal).unwrap_or(0)),
                 _ => {}
             }
         }
-        (idr && slices > 0, idr_id)
+        (idr && slices > 0, idr_id, if idr { 0 } else { recovery })
     }
 
     fn forbid(&mut self, why: &str) {
@@ -465,6 +551,15 @@ impl SmartCut {
             )));
         }
         if copied {
+            if idr.is_some() {
+                // The decoder has the sets of the new pictures at hand, or the source has
+                // changed its own in a packet that is not part of the cut.
+                if (self.last_own || self.lead != self.told) && !has_sets(&p.data) {
+                    put_sets(&mut p.data, &self.lead);
+                }
+                self.told = self.lead.clone();
+                self.last_own = false;
+            }
             if idr.is_some() && idr == self.last_idr {
                 log_warn!(
                     "{} -c:v smart: two IDR pictures in a row have the same idr_pic_id at {:.6} s.",
@@ -475,6 +570,10 @@ impl SmartCut {
             self.stats.copied += 1;
             self.stats.copied_bytes += p.size() as u64;
         } else {
+            if idr.is_some() && !self.last_own && self.no_copy.is_none() {
+                put_sets(&mut p.data, &self.own_sets.nals());
+            }
+            self.last_own = true;
             self.stats.encoded += 1;
             self.stats.encoded_bytes += p.size() as u64;
         }
@@ -488,18 +587,38 @@ impl SmartCut {
     // ---- coding anew
 
     fn decode(&mut self, p: &Packet) -> Result<()> {
+        let mut with_sets = None;
         if self.dec.is_none() {
             self.dec = Some(fffmpeg_h264::make_decoder(&self.params, &Options::new())?);
+            if self.nal_len == 4 && self.lead != self.base && !has_sets(&p.data) {
+                // changed on the way, by a packet this decoder has not seen
+                let mut p = p.clone();
+                put_sets(&mut p.data, &self.lead);
+                with_sets = Some(p);
+            }
         }
+        let p = with_sets.as_ref().unwrap_or(p);
         if let Some(t) = p.pts {
             self.durations.insert(t, p.duration);
         }
         let dec = self.dec.as_mut().unwrap();
         match dec.send_packet(p) {
             Ok(()) | Err(Error::Again) => {}
-            Err(e) => return Err(e),
+            Err(e) => self.damage(e)?,
         }
         self.drain_decoder()
+    }
+
+    /// A packet that does not decode costs its picture, not the cut (as with any encoder).
+    fn damage(&mut self, e: Error) -> Result<()> {
+        if !matches!(e, Error::InvalidData(_) | Error::Unsupported(_)) {
+            return Err(e);
+        }
+        self.errors += 1;
+        if self.errors <= 5 {
+            log_warn!("{} -c:v smart: a picture could not be decoded: {e}", self.label);
+        }
+        Ok(())
     }
 
     fn drain_decoder(&mut self) -> Result<()> {
@@ -508,7 +627,10 @@ impl SmartCut {
             match dec.receive_frame() {
                 Ok(f) => self.picture(f)?,
                 Err(Error::Again) | Err(Error::Eof) => return Ok(()),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.damage(e)?;
+                    return Ok(());
+                }
             }
         }
     }
@@ -523,11 +645,14 @@ impl SmartCut {
         }
         v.time_base = self.tb;
         let pts = v.pts.unwrap();
+        if self.hidden.remove(&pts) {
+            return Ok(());
+        }
         // (what is in the output already: the copied pictures of this group)
         if self.state == State::Done || self.last_pts_out.is_some_and(|l| pts <= l) {
             return Ok(());
         }
-        match self.window.judge(self.us(pts)) {
+        match self.window.judge(self.us(pts), pts) {
             Verdict::Before => return Ok(()),
             Verdict::After => {
                 self.state = State::Done;
@@ -577,14 +702,19 @@ impl SmartCut {
         }
     }
 
-    /// The end of a part that is coded anew: everything still under way comes out.
-    fn end_segment(&mut self) -> Result<()> {
+    fn end_decoder(&mut self) -> Result<()> {
         if let Some(mut dec) = self.dec.take() {
             dec.flush()?;
             self.dec = Some(dec);
             self.drain_decoder()?;
             self.dec = None;
         }
+        Ok(())
+    }
+
+    /// The end of a part that is coded anew: everything still under way comes out.
+    fn end_segment(&mut self) -> Result<()> {
+        self.end_decoder()?;
         if let Some(mut enc) = self.enc.take() {
             enc.flush()?;
             self.enc = Some(enc);
@@ -606,17 +736,7 @@ impl SmartCut {
             return Ok(());
         }
         let pts: Vec<i64> = held.iter().map(|p| p.pts.unwrap_or(0)).collect();
-        let bound = self.window.bound().map(|b| {
-            // the first tick that is not in front of the bound
-            let mut t = rescale(b, Rational::MICROS, self.tb);
-            while self.us(t) < b {
-                t += 1;
-            }
-            while t > i64::MIN + 1 && self.us(t - 1) >= b {
-                t -= 1;
-            }
-            t
-        });
+        let bound = self.window.bound();
         let n = copy_prefix(&pts, bound);
         let rest = bound.map_or(0, |b| pts[n..].iter().filter(|&&t| t < b).count());
         for (i, p) in held.iter().enumerate().take(n) {
@@ -670,10 +790,14 @@ impl SmartCut {
         if p.pts.is_none() {
             p.pts = p.dts;
         }
+        if self.start_codes {
+            p.data = annexb_to_length_prefixed(&p.data);
+        }
         let Some(pts) = p.pts else {
             return Err(Error::invalid(format!("{} -c:v smart: a packet has no timestamp", self.label)));
         };
-        if !self.seen_key {
+        let first = !self.seen_key;
+        if first {
             if !p.key {
                 return Ok(true);
             }
@@ -681,9 +805,24 @@ impl SmartCut {
             self.delay = Some(p.dts.map_or(0, |d| (pts - d).max(0)));
         }
         let t = self.us(pts);
-        self.window.note(t);
-        let (idr, idr_id) = self.inspect(&p.data);
-        let copyable = idr && self.no_copy.is_none();
+        // (outside an edit list, for one: decoded, never shown, so not copied either)
+        let hidden = p.discard;
+        if hidden {
+            self.hidden.insert(pts);
+        } else {
+            self.window.note(t, pts);
+        }
+        let (idr, idr_id, recovery) = self.inspect(&p.data);
+        if first && recovery > 0 {
+            return Err(Error::invalid(format!(
+                "{} -c:v smart: the stream has no IDR picture near the start (intra refresh): decoding from {:.6} s \
+                 gives whole pictures only {recovery} pictures later. Put -ss behind the input: then it is decoded from \
+                 its beginning.",
+                self.label,
+                pts as f64 * self.tb.as_f64()
+            )));
+        }
+        let copyable = idr && !hidden && self.no_copy.is_none();
         let wanted = !self.window.before(t);
         match self.state {
             State::Done => {}
@@ -691,10 +830,13 @@ impl SmartCut {
                 if copyable && wanted {
                     self.held.clear();
                     self.held_bytes = 0;
-                    self.start_copy(p, t, idr_id)?;
+                    self.start_copy(p, idr_id)?;
                 } else if wanted {
                     // the pictures since the keyframe are needed now
                     self.state = State::Encode;
+                    if self.held.is_empty() {
+                        self.lead = self.sets.nals();
+                    }
                     let held = std::mem::take(&mut self.held);
                     self.held_bytes = 0;
                     for h in &held {
@@ -704,21 +846,36 @@ impl SmartCut {
                         self.decode(&p)?;
                     }
                 } else {
-                    if p.key {
+                    if p.key && recovery == 0 {
                         self.held.clear();
                         self.held_bytes = 0;
+                        self.lead = self.sets.nals();
                     }
                     self.hold(p);
+                    if self.held_bytes > HELD_LIMIT {
+                        // nothing is written before the start is reached, but the wait is over
+                        self.demote()?;
+                    }
                 }
             }
             State::Encode => {
                 if copyable && wanted {
                     self.end_segment()?;
                     if self.state != State::Done {
-                        self.start_copy(p, t, idr_id)?;
+                        self.start_copy(p, idr_id)?;
                     }
                 } else {
-                    self.decode(&p)?;
+                    if idr {
+                        // A change of the sets is a new start for the decoder.
+                        let sets = self.sets.nals();
+                        if sets != self.lead {
+                            self.end_decoder()?;
+                            self.lead = sets;
+                        }
+                    }
+                    if self.state != State::Done {
+                        self.decode(&p)?;
+                    }
                 }
             }
             State::Copy => {
@@ -726,12 +883,13 @@ impl SmartCut {
                 if idr {
                     self.finish_group()?;
                     if copyable {
-                        self.start_copy(p, t, idr_id)?;
+                        self.start_copy(p, idr_id)?;
                     } else {
                         self.state = State::Encode;
+                        self.lead = self.sets.nals();
                         self.decode(&p)?;
                     }
-                } else if self.no_copy.is_some() {
+                } else if self.no_copy.is_some() || hidden {
                     self.hold(p);
                     self.demote()?;
                 } else if pts < first {
@@ -743,7 +901,7 @@ impl SmartCut {
                     );
                     self.hold(p);
                     self.demote()?;
-                } else if stored_dts && p.dts.is_some_and(|d| self.window.bound().is_some_and(|b| self.us(d) >= b)) {
+                } else if stored_dts && p.dts.is_some_and(|d| self.window.bound().is_some_and(|b| d >= b)) {
                     // decoded behind the end: so is everything that follows
                     self.finish_group()?;
                     self.state = State::Done;
@@ -768,13 +926,14 @@ impl SmartCut {
     }
 
     /// An IDR picture that is kept and can be copied arrives.
-    fn start_copy(&mut self, p: Packet, t: i64, idr_id: Option<u32>) -> Result<()> {
-        if self.window.judge(t) == Verdict::After {
+    fn start_copy(&mut self, p: Packet, idr_id: Option<u32>) -> Result<()> {
+        if p.pts.is_some_and(|t| self.window.judge(self.us(t), t) == Verdict::After) {
             self.state = State::Done;
             return Ok(());
         }
         self.state = State::Copy;
         self.held_idr = idr_id;
+        self.lead = self.sets.nals();
         self.hold(p);
         Ok(())
     }
@@ -860,26 +1019,31 @@ mod tests {
 
     #[test]
     fn window_counts_the_length_from_the_first_picture_kept() {
+        let ms = Rational::new(1, 1000);
+        let note = |w: &mut Window, times: &[i64]| times.iter().for_each(|&t| w.note(t * 1000, t));
+        let judge = |w: &Window, t: i64| w.judge(t * 1000, t);
         // `-ss` in front of the input: time zero is the position, pictures before it go
-        let mut w = Window::new(true, 0, Some(1_000_000), 0, None);
-        for t in [-80_000, -40_000, 13_000, 53_000] {
-            w.note(t);
-        }
-        assert_eq!(w.judge(-40_000), Verdict::Before);
-        assert_eq!(w.judge(13_000), Verdict::Keep);
-        assert_eq!(w.bound(), Some(1_013_000));
-        assert_eq!(w.judge(1_012_999), Verdict::Keep);
-        assert_eq!(w.judge(1_013_000), Verdict::After);
+        let mut w = Window::new(true, 0, Some(1_000_000), 0, None).in_ticks(ms);
+        note(&mut w, &[-80, -40, 13, 53]);
+        assert_eq!(judge(&w, -40), Verdict::Before);
+        assert_eq!(judge(&w, 13), Verdict::Keep);
+        assert_eq!(w.bound(), Some(1013));
+        assert_eq!(judge(&w, 1012), Verdict::Keep);
+        assert_eq!(judge(&w, 1013), Verdict::After);
         // packets in decoding order: a later one may be shown earlier
-        let mut w = Window::new(false, 0, None, 500_000, Some(200_000));
-        for t in [0, 480_000, 600_000, 520_000] {
-            w.note(t);
+        let mut w = Window::new(false, 0, None, 500_000, Some(200_000)).in_ticks(ms);
+        note(&mut w, &[0, 480, 600, 520]);
+        assert_eq!(judge(&w, 480), Verdict::Before);
+        assert_eq!(w.bound(), Some(720));
+        // a length is rounded to the clock of the stream
+        for (len, bound) in [(120_400, 120), (120_600, 121), (10, 1)] {
+            let mut w = Window::new(true, 0, Some(len), 0, None).in_ticks(ms);
+            w.note(0, 0);
+            assert_eq!(w.bound(), Some(bound));
         }
-        assert_eq!(w.judge(480_000), Verdict::Before);
-        assert_eq!(w.bound(), Some(700_000));
         // no window at all
         let w = Window::default();
-        assert_eq!(w.judge(-5), Verdict::Keep);
+        assert_eq!(judge(&w, -5), Verdict::Keep);
         assert_eq!(w.bound(), None);
     }
 

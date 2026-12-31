@@ -268,6 +268,11 @@ pub struct Params {
     /// reorders more keeps one output delay.
     pub signal_reorder: u32,
     pub signal_dpb: u32,
+    /// The colour description and the place of the chroma samples exactly as another stream
+    /// gives them (`vui-signal`, `vui-chroma-loc`): `video_format`, full range, codes of
+    /// primaries, transfer and matrix; types of the top and bottom field. `Some(None)`: not given.
+    pub vui_signal: Option<Option<(u8, bool, Option<[u8; 3]>)>>,
+    pub vui_chroma_loc: Option<[u32; 2]>,
 }
 
 impl Params {
@@ -772,6 +777,8 @@ impl Params {
             first_idr_pic_id: 0,
             signal_reorder: 0,
             signal_dpb: 0,
+            vui_signal: None,
+            vui_chroma_loc: None,
         };
         if let Some(a) = tune_aq {
             p.aq_strength = if pi == 0 { 0.0 } else { a };
@@ -926,6 +933,27 @@ impl Params {
         p.first_idr_pic_id = num::<u32>(o, &["idr-pic-id"])?.unwrap_or(0) & 0xffff;
         p.signal_reorder = num::<u32>(o, &["reorder-frames"])?.unwrap_or(0).min(16);
         p.signal_dpb = num::<u32>(o, &["dpb-frames"])?.unwrap_or(0).min(16);
+        let numbers = |v: &str| -> Result<Vec<u32>> {
+            v.split(':')
+                .map(|n| n.parse().map_err(|_| Error::arg(format!("libfffh264: '{v}' is not a list of numbers"))))
+                .collect()
+        };
+        if let Some(v) = opt(o, &["vui-signal"]) {
+            p.vui_signal = Some(match numbers(v)?[..] {
+                [f, r] => Some((f as u8 & 7, r != 0, None)),
+                [f, r, a, b, c] => Some((f as u8 & 7, r != 0, Some([a as u8, b as u8, c as u8]))),
+                _ => None,
+            });
+        }
+        if let Some(v) = opt(o, &["vui-chroma-loc"]) {
+            if let [a, b] = numbers(v)?[..] {
+                p.vui_chroma_loc = Some([a.min(5), b.min(5)]);
+            }
+        }
+        if p.signal_dpb > 0 && opt(o, &["refs", "ref"]).is_none() {
+            // No picture more than the buffer of the stream around these pictures holds.
+            p.refs = p.refs.min(p.signal_dpb as usize);
+        }
 
         // ---- entropy coder and profile
         let coder = match opt(o, &["coder"]).map(|s| s.to_ascii_lowercase()).as_deref() {

@@ -1359,7 +1359,8 @@ fn build_plan(
                         };
                         say(
                             format!(
-                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points                                  anew; {what}. Use an encoder or -c:v copy."
+                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points \
+                                 anew; {what}. Use an encoder or -c:v copy."
                             ),
                             false,
                         );

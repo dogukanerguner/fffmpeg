@@ -109,22 +109,26 @@ pub fn sps(p: &Params) -> Vec<u8> {
     }
     w.put(1, 0); // overscan_info_present_flag
     let colour = p.colour_primaries != 2 || p.transfer != 2 || p.matrix != 2;
+    let codes = [p.colour_primaries as u32, p.transfer as u32, p.matrix as u32];
     // Limited range is what a stream without this syntax means (libx264 leaves it out too).
-    if colour || p.full_range {
-        w.put(1, 1);
-        w.put(3, 5); // video_format: unspecified
-        w.put(1, p.full_range as u32);
-        w.put(1, colour as u32);
-        if colour {
-            w.put(8, p.colour_primaries as u32);
-            w.put(8, p.transfer as u32);
-            w.put(8, p.matrix as u32);
+    let signal = match p.vui_signal {
+        Some(s) => s.map(|(format, full, codes)| (format, full, codes.map(|c| c.map(u32::from)))),
+        None => (colour || p.full_range).then_some((5, p.full_range, colour.then_some(codes))),
+    };
+    w.put(1, signal.is_some() as u32);
+    if let Some((format, full, codes)) = signal {
+        w.put(3, format as u32); // video_format (5: unspecified)
+        w.put(1, full as u32);
+        w.put(1, codes.is_some() as u32);
+        for c in codes.into_iter().flatten() {
+            w.put(8, c);
         }
-    } else {
-        w.put(1, 0);
     }
-    w.put(1, 0); // chroma_loc_info_present_flag
-                 // Timing: one tick is half a frame period.
+    w.put(1, p.vui_chroma_loc.is_some() as u32); // chroma_loc_info_present_flag
+    for t in p.vui_chroma_loc.into_iter().flatten() {
+        w.ue(t);
+    }
+    // Timing: one tick is half a frame period.
     let (mut num, mut den) = (p.fps.den.max(1) as u64, 2 * p.fps.num.max(1) as u64);
     while num > u32::MAX as u64 || den > u32::MAX as u64 {
         num = num.div_ceil(2);
