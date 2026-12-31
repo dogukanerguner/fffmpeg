@@ -66,10 +66,12 @@ def measure(clip, fps, frames, preset, crf, variant, extra):
     nf, hinted, size = int(m.group(1)), int(m.group(2)), int(m.group(3))
     num, _, den = fps.partition('/')
     kbps = size * 8 / 1000 / (nf / (float(num) / float(den or 1)))
-    lim = f'-frames:v {nf}'
+    # The source is cut to the pictures that were coded: past the end of the shorter input
+    # the filters go on comparing with its last picture.
     q = subprocess.run(
         f'ffmpeg -nostdin -nostats -r {fps} -i {out} -r {fps} -i {clip} -lavfi '
-        f'"[0:v]setpts=N/FR/TB,split[a][c];[1:v]setpts=N/FR/TB,split[b][d];[a][b]psnr;[c][d]ssim" {lim} -f null -',
+        f'"[0:v]setpts=N/FR/TB,split[a][c];[1:v]trim=end_frame={nf},setpts=N/FR/TB,split[b][d];'
+        f'[a][b]psnr;[c][d]ssim" -f null -',
         shell=True, capture_output=True, text=True)
     md5 = subprocess.run(f'md5 -q {out}', shell=True, capture_output=True, text=True).stdout.strip()
     os.remove(out)

@@ -9,7 +9,9 @@
 //! `frames=N` stops after N pictures, `enc=0` only decodes (to take that time off),
 //! `raw=FILE` also writes the pictures the encoder is given, `half=1` halves them in both
 //! directions first (2x2 means; the hints stay those of the full size, for `guided` with
-//! the flag for scaled pictures); everything else goes to the encoder.
+//! the flag for scaled pictures), `skip=N` leaves out the first N pictures (so that a fixed
+//! run of B pictures falls differently on those of the source); everything else goes to the
+//! encoder.
 use fffmpeg_core::{
     CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Packet, Rational, VideoFrame,
 };
@@ -65,6 +67,7 @@ fn main() {
     let mut max_frames = usize::MAX;
     let mut encode = true;
     let mut half = false;
+    let mut skip = 0usize;
     let mut raw = None;
     let mut options = Vec::new();
     for kv in &a[4..] {
@@ -72,6 +75,7 @@ fn main() {
         match k {
             "frames" => max_frames = v.parse().unwrap(),
             "enc" => encode = v != "0",
+            "skip" => skip = v.parse().unwrap(),
             "half" => half = v != "0",
             "raw" => raw = Some(std::io::BufWriter::new(std::fs::File::create(v).unwrap())),
             _ => options.push((k, v)),
@@ -106,6 +110,10 @@ fn main() {
             }
         };
         if *n >= max_frames {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
         if half {
