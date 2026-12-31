@@ -180,16 +180,43 @@ impl NalConv {
         i == data.len() && !ranges.is_empty()
     }
 
-    pub(crate) fn convert(&self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
+    /// The stream went over to other sets (joined files): those are the ones to repeat.
+    fn follow_sets<'a>(&mut self, nals: impl Iterator<Item = &'a [u8]>) {
+        let mut sets = Vec::new();
+        let mut new = false;
+        for nal in nals.filter(|n| self.is_param_set(n[0])) {
+            new |= !h26x::annexb_nals(&self.ps).contains(&nal);
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(nal);
+        }
+        if new {
+            self.ps = sets;
+        }
+    }
+
+    pub(crate) fn convert(&mut self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
         out.clear();
         out.reserve(data.len() + self.ps.len() + 16);
         if self.mp4 && self.mp4_nals(data, ranges) {
+            // The delimiter comes first (H.264 7.4.1.2.3); MP4 files of x264 streams may have the
+            // encoder's own message in front of it.
+            if let Some(k) = ranges.iter().position(|r| self.is_aud(data[r.0])).filter(|&k| k > 0) {
+                ranges[..=k].rotate_right(1);
+            }
             let has_aud = self.is_aud(data[ranges[0].0]);
             let has_sps = ranges.iter().any(|r| self.is_sps(data[r.0]));
+            if has_sps {
+                self.follow_sets(ranges.iter().map(|r| &data[r.0..r.1]));
+            }
             let add_ps = key && !has_sps && !self.ps.is_empty();
             if !self.hevc {
                 // As ffmpeg lays it out: the parameter sets stand right in front of the
-                // first IDR slice, and only the first unit has a long start code.
+                // first IDR slice, and only the first unit has a long start code. A message that
+                // starts a buffering period needs its set before it, though (H.264 D.2.2).
+                let period = ranges.iter().position(|r| {
+                    let nal = &data[r.0..r.1];
+                    self.nal_type(nal[0]) == 6 && nal.get(1) == Some(&0)
+                });
                 let mut add_ps = add_ps;
                 if !has_aud {
                     self.push_aud(out);
@@ -201,7 +228,7 @@ impl NalConv {
                 for (k, r) in ranges.iter().enumerate() {
                     let t = self.nal_type(data[r.0]);
                     let mut long = k == 0 || t == 7 || t == 8;
-                    if add_ps && t == 5 {
+                    if add_ps && (t == 5 || period == Some(k)) {
                         out.extend_from_slice(&self.ps);
                         (add_ps, long) = (false, false);
                     }
@@ -256,6 +283,9 @@ impl NalConv {
                     break;
                 }
             }
+        }
+        if has_sps {
+            self.follow_sets(h26x::annexb_nals(data).into_iter());
         }
         let add_ps = key && !has_sps && !self.ps.is_empty();
         if !has_aud {
@@ -933,7 +963,7 @@ impl TsWriter {
         let codec = st.codec;
         if st.media != MediaType::Audio {
             // Video, subtitles and data: one PES packet each.
-            if let Some(c) = &st.conv {
+            if let Some(c) = &mut self.streams[idx].conv {
                 let mut scratch = std::mem::take(&mut self.scratch);
                 let mut ranges = std::mem::take(&mut self.ranges);
                 c.convert(&pkt.data, pkt.key, &mut scratch, &mut ranges);
@@ -1074,7 +1104,7 @@ mod tests {
             sps: vec![sps.to_vec()],
             pps: vec![pps.to_vec()],
         };
-        let c = NalConv::new(CodecId::H264, &cfg.to_avcc());
+        let mut c = NalConv::new(CodecId::H264, &cfg.to_avcc());
         assert!(c.mp4);
         let idr = [0x65u8, 0x88, 0x84, 0x21];
         let mut au = Vec::new();
@@ -1087,9 +1117,19 @@ mod tests {
         // Non-key frames only get the delimiter.
         c.convert(&au, false, &mut out, &mut ranges);
         assert_eq!(h26x::annexb_nals(&out).len(), 2);
+        // A delimiter behind another unit goes to the front, and a buffering period has its set.
+        let mut late = Vec::new();
+        for nal in [&[0x06u8, 5, 1, 0, 0x80][..], &[0x09, 0x10], &[0x06, 0, 1, 0x80, 0x80], &idr] {
+            late.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            late.extend_from_slice(nal);
+        }
+        let mut odd = Vec::new();
+        c.convert(&late, true, &mut odd, &mut ranges);
+        let kinds: Vec<_> = h26x::annexb_nals(&odd).iter().map(|n| (n[0] & 31, n[1])).collect();
+        assert_eq!(kinds, [(9, 0x10), (6, 5), (7, 0x64), (8, 0xEE), (6, 0), (5, 0x88)]);
         // Annex B input that already has everything is passed through unchanged.
         let complete = out.clone();
-        let b = NalConv::new(CodecId::H264, &cfg.to_annexb());
+        let mut b = NalConv::new(CodecId::H264, &cfg.to_annexb());
         b.convert(&complete, false, &mut out, &mut ranges);
         assert_eq!(out, complete);
         // Annex B keyframe with a delimiter but without parameter sets.

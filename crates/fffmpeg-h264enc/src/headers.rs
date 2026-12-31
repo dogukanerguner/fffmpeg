@@ -36,8 +36,8 @@ pub fn reorder_frames(p: &Params) -> u32 {
 
 /// Size of the decoded picture buffer the stream needs, in frames.
 pub fn dpb_frames(p: &Params) -> u32 {
-    if p.bframes > 0 {
-        (p.refs as u32).max(2) + p.b_pyramid as u32
+    if p.bframes > 0 || p.b_headers > 0 {
+        (p.refs as u32).max(2) + (p.b_pyramid || p.b_headers == 2) as u32
     } else {
         p.refs as u32
     }
@@ -54,7 +54,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
     };
     w.put(8, (set0 << 7) | (set1 << 6));
     w.put(8, p.level_idc as u32);
-    w.ue(0);
+    w.ue(p.sps_id);
     if p.profile.idc() >= 100 {
         w.ue(if p.full() { 3 } else { p.mb_ch as u32 / 8 }); // chroma_format_idc
         if p.full() {
@@ -109,22 +109,26 @@ pub fn sps(p: &Params) -> Vec<u8> {
     }
     w.put(1, 0); // overscan_info_present_flag
     let colour = p.colour_primaries != 2 || p.transfer != 2 || p.matrix != 2;
+    let codes = [p.colour_primaries as u32, p.transfer as u32, p.matrix as u32];
     // Limited range is what a stream without this syntax means (libx264 leaves it out too).
-    if colour || p.full_range {
-        w.put(1, 1);
-        w.put(3, 5); // video_format: unspecified
-        w.put(1, p.full_range as u32);
-        w.put(1, colour as u32);
-        if colour {
-            w.put(8, p.colour_primaries as u32);
-            w.put(8, p.transfer as u32);
-            w.put(8, p.matrix as u32);
+    let signal = match p.vui_signal {
+        Some(s) => s.map(|(format, full, codes)| (format, full, codes.map(|c| c.map(u32::from)))),
+        None => (colour || p.full_range).then_some((5, p.full_range, colour.then_some(codes))),
+    };
+    w.put(1, signal.is_some() as u32);
+    if let Some((format, full, codes)) = signal {
+        w.put(3, format as u32); // video_format (5: unspecified)
+        w.put(1, full as u32);
+        w.put(1, codes.is_some() as u32);
+        for c in codes.into_iter().flatten() {
+            w.put(8, c);
         }
-    } else {
-        w.put(1, 0);
     }
-    w.put(1, 0); // chroma_loc_info_present_flag
-                 // Timing: one tick is half a frame period.
+    w.put(1, p.vui_chroma_loc.is_some() as u32); // chroma_loc_info_present_flag
+    for t in p.vui_chroma_loc.into_iter().flatten() {
+        w.ue(t);
+    }
+    // Timing: one tick is half a frame period.
     let (mut num, mut den) = (p.fps.den.max(1) as u64, 2 * p.fps.num.max(1) as u64);
     while num > u32::MAX as u64 || den > u32::MAX as u64 {
         num = num.div_ceil(2);
@@ -158,8 +162,9 @@ pub fn sps(p: &Params) -> Vec<u8> {
     w.ue(0); // max_bits_per_mb_denom
     w.ue(13); // log2_max_mv_length_horizontal
     w.ue(11); // log2_max_mv_length_vertical
-    w.ue(reorder_frames(p));
-    w.ue(dpb_frames(p));
+    let reorder = reorder_frames(p).max(p.signal_reorder);
+    w.ue(reorder);
+    w.ue(dpb_frames(p).max(p.signal_dpb).max(reorder));
     w.trailing();
     w.into_bytes()
 }
@@ -167,8 +172,8 @@ pub fn sps(p: &Params) -> Vec<u8> {
 /// Picture parameter set RBSP.
 pub fn pps(p: &Params) -> Vec<u8> {
     let mut w = BitWriter::new();
-    w.ue(0);
-    w.ue(0);
+    w.ue(p.pps_id);
+    w.ue(p.sps_id);
     w.put(1, p.cabac as u32);
     w.put(1, 0); // bottom_field_pic_order_in_frame_present_flag
     w.ue(0); // num_slice_groups_minus1
@@ -275,7 +280,7 @@ pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
         SLICE_B => 6,
         _ => 7,
     });
-    w.ue(0); // pic_parameter_set_id
+    w.ue(p.pps_id); // pic_parameter_set_id
     w.put(p.log2_max_frame_num(), h.frame_num & ((1 << p.log2_max_frame_num()) - 1));
     if h.idr {
         w.ue(h.idr_pic_id);

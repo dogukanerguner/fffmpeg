@@ -6,6 +6,7 @@
 ```sh
 fffmpeg -i input.mov output.mp4
 fffmpeg -i in.mkv -c copy -ss 10 -t 30 clip.mp4
+fffmpeg -ss 1:23.4 -to 4:56.7 -i in.mp4 -c:v smart -c:a copy cut.mp4   # exact cut, nearly as fast as a copy
 fffmpeg -i in.mp4 -vf "scale=1280:-2,eq=contrast=1.1" -c:v h264 -b:v 2M -c:a aac out.mp4
 fffmpeg -f lavfi -i testsrc=d=5:s=1280x720:r=30 -f lavfi -i sine=f=440:d=5 out.mkv
 fffprobe -v error -show_format -show_streams -of json input.mp4
@@ -18,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.0**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.2**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.
@@ -27,6 +28,10 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 * Speed, in the [benchmark tables](docs/PERFORMANCE.md) of three machines: at least 10 % faster in 85 of 88 jobs on Linux x86-64 and in
   88 of 88 on Linux AArch64 (ffmpeg 8.0.1), in 85 of 93 on an Apple M5 (ffmpeg 8.1.2). Audio jobs are 2.4–3.0× as fast, remuxing 2.5–3.9×.
+* Exact cuts of H.264 without encoding everything: [`-c:v smart`](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart) copies what it can and codes only
+  the pictures at the ends anew (these are not lossless). One minute out of a ten-minute 1080p file took 0.30 s; ffmpeg took 25.2 s with libx264 `medium`,
+  3.4 s with `ultrafast` and 6.0 s with Apple's hardware encoder (Apple M5). The same option joins parts of files and applies filters to a few seconds, a logo or
+  a fade, without encoding the rest: 11 and 15 times as fast as ffmpeg with `medium` in the [one example measured of each](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart), 1.3 times with `ultrafast`, whose files are 2.5 times as large.
 * Decoders written here give ffmpeg's pictures bit for bit: H.264, H.265 (all 147 conformance streams), MPEG-2, MPEG-4 part 2,
   and are faster on every machine of the tables except where listed under "level" and "behind".
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
@@ -92,6 +97,8 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 
 ### Things ffmpeg does not have
 
+* **`-c:v smart`** — exact cuts, joins and filters on a few seconds of H.264 that copy every picture
+  they can and encode only those that change ([how it works](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart)).
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
   transcoded to, without creating any file.
 * **`-chunks N|auto`** — chunk-parallel encoding. The video is cut into chunks that are

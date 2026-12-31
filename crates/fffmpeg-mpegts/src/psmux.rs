@@ -623,7 +623,7 @@ impl Muxer for PsMuxer {
         };
         let pts = pkt.pts.map_or(dts, conv);
         st.last_dts = Some(dts + rescale(pkt.duration, tb, TS_TIME_BASE));
-        let converted = st.conv.as_ref().map(|c| {
+        let converted = st.conv.as_mut().map(|c| {
             let (mut out, mut ranges) = (Vec::new(), Vec::new());
             c.convert(&pkt.data, pkt.key, &mut out, &mut ranges);
             out

@@ -260,6 +260,26 @@ pub struct Params {
     /// ([`fffmpeg_core::hints`]): a sum of the `GUIDE_*` flags. 0: nothing, the frames'
     /// hints are not looked at.
     pub guided: u32,
+    /// `seq_parameter_set_id` and `pic_parameter_set_id` of the sets written (`sps-id`, `pps-id`):
+    /// other than zero where the stream is put between pictures of another encoder, whose
+    /// sets stay valid beside these.
+    pub sps_id: u32,
+    pub pps_id: u32,
+    /// `idr_pic_id` of the first IDR picture (`idr-pic-id`).
+    pub first_idr_pic_id: u32,
+    /// Lower bounds for `max_num_reorder_frames` and `max_dec_frame_buffering` as they are
+    /// signalled (`reorder-frames`, `dpb-frames`): a decoder that goes on with a stream that
+    /// reorders more keeps one output delay.
+    pub signal_reorder: u32,
+    pub signal_dpb: u32,
+    /// Without B pictures: headers as with them, so that both make one stream (`b-headers`; 1: B pictures
+    /// are no references, 2: they are).
+    pub b_headers: u32,
+    /// The colour description and the place of the chroma samples exactly as another stream
+    /// gives them (`vui-signal`, `vui-chroma-loc`): `video_format`, full range, codes of
+    /// primaries, transfer and matrix; types of the top and bottom field. `Some(None)`: not given.
+    pub vui_signal: Option<Option<(u8, bool, Option<[u8; 3]>)>>,
+    pub vui_chroma_loc: Option<[u32; 2]>,
 }
 
 /// The source's vectors are starting points of the motion search.
@@ -309,7 +329,7 @@ impl Params {
         8
     }
     pub fn poc_type(&self) -> u32 {
-        if self.bframes > 0 {
+        if self.bframes > 0 || self.b_headers > 0 {
             0
         } else {
             2
@@ -789,6 +809,14 @@ impl Params {
             verify: false,
             dump_recon: None,
             guided: 0,
+            sps_id: 0,
+            pps_id: 0,
+            first_idr_pic_id: 0,
+            signal_reorder: 0,
+            signal_dpb: 0,
+            b_headers: 0,
+            vui_signal: None,
+            vui_chroma_loc: None,
         };
         if let Some(a) = tune_aq {
             p.aq_strength = if pi == 0 { 0.0 } else { a };
@@ -936,6 +964,36 @@ impl Params {
         p.verify = flag(o, &["verify"])?.unwrap_or(false);
         p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
         p.guided = num(o, &["guided"])?.unwrap_or(0);
+        p.sps_id = num::<u32>(o, &["sps-id"])?.unwrap_or(0);
+        p.pps_id = num::<u32>(o, &["pps-id"])?.unwrap_or(0);
+        if p.sps_id > 31 || p.pps_id > 255 {
+            return Err(Error::arg("libfffh264: sps-id is at most 31, pps-id at most 255"));
+        }
+        p.first_idr_pic_id = num::<u32>(o, &["idr-pic-id"])?.unwrap_or(0) & 0xffff;
+        p.signal_reorder = num::<u32>(o, &["reorder-frames"])?.unwrap_or(0).min(16);
+        p.signal_dpb = num::<u32>(o, &["dpb-frames"])?.unwrap_or(0).min(16);
+        p.b_headers = num::<u32>(o, &["b-headers"])?.unwrap_or(0).min(2);
+        let numbers = |v: &str| -> Result<Vec<u32>> {
+            v.split(':')
+                .map(|n| n.parse().map_err(|_| Error::arg(format!("libfffh264: '{v}' is not a list of numbers"))))
+                .collect()
+        };
+        if let Some(v) = opt(o, &["vui-signal"]) {
+            p.vui_signal = Some(match numbers(v)?[..] {
+                [f, r] => Some((f as u8 & 7, r != 0, None)),
+                [f, r, a, b, c] => Some((f as u8 & 7, r != 0, Some([a as u8, b as u8, c as u8]))),
+                _ => None,
+            });
+        }
+        if let Some(v) = opt(o, &["vui-chroma-loc"]) {
+            if let [a, b] = numbers(v)?[..] {
+                p.vui_chroma_loc = Some([a.min(5), b.min(5)]);
+            }
+        }
+        if p.signal_dpb > 0 && opt(o, &["refs", "ref"]).is_none() {
+            // No picture more than the buffer of the stream around these pictures holds.
+            p.refs = p.refs.min(p.signal_dpb as usize);
+        }
 
         // ---- entropy coder and profile
         let coder = match opt(o, &["coder"]).map(|s| s.to_ascii_lowercase()).as_deref() {

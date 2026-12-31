@@ -106,9 +106,20 @@ pub struct Sps {
     pub crop: [usize; 4],
     pub sar: Rational,
     pub color: ColorInfo,
+    /// The same as it is written: `video_format`, `video_full_range_flag` and, if given, the
+    /// codes of primaries, transfer and matrix.
+    pub signal: Option<(u8, bool, Option<[u8; 3]>)>,
+    /// A sample aspect ratio is given (`sar` is 1:1 otherwise).
+    pub sar_present: bool,
+    /// `chroma_sample_loc_type_top_field` and `..._bottom_field`.
+    pub chroma_loc: Option<[u32; 2]>,
     pub bitstream_restriction: bool,
     pub num_reorder_frames: u32,
     pub max_dec_frame_buffering: u32,
+    /// Bits in front of `vui_parameters_present_flag`, and of `bitstream_restriction_flag` if the
+    /// set gets that far.
+    pub vui_at: usize,
+    pub restriction_at: Option<usize>,
 }
 
 impl Sps {
@@ -324,13 +335,19 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
 
     let mut sar = Rational::new(1, 1);
     let mut color = ColorInfo::UNSPECIFIED;
+    let mut signal = None;
+    let mut sar_present = false;
+    let mut chroma_loc = None;
     let mut bitstream_restriction = false;
     let mut num_reorder_frames = 0;
     let mut max_dec_frame_buffering = 0;
+    let vui_at = br.pos();
+    let mut restriction_at = None;
     if br.read1() != 0 {
         // VUI
         if br.read1() != 0 {
             let idc = br.read(8) as usize;
+            sar_present = idc != 0;
             if idc == 255 {
                 let (n, d) = (br.read(16), br.read(16));
                 if n != 0 && d != 0 {
@@ -344,12 +361,15 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
             br.skip(1);
         }
         if br.read1() != 0 {
-            br.skip(3);
-            color.range = if br.read1() != 0 { ColorRange::Full } else { ColorRange::Limited };
+            let video_format = br.read(3) as u8;
+            let full = br.read1() != 0;
+            color.range = if full { ColorRange::Full } else { ColorRange::Limited };
+            let mut codes = None;
             if br.read1() != 0 {
                 color.primaries = br.read(8) as u8;
                 color.transfer = br.read(8) as u8;
                 let matrix = br.read(8);
+                codes = Some([color.primaries, color.transfer, matrix as u8]);
                 format.rgb = matrix == 0 && format.chroma == 3;
                 color.matrix = match matrix {
                     1 => ColorMatrix::Bt709,
@@ -359,10 +379,10 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
                     _ => ColorMatrix::Unspecified,
                 };
             }
+            signal = Some((video_format, full, codes));
         }
         if br.read1() != 0 {
-            br.ue();
-            br.ue();
+            chroma_loc = Some([br.ue(), br.ue()]);
         }
         if br.read1() != 0 {
             br.skip(32);
@@ -381,6 +401,7 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
             br.skip(1);
         }
         br.skip(1);
+        restriction_at = (!br.overrun()).then(|| br.pos());
         // A truncated VUI is common in the wild; only trust the restriction when it is there.
         if !br.overrun() && br.read1() != 0 {
             br.skip(1);
@@ -424,9 +445,14 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
         crop,
         sar,
         color,
+        signal,
+        sar_present,
+        chroma_loc,
         bitstream_restriction,
         num_reorder_frames,
         max_dec_frame_buffering,
+        vui_at,
+        restriction_at,
     })
 }
 

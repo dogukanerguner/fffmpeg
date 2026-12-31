@@ -104,6 +104,22 @@ nav ul a:hover::after{transform:scaleX(1)}
 .note{font-size:.88rem;opacity:.72;margin-top:1.5rem;max-width:70ch}
 @media(max-width:860px){.race-grid{grid-template-columns:1fr}.jobs{flex-direction:row;overflow-x:auto}.jobs button{white-space:nowrap;border-left:0;border-bottom:4px solid rgba(255,255,255,.18)}.jobs button[aria-current=true]{padding-left:1rem}}
 
+/* cut */
+.cut{background:var(--yellow);color:var(--ink);position:relative;z-index:1}
+.cut code{font-family:var(--mono)}
+.reel{display:flex;gap:3px;margin-top:3rem;height:clamp(4rem,9vw,7rem)}
+.reel i{flex:1;background:var(--blue);border-radius:3px;transform:scaleY(.12);transition:transform .5s cubic-bezier(.16,1,.3,1);transition-delay:calc(var(--k)*22ms)}
+.reel i.out{background:rgba(6,11,58,.18)}
+.reel i.new{background:var(--ink)}
+.reel.in i{transform:none}
+.reel.in i.out{transform:scaleY(.45)}
+.cut .legend .c::before{background:var(--blue)}.cut .legend .e::before{background:var(--ink)}.cut .legend .o::before{background:rgba(6,11,58,.18)}
+.cut table{border-collapse:collapse;margin-top:2.5rem;width:100%;max-width:52rem}
+.cut th,.cut td{text-align:left;padding:.7rem 1rem .7rem 0;border-bottom:2px solid rgba(6,11,58,.25);font-variant-numeric:tabular-nums}
+.cut td:nth-child(2),.cut th:nth-child(2){text-align:right;white-space:nowrap;padding-right:2rem}
+.cut tr.us td{font-weight:800;font-size:1.35rem}
+.cut .note{opacity:.85}
+
 /* score */
 .score{background:var(--paper);color:var(--ink);position:relative;z-index:1}
 .machines{margin-top:3rem;display:grid;gap:2.25rem}
@@ -191,6 +207,7 @@ footer p+p{margin-top:.8rem}
   <a class="logo" href="#top">FFFmpeg</a>
   <ul>
     <li><a href="#race">Speed</a></li>
+    <li><a href="#cut">Exact cuts</a></li>
     <li><a href="#box">What it does</a></li>
     <li><a href="#honest">Where it stands</a></li>
     <li><a href="#docs">Docs</a></li>
@@ -213,7 +230,7 @@ footer p+p{margin-top:.8rem}
         <button role="tab" aria-selected="false" data-c="irm https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.ps1 | iex">Windows</button>
       </div>
       <div class="cmd"><code id="cmd">curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh</code><button class="copy" id="copy">Copy</button></div>
-      <p class="fine">Version 1.0.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
+      <p class="fine">Version 1.1.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
     </div>
   </div>
 </header>
@@ -238,6 +255,22 @@ footer p+p{margin-top:.8rem}
     </div>
   </div>
   <p class="note">Intel Xeon 6975P-C, 4 vCPU, Linux x86-64, best of 5 runs. Long jobs are replayed faster than they ran; the ratio is kept. Every row of the run is in the <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/BENCHMARKS-linux-x86_64.md">full table</a>.</p>
+</section>
+
+<section class="cut" id="cut">
+  <h2>An exact cut in 0.3 seconds.</h2>
+  <p class="lede"><code>-c copy</code> is quick but can only start at a keyframe. Encoding starts where you ask, and takes its time over every picture. <code>-c:v smart</code> copies the H.264 pictures in the middle as they are and encodes only the few at the ends.</p>
+  <div class="reel rv" role="img" aria-label="A strip of pictures: the first few and the last one of the cut are encoded anew, everything between is copied"><i class="out" style="--k:0"></i><i class="out" style="--k:1"></i><i class="out" style="--k:2"></i><i class="out" style="--k:3"></i><i class="out" style="--k:4"></i><i class="new" style="--k:5"></i><i class="new" style="--k:6"></i><i class="cp" style="--k:7"></i><i class="cp" style="--k:8"></i><i class="cp" style="--k:9"></i><i class="cp" style="--k:10"></i><i class="cp" style="--k:11"></i><i class="cp" style="--k:12"></i><i class="cp" style="--k:13"></i><i class="cp" style="--k:14"></i><i class="cp" style="--k:15"></i><i class="cp" style="--k:16"></i><i class="cp" style="--k:17"></i><i class="cp" style="--k:18"></i><i class="cp" style="--k:19"></i><i class="cp" style="--k:20"></i><i class="cp" style="--k:21"></i><i class="cp" style="--k:22"></i><i class="cp" style="--k:23"></i><i class="cp" style="--k:24"></i><i class="cp" style="--k:25"></i><i class="cp" style="--k:26"></i><i class="cp" style="--k:27"></i><i class="cp" style="--k:28"></i><i class="cp" style="--k:29"></i><i class="cp" style="--k:30"></i><i class="cp" style="--k:31"></i><i class="cp" style="--k:32"></i><i class="cp" style="--k:33"></i><i class="cp" style="--k:34"></i><i class="cp" style="--k:35"></i><i class="cp" style="--k:36"></i><i class="cp" style="--k:37"></i><i class="cp" style="--k:38"></i><i class="cp" style="--k:39"></i><i class="cp" style="--k:40"></i><i class="new" style="--k:41"></i><i class="out" style="--k:42"></i><i class="out" style="--k:43"></i><i class="out" style="--k:44"></i><i class="out" style="--k:45"></i><i class="out" style="--k:46"></i><i class="out" style="--k:47"></i></div>
+  <div class="legend"><span class="c">copied, bit for bit</span><span class="e">encoded anew</span><span class="o">outside the cut</span></div>
+  <table>
+    <tr><th>One minute out of ten, 1080p</th><th>Time</th><th>Starts at the picture asked for</th></tr>
+    <tr class="us"><td>FFFmpeg, smart</td><td>0.30 s</td><td>yes</td></tr>
+    <tr><td>ffmpeg, libx264 ultrafast</td><td>3.4 s</td><td>yes</td></tr>
+    <tr><td>ffmpeg, Apple's hardware encoder</td><td>6.0 s</td><td>yes</td></tr>
+    <tr><td>ffmpeg, libx264 medium</td><td>25.2 s</td><td>yes</td></tr>
+    <tr><td>ffmpeg, -c copy</td><td>0.04 s</td><td>no, earlier</td></tr>
+  </table>
+  <p class="note">Apple M5, median of 3 runs. The pictures encoded anew are not lossless: 46.5 dB PSNR on average over five camera clips. H.264 only; files with few keyframes or open groups of pictures gain less. <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart">How it works and what it was tested with</a>.</p>
 </section>
 
 <section class="score" id="score">
@@ -281,9 +314,10 @@ footer p+p{margin-top:.8rem}
 </section>
 
 <section class="extra" id="extra">
-  <h2>Five things ffmpeg does not have.</h2>
+  <h2>Six things ffmpeg does not have.</h2>
   <div class="extra-grid">
     <dl>
+      <div class="rv"><dt>-c:v smart</dt><dd>Exact cuts of H.264 that copy every picture they can. <a href="#cut">See it above</a>.</dd></div>
       <div class="rv"><dt>-plan</dt><dd>A dry run. It prints the stream mapping and what each stream would become, and creates no file.</dd></div>
       <div class="rv"><dt>-chunks N|auto</dt><dd>Cuts the video into chunks, encodes them on all cores with separate encoders and joins them in order. It helps software AV1 the most.</dd></div>
       <div class="rv"><dt>Parallel decoding, in order</dt><dd>PNG, JPEG, FLAC, BMP, TIFF and QOI packets are decoded on all cores and still come out in sequence. On by default.</dd></div>
@@ -339,7 +373,7 @@ footer p+p{margin-top:.8rem}
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md"><b>Known limitations</b><span>Everything known not to work or to differ from ffmpeg.</span><i>LIMITATIONS.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/TESTING.md"><b>Testing</b><span>The test suite and the corpus of 4609 command lines compared with ffmpeg.</span><i>TESTING.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/CHANGELOG.md"><b>Changelog</b><span>What changed in each version.</span><i>CHANGELOG.md</i></a>
-    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.0.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.1.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
   </div>
 </section>
 

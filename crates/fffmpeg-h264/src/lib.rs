@@ -40,8 +40,10 @@ mod mb;
 mod mbaff;
 mod mvpred;
 mod pic;
+pub mod probe;
 pub mod ps;
 mod recon;
+pub mod renumber;
 #[cfg(test)]
 mod rewrite_tests;
 mod skiprun;

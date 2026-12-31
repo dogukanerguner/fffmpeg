@@ -1349,6 +1349,25 @@ fn build_plan(
                     })?;
                     Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: id, sub_from: None })
                 }
+                // `-c:v smart`: a copy in which the pictures at the cut points are coded anew
+                (MediaType::Video, Some("smart")) => {
+                    if !matches!(source, Source::Stream { .. }) || src_codec != Some(CodecId::H264) {
+                        let c = ctx(&format!("vost#{oi}:{}", ident.index));
+                        let what = match src_codec {
+                            Some(id) => format!("this stream is {}", id.name()),
+                            None => String::from("this one comes out of a filter graph"),
+                        };
+                        say(
+                            format!(
+                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points \
+                                 anew; {what}. Use an encoder or -c:v copy."
+                            ),
+                            false,
+                        );
+                        return Err(Error::arg(""));
+                    }
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: CodecId::H264, sub_from: None })
+                }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
                     let enc = reg.encoder_by_name(name).filter(|e| e.media_type() == media).ok_or_else(|| {
                         let c = ctx(&format!("{}ost#{oi}:{}", media.letter(), ident.index));
@@ -1677,7 +1696,9 @@ fn aspect_ratio(a: &str) -> Result<Rational> {
 
 /// What is wrong with the options of an output stream, in ffmpeg's words.
 fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Option<String> {
-    if copy && matches!(id.media, MediaType::Video | MediaType::Audio) {
+    // (`-c:v smart` takes filters that are on for a part of the time)
+    let smart = id.media == MediaType::Video && fo.get_for("c", id) == Some("smart");
+    if copy && !smart && matches!(id.media, MediaType::Video | MediaType::Audio) {
         let f = fo.get_for("filter", id).filter(|f| !f.trim().is_empty())?;
         return Some(format!(
             "{c} Filtergraph '{f}' was specified, but codec copy was selected. Filtering and streamcopy cannot be \
@@ -2300,6 +2321,11 @@ struct CopyRoute {
     skip_hides: bool,
     /// Take ADTS headers off: the container has no use for them.
     bare_aac: bool,
+    /// `-c:v smart`: the packets go through a cut that codes the pictures at its ends anew.
+    smart: Option<crate::smart::Smart>,
+    /// A smart cut into MP4: a start less than a millisecond behind zero, which an edit list
+    /// cannot express, is moved to zero by this much. `None` until the first packet.
+    smart_shift: Option<i64>,
 }
 
 enum Route {
@@ -2341,6 +2367,9 @@ impl CopyRoute {
     fn send(&mut self, pkt: Packet, ts: i64) -> Result<bool> {
         if ts - self.ss_us > self.out_stop.load(Ordering::Relaxed) {
             return Ok(false);
+        }
+        if self.smart.is_some() {
+            return self.send_smart(Some(pkt), ts, true, (0, 0));
         }
         if !self.started {
             if self.need_key && !pkt.key {
@@ -2402,6 +2431,50 @@ impl CopyRoute {
         p.stream_index = self.out_index;
         self.count += 1;
         Ok(outbox(&self.tx).packet(p, ts))
+    }
+}
+
+impl CopyRoute {
+    /// `-c:v smart`: the cut decides what is kept, and what it writes goes on as copied
+    /// packets do. `None` ends the stream. Returns false when the route is finished.
+    fn send_smart(&mut self, pkt: Option<Packet>, ts: i64, stored_dts: bool, part: (usize, i64)) -> Result<bool> {
+        let Some(cut) = self.smart.as_mut() else { return Ok(false) };
+        let more = match pkt {
+            Some(p) => cut.push(p, stored_dts, part)?,
+            None => {
+                cut.finish()?;
+                false
+            }
+        };
+        let out = cut.take_output();
+        if !more {
+            log_info!("{}", cut.summary());
+            self.smart = None;
+        }
+        let mut alive = true;
+        for mut p in out {
+            if self.ss_us != 0 {
+                let d = rescale(self.ss_us, Rational::MICROS, p.time_base);
+                p.pts = p.pts.map(|t| t - d);
+                p.dts = p.dts.map(|t| t - d);
+            }
+            let shift = *self.smart_shift.get_or_insert_with(|| {
+                let first = p.pts.unwrap_or(0);
+                let us = rescale(first, p.time_base, Rational::MICROS);
+                if (1..1000).contains(&us) {
+                    first
+                } else {
+                    0
+                }
+            });
+            p.pts = p.pts.map(|t| t - shift);
+            p.dts = p.dts.map(|t| t - shift);
+            p.stream_index = self.out_index;
+            self.count += 1;
+            let at = p.dts_or_pts().map_or(ts, |t| rescale(t, p.time_base, Rational::MICROS));
+            alive &= outbox(&self.tx).packet(p, at);
+        }
+        Ok(more && alive)
     }
 }
 
@@ -2595,7 +2668,8 @@ fn run_demuxer(
                 let past_decode = !none && from_us[si].is_some_and(|from| ts >= limit + from + 2 * length);
                 routes[si].retain(|r| match r {
                     Route::Decode(_) => !past_decode,
-                    Route::Copy(_) => !past_copy,
+                    // (a smart cut ends itself: it is cut by presentation times)
+                    Route::Copy(c) => !past_copy || c.smart.is_some(),
                 });
                 if routes[si].is_empty() {
                     done[si] = true;
@@ -2628,13 +2702,19 @@ fn run_demuxer(
                 Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
                 Route::Copy(c) => {
                     let mut p = p;
-                    if !landed[si] {
+                    if !landed[si] && c.smart.is_none() {
+                        // (a smart cut is as exact as a re-encode, wherever the seek lands)
                         true
                     } else {
+                        let stored = p.dts.is_some();
                         if p.dts.is_none() && c.sub.is_none() {
                             p.dts = guessed_dts;
                         }
-                        c.send(p, dts_us)?
+                        if c.smart.is_some() {
+                            c.send_smart(Some(p), dts_us, stored, inp.demuxer.part())?
+                        } else {
+                            c.send(p, dts_us)?
+                        }
                     }
                 }
             };
@@ -2646,6 +2726,14 @@ fn run_demuxer(
         }
         if list.is_empty() {
             done[si] = true;
+        }
+    }
+    // What a smart cut still holds: the last group of pictures, and pictures under way.
+    for r in routes.iter_mut().flatten() {
+        if let Route::Copy(c) = r {
+            if c.smart.is_some() && !shared.stop.load(Ordering::Relaxed) {
+                c.send_smart(None, i64::MAX, true, (0, 0))?;
+            }
         }
     }
     Ok(())
@@ -5464,6 +5552,104 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     r
 }
 
+/// `-c:v smart` of a concat list: the list goes over to cuts that are exact to the picture, and
+/// its time line begins at zero, with the in point of its first file.
+fn exact_lists(
+    inputs: &mut [InputFile],
+    outputs: &[OutputPlan],
+) -> Result<Vec<Option<Vec<fffmpeg_core::traits::Part>>>> {
+    let mut lists = Vec::new();
+    for (f, inp) in inputs.iter_mut().enumerate() {
+        let smart = |o: &OutputPlan| {
+            o.streams.iter().any(|st| {
+                st.media == MediaType::Video
+                    && matches!(st.source, Source::Stream { file, .. } if file == f)
+                    && o.fo.get_for("c", st.ident) == Some("smart")
+            })
+        };
+        if inp.format.name != "concat" || !outputs.iter().any(smart) {
+            lists.push(None);
+            continue;
+        }
+        for name in ["ss", "sseof", "t", "to", "itsoffset", "itsscale", "stream_loop", "isync"] {
+            if inp.opts.get(name).is_some() {
+                return Err(Error::arg(format!(
+                    "-{name} in front of a concat list does not go with -c:v smart, which cuts the files where the \
+                     inpoint and outpoint lines of the list say."
+                )));
+            }
+        }
+        let parts = inp.demuxer.parts()?;
+        (inp.ts_offset_us, inp.origin_us, inp.start_us) = (0, 0, 0);
+        for s in &mut inp.streams {
+            s.start_time = Some(0);
+        }
+        lists.push(Some(parts));
+    }
+    Ok(lists)
+}
+
+/// The cuts of `-c:v smart`, by output and output stream. What they refuse is refused before a file
+/// is opened for writing.
+fn smart_cuts(
+    inputs: &[InputFile],
+    outputs: &[OutputPlan],
+    exact_parts: &[Option<Vec<fffmpeg_core::traits::Part>>],
+) -> Result<HashMap<(usize, usize), crate::smart::Smart>> {
+    let mut cuts = HashMap::new();
+    for o in outputs {
+        for (si, st) in o.streams.iter().enumerate() {
+            let Source::Stream { file, stream } = st.source else { continue };
+            if st.media != MediaType::Video || o.fo.get_for("c", st.ident) != Some("smart") {
+                continue;
+            }
+            let src = &inputs[file].streams[stream];
+            let max_frames = o.fo.get_for("frames", st.ident);
+            let label = format!("[vost#{}:{si}/smart]", o.index);
+            if max_frames.is_some() {
+                return Err(Error::arg(format!(
+                    "{label} -frames does not go with -c:v smart; give the end of the part with -t or -to."
+                )));
+            }
+            let inp = &inputs[file];
+            if o.fo.get_for("r", st.ident).is_some() || inp.opts.get("r").is_some() {
+                return Err(Error::arg(format!(
+                    "{label} -r does not go with -c:v smart, which keeps the times of the pictures."
+                )));
+            }
+            let options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
+            let filter = match o.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty()) {
+                Some(f) => {
+                    let size = (src.params.width, src.params.height);
+                    Some(crate::smart::range::RangeFilter::new(f, size, src.time_base, &label)?)
+                }
+                None => None,
+            };
+            let cut = match &exact_parts[file] {
+                Some(parts) => {
+                    if o.ss_us != 0 || o.end_us.is_some() {
+                        return Err(Error::arg(format!(
+                            "{label} -c:v smart cuts a concat list where its inpoint and outpoint lines say; \
+                             -ss, -t and -to do not go with it."
+                        )));
+                    }
+                    let mut join = crate::smart::join::SmartJoin::new(parts, stream, src.time_base, options, label)?;
+                    join.set_filter(filter);
+                    crate::smart::Smart::Join(Box::new(join))
+                }
+                None => {
+                    let window = crate::smart::Window::new(inp.seeking, inp.cut_us, inp.end_us, o.ss_us, o.end_us);
+                    let mut cut = crate::smart::SmartCut::new(&src.params, src.time_base, options, window, label)?;
+                    cut.set_filter(filter);
+                    crate::smart::Smart::Cut(Box::new(cut))
+                }
+            };
+            cuts.insert((o.index, si), cut);
+        }
+    }
+    Ok(cuts)
+}
+
 fn run_plan(
     cl: &CommandLine,
     reg: &'static Registry,
@@ -5485,6 +5671,9 @@ fn run_plan(
     }
     let Plan { outputs, graphs } = plan;
     let threads_global: usize = cl.global("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
+
+    let exact_parts = exact_lists(&mut inputs, &outputs)?;
+    let mut cuts = smart_cuts(&inputs, &outputs, &exact_parts)?;
 
     // Broadcast formats begin anywhere on their clock: time zero is where the first of the
     // streams that are used begins, not the first of all.
@@ -6111,6 +6300,10 @@ fn run_plan(
                         // (The delay field of an MP3 file is filled all the same.)
                         params.initial_padding = 0;
                     }
+                    let smart = cuts.remove(&(o.index, si));
+                    if let Some(cut) = &smart {
+                        params.extradata = cut.extradata().to_vec();
+                    }
                     let mut out_st = Stream::new(si, params, src.time_base);
                     out_st.metadata = md;
                     out_st.disposition = disp;
@@ -6151,6 +6344,12 @@ fn run_plan(
                         bare_aac: src.params.codec_id == CodecId::Aac
                             && !src.params.extradata.is_empty()
                             && !matches!(o.format.name, "adts" | "mpegts" | "hls" | "segment" | "tee"),
+                        smart,
+                        smart_shift: (!matches!(
+                            o.format.name,
+                            "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "f4v" | "ismv"
+                        ))
+                        .then_some(0),
                     })));
                 }
                 Source::File(n) => {

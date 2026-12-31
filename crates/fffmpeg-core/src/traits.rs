@@ -42,6 +42,18 @@ pub trait Demuxer: Send {
     fn seek_landing(&self) -> Option<u64> {
         None
     }
+    /// An input that plays several files in a row goes over to exact cuts and starts again:
+    /// video packets then keep the clock of their file, all that decoding needs is there, and
+    /// packets of other streams that belong to what is cut away are left out. Returns the
+    /// entries; none for every other input, which stays as it is.
+    fn parts(&mut self) -> Result<Vec<Part>> {
+        Ok(Vec::new())
+    }
+    /// Of the packet read last, after [`Demuxer::parts`]: the entry it is from, and what was
+    /// added to its times (microseconds, rounded to the packet's clock).
+    fn part(&self) -> (usize, i64) {
+        (0, 0)
+    }
     /// Chapters, if the container has any.
     fn chapters(&self) -> &[Chapter] {
         &[]
@@ -64,6 +76,21 @@ pub struct Chapter {
     pub start_us: i64,
     pub end_us: i64,
     pub title: String,
+}
+
+/// One entry of an input that plays several files in a row, for a cut that is exact to the
+/// picture ([`Demuxer::parts`]). Times are microseconds on the file's own time line.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    /// The streams of the file.
+    pub streams: Vec<Stream>,
+    /// What is shown before this goes.
+    pub from_us: Option<i64>,
+    /// What is shown from here on goes.
+    pub until_us: Option<i64>,
+    /// How long the first keyframe is decoded before it is shown, where the file says it.
+    pub delay_us: Option<i64>,
 }
 
 /// Writes packets into a container.

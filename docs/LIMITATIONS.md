@@ -23,6 +23,11 @@ This list is long on purpose.
   HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
   ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
+* `-c:v smart` (exact cuts that copy what they can) knows H.264 only, and copies from IDR pictures only. Encoded as a whole, with a message, are
+  interlaced and monochrome streams, and MP4 files whose NAL unit lengths do not have 4 bytes. Streams with open
+  groups of pictures are encoded up to the next IDR picture, which may be the whole cut. Refused are streams with intra refresh when `-ss` is in front of `-i`,
+  bit depths other than 8 and 10, `-r`, `-frames`, `-filter_complex`, filters that are on all the time or look at several pictures, and lists of `-f concat` whose files
+  differ in picture size, sample format or depth.
 * Two-pass rate control for encoders other than libx264, our own H.264 encoder, `mpeg1video` and `mpeg2video`.
 
 **Known differences from the ffmpeg command line**
@@ -121,6 +126,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the standard (ISO/IEC 23008-12) has it. ffmpeg leaves such a picture uncropped, so ours is the smaller one.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
+  Files with fewer streams than the first one are refused; ffmpeg takes them.
+* **Through RGB and back** (`format=rgb24,format=yuv420p`, `colorchannelmixer`): a video tagged BT.709 or BT.2020 comes back
+  converted with BT.601 and untagged; ffmpeg keeps its matrix. `scale=out_color_matrix=bt709` states it.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
   H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few

@@ -65,18 +65,22 @@ pub(crate) fn hardware_decode_supported(codec: u32) -> bool {
 }
 
 /// Per submitted packet bookkeeping, looked up by the callback through its sequence number.
+/// The IDR pictures up to this one, and its time: whatever its time, a picture behind an IDR picture is
+/// shown after all in front of it (the times of joined files may overlap).
+type Order = (u64, i64);
+
 struct Meta {
     pts: Option<i64>,
     duration: i64,
     time_base: Rational,
     key: bool,
-    order: i64,
+    order: Order,
     color: ColorInfo,
     sar: Rational,
 }
 
 struct Ready {
-    order: i64,
+    order: Order,
     seq: usize,
     frame: VideoFrame,
 }
@@ -334,7 +338,8 @@ pub(crate) struct VtDecoder {
     waiting_for_key: bool,
     flushed: bool,
     last_order: Option<i64>,
-    last_emitted: Option<i64>,
+    last_emitted: Option<Order>,
+    idr_count: u64,
 }
 
 fn biplanar_format(chroma_format_idc: u32, bit_depth: u32, full: bool) -> Result<u32> {
@@ -405,6 +410,7 @@ impl VtDecoder {
             flushed: false,
             last_order: None,
             last_emitted: None,
+            idr_count: 0,
         };
         // Open the session right away when the extradata allows it, so that an
         // unsupported stream is reported at construction time.
@@ -545,9 +551,11 @@ impl VtDecoder {
                 let mut changed = false;
                 let mut has_sets = false;
                 let mut key = false;
+                let mut idr = false;
                 let mut total = 0usize;
                 for nal in &nals {
                     let t = codec.unit_type(nal);
+                    idr |= if codec == Nal::Hevc { t == 19 || t == 20 } else { t == 5 };
                     if codec.is_parameter_set(t) {
                         has_sets = true;
                         changed |= self.sets.insert(codec, nal);
@@ -565,6 +573,7 @@ impl VtDecoder {
                 if self.waiting_for_key && !(key || packet.key || has_sets) {
                     return Ok(None);
                 }
+                self.idr_count += idr as u64;
                 let bb = cf::block_buffer(total, |out| {
                     let mut o = 0;
                     for nal in nals.iter().filter(|n| codec.is_vcl(codec.unit_type(n))) {
@@ -721,7 +730,7 @@ impl Decoder for VtDecoder {
             duration: packet.duration,
             time_base: packet.time_base,
             key,
-            order,
+            order: (self.idr_count, order),
             color: self.color,
             sar: self.params.sar,
         };

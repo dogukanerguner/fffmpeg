@@ -10,10 +10,11 @@
 //! ```
 //! All files must have the same streams (same codecs, in the same order), exactly as
 //! with ffmpeg. Relative paths are resolved against the directory of the list file.
+use fffmpeg_core::h26x::{annexb_nals, hevc_sets, is_annexb, length_prefixed_nals, AvcConfig};
 use fffmpeg_core::rational::parse_time;
 use fffmpeg_core::registry::ProbeData;
-use fffmpeg_core::traits::Demuxer;
-use fffmpeg_core::{rescale, Error, Input, MediaType, Metadata, Options, Packet, Rational, Result, Stream};
+use fffmpeg_core::traits::{Demuxer, Part};
+use fffmpeg_core::{rescale, CodecId, Error, Input, MediaType, Metadata, Options, Packet, Rational, Result, Stream};
 use std::path::Path;
 
 struct Entry {
@@ -23,15 +24,112 @@ struct Entry {
     outpoint_us: Option<i64>,
 }
 
+/// Parameter sets that go into the packets of an entry: the joined stream has one record, that
+/// of the first file, and the sets of the others would be lost with their files.
+struct InBand {
+    hevc: bool,
+    /// Bytes of the NAL unit lengths (0: start codes) in the file, and in the joined stream.
+    from: usize,
+    to: usize,
+    sets: Vec<Vec<u8>>,
+    /// The first keyframe of the entry has not been seen.
+    fresh: bool,
+}
+
+/// NAL unit lengths and sets as `extradata` has them.
+fn sets_of(codec: CodecId, extradata: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
+    if is_annexb(extradata) {
+        return Some((0, annexb_nals(extradata).into_iter().map(<[u8]>::to_vec).collect()));
+    }
+    match codec {
+        CodecId::H264 => {
+            AvcConfig::parse(extradata).ok().map(|c| (c.nal_length_size, c.sps.into_iter().chain(c.pps).collect()))
+        }
+        CodecId::Hevc => hevc_sets(extradata),
+        _ => None,
+    }
+    .or(extradata.is_empty().then(|| (0, Vec::new())))
+}
+
+impl InBand {
+    /// `differ`: some file of the list has other sets than the first.
+    fn new(first: &Stream, own: &Stream, differ: bool) -> Option<InBand> {
+        let codec = own.params.codec_id;
+        if first.params.codec_id != codec {
+            return None;
+        }
+        let (to, _) = sets_of(codec, &first.params.extradata)?;
+        let (from, sets) = sets_of(codec, &own.params.extradata)?;
+        // ffmpeg puts the sets of every H.264 file with a record in the packets, and leaves HEVC alone:
+        // there they are added only where something is wrong without them.
+        let wanted = match codec {
+            CodecId::H264 => from > 0,
+            _ => differ,
+        };
+        (wanted || from != to).then_some(InBand { hevc: codec == CodecId::Hevc, from, to, sets, fresh: true })
+    }
+
+    fn convert(&mut self, p: &mut Packet) {
+        let nals = match self.from {
+            0 => annexb_nals(&p.data),
+            n => match length_prefixed_nals(&p.data, n) {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+        };
+        let hevc = self.hevc;
+        let kind = |n: &[u8]| if hevc { n[0] >> 1 & 0x3f } else { n[0] & 0x1f };
+        let set = |k: u8| if hevc { (32..=34).contains(&k) } else { k == 7 || k == 8 };
+        // An IDR picture (H.264), or one that decoding may start at (HEVC).
+        let entry = |k: u8| if hevc { (16..=23).contains(&k) } else { k == 5 };
+        let slice = |k: u8| if hevc { k < 32 } else { (1..=5).contains(&k) };
+        let start = nals.iter().any(|n| entry(kind(n))) || self.fresh && p.key;
+        let add = start && !nals.iter().any(|n| set(kind(n)));
+        if !add && self.from == self.to {
+            self.fresh &= !start;
+            return;
+        }
+        // Right in front of the picture, as ffmpeg has it; but a buffering period needs its set (H.264
+        // D.2.2), and HEVC wants them in front of every message.
+        let at = nals.iter().position(|n| match kind(n) {
+            6 if !hevc => n.get(1) == Some(&0),
+            39 if hevc => true,
+            k => slice(k),
+        });
+        let mut out = Vec::with_capacity(p.data.len() + 128);
+        let mut put = |nal: &[u8]| {
+            match self.to {
+                0 => out.extend_from_slice(&[0, 0, 0, 1]),
+                n => out.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - n..]),
+            }
+            out.extend_from_slice(nal);
+        };
+        for (i, nal) in nals.iter().enumerate() {
+            if add && Some(i) == at {
+                self.sets.iter().for_each(|s| put(s));
+            }
+            put(nal);
+        }
+        self.fresh &= !start;
+        p.data = out.into();
+    }
+}
+
 struct Open {
+    /// Per stream: what its packets need to go on in the joined stream.
+    in_band: Vec<Option<InBand>>,
     demuxer: Box<dyn Demuxer>,
     /// Timestamp (µs, in the file's own timeline) that maps to the start of this entry.
     origin_us: i64,
     time_bases: Vec<Rational>,
     /// Largest packet end seen, relative to `origin_us`.
     seen_end_us: i64,
+    /// Where the last picture ends, for exact cuts.
+    shown_end_us: i64,
     /// Per stream: samples of encoder delay in front of its next packet.
     priming: Vec<u32>,
+    /// Exact cuts: streams that have reached the end of the entry.
+    done: Vec<bool>,
 }
 
 pub struct ConcatDemuxer {
@@ -46,6 +144,12 @@ pub struct ConcatDemuxer {
     total_us: Option<i64>,
     /// Packets read ahead to learn where the streams start.
     ahead: std::collections::VecDeque<Packet>,
+    /// The cuts are exact to the picture ([`Demuxer::parts`]).
+    exact: bool,
+    /// The files have different H.264 or HEVC parameter sets.
+    differ: bool,
+    /// Entry and shift of the packet read last.
+    at: (usize, i64),
 }
 
 pub fn probe(p: &ProbeData) -> u32 {
@@ -163,11 +267,16 @@ fn parse_list(text: &str, base: &Path) -> Result<Vec<Entry>> {
 impl ConcatDemuxer {
     fn open_entry(&self, i: usize) -> Result<Open> {
         let e = &self.entries[i];
-        let (_, mut demuxer) = crate::pipeline::open_demuxer(crate::registry(), &e.path, None, &self.options)?;
+        let (format, mut demuxer) = crate::pipeline::open_demuxer(crate::registry(), &e.path, None, &self.options)?;
         let start = crate::probe::container_start_us(demuxer.as_ref()).unwrap_or(0);
         let origin_us = match e.inpoint_us {
             Some(inp) => {
-                let _ = demuxer.seek(start + inp);
+                // formats that seek by decode time: pictures shown there are decoded earlier
+                let lead = match self.exact && !crate::timing::seeks_by_pts(format.name) {
+                    true => crate::timing::SEEK_LEAD_US,
+                    false => 0,
+                };
+                let _ = demuxer.seek(start + (inp - lead).max(0));
                 start + inp
             }
             None => start,
@@ -179,7 +288,14 @@ impl ConcatDemuxer {
             .iter()
             .map(|s| if i > 0 && e.inpoint_us.is_none() { s.params.initial_padding } else { 0 })
             .collect();
-        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0, priming })
+        let done = vec![false; demuxer.streams().len()];
+        let in_band = demuxer
+            .streams()
+            .iter()
+            .enumerate()
+            .map(|(k, s)| InBand::new(self.streams.get(k).unwrap_or(s), s, self.differ))
+            .collect();
+        Ok(Open { in_band, demuxer, origin_us, time_bases, seen_end_us: 0, shown_end_us: 0, priming, done })
     }
 
     /// Length of entry `i` on the output timeline, if it can be known without reading it.
@@ -198,7 +314,11 @@ impl ConcatDemuxer {
     fn advance(&mut self) -> Result<()> {
         let open = self.open.take().ok_or(Error::Eof)?;
         let e = &self.entries[self.current];
-        let len = Self::planned_len(e, open.demuxer.as_ref()).unwrap_or(open.seen_end_us);
+        let mut len = Self::planned_len(e, open.demuxer.as_ref()).unwrap_or(open.seen_end_us);
+        if self.exact && self.len_wanted(self.current).is_none() {
+            // (a file may say it is shorter than its pictures are shown)
+            len = len.max(open.shown_end_us);
+        }
         self.offset_us += len;
         self.current += 1;
         if self.current >= self.entries.len() {
@@ -299,6 +419,9 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         offset_us: 0,
         total_us: None,
         ahead: Default::default(),
+        exact: false,
+        differ: false,
+        at: (0, 0),
     };
     // Total duration: needs every file's length. Opening is cheap for indexed containers.
     let mut total = Some(0i64);
@@ -312,6 +435,13 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
                 };
                 if i == 0 {
                     first = Some(o);
+                } else if let Some(f) = &first {
+                    let record = |s: &Stream| match s.params.codec_id {
+                        c @ (CodecId::H264 | CodecId::Hevc) => sets_of(c, &s.params.extradata),
+                        _ => None,
+                    };
+                    let mut pairs = f.demuxer.streams().iter().zip(o.demuxer.streams());
+                    d.differ |= pairs.any(|(a, b)| record(a) != record(b));
                 }
             }
             Err(e) if i == 0 => return Err(e),
@@ -321,7 +451,8 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
             break;
         }
     }
-    let first = first.unwrap();
+    let mut first = first.unwrap();
+    first.in_band = first.demuxer.streams().iter().map(|s| InBand::new(s, s, d.differ)).collect();
     // as in ffmpeg the joined file has no tags of its own; the streams keep theirs
     d.streams = first
         .demuxer
@@ -381,6 +512,51 @@ impl Demuxer for ConcatDemuxer {
             None => self.next_packet(),
         }
     }
+    fn parts(&mut self) -> Result<Vec<Part>> {
+        self.exact = true;
+        let mut parts = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let mut o = self.open_entry(i)?;
+            if o.demuxer.streams().len() < self.streams.len() {
+                return Err(Error::arg(format!(
+                    "{}: has {} streams but the first file has {}",
+                    e.path,
+                    o.demuxer.streams().len(),
+                    self.streams.len()
+                )));
+            }
+            let video = |p: &Packet| {
+                o.time_bases.get(p.stream_index).is_some()
+                    && self.streams.get(p.stream_index).is_some_and(|s| s.media_type() == MediaType::Video)
+            };
+            let mut delay_us = None;
+            for _ in 0..500 {
+                match o.demuxer.read_packet() {
+                    Ok(p) if video(&p) && p.key => {
+                        let tb = if p.time_base.is_valid() { p.time_base } else { o.time_bases[p.stream_index] };
+                        delay_us = p.pts.zip(p.dts).map(|(a, b)| rescale(a - b, tb, Rational::MICROS));
+                        break;
+                    }
+                    Ok(_) | Err(Error::Again) => {}
+                    Err(_) => break,
+                }
+            }
+            parts.push(Part {
+                name: e.path.clone(),
+                streams: o.demuxer.streams().to_vec(),
+                from_us: e.inpoint_us.map(|_| o.origin_us),
+                until_us: self.len_wanted(i).map(|l| o.origin_us + l),
+                delay_us,
+            });
+        }
+        self.ahead.clear();
+        self.open = Some(self.open_entry(0)?);
+        (self.current, self.offset_us) = (0, 0);
+        Ok(parts)
+    }
+    fn part(&self) -> (usize, i64) {
+        self.at
+    }
     fn seek(&mut self, ts_us: i64) -> Result<()> {
         self.ahead.clear();
         // Find the entry that contains ts (needs known lengths for all entries before it).
@@ -406,7 +582,86 @@ impl Demuxer for ConcatDemuxer {
 }
 
 impl ConcatDemuxer {
+    /// What the list asks for of entry `i`, from its start: up to the out point, or as long as
+    /// its `duration` says if another entry follows.
+    fn len_wanted(&self, i: usize) -> Option<i64> {
+        let e = &self.entries[i];
+        let duration = e.duration_us.filter(|_| i + 1 < self.entries.len());
+        let out = e.outpoint_us.map(|o| (o - e.inpoint_us.unwrap_or(0)).max(0));
+        match (out, duration) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The next packet for exact cuts. Pictures are cut by whoever asked for this: they come from
+    /// the keyframe in front of the in point on, and end with the first that is decoded at the
+    /// end. A packet of sound belongs to the entry in which its middle lies, so that there is
+    /// neither a packet too many nor one too few where two entries meet.
+    fn next_exact(&mut self) -> Result<Packet> {
+        loop {
+            let len = self.len_wanted(self.current);
+            let Some(open) = self.open.as_mut() else { return Err(Error::Eof) };
+            let e = &self.entries[self.current];
+            match open.demuxer.read_packet() {
+                Ok(mut p) => {
+                    let si = p.stream_index;
+                    if si >= self.streams.len() {
+                        continue;
+                    }
+                    let tb = if p.time_base.is_valid() { p.time_base } else { open.time_bases[si] };
+                    p.time_base = tb;
+                    let rel = |t: i64| rescale(t, tb, Rational::MICROS) - open.origin_us;
+                    let media = self.streams[si].media_type();
+                    let half = rescale(p.duration.max(0), tb, Rational::MICROS) / 2;
+                    let t = p.dts.or(p.pts).map(rel);
+                    let shown = p.pts.map(rel);
+                    if let (Some(t), Some(len)) = (t, len) {
+                        let over = match media {
+                            // (without a decoding time a later packet may be shown earlier)
+                            MediaType::Video => t >= if p.dts.is_some() { len } else { len + 2_000_000 },
+                            _ => t + half >= len,
+                        };
+                        if over {
+                            open.done[si] = true;
+                            let timed = |s: &Stream| matches!(s.media_type(), MediaType::Video | MediaType::Audio);
+                            if self.streams.iter().zip(&open.done).all(|(s, d)| *d || !timed(s)) {
+                                self.advance()?;
+                            }
+                            continue;
+                        }
+                    }
+                    let first = self.current == 0 && e.inpoint_us.is_none();
+                    if media != MediaType::Video && !first && t.is_some_and(|t| t + half < 0) {
+                        continue;
+                    }
+                    let shift = self.offset_us - open.origin_us;
+                    let d = rescale(shift, Rational::MICROS, tb);
+                    p.pts = p.pts.map(|t| t + d);
+                    p.dts = p.dts.map(|t| t + d);
+                    if media != MediaType::Video {
+                        p.rescale_ts(self.streams[si].time_base);
+                    }
+                    if let Some(t) = t {
+                        open.seen_end_us = open.seen_end_us.max(t + 2 * half);
+                    }
+                    if let (MediaType::Video, Some(shown)) = (media, shown) {
+                        open.shown_end_us = open.shown_end_us.max(shown + 2 * half);
+                    }
+                    self.at = (self.current, shift);
+                    return Ok(p);
+                }
+                Err(Error::Again) => continue,
+                Err(Error::Eof) => self.advance()?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn next_packet(&mut self) -> Result<Packet> {
+        if self.exact {
+            return self.next_exact();
+        }
         loop {
             let Some(open) = self.open.as_mut() else { return Err(Error::Eof) };
             let e = &self.entries[self.current];
@@ -448,6 +703,9 @@ impl ConcatDemuxer {
                     p.time_base = dst_tb;
                     if let Some(skip) = open.priming.get_mut(si) {
                         p.skip_samples = std::mem::take(skip);
+                    }
+                    if let Some(Some(b)) = open.in_band.get_mut(si) {
+                        b.convert(&mut p);
                     }
                     if let Some(t) = ts {
                         let end = t + rescale(p.duration.max(0), dst_tb, Rational::MICROS);

@@ -1169,11 +1169,18 @@ mod tests {
                     assert_eq!(two, [want, rs], "residual8_pair qp {qp}");
                 }
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
+                    // What fits in 16 bits; with more than 8 bits, the most that the transform makes
+                    // of a residual (gain 6 in each direction): the quantiser has 32 bits.
+                    let (least, most) = if DEPTH == 8 {
+                        (i16::MIN as Coef, i16::MAX as Coef)
+                    } else {
+                        (-36 * MAX as Coef, 36 * MAX as Coef)
+                    };
                     for extreme in [false, true] {
                         let mut c = x;
                         if extreme {
-                            c[off % 16] = Coef::MIN;
-                            c[(off + 5) % 16] = Coef::MAX;
+                            c[off % 16] = least;
+                            c[(off + 5) % 16] = most;
                             c[(off + 9) % 16] = -1;
                         }
                         let (mut p, mut q) = (c, c);

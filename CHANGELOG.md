@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0 — 2026-12-31
+
+- `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when
+  the files come from different encoders. Files of another picture size or format are refused before anything is written.
+- `-c:v smart` takes **filters on a part of the time** (`-vf "drawbox=…:enable='between(t,5,8)'"`, `fade`): only the groups of pictures they reach into are coded anew.
+- `-c:v smart`: `-ss`, `-t` and `-to` behind the input, or `-t` behind it with `-ss` in front, kept one picture too many when the start was not on a picture.
+- `-c:v smart` takes `-bf 2`: B pictures in the parts coded anew, for about a fifth fewer bytes in them.
+- MPEG-TS: an access unit delimiter that is not the first unit of an H.264 picture in the source is moved to the front, where a second one was added, and parameter sets go in front of a
+  buffering period message that names them.
+- `-f concat`: files whose H.264 or HEVC **parameter sets differ** decode correctly and can be copied into MP4, Matroska and MPEG-TS. The sets of each file go into its packets: for H.264
+  as ffmpeg does it, for HEVC only where the files differ (ffmpeg's joined HEVC files decode wrongly behind the first file).
+- MP4: when an Annex B stream changes its parameter sets, all sets stay in the samples. MPEG-TS: the sets repeated at keyframes are the ones in force, not those of the header.
+- Filters with several video inputs convert the others to the **colour matrix** of the first, as ffmpeg does: an RGB logo on a BT.709 video was converted with BT.601.
+- MP4: a damaged file with an extreme start time no longer overflows when its length is asked for.
+- VideoToolbox decoding: pictures around the seams of a joined list could come out in the wrong order where the times of the files overlap (`inpoint`).
+
+## 1.1.0 — 2026-12-31
+
+- **Exact cuts at about the speed of a copy**: `-c:v smart` with `-ss` / `-to` / `-t` copies an H.264 stream bit for bit and encodes only the pictures
+  between the start and the next keyframe, and the few at the end that need it. Cutting 5 minutes out of a 10-minute and a 60-minute 1080p file took 0.95 s and 0.91 s, where ffmpeg with libx264 (medium, CRF 18) took 223 s and 102 s.
+  The pictures coded anew are not lossless: 46.5 dB PSNR on average and 41.3 dB for the worst picture over five camera clips.
+- The H.264 decoder no longer loses pictures when a new sequence parameter set in the middle of a stream raises the reorder depth from zero.
+
 ## 1.0.0 — 2026-12-30
 
 The first version called 1.0: the README's status section says where FFFmpeg is ahead of ffmpeg, level with it, behind it, and what is missing.
