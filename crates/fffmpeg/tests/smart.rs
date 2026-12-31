@@ -382,3 +382,18 @@ fn intra_refresh_is_refused_where_it_cannot_be_decoded() {
     ok(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-ss", "2.5", "-t", "1", "-c:v", "smart", &out]);
     assert_eq!(pictures(&out).len(), 25);
 }
+
+/// With access unit delimiters, the first group of a transport stream has its sets where a decoder finds them.
+#[test]
+fn delimiters_and_sets_are_in_order_in_a_transport_stream() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("aud");
+    let src = source(&d, "a.mp4", &["-g", "24", "-sc_threshold", "0", "-x264-params", "aud=1"], false);
+    let out = d.path("o.ts");
+    ok(FFFMPEG, &["-v", "error", "-y", "-ss", "0.96", "-t", "2", "-i", &src, "-c:v", "smart", &out]);
+    let (got, all) = (pictures(&out), pictures(&src));
+    assert_eq!(got.len(), 50);
+    assert!((0..48).all(|i| got[i].1 == all[24 + i].1));
+}

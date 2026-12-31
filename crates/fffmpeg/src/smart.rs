@@ -242,9 +242,10 @@ fn profile_name(idc: u8) -> Option<&'static str> {
     })
 }
 
-/// Does the packet bring a sequence parameter set along?
-fn has_sets(data: &[u8]) -> bool {
-    length_prefixed_nals(data, 4).is_ok_and(|n| n.iter().any(|n| n.first().is_some_and(|b| b & 0x1f == 7)))
+/// Does the packet hold a NAL unit of this type (7: a sequence parameter set, 9: an access unit
+/// delimiter)?
+fn has_nal(data: &[u8], kind: u8) -> bool {
+    length_prefixed_nals(data, 4).is_ok_and(|n| n.iter().any(|n| n.first().is_some_and(|b| b & 0x1f == kind)))
 }
 
 /// Put parameter sets in front of a picture, behind its access unit delimiter if it has one.
@@ -554,7 +555,10 @@ impl SmartCut {
             if idr.is_some() {
                 // The decoder has the sets of the new pictures at hand, or the source has
                 // changed its own in a packet that is not part of the cut.
-                if (self.last_own || self.lead != self.told) && !has_sets(&p.data) {
+                // (At the very front, muxers of streams with start codes add the sets themselves,
+                // but in front of an access unit delimiter they would belong to nothing.)
+                let front = self.last_dts.is_none() && has_nal(&p.data, 9);
+                if (self.last_own || self.lead != self.told || front) && !has_nal(&p.data, 7) {
                     put_sets(&mut p.data, &self.lead);
                 }
                 self.told = self.lead.clone();
@@ -590,7 +594,7 @@ impl SmartCut {
         let mut with_sets = None;
         if self.dec.is_none() {
             self.dec = Some(fffmpeg_h264::make_decoder(&self.params, &Options::new())?);
-            if self.nal_len == 4 && self.lead != self.base && !has_sets(&p.data) {
+            if self.nal_len == 4 && self.lead != self.base && !has_nal(&p.data, 7) {
                 // changed on the way, by a packet this decoder has not seen
                 let mut p = p.clone();
                 put_sets(&mut p.data, &self.lead);
