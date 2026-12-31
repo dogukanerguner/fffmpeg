@@ -1504,7 +1504,9 @@ impl H264Decoder {
         self.delayed.push(slot);
         let (out_idx, out) = self.next_delayed();
         let barrier = |p: &Picture| p.idr || p.mmco_reset;
-        if self.reorder_depth == 0 && barrier(&self.pics[self.delayed[0]]) {
+        // Nothing waits in front of a new start: its times count from the beginning, also
+        // when the delay has just been raised from zero by another parameter set.
+        if (self.reorder_depth == 0 || self.delayed.len() == 1) && barrier(&self.pics[self.delayed[0]]) {
             self.next_output_poc = i32::MIN;
         }
         let late = self.pics[out].poc < self.next_output_poc;

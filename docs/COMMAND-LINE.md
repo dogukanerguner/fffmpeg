@@ -399,7 +399,8 @@ to encode the whole part. `-c:v smart` is as exact as an encode but copies every
 with `libfffh264`, only the pictures between the start and the next keyframe, and the last few where a B picture in front
 of the end needs one behind it. ffmpeg has no counterpart.
 
-* The pictures and times are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Copied pictures are the source's, bit for bit. **The pictures
+* The pictures are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Their times are the source's, to about a millisecond; ffmpeg moves the first
+  picture to the next step of the frame rate, so the two can differ by part of a picture's length. Copied pictures are the source's, bit for bit. **The pictures
   coded anew are not lossless**: in 1080 of them from five 720p and 1080p camera clips the PSNR against the source's decoded pictures was 46.5 dB on average and 41.3 dB for the worst.
   `-crf` (default 13) and `-preset` (default `faster`) apply to them; `-bf` and `-g` are ignored.
 * The log says what was done: `smart cut: 645 pictures copied (…), 87 coded anew in 2 parts (…)`.
@@ -412,6 +413,9 @@ of the end needs one behind it. ffmpeg has no counterpart.
   | 5 min of the same file | 0.95 s | 2.3 s | 920.4 MB | 23 of 15000 | 222.8 s | 1801 s | 1248.6 MB |
   | 30 s of 60 min, 25 frames/s, 4.5 Mb/s | 0.83 s | 6.3 s | 22.9 MB | 89 of 750 | 11.8 s | 91 s | 25.3 MB |
   | 5 min of the same file | 0.91 s | 5.9 s | 178.3 MB | 87 of 7500 | 102.5 s | 889 s | 246.4 MB |
+
+  A second measurement with another clip (60.4 s of 10 min, 1080p25, 4.5 Mb/s, median of 3 runs): `smart` 0.30 s, ffmpeg with libx264 `medium` 25.2 s,
+  with `ultrafast` 3.4 s, with `h264_videotoolbox` and hardware decoding 6.0 s.
 
   `ffmpeg -c copy` needs 0.05 to 0.62 s for these, but its files begin 1.3 to 1.9 s before the start point.
 * The new pictures have parameter sets of their own beside the source's. Where the stream goes from one encoder to the other, the packet

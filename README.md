@@ -6,6 +6,7 @@
 ```sh
 fffmpeg -i input.mov output.mp4
 fffmpeg -i in.mkv -c copy -ss 10 -t 30 clip.mp4
+fffmpeg -ss 1:23.4 -to 4:56.7 -i in.mp4 -c:v smart -c:a copy cut.mp4   # exact cut, nearly as fast as a copy
 fffmpeg -i in.mp4 -vf "scale=1280:-2,eq=contrast=1.1" -c:v h264 -b:v 2M -c:a aac out.mp4
 fffmpeg -f lavfi -i testsrc=d=5:s=1280x720:r=30 -f lavfi -i sine=f=440:d=5 out.mkv
 fffprobe -v error -show_format -show_streams -of json input.mp4
@@ -27,6 +28,9 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 * Speed, in the [benchmark tables](docs/PERFORMANCE.md) of three machines: at least 10 % faster in 85 of 88 jobs on Linux x86-64 and in
   88 of 88 on Linux AArch64 (ffmpeg 8.0.1), in 85 of 93 on an Apple M5 (ffmpeg 8.1.2). Audio jobs are 2.4–3.0× as fast, remuxing 2.5–3.9×.
+* Exact cuts of H.264 without encoding everything: [`-c:v smart`](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart) copies what it can and codes only
+  the pictures at the ends anew (these are not lossless). One minute out of a ten-minute 1080p file took 0.30 s; ffmpeg took 25.2 s with libx264 `medium`,
+  3.4 s with `ultrafast` and 6.0 s with Apple's hardware encoder (Apple M5).
 * Decoders written here give ffmpeg's pictures bit for bit: H.264, H.265 (all 147 conformance streams), MPEG-2, MPEG-4 part 2,
   and are faster on every machine of the tables except where listed under "level" and "behind".
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
