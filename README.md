@@ -19,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.2**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.3**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.
@@ -34,8 +34,12 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   a fade, without encoding the rest: 11 and 15 times as fast as ffmpeg with `medium` in the [one example measured of each](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart), 1.3 times with `ultrafast`, whose files are 2.5 times as large.
 * Decoders written here give ffmpeg's pictures bit for bit: H.264, H.265 (all 147 conformance streams), MPEG-2, MPEG-4 part 2,
   and are faster on every machine of the tables except where listed under "level" and "behind".
+* Apple ProRes on every platform, written here: on three 1080p clips `prores_ks` gave files 0–8 % smaller than ffmpeg's with 0.9–6.3 dB more PSNR at the same profile, for 0.3 to 0.6 times the
+  processor time (Apple M5). On nearly lossless 4444 material it is up to 0.6 dB behind.
+* `libfffh264 -guided auto` uses what an H.264 source already knows when it is transcoded again: up to a third fewer bits on low bit rate sources, little or nothing on good ones ([details](docs/COMMAND-LINE.md)).
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).
+  Single clips can differ: on one of motion graphics, with `-preset faster`, it needs 12 % fewer bits at equal PSNR but 9 % more at equal SSIM.
 * Things ffmpeg does not have: see [the list](#things-ffmpeg-does-not-have).
 
 **Level with ffmpeg** (within ±10 %, or depending on the processor)
@@ -87,7 +91,7 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 * **Containers:** MP4 / MOV, Matroska / WebM, MPEG-TS, HLS (with Low-Latency HLS), DASH, MXF, AVI, FLV, ASF, Ogg, WAV, FLAC, MP3,
   image sequences, GIF, subtitles, and more.
 * **Codecs written here in Rust:** H.264 (decoder and the encoder `libfffh264`), H.265 decoder, VP9 (decoder and the encoder `libfffvp9`),
-  MPEG-2, MPEG-4 part 2 decoder, AAC, AC-3 / E-AC-3, FLAC, ALAC, WavPack, FFV1, JPEG, PNG and other pictures, PCM.
+  Apple ProRes, MPEG-2, MPEG-4 part 2 decoder, AAC, AC-3 / E-AC-3, FLAC, ALAC, WavPack, FFV1, JPEG, PNG and other pictures, PCM.
 * **Bridged:** AV1 (rav1d, rav1e, SVT-AV1), Opus, Vorbis, MP3, WebP, OpenH264, libx264 when installed, Apple's hardware codecs on macOS.
 * **More than 200 filters** in ffmpeg's syntax, with complex graphs and its expression language.
 * **Streaming:** RTMP, SRT, RTSP, RTP / SRTP, WHIP, HLS and DASH outputs.

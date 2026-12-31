@@ -180,6 +180,8 @@ fn build_registry() -> Registry {
     fffmpeg_mpeg12::register(&mut reg);
     #[cfg(feature = "ffv1")]
     fffmpeg_ffv1::register(&mut reg);
+    #[cfg(feature = "prores")]
+    fffmpeg_prores::register(&mut reg);
     #[cfg(feature = "h264")]
     fffmpeg_h264::register(&mut reg);
     #[cfg(feature = "h264enc")]

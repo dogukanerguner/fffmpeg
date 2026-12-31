@@ -2,7 +2,7 @@
 //! frame rate detection). Both pass the frames through and report in the log.
 use super::analysis::time_str;
 use crate::common::{
-    by_depth, check_known, fmts, opt_i64_range, yuv8_gray, Sample, VideoFilter, GRAY_DEEP, YUV10, YUV12, YUVA10,
+    by_depth, check_known, fmts, opt_i64_range, yuv8_gray, Sample, VideoFilter, GRAY_DEEP, YUV10, YUV12, YUVA10, YUVA12,
 };
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
@@ -52,7 +52,7 @@ impl BBox {
 
 impl VideoFilter for BBox {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10, GRAY_DEEP]))
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10, YUVA12, GRAY_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let pts = frame.pts.unwrap_or(self.n);

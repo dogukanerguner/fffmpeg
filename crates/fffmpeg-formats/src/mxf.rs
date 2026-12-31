@@ -1577,6 +1577,11 @@ fn picture_codec(coding: &[u8], container: &[u8]) -> CodecId {
 fn picture_params(d: &Set, rate: Rational) -> CodecParameters {
     let mut p = CodecParameters::new(picture_codec(d.bytes(0x3201), d.bytes(0x3004)));
     p.media_type = MediaType::Video;
+    if let (CodecId::ProRes, Some(n @ 1..=6)) = (p.codec_id, d.bytes(0x3201).get(14)) {
+        // the label counts the profiles
+        let tags = [b"apco", b"apcs", b"apcn", b"apch", b"ap4h", b"ap4x"];
+        p.codec_tag = fffmpeg_core::fourcc(tags[usize::from(*n) - 1]);
+    }
     let size =
         |tags: [u16; 3]| tags.iter().find_map(|t| d.num(*t).filter(|v| *v > 0)).unwrap_or(0).min(1 << 16) as usize;
     p.width = size([0x3209, 0x3205, 0x3203]);

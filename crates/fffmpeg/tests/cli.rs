@@ -315,6 +315,60 @@ fn dry_run_plan_creates_nothing() {
     assert!(!Path::new(&d.path("never.y4m")).exists());
 }
 
+/// The first sample of what a graph of filters gives, in `format`.
+fn first_sample(graph: &str, format: &str) -> u8 {
+    let graph = format!("{graph},format={format}");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_fffmpeg"))
+        .args(["-v", "error", "-f", "lavfi", "-i", &graph, "-frames:v", "1", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{graph}: {}", String::from_utf8_lossy(&o.stderr));
+    o.stdout[0]
+}
+
+/// YUV that goes through RGB or gray comes back in its own matrix and range.
+#[test]
+fn rgb_goes_back_to_the_matrix_and_range_it_came_from() {
+    // luma of red: 16 + 219 * Kr, or 255 * Kr with full range
+    for (space, range, red) in [
+        ("bt709", "tv", 63u8),
+        ("bt709", "pc", 54),
+        ("smpte170m", "tv", 81),
+        ("bt2020nc", "tv", 74),
+        ("bt2020nc", "pc", 67),
+        ("unknown", "unknown", 81),
+        ("unknown", "pc", 76),
+    ] {
+        let source =
+            format!("color=red:s=64x64:d=0.04,format=gbrp,setparams=colorspace={space}:range={range},format=yuv444p");
+        for through in [
+            "null",
+            "format=rgb24",
+            "format=bgra,scale=32:32",
+            "colorchannelmixer=rr=1",
+            "format=gbrp10le",
+            "format=rgb48le",
+        ] {
+            let y = first_sample(&format!("{source},{through}"), "yuv420p");
+            assert!(y.abs_diff(red) <= 1, "{space} {range} {through}: {y} instead of {red}");
+        }
+        // two pictures: the first that has a matrix decides, a PNG has none
+        for first in ["[rgb][yuv]", "[yuv][rgb]"] {
+            let graph = format!("{source}[yuv];color=red:s=64x64:d=0.04,format=rgb24[rgb];{first}hstack");
+            let y = first_sample(&graph, "yuv420p");
+            assert!(y.abs_diff(red) <= 1, "{space} {range} {first}: {y} instead of {red}");
+        }
+        // the options of `scale` for its input do not change what the picture is afterwards
+        let y = first_sample(&format!("{source},scale=in_color_matrix={space},format=rgb24"), "yuv420p");
+        assert!(space == "unknown" || y.abs_diff(red) <= 1, "{space} {range} in_color_matrix: {y} instead of {red}");
+        // gray has the luma of BT.601 whatever the matrix was
+        let y = first_sample(&source, "gray");
+        assert!(range == "pc" || y.abs_diff(76) <= 1, "{space} {range} gray: {y}");
+    }
+    let y = first_sample("color=red:s=64x64:d=0.04,format=rgb24,scale=out_color_matrix=bt709,format=rgb24", "yuv420p");
+    assert!(y.abs_diff(63) <= 1, "scale from RGB to RGB: {y}");
+}
+
 /// An RGB logo on a video takes the matrix of the video.
 #[test]
 fn a_logo_is_converted_with_the_matrix_of_the_video() {

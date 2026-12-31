@@ -64,7 +64,7 @@ fn is_nv8(fmt: PixelFormat) -> bool {
 }
 
 /// Resolve the colour description of the destination.
-fn resolve_dst_color(src: &VideoFrame, dst_fmt: PixelFormat, requested: ColorInfo) -> ColorInfo {
+fn resolve_dst_color(src: &VideoFrame, requested: ColorInfo) -> ColorInfo {
     let mut c = requested;
     if c.primaries == 2 {
         c.primaries = src.color.primaries;
@@ -72,18 +72,24 @@ fn resolve_dst_color(src: &VideoFrame, dst_fmt: PixelFormat, requested: ColorInf
     if c.transfer == 2 {
         c.transfer = src.color.transfer;
     }
-    if dst_fmt.is_yuv() {
-        if c.range == ColorRange::Unspecified {
-            c.range = if src.format.is_yuv() { src.color.range } else { ColorRange::Unspecified };
-        }
-        if c.matrix == ColorMatrix::Unspecified && src.format.is_yuv() {
-            c.matrix = src.color.matrix;
-        }
-    } else {
-        c.range = ColorRange::Full;
-        c.matrix = ColorMatrix::Unspecified;
+    // (RGB and gray remember both for the way back, see `ColorInfo`)
+    if c.matrix == ColorMatrix::Unspecified {
+        c.matrix = src.color.matrix;
+    }
+    if c.range == ColorRange::Unspecified {
+        c.range = src.color.range;
     }
     c
+}
+
+/// What the samples of a picture are, whatever it remembers: gray is full range and, as in
+/// swscale, BT.601.
+fn of_samples(format: PixelFormat, color: ColorInfo) -> ColorInfo {
+    if format.is_yuv() {
+        color
+    } else {
+        ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Unspecified, ..color }
+    }
 }
 
 /// Every plane must hold the rows its format promises.
@@ -133,7 +139,7 @@ pub fn convert_owned(src: VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame
     if src.width > 0 && src.height > 0 && only_alpha(src.format, dst_fmt) {
         check_planes(&src)?;
         // (the colorimetry stays what it is)
-        let color = resolve_dst_color(&src, dst_fmt, ColorInfo::UNSPECIFIED);
+        let color = resolve_dst_color(&src, ColorInfo::UNSPECIFIED);
         return Ok(change_alpha(src, dst_fmt, color));
     }
     convert(&src, dst_fmt)
@@ -298,7 +304,8 @@ fn yuv410p_to_420p(src: &VideoFrame, dst: &mut VideoFrame) {
 }
 
 /// Convert `src` to `dst_fmt`, keeping the source colorimetry where it applies
-/// (RGB → YUV produces limited range BT.601, like ffmpeg's default).
+/// (RGB → YUV goes back to the matrix and range that the picture had before it was RGB, or
+/// else to limited-range BT.601, as in ffmpeg).
 pub fn convert(src: &VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
     convert_with(src, dst_fmt, ColorInfo::UNSPECIFIED)
 }
@@ -306,11 +313,23 @@ pub fn convert(src: &VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
 /// Convert `src` to `dst_fmt` with an explicit destination range / matrix
 /// (`Unspecified` fields are inherited).
 pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo) -> Result<VideoFrame> {
+    let mut dst = convert_samples(src, dst_fmt, dst_color)?;
+    dst.color = resolve_dst_color(src, dst_color);
+    Ok(dst)
+}
+
+fn convert_samples(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo) -> Result<VideoFrame> {
     if src.width == 0 || src.height == 0 {
         return Err(Error::invalid("cannot convert an empty picture"));
     }
-    let color = resolve_dst_color(src, dst_fmt, dst_color);
-    let same_matrix = src.color.matrix.coefficients() == color.matrix.coefficients();
+    let color = of_samples(dst_fmt, resolve_dst_color(src, dst_color));
+    let same_matrix =
+        !src.format.is_yuv() || dst_fmt.is_rgb() || src.color.matrix.coefficients() == color.matrix.coefficients();
+    if !same_matrix && dst_fmt.is_gray() {
+        // gray has the luma of BT.601: through RGB
+        let rgb = if sws::deep(dst_fmt) { PixelFormat::Rgb48le } else { PixelFormat::Rgb24 };
+        return convert_with(&convert_with(src, rgb, ColorInfo::UNSPECIFIED)?, dst_fmt, dst_color);
+    }
     let same_color =
         !dst_fmt.is_yuv() || !src.format.is_yuv() || (src.color.is_full() == color.is_full() && same_matrix);
     if src.format == dst_fmt && same_color {
@@ -349,7 +368,7 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return one.convert(src, dst_fmt);
     }
     if (same_color && changes_depth(src.format, dst_fmt))
-        || (src.color.is_full() && sws::deep(src.format) && dst_fmt == PixelFormat::Gray8)
+        || ((src.color.is_full() || src.format.is_gray()) && sws::deep(src.format) && dst_fmt == PixelFormat::Gray8)
     {
         let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
         dst.copy_props(src);
@@ -472,7 +491,7 @@ impl Converter {
         if let Some(doubled) = for_small_rgb(src) {
             return self.convert(&doubled, format);
         }
-        let color = resolve_dst_color(src, format, ColorInfo::UNSPECIFIED);
+        let color = resolve_dst_color(src, ColorInfo::UNSPECIFIED);
         let key = (src.format, src.width, src.height, src.color, format);
         if self.small.as_ref().is_none_or(|(k, _)| *k != key) {
             let from = (src.format, src.width, src.height, src.color);
@@ -606,7 +625,7 @@ fn planar_rgb_words(src: &VideoFrame, format: PixelFormat) -> Option<VideoFrame>
     const PLANES: [usize; 4] = [2, 0, 1, 3];
     let mut dst = VideoFrame::for_overwrite(format, w, h);
     dst.copy_props(src);
-    dst.color = resolve_dst_color(src, format, ColorInfo::UNSPECIFIED);
+    dst.color = resolve_dst_color(src, ColorInfo::UNSPECIFIED);
     if let (true, Some(n)) = (deep(src.format), packed(format)) {
         let bits = src.format.desc().depth as u32;
         for (c, p) in PLANES.into_iter().enumerate().take(n) {
@@ -1052,11 +1071,11 @@ fn unpack(src: &VideoFrame) -> Result<Inter> {
         c: [vec![0f32; n], vec![0f32; n], vec![0f32; n]],
         a: if d.alpha { Some(vec![1f32; n]) } else { None },
         yuv: src.format.is_yuv() || src.format.is_gray(),
-        matrix: src.color.matrix,
+        matrix: of_samples(src.format, src.color).matrix,
     };
     let depth = d.depth as u32;
     let maxv = ((1u32 << depth) - 1) as f32;
-    let full = src.color.is_full();
+    let full = of_samples(src.format, src.color).is_full();
     let sh = depth.saturating_sub(8);
     let (yoff, yrange, crange) =
         if full { (0.0, maxv, maxv) } else { ((16u32 << sh) as f32, (219u32 << sh) as f32, (224u32 << sh) as f32) };
@@ -1629,7 +1648,7 @@ mod tests {
     /// The floating point path, whatever fast path exists for the pair.
     fn generic(src: &VideoFrame, fmt: PixelFormat, color: ColorInfo) -> VideoFrame {
         let mut dst = VideoFrame::new(fmt, src.width, src.height);
-        dst.color = resolve_dst_color(src, fmt, color);
+        dst.color = resolve_dst_color(src, color);
         pack(unpack(src).unwrap(), &mut dst).unwrap();
         dst
     }
@@ -1784,7 +1803,10 @@ mod tests {
                 let c = convert_with(&rgb, nv, full).unwrap();
                 assert_eq!(c.color, convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap().color);
                 let c = convert(&c, PixelFormat::Yuv420p).unwrap();
-                assert_eq!(plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap()), 0);
+                // (as in swscale, only planar output has the rounding of `Params::high_halves`)
+                let most = u8::from(sws::Params::usual().high_halves);
+                let diff = plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap());
+                assert!(diff <= most.into(), "{nv} {w}x{h}: {diff}");
             }
         }
         let yuv = random(PixelFormat::Yuv420p, 48, 20, 5);

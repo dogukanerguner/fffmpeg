@@ -93,6 +93,8 @@ pub struct FrameEnc<'a> {
     /// What the look-ahead vectors are multiplied by (1 when they were estimated
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
+    /// The decisions of the source stream for this picture, if they are to guide.
+    pub guide: Option<Guide<'a>>,
     /// The look-ahead's costs per macroblock: as `hint` predicts it, and intra coded.
     pub look: Option<(&'a [u16], &'a [u16])>,
     pub contexts: &'a Contexts,
@@ -102,6 +104,55 @@ pub struct FrameEnc<'a> {
     /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
     /// `[list 0 index][list 1 index]`; empty: always 32.
     pub weights: Vec<Vec<i32>>,
+}
+
+/// How the source stream coded a picture, and where its pictures are here.
+#[derive(Clone, Copy)]
+pub struct Guide<'a> {
+    pub h: &'a fffmpeg_core::hints::MbHints,
+    /// See `H264Encoder::guide_ids`.
+    pub ids: &'a [(i32, i64)],
+    /// The `GUIDE_*` flags of [`crate::config`].
+    pub stages: u32,
+    /// The picture here in 8x8 blocks. The source's may be larger (it was scaled down).
+    pub size8: [usize; 2],
+}
+
+impl Guide<'_> {
+    /// Are the pictures here those of the source in another size?
+    #[inline(always)]
+    pub fn scaled(&self) -> bool {
+        self.size8 != [self.h.mb_w * 2, self.h.mb_h * 2]
+    }
+
+    /// The source's 8x8 block (index into its vectors) under the centre of 8x8 block (`x8`, `y8`) here.
+    #[inline(always)]
+    pub fn block(&self, x8: usize, y8: usize) -> usize {
+        let (sw, sh) = (self.h.mb_w * 2, self.h.mb_h * 2);
+        if !self.scaled() {
+            return y8 * sw + x8;
+        }
+        let x = ((2 * x8 + 1) * sw / (2 * self.size8[0])).min(sw - 1);
+        let y = ((2 * y8 + 1) * sh / (2 * self.size8[1])).min(sh - 1);
+        y * sw + x
+    }
+
+    /// The source's type of the macroblock that its 8x8 block `block` is in.
+    #[inline(always)]
+    pub fn type_at(&self, block: usize) -> u16 {
+        let sw = self.h.mb_w * 2;
+        self.h.mb_type[(block / sw / 2) * self.h.mb_w + block % sw / 2]
+    }
+
+    /// The display index here of the picture with number `id` in the source's hints.
+    #[inline(always)]
+    pub fn display(&self, id: i32) -> Option<i64> {
+        if id < 0 {
+            return None;
+        }
+        let (k, d) = self.ids[id as usize % self.ids.len()];
+        (k == id).then_some(d)
+    }
 }
 
 impl FrameEnc<'_> {
@@ -617,6 +668,7 @@ impl<'a> MbEnc<'a> {
 
     #[inline(always)]
     fn decide_mb_body(&mut self, mbx: usize, mby: usize) {
+        let _prof = crate::prof::guard(crate::prof::MB);
         let f = self.f;
         self.mbx = mbx;
         self.mby = mby;
@@ -642,7 +694,9 @@ impl<'a> MbEnc<'a> {
             SLICE_I => {
                 self.rdoq = f.p.trellis > 0;
                 let i16 = self.i16_decide();
+                self.only = self.guide_intra();
                 let cost = self.encode_intra(md, i16, u32::MAX).unwrap_or(0);
+                self.only = None;
                 self.cost_sum += cost as u64;
                 self.n_intra += 1;
             }
@@ -676,6 +730,7 @@ impl<'a> MbEnc<'a> {
     /// Returns the cost, or `None` when nothing was encoded.
     #[inline(always)]
     fn encode_intra_body(&mut self, md: &mut MbData, (m16, c16): (u8, u32), limit: u32) -> Option<u32> {
+        let _prof = crate::prof::guard(crate::prof::INTRA);
         let p = self.f.p;
         if self.rd && p.rd_level >= 2 {
             return self.encode_intra_rd(md, (m16, c16));
@@ -945,6 +1000,7 @@ impl<'a> MbEnc<'a> {
 
     /// Best Intra16x16 mode by SATD.
     pub(crate) fn i16_decide(&mut self) -> (u8, u32) {
+        let _prof = crate::prof::guard(crate::prof::INTRA);
         let (top, left) = (self.mby > 0, self.mbx > 0);
         if self.f.p.lossless {
             let modes = [(2, true, 5), (0, top, 7), (1, left, 7), (3, top && left, 7)];

@@ -419,6 +419,7 @@ impl HevcDecoder {
             hold_us: 0,
             sar: self.sar,
             metadata: None,
+            hints: None,
         }
     }
 

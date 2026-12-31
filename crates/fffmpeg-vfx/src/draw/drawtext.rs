@@ -659,9 +659,10 @@ mod tests {
                 (a.0 - b.0).abs() <= 6 && (a.1 - b.1).abs() <= 6 && (a.2 - b.2).abs() <= 6
             };
             if fmt == PixelFormat::Gray8 {
-                // Luma of red (81) on the bar, luma of blue (41) in the box.
-                assert_eq!(o.planes[0].row(cy)[cx], 81, "{fmt}");
-                assert_eq!(o.planes[0].row(y0 as usize + 4)[x0 as usize + 4], 41, "{fmt}");
+                // Full-range luma of red (76) on the bar, of blue (29) in the box: what ffmpeg's `pad`,
+                // `tpad`, `rotate` and `tile` fill gray with (not measured with its `drawtext`).
+                assert_eq!(o.planes[0].row(cy)[cx], 76, "{fmt}");
+                assert_eq!(o.planes[0].row(y0 as usize + 4)[x0 as usize + 4], 29, "{fmt}");
             } else {
                 assert!(near(px(cx, cy), (255, 0, 0)), "{fmt}: bar centre is {:?}", px(cx, cy));
                 let c = px(x0 as usize + 6, y0 as usize + 6);

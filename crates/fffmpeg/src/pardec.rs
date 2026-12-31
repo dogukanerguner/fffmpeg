@@ -16,7 +16,7 @@ type Done = (u64, Result<Vec<Frame>>);
 /// Codecs where each packet decodes on its own, with no state carried between packets.
 pub fn is_independent(id: CodecId) -> bool {
     use CodecId::*;
-    matches!(id, Mjpeg | Png | Bmp | Ppm | Pgm | Pbm | Pam | Tga | Tiff | Qoi | Flac)
+    matches!(id, Mjpeg | Png | Bmp | Ppm | Pgm | Pbm | Pam | Tga | Tiff | Qoi | ProRes | Flac)
 }
 
 pub struct ParallelDecoder {
@@ -67,7 +67,8 @@ impl ParallelDecoder {
         let opts = &wopts;
         // Fail early (and on the caller's thread) when the decoder cannot be opened at all.
         let first = make(params, opts)?;
-        let (tx_jobs, rx_jobs) = bounded(0);
+        // (`send_packet` lets no more wait; a worker finds the next packet without anyone waking up)
+        let (tx_jobs, rx_jobs) = bounded(max_workers * 2);
         let (tx_done, rx_done) = unbounded();
         let mut d = ParallelDecoder {
             make,

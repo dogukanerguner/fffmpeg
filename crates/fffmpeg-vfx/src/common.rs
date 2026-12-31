@@ -38,6 +38,7 @@ pub const RGB8: &[PixelFormat] = &[
 /// 8-bit planar RGB.
 pub const GBR8: &[PixelFormat] = &[PixelFormat::Gbrp, PixelFormat::Gbrap];
 pub const YUVA10: &[PixelFormat] = &[PixelFormat::Yuva420p10le, PixelFormat::Yuva422p10le, PixelFormat::Yuva444p10le];
+pub const YUVA12: &[PixelFormat] = &[PixelFormat::Yuva422p12le, PixelFormat::Yuva444p12le];
 pub const GRAY_DEEP: &[PixelFormat] = &[PixelFormat::Gray10le, PixelFormat::Gray12le];
 pub const GBR_DEEP: &[PixelFormat] =
     &[PixelFormat::Gbrp10le, PixelFormat::Gbrap10le, PixelFormat::Gbrp12le, PixelFormat::Gbrap12le];
@@ -79,7 +80,7 @@ pub const DEEPEST: &[PixelFormat] =
 
 /// [`planar8`] and the same with 10 and 12 bits.
 pub fn planar() -> Vec<PixelFormat> {
-    fmts(&[&planar8(), YUV10, YUV12, YUVA10, GRAY_DEEP, GBR_DEEP])
+    fmts(&[&planar8(), YUV10, YUV12, YUVA10, YUVA12, GRAY_DEEP, GBR_DEEP])
 }
 
 /// (width, height) of plane `p` of a `w`×`h` picture.

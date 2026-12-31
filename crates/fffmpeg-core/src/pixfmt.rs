@@ -29,6 +29,8 @@ pub enum PixelFormat {
     Yuva420p10le,
     Yuva422p10le,
     Yuva444p10le,
+    Yuva422p12le,
+    Yuva444p12le,
     // semi-planar
     Nv12,
     Nv21,
@@ -133,6 +135,8 @@ impl PixelFormat {
             Yuva420p10le,
             Yuva422p10le,
             Yuva444p10le,
+            Yuva422p12le,
+            Yuva444p12le,
             Nv12,
             Nv21,
             P010le,
@@ -207,6 +211,8 @@ impl PixelFormat {
             Yuva420p10le => d("yuva420p10le", PlanarYuv, 4, 4, 10, 1, 1, true, 25),
             Yuva422p10le => d("yuva422p10le", PlanarYuv, 4, 4, 10, 1, 0, true, 30),
             Yuva444p10le => d("yuva444p10le", PlanarYuv, 4, 4, 10, 0, 0, true, 40),
+            Yuva422p12le => d("yuva422p12le", PlanarYuv, 4, 4, 12, 1, 0, true, 36),
+            Yuva444p12le => d("yuva444p12le", PlanarYuv, 4, 4, 12, 0, 0, true, 48),
             Nv12 => d("nv12", SemiPlanarYuv, 2, 3, 8, 1, 1, false, 12),
             Nv21 => d("nv21", SemiPlanarYuv, 2, 3, 8, 1, 1, false, 12),
             P010le => d("p010le", SemiPlanarYuv, 2, 3, 10, 1, 1, false, 24),
@@ -269,6 +275,8 @@ impl PixelFormat {
             "yuva420p10" => return Some((PixelFormat::Yuva420p10le, false)),
             "yuva422p10" => return Some((PixelFormat::Yuva422p10le, false)),
             "yuva444p10" => return Some((PixelFormat::Yuva444p10le, false)),
+            "yuva422p12" => return Some((PixelFormat::Yuva422p12le, false)),
+            "yuva444p12" => return Some((PixelFormat::Yuva444p12le, false)),
             "gray10" => return Some((PixelFormat::Gray10le, false)),
             "gray12" => return Some((PixelFormat::Gray12le, false)),
             "gbrp10" => return Some((PixelFormat::Gbrp10le, false)),
@@ -449,7 +457,11 @@ impl ColorMatrix {
 /// Colorimetry attached to video frames and streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct ColorInfo {
+    /// In a frame of RGB or gray, whose samples are always full range: the range of the YUV
+    /// picture that it was made of, like `matrix`.
     pub range: ColorRange,
+    /// In a frame of RGB or gray: the matrix of the YUV picture that it was made of. It says how to
+    /// go back, and is no property of the samples: encoders and muxers do not write it.
     pub matrix: ColorMatrix,
     /// ISO/IEC 23091-2 colour primaries code (2 = unspecified).
     pub primaries: u8,

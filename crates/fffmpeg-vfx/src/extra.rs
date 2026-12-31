@@ -5,7 +5,7 @@
 use crate::common::{
     add, add_sig, by_depth, check_frame, check_known, fmts, like, normalize_planes, opt, opt_bool, opt_enum,
     opt_f64_range, opt_i64_range, par_rows, peak, planar, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, YUV10, YUV12,
-    YUV8, YUVA10, YUVA8,
+    YUV8, YUVA10, YUVA12, YUVA8,
 };
 use fffmpeg_core::{
     rational::rescale_floor, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational,
@@ -310,7 +310,7 @@ fn make_chromashift(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(wrap(PlaneShift {
         shift: [(0, 0), (g("cbh")?, g("cbv")?), (g("crh")?, g("crv")?), (0, 0)],
         wrap: opt_enum(o, &["edge"], &[("smear", 0), ("wrap", 1)], 0)? == 1,
-        formats: fmts(&[YUV8, YUVA8, YUV10, YUV12, YUVA10]),
+        formats: fmts(&[YUV8, YUVA8, YUV10, YUV12, YUVA10, YUVA12]),
     }))
 }
 

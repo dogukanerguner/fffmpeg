@@ -6,7 +6,7 @@
 use crate::color::Rgba;
 use crate::common;
 use fffmpeg_core::pixconv::rgb8_layout;
-use fffmpeg_core::{PixelFormat, PixelKind, VideoFrame};
+use fffmpeg_core::{ColorInfo, PixelFormat, PixelKind, VideoFrame};
 
 /// Formats the blender can draw on.
 pub fn supported_formats() -> Vec<PixelFormat> {
@@ -28,6 +28,8 @@ impl Paint {
         let v = match frame.format.desc().kind {
             PixelKind::PlanarRgb => [c.g, c.b, c.r],
             PixelKind::PackedRgb => [c.r, c.g, c.b],
+            // (full range, with the luma of BT.601)
+            PixelKind::Gray => c.to_yuv_for(&ColorInfo::full_range()),
             _ => c.to_yuv_for(&frame.color),
         };
         Paint { v, a: c.a }

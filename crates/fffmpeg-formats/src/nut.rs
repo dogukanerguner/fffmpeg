@@ -189,6 +189,8 @@ const RAW_TAGS: &[(PixelFormat, [u8; 4])] = &[
     (PixelFormat::Yuva420p10le, tag(b'Y', b'4', 11, 10)),
     (PixelFormat::Yuva422p10le, tag(b'Y', b'4', 10, 10)),
     (PixelFormat::Yuva444p10le, tag(b'Y', b'4', 0, 10)),
+    (PixelFormat::Yuva422p12le, tag(b'Y', b'4', 10, 12)),
+    (PixelFormat::Yuva444p12le, tag(b'Y', b'4', 0, 12)),
     (PixelFormat::Nv12, *b"NV12"),
     (PixelFormat::Nv21, *b"NV21"),
     (PixelFormat::Yuyv422, *b"YUY2"),

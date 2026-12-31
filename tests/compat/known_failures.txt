@@ -46,7 +46,6 @@ r3-vc-elbg  # `elbg` is not implemented: it starts from random numbers of its ow
 r3-vc-histeq  # ffmpeg leaves arbitrary values in the alpha channel, ours has none
 r3-vc-noise  # another random number generator
 r3-vc-rgbashift  # FFV1 has no 9-bit planar RGB here: written as BGR0
-r3-vc-scale-in-range  # ffmpeg marks the full range picture as limited range in FFV1
 r3-vc-super2xsai  # FFV1 gets BGR0 here and BGRA from ffmpeg, the pictures are the same
 r3-vc-vignette  # the dither is another one
 r3-vx-random  # the order for a seed is that of ffmpeg's own random numbers
@@ -60,7 +59,6 @@ r6-chromakey-10  # ffmpeg takes the neighbours of the first row from outside the
 r6-crop-exact-10  # with 10 bits ffmpeg begins in the middle of a chroma sample
 r6-levels-10  # with 10 bits ffmpeg subtracts a black point 64 times too large
 r6-seek2any-mkv  # after the seek the first pictures have other decode times than ffmpeg's
-r7-gif-full  # `scale=out_range=pc` writes full range YUV here, and it is that which is dithered
 rc-map-missing-optional  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
 thumb-image-to-webp-q  # this ffmpeg has no libwebp
 thumb-webp  # this ffmpeg has no libwebp

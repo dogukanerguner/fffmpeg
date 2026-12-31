@@ -52,6 +52,7 @@ There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and 
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
 | MP2 encoder (MPEG-1 / MPEG-2 layer II, 16 to 48 kHz, mono and stereo) | – | ✓ |
 | FFV1 versions 0, 1 and 3 (Golomb and range coder, 8 to 16 bit, YUV / gray / RGB with alpha; threaded by slice) | ✓ | ✓ |
+| Apple ProRes: Proxy, LT, 422, HQ, 4444 and 4444 XQ, alpha channel, frames and fields (`prores_ks`, `prores`, `prores_aw`); threaded by picture and slice | ✓ | ✓ |
 | Raw video | ✓ | ✓ |
 
 **Bridged from third-party libraries** (FFFmpeg provides the glue, not the codec):
@@ -70,7 +71,7 @@ There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and 
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.265 / HEVC (4:0:0 to 4:4:4, 8, 10 and 12 bits; HEIC pictures) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | VP9 (decoder: profiles 0 to 3, 8, 10 and 12 bits, transparency in WebM; encoder `libfffvp9`: 4:2:0 with 8 and 10 bits, transparency) | ✓ | ✓ | this repository (`fffmpeg-vp9`, `fffmpeg-vp9enc`) | Rust |
-| H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
+| H.264, HEVC, ProRes (`prores_videotoolbox`), AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
 Apple's system codecs, and uses the SVT-AV1 shared library for AV1 encoding if the build

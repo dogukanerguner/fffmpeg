@@ -115,7 +115,7 @@ struct Colorize {
 
 impl VideoFilter for Colorize {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10, common::YUVA12]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
@@ -175,7 +175,7 @@ fn envelope(x: f32) -> f32 {
 
 impl VideoFilter for Monochrome {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10, common::YUVA12]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;

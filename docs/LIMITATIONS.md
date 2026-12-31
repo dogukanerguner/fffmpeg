@@ -11,7 +11,7 @@ This list is long on purpose.
   SRTP with `rtsp://`, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
-  scalable extensions; no ProRes software codec, no VP8 decoder; no MPEG-4 part 2 video
+  scalable extensions; no VP8 decoder; no MPEG-4 part 2 video
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -20,8 +20,9 @@ This list is long on purpose.
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
-  ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`)
+  use VideoToolbox; the "Stream mapping" lines name the decoder. ProRes is decoded in software; `-hwaccel videotoolbox` or `-c:v prores_videotoolbox`
+  takes the hardware, which needs next to no CPU time, but leaves out the alpha channel and is up to one step off. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * `-c:v smart` (exact cuts that copy what they can) knows H.264 only, and copies from IDR pictures only. Encoded as a whole, with a message, are
   interlaced and monochrome streams, and MP4 files whose NAL unit lengths do not have 4 bytes. Streams with open
@@ -73,7 +74,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` (VP8),
-  `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
+  `mpeg4`, `dnxhd`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **VP9 encoder** (`libfffvp9`, also as `libvpx-vp9`): no buffer model (`-maxrate`, `-minrate` and `-bufsize` only warn), no 4:2:2 or 4:4:4 (they are converted, with a warning), no 12 bits,
   no pictures of changing size, no noise filter for the hidden pictures, and nothing of its own for screen content. Of motion graphics at high CRF it keeps less structure in dark, flat areas than libvpx. On
@@ -131,8 +132,13 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
   Files with fewer streams than the first one are refused; ffmpeg takes them.
-* **Through RGB and back** (`format=rgb24,format=yuv420p`, `colorchannelmixer`): a video tagged BT.709 or BT.2020 comes back
-  converted with BT.601 and untagged; ffmpeg keeps its matrix. `scale=out_color_matrix=bt709` states it.
+* **Full range and the `yuvj` formats**: for ffmpeg `yuvj420p` is a pixel format of its own, here it is `yuv420p` marked as full
+  range. So `setparams=range=tv` on a JPEG or a full-range H.264 file changes the mark alone; ffmpeg converts the samples.
+  `format=yuvj420p` stays full range in front of `-pix_fmt yuv420p`, where ffmpeg goes back to limited range. `xfade` from a
+  limited-range video to a JPEG with 4:4:4 chroma keeps the matrix of the video; ffmpeg takes that of the JPEG.
+* **`paletteuse`** followed by YUV is up to 6 levels off ffmpeg in single samples (3 at the 99.9th percentile).
+* **HEVC with `-colorspace`**: when the source has other primaries and transfer than BT.709, `-colorspace bt709` marks the
+  transfer as BT.709 as well.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
   H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
@@ -205,7 +211,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
   order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
   than its sound is kept whole, with silence, (ffmpeg ends it early; so do we when only the one or two pictures are too many that a
-  copy with `-t` takes for B pictures), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+  copy with `-t` takes for B pictures), and there is no ProRes (it is read from MXF, not written), DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
   With MPEG-2 the longest group of pictures in the descriptor is the real one (ffmpeg writes one more with `-g 1`). No `mxf_d10`.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.

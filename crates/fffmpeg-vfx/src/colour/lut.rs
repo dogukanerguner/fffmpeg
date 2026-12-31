@@ -139,14 +139,22 @@ impl VideoFilter for Lut {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // Gray is handled as its luma plane (ffmpeg converts it to full range 4:4:4 first,
         // which leaves the same luma).
-        let yuv: &[&[PixelFormat]] =
-            &[common::YUV8, common::YUVA8, &[PixelFormat::Gray8], common::YUV10, common::YUV12, common::YUVA10];
+        let yuv: &[&[PixelFormat]] = &[
+            common::YUV8,
+            common::YUVA8,
+            &[PixelFormat::Gray8],
+            common::YUV10,
+            common::YUV12,
+            common::YUVA10,
+            common::YUVA12,
+        ];
         let rgb: &[&[PixelFormat]] = &[common::RGB8, common::GBR8, common::GBR_DEEP];
         Some(match self.mode {
             Mode::Yuv => common::fmts(yuv),
             Mode::Rgb => common::fmts(rgb),
             Mode::Any => {
-                let deep: &[&[PixelFormat]] = &[common::YUV10, common::YUV12, common::YUVA10, common::GRAY_DEEP];
+                let deep: &[&[PixelFormat]] =
+                    &[common::YUV10, common::YUV12, common::YUVA10, common::YUVA12, common::GRAY_DEEP];
                 common::fmts(&[&yuv[..3], rgb, deep].concat())
             }
         })
