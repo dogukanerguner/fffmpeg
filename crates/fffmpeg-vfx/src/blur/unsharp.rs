@@ -98,7 +98,7 @@ fn kind(p: usize) -> usize {
 impl VideoFilter for Unsharp {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // YUV only, like ffmpeg: RGB input is sharpened on its luma after conversion.
-        Some(common::fmts(&[&common::yuv8_gray(), common::YUV10, common::YUV12, common::YUVA10]))
+        Some(common::fmts(&[&common::yuv8_gray(), common::YUV10, common::YUV12, common::YUVA10, common::YUVA12]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let params = self.params;

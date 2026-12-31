@@ -59,16 +59,6 @@ pub fn bits_ks(profile: u8, mbs: usize) -> f32 {
     sizes[usize::from(profile.min(5))]
 }
 
-/// The same for `prores_aw`: what lies in the middle of the sizes it leaves alone.
-pub fn bits_aw(profile: u8) -> f32 {
-    [255.0, 531.0, 880.0, 1356.0, 1754.0, 2505.0][usize::from(profile.min(5))]
-}
-
-/// The quantisers `prores_aw` stays between.
-pub fn range_aw(profile: u8) -> (f32, f32) {
-    [(8.0, 13.0), (3.0, 9.0), (2.0, 6.0), (1.0, 6.0), (1.0, 5.0), (1.0, 4.0)][usize::from(profile.min(5))]
-}
-
 /// How the size of a picture is found.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Size {
@@ -76,7 +66,22 @@ pub enum Size {
     Fixed(f32),
     /// Never more than `bits` for a macroblock, and never more than a slice takes in ffmpeg's
     /// encoder with its finest quantiser, `finest`. `coarsest` goes before the size.
-    Limit { bits: f32, finest: f32, coarsest: f32 },
+    /// Of all that, `part` is used.
+    Limit { bits: f32, finest: f32, coarsest: f32, part: f32 },
+}
+
+/// The limits of `prores` and `prores_aw`. Those of ffmpeg stay between two quantisers, however
+/// large a picture gets, and aim at a size between them (here the middle of what they accept).
+pub fn size_aw(profile: u8) -> Size {
+    let (bits, finest, coarsest, part) = [
+        (255.0, 8.0, 18.0, 0.97),
+        (531.0, 3.0, 13.0, 0.94),
+        (880.0, 2.0, 8.0, 0.94),
+        (1356.0, 1.0, 8.0, 0.92),
+        (1754.0, 1.0, 7.0, 0.95),
+        (2505.0, 1.0, 6.0, 0.95),
+    ][usize::from(profile.min(5))];
+    Size::Limit { bits, finest, coarsest, part }
 }
 
 /// Of the size measured on noise, what ffmpeg's encoder takes for camera pictures.

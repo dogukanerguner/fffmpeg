@@ -155,7 +155,7 @@ fn lut_to(c: u8, factor: i32) -> [u8; 256] {
 impl VideoFilter for Fade {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         Some(if self.alpha {
-            common::fmts(&[common::YUVA8, RGB_ALPHA, &[PixelFormat::Gbrap], common::YUVA10])
+            common::fmts(&[common::YUVA8, RGB_ALPHA, &[PixelFormat::Gbrap], common::YUVA10, common::YUVA12])
         } else if self.black {
             common::fmts(&[
                 common::YUV8,
@@ -165,7 +165,7 @@ impl VideoFilter for Fade {
                 common::GBR8,
                 common::YUV10,
                 common::YUV12,
-                common::YUVA10,
+                common::YUVA10, common::YUVA12,
             ])
         } else {
             common::fmts(&[common::RGB8, common::GBR8])

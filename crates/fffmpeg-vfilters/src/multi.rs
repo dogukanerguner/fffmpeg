@@ -2360,6 +2360,8 @@ fn alpha_formats() -> Vec<PixelFormat> {
         Yuva420p10le,
         Yuva422p10le,
         Yuva444p10le,
+        Yuva422p12le,
+        Yuva444p12le,
         Gbrap10le,
         Gbrap12le,
     ]

@@ -28,6 +28,8 @@ pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         decoder: Some(decoder::make_decoder),
         encoder: Some(encoder::make_prores),
+        // before `prores_videotoolbox`: ffmpeg's pictures to the bit, and the alpha channel
+        priority: 20,
         pix_fmts: encoder::FORMATS,
         ..CodecDesc::new(CodecId::ProRes, "prores", "Apple ProRes")
     });

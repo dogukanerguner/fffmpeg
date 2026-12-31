@@ -68,6 +68,7 @@ fn decoders_with_threads() {
         ("mpeg2.ts", "mpeg2video -q:v 3"),
         ("mjpeg.avi", "mjpeg -q:v 3"),
         ("prores.mov", "prores_videotoolbox"),
+        ("ks.mov", "prores_ks -pix_fmt yuva444p10le"),
         ("ffv1.mkv", "ffv1"),
     ] {
         // (not every build has all of them)

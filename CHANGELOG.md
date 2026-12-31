@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Apple ProRes in software, on every platform**: a decoder and the encoders `prores_ks`, `prores` and `prores_aw`, written from SMPTE RDD 36, for all profiles from
+  Proxy to 4444 XQ, with alpha channel and with two fields. Commands such as `-c:v prores_ks -profile:v 4444 -vendor apl0 -pix_fmt yuva444p10le` work as with ffmpeg: same options,
+  defaults, messages, tags and colour atoms.
+  The decoder gives ffmpeg's samples bit for bit (compared on Apple Silicon). `prores_ks` writes files of at most ffmpeg's size, with a higher PSNR where they are not
+  nearly lossless anyway.
+- ProRes is decoded by it on macOS as well, no longer by VideoToolbox, which leaves out the alpha channel; `-hwaccel videotoolbox` or `-c:v prores_videotoolbox` still takes the hardware.
+- Pixel formats `yuva422p12le` and `yuva444p12le`.
+- MP4 and MOV: a `colr` atom is written when primaries, transfer and matrix are all known, as ffmpeg does; it took `-movflags write_colr` before.
+- AVI takes ProRes; MXF files with ProRes name their profile.
+
 ## 1.2.0 — 2026-12-31
 
 - `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when

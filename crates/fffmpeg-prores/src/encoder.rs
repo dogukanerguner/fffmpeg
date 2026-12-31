@@ -170,7 +170,7 @@ impl ProResEncoder {
         let mut alpha_bits = if format.has_alpha() { 16 } else { 0 };
         let mut log2_slice = 3;
         let mbs = p.width.div_ceil(16) * p.height.div_ceil(16);
-        let mut size = Size::Limit { bits: 0.0, finest: 1.0, coarsest: rate::COARSEST };
+        let size;
         if ks {
             let n = choice(kind, o, "mbs_per_slice", &[], 1..=8)?.unwrap_or(8) as u32;
             if !n.is_power_of_two() {
@@ -217,21 +217,16 @@ impl ProResEncoder {
                 0 => rate::bits_ks(profile, mbs) * rate::USED,
                 b => b as f32 * rate::USED,
             };
-            size = Size::Limit { bits, finest, coarsest: rate::COARSEST };
-            if let Some(q) = quality(o)?.filter(|q| *q > 0.0) {
-                if q > 64.0 {
-                    return Err(bad("too large quantiser, maximum is 64".into()));
+            size = match quality(o)?.filter(|q| *q > 0.0) {
+                Some(q) if q > 64.0 => return Err(bad("too large quantiser, maximum is 64".into())),
+                Some(q) => Size::Fixed(q.max(1.0) as f32 * rate::ROUNDED),
+                None => {
+                    let part = if bits.is_finite() { 1.0 } else { 0.98 };
+                    Size::Limit { bits, finest, coarsest: rate::COARSEST, part }
                 }
-                size = Size::Fixed(q.max(1.0) as f32 * rate::ROUNDED);
-            }
-        } else {
-            let (finest, coarsest) = rate::range_aw(profile);
-            size = match size {
-                Size::Limit { .. } => {
-                    Size::Limit { bits: rate::bits_aw(profile), finest, coarsest: (coarsest * rate::ROUNDED).round() }
-                }
-                s => s,
             };
+        } else {
+            size = rate::size_aw(profile);
         }
 
         let mut params = CodecParameters::video(CodecId::ProRes, p.width, p.height, format);
@@ -579,7 +574,7 @@ impl Settings {
                 slices.iter_mut().for_each(|s| s.quantiser = q);
                 (f32::INFINITY, 0.0)
             }
-            Size::Limit { bits, finest, coarsest } => {
+            Size::Limit { bits, finest, coarsest, part } => {
                 // as many bits as ffmpeg's encoder takes, which looks at a row of slices
                 let cut = book(0.0, finest as u8);
                 let most = |s: &Slice| parts(s).iter().map(|&(i, c)| code::estimate(c, &cut[i])).sum::<f32>();
@@ -588,7 +583,7 @@ impl Settings {
                     .chunks(row.len())
                     .map(|r| r.iter().map(most).sum::<f32>().min(r.iter().map(share).sum()))
                     .sum::<f32>();
-                (if bits.is_finite() { sum } else { sum * 0.98 }, coarsest)
+                (sum * part, coarsest)
             }
         };
         let code_all = |slices: &mut [Slice], books: &[Option<Box<[Quantiser; 2]>>]| {

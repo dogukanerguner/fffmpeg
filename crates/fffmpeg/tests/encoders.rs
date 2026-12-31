@@ -354,3 +354,39 @@ fn mp2_in_every_container() {
     bad(&["-b:a", "100k"]);
     bad(&["-no_such_option", "1"]);
 }
+
+/// ProRes from us and from ffmpeg, decoded by both; and what the files say of themselves.
+#[test]
+#[cfg(feature = "prores")]
+fn prores() {
+    let Some(d) = Dir::new("prores") else { return };
+    let source = ["-f", "lavfi", "-i", "testsrc2=s=330x182:r=25:d=0.2,format=yuva444p10le"];
+    for (name, options, pixels) in [
+        ("hq", "-c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le", "yuv422p10le"),
+        ("alpha", "-c:v prores_ks -profile:v 4444 -vendor apl0 -pix_fmt yuva444p10le", "yuva444p12le"),
+        ("alpha8", "-c:v prores_ks -alpha_bits 8 -flags +ildct -pix_fmt yuva444p10le", "yuva444p12le"),
+        ("proxy", "-c:v prores_ks -profile:v proxy -pix_fmt yuv422p10le", "yuv422p10le"),
+        ("aw", "-c:v prores -pix_fmt yuv422p10le", "yuv422p10le"),
+        ("fields", "-c:v prores_ks -flags +ildct -pix_fmt yuv422p10le", "yuv422p10le"),
+    ] {
+        let mut told = Vec::new();
+        for (i, bin) in ALL.iter().enumerate() {
+            let file = d.p(&format!("{name}{i}.mov"));
+            let options: Vec<&str> = options.split(' ').collect();
+            run(bin, &[&["-v", "error", "-y"], &source[..], &options, &[&file]].concat());
+            // (both decoders calculate alike on AArch64; elsewhere it has not been tried)
+            let format = ["-f", "rawvideo", "-pix_fmt", pixels];
+            let [a, b] = ALL.map(|bin| decode(bin, &file, &format));
+            assert_eq!(a.len(), b.len(), "{file}");
+            let off = a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(a, b)| {
+                u16::from_le_bytes([a[0], a[1]]).abs_diff(u16::from_le_bytes([b[0], b[1]]))
+            });
+            assert!(off.max() <= Some(1), "{file}");
+            let entries = "stream=codec_name,codec_long_name,profile,codec_tag_string,pix_fmt,width,height,field_order,\
+                           sample_aspect_ratio,bits_per_raw_sample,nb_frames,color_range";
+            told.push(probe("ffprobe", &file, entries));
+            told.push(probe(FFFPROBE, &file, entries));
+        }
+        assert!(told.windows(2).all(|t| t[0] == t[1]), "{name}: {told:#?}");
+    }
+}
