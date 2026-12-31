@@ -156,15 +156,27 @@ impl LowRes {
             }
         }
         if aq {
-            // Coarser where the picture is busy, finer where it is flat (values measured).
-            for e in energy.iter_mut() {
-                *e = (0.8 * (*e - 6.4)).clamp(-12.0, 8.0);
-            }
+            energy.iter_mut().for_each(|e| *e = aq_offset(*e));
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
         LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse, stats }
     }
+}
+
+/// QP offset of a macroblock at strength 1 by its energy, `log2(variance + 1)`: coarser where the
+/// picture is busy, finer where it is flat. Two exceptions (all values measured, on graphics and
+/// camera clips):
+/// - Below `FLAT` there is nothing but a gradient or the dither of one, a single step up and down,
+///   which costs more bits than it is worth: no finer than that.
+/// - Between there and `GRAIN` is faint texture (paper, film grain, soft light). It is lost at the
+///   QP of its variance, and structural similarity with it: finer by up to `BOOST`.
+fn aq_offset(energy: f32) -> f32 {
+    const FLAT: f32 = 1.9;
+    const GRAIN: f32 = 4.7;
+    const BOOST: f32 = 3.0;
+    let grain = (energy - FLAT).clamp(0.0, 1.0) * (GRAIN - energy).clamp(0.0, 1.0);
+    (0.8 * (energy.max(FLAT) - 6.4) - BOOST * grain).clamp(-12.0, 8.0)
 }
 
 /// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.

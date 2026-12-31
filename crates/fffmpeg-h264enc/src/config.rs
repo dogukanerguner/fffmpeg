@@ -674,7 +674,7 @@ impl Params {
             qmin: -qp_bd,
             qmax: 51,
             ip_factor: 1.4,
-            pb_factor: 1.3,
+            pb_factor: 1.4,
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
@@ -732,7 +732,6 @@ impl Params {
             skip_bias: if !psy && pi >= 3 { 26 } else { 16 },
             skip_bits: match pi {
                 0..=2 => 0,
-                3 => 80,
                 _ => 40,
             },
             skip_gain: if psy { 16 } else { 32 },
