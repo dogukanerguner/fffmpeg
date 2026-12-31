@@ -1,7 +1,7 @@
 //! Decides how a superblock is coded: partition, modes, vectors, transforms and coefficients, by what
 //! each costs in bits and in error.
 use crate::cost::Costs;
-use crate::kernels::{average, bilinear, residual, sad, satd, sse};
+use crate::kernels::{average, bilinear, residual, sad, satd, satd_about, sse};
 use crate::pic::Pic;
 use crate::quant::{dequantize, exact, quantize, Lambda, Quantizer, Work, DIST};
 use crate::syntax::*;

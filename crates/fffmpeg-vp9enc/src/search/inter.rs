@@ -204,7 +204,7 @@ impl<P: Pixel> Searcher<P> {
                         for v in 0..3u8 {
                             let o = Candidate { filter: v, ..c };
                             compose(f, &o, p, 0, self.pred.as_mut_ptr(), Y);
-                            let d = satd(s, src.stride, self.pred.as_ptr(), Y, w, h) as u64;
+                            let d = satd_about(s, src.stride, self.pred.as_ptr(), Y, w, h) as u64;
                             let cost = d * 16384 + ls * filters[v as usize] as u64;
                             if cost < least {
                                 least = cost;
@@ -252,7 +252,7 @@ impl<P: Pixel> Searcher<P> {
             } else {
                 compose(f, c, p, 0, self.pred.as_mut_ptr(), Y);
             }
-            satd(s, src.stride, from.0, from.1, w, h) as u64 * 16384 + f.lambda_sad[self.class] * c.rate as u64
+            satd_about(s, src.stride, from.0, from.1, w, h) as u64 * 16384 + f.lambda_sad[self.class] * c.rate as u64
         }
     }
 
@@ -442,10 +442,10 @@ impl<P: Pixel> Searcher<P> {
                 let at = to.offset((m.row as isize >> 3) * rec.stride as isize + (m.col as isize >> 3));
                 let (fx, fy) = (m.col as usize & 7, m.row as usize & 7);
                 let d = if fx | fy == 0 {
-                    satd(s, src.stride, at, rec.stride, w, h)
+                    satd_about(s, src.stride, at, rec.stride, w, h)
                 } else {
                     bilinear(at, rec.stride, buffer, w, h, fx, fy);
-                    satd(s, src.stride, buffer, Y, w, h)
+                    satd_about(s, src.stride, buffer, Y, w, h)
                 };
                 d as u64 * 16384 + ls * mv_bits(f, m, best) as u64
             };

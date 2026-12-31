@@ -145,6 +145,24 @@ pub unsafe fn satd<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: 
     sum
 }
 
+/// [`satd`], for blocks of 32x32 and more from every other 8x8 block of it.
+#[inline]
+pub unsafe fn satd_about<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
+    // SAFETY: by the caller.
+    unsafe {
+        if w < 32 || h < 32 {
+            return satd(a, sa, b, sb, w, h);
+        }
+        let mut sum = 0;
+        for y in (0..h).step_by(8) {
+            for x in (y & 8..w).step_by(16) {
+                sum += satd(a.add(y * sa + x), sa, b.add(y * sb + x), sb, 8, 8);
+            }
+        }
+        2 * sum
+    }
+}
+
 #[inline(always)]
 unsafe fn satd8<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize) -> u32 {
     let mut r = [[0i16; 8]; 8];
