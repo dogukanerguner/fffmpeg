@@ -1918,16 +1918,12 @@ mod tests {
         }
     }
 
-    /// Pictures that come from the decoder with the decisions of their stream
-    /// ([`fffmpeg_core::hints`]): without `guided` they change nothing, with it the stream is
-    /// another one that the decoder reproduces as well, and hints of another picture size are
-    /// passed over.
-    #[test]
-    fn guided_by_the_source_stream() {
+    /// The pictures of a stream of ours with these options as the decoder gives them out,
+    /// with hints.
+    fn decoded_with_hints(w: usize, h: usize, n: usize, opts: &[(&str, &str)]) -> Vec<VideoFrame> {
         use fffmpeg_core::Decoder;
-        let (w, h, n) = (96, 80, 16);
         // The source stream, one packet per picture.
-        let mut enc = H264Encoder::new(&config(w, h, &[("preset", "medium"), ("crf", "24"), ("refs", "3")])).unwrap();
+        let mut enc = H264Encoder::new(&config(w, h, opts)).unwrap();
         let mut dec = fffmpeg_h264::H264Decoder::with_threads(&CodecParameters::new(CodecId::H264), 1).unwrap();
         dec.set_hints(true);
         let mut frames = Vec::new();
@@ -1953,6 +1949,19 @@ mod tests {
         for (i, f) in frames.iter_mut().enumerate() {
             f.pts = Some(i as i64);
             f.time_base = Rational::new(1, 25);
+        }
+        frames
+    }
+
+    /// Pictures that come from the decoder with the decisions of their stream
+    /// ([`fffmpeg_core::hints`]): without `guided` they change nothing, with it the stream is
+    /// another one that the decoder reproduces as well, and hints of another picture size are
+    /// passed over.
+    #[test]
+    fn guided_by_the_source_stream() {
+        let (w, h, n) = (96, 80, 16);
+        let frames = decoded_with_hints(w, h, n, &[("preset", "medium"), ("crf", "24"), ("refs", "3")]);
+        for f in &frames {
             let g = f.hints.as_ref().expect("the decoder was asked for hints");
             assert_eq!((g.mb_w, g.mb_h, g.mb_type.len()), (6, 5, 30));
             assert!(g.pict_type != 0);
@@ -1975,7 +1984,7 @@ mod tests {
             // Not asked for: the hints are not looked at.
             assert!(encode_pictures(w, h, frames.iter().cloned(), &base).0 == plain, "{preset}: hints without guided");
             let mut differs = false;
-            for guided in ["1", "3", "67", "127", "1623"] {
+            for guided in ["1", "3", "67", "127", "auto"] {
                 let mut o = base.to_vec();
                 o.push(("guided", guided));
                 let (data, meta) = encode_pictures(w, h, frames.iter().cloned(), &o);
@@ -1985,6 +1994,9 @@ mod tests {
                 assert!(encode_pictures(w, h, bare(), &o).0 == plain, "{preset}: guided without hints");
             }
             assert!(differs, "{preset}: guidance does something");
+            let mut o = base.to_vec();
+            o.push(("guided", "off"));
+            assert!(encode_pictures(w, h, frames.iter().cloned(), &o).0 == plain, "{preset}: guided off");
             // Hints of pictures of another size.
             let odd = frames.iter().map(|f| {
                 let mut f = f.clone();
@@ -1997,6 +2009,21 @@ mod tests {
             o.push(("guided", "127"));
             assert!(encode_pictures(w, h, odd, &o).0 == plain, "{preset}: hints of another size");
         }
+    }
+
+    /// `-guided auto` takes the picture types of a coarse source, not those of a fine one: a
+    /// source of P pictures only costs more than our own structure.
+    #[test]
+    fn guided_types_have_to_pay() {
+        let (w, h, n) = (96, 80, 24);
+        let in_order = |source: &str, crf: &str, guided: &str| {
+            let frames = decoded_with_hints(w, h, n, &[("bf", "0"), ("crf", source)]);
+            let meta = encode_pictures(w, h, frames.into_iter(), &[("crf", crf), ("guided", guided)]).1;
+            meta.windows(2).all(|p| p[1].0 > p[0].0)
+        };
+        assert!(!in_order("44", "14", "off"), "B pictures of our own");
+        assert!(in_order("44", "14", "auto"), "a coarse source is followed");
+        assert!(!in_order("14", "34", "auto"), "a fine one is not");
     }
 
     /// Fades to black and white and back, coded with explicit weights: the decoder agrees

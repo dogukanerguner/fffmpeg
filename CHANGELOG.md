@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `-c:v libfffh264 -guided auto`: an H.264 source's motion vectors, partitions, references and picture types guide the encoder in a transcode without scaling. On 18 clips it took
+  0.90 times the instructions with `medium` and 0.84 times with `slow` (medians), at 2 to 3 % fewer bits for the same quality; no gain in time with `veryfast`. Off by default.
+
 ## 1.2.0 — 2026-12-31
 
 - `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when

@@ -6468,7 +6468,7 @@ fn run_plan(
                     // The hints of the source stream are about its pictures: a filter that makes
                     // others of them (another size, another time, other content) ends that.
                     if enc.name == "libfffh264"
-                        && options.get("guided").is_some_and(|v| v != "0")
+                        && options.get("guided").is_some_and(|v| !matches!(v, "0" | "off"))
                         && graph_jobs[graph].graph.only_formats()
                     {
                         if let Some(src) = graph_src[graph] {

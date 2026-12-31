@@ -256,7 +256,7 @@ pub struct Params {
     pub verify: bool,
     /// Write the reconstructed pictures (display order) to this file.
     pub dump_recon: Option<String>,
-    /// What is taken from the hints of the source stream, when the frames carry any
+    /// What is taken from the hints of the source stream (`guided`), when the frames carry any
     /// ([`fffmpeg_core::hints`]): a sum of the `GUIDE_*` flags. 0: nothing, the frames'
     /// hints are not looked at.
     pub guided: u32,
@@ -312,6 +312,10 @@ pub const GUIDE_INTER_SKIP: u32 = 512;
 /// pictures that are no references here, only the vectors ([`GUIDE_MV`]) are used: the rest
 /// says nothing about it.
 pub const GUIDE_FIT: u32 = 1024;
+/// `-guided auto`: the combination that was measured (docs/COMMAND-LINE.md). No clip of the
+/// confirmation set took more bits at equal quality over CRF 20 to 32 than +1.5 %.
+pub const GUIDE_AUTO: u32 =
+    GUIDE_MV | GUIDE_QUICK | GUIDE_PART | GUIDE_TYPES | GUIDE_REFS | GUIDE_INTER_SKIP | GUIDE_FIT;
 
 impl Params {
     /// `QpBdOffset`: how far quantisers go below 0.
@@ -965,7 +969,14 @@ impl Params {
         }
         p.verify = flag(o, &["verify"])?.unwrap_or(false);
         p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
-        p.guided = num(o, &["guided"])?.unwrap_or(0);
+        p.guided = match opt(o, &["guided"]) {
+            None | Some("off") => 0,
+            Some("auto") => GUIDE_AUTO,
+            // A sum of flags, for experiments.
+            Some(v) => v
+                .parse()
+                .map_err(|_| Error::arg(format!("libfffh264: invalid value '{v}' for option 'guided' (auto, off)")))?,
+        };
         p.sps_id = num::<u32>(o, &["sps-id"])?.unwrap_or(0);
         p.pps_id = num::<u32>(o, &["pps-id"])?.unwrap_or(0);
         if p.sps_id > 31 || p.pps_id > 255 {
