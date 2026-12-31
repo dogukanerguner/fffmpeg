@@ -1,5 +1,6 @@
 //! What the compiler does not find by itself.
 #![allow(unsafe_code)]
+use crate::code::Quantiser;
 
 /// Transpose a block.
 #[inline(always)]
@@ -189,8 +190,93 @@ pub fn inverse(coeffs: &[i16; 64], d: &crate::idct::Depth, out: &mut [u8], strid
     }
 }
 
+/// Divide coefficients by their step sizes: `(|c| + bias) / step` with the sign of `c`.
+#[inline(always)]
+pub fn quantise(coeffs: &[i16], q: &Quantiser, out: &mut [i16]) {
+    let blocks = coeffs.len() / 64;
+    if blocks == 0 {
+        return;
+    }
+    let runs = coeffs.chunks_exact(blocks).zip(out.chunks_exact_mut(blocks));
+    for (n, (from, to)) in runs.enumerate().take(64) {
+        let (recip, bias) = (u32::from(q.recip[n]), q.bias[n]);
+        for (c, to) in from.iter().zip(to) {
+            let v = u32::from(c.unsigned_abs().wrapping_add(bias)) * recip >> 16;
+            let v = (v as u16 >> q.shift) as i16;
+            *to = if *c < 0 { v.wrapping_neg() } else { v };
+        }
+    }
+}
+
+/// How many of the levels are not zero, and how many binary digits they have together. `first`
+/// blocks; the coefficients are those from the second place on.
+#[inline(always)]
+pub fn measure(coeffs: &[i16], q: &Quantiser, blocks: usize) -> (u32, u32) {
+    let (mut count, mut digits) = (0u32, 0u32);
+    if blocks == 0 {
+        return (0, 0);
+    }
+    for (n, from) in coeffs.chunks_exact(blocks).enumerate().take(63) {
+        let (recip, bias) = (u32::from(q.recip[n + 1]), q.bias[n + 1]);
+        let (mut c1, mut d1) = (0u16, 0u16);
+        for c in from {
+            let v = u32::from(c.unsigned_abs().wrapping_add(bias)) * recip >> 16;
+            let d = 16 - (v as u16 >> q.shift).leading_zeros() as u16;
+            c1 += u16::from(d != 0);
+            d1 += d;
+        }
+        count += u32::from(c1);
+        digits += u32::from(d1);
+    }
+    (count, digits)
+}
+
+/// A bit for each level that is not zero, the first one lowest.
+#[inline(always)]
+pub fn not_zero(levels: &[i16; 64]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON belongs to every AArch64 processor; the loads are inside the array.
+    unsafe {
+        use std::arch::aarch64::*;
+        let bits = vld1q_u8([1u8, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let two = |i: usize| {
+            let (a, b) = (vld1q_s16(levels[i * 16..][..8].as_ptr()), vld1q_s16(levels[i * 16 + 8..][..8].as_ptr()));
+            let (a, b) = (vtstq_s16(a, a), vtstq_s16(b, b));
+            vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b)), bits)
+        };
+        let (a, b) = (vpaddq_u8(two(0), two(1)), vpaddq_u8(two(2), two(3)));
+        let v = vpaddq_u8(a, b);
+        let v = vpaddq_u8(v, v);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(v))
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 belongs to every x86-64 processor; the loads are inside the array.
+    unsafe {
+        use std::arch::x86_64::*;
+        let zero = _mm_setzero_si128();
+        let two = |i: usize| {
+            let load = |at: usize| _mm_cmpeq_epi16(_mm_loadu_si128(levels[at..][..8].as_ptr().cast()), zero);
+            u64::from(_mm_movemask_epi8(_mm_packs_epi16(load(i * 16), load(i * 16 + 8))) as u32)
+        };
+        !(two(0) | two(1) << 16 | two(2) << 32 | two(3) << 48)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    levels.iter().enumerate().fold(0, |m, (i, &v)| m | u64::from(v != 0) << i)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn places_of_levels() {
+        for i in 0..64 {
+            let mut l = [0; 64];
+            l[i] = -3;
+            l[63 - i] = 256;
+            assert_eq!(super::not_zero(&l), 1 << i | 1 << (63 - i));
+        }
+        assert_eq!(super::not_zero(&[0; 64]), 0);
+    }
+
     #[test]
     fn transposed() {
         let mut m: [[i16; 8]; 8] = std::array::from_fn(|i| std::array::from_fn(|j| (i * 8 + j) as i16));
