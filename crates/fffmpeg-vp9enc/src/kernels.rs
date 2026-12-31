@@ -201,6 +201,22 @@ pub unsafe fn bilinear<P: Pixel>(a: *const P, sa: usize, to: *mut P, w: usize, h
     }
 }
 
+/// The mean of two blocks, both with rows 64 apart, into the first.
+#[inline]
+pub unsafe fn average<P: Pixel>(a: *mut P, b: *const P, w: usize, h: usize) {
+    for y in 0..h {
+        for x in (0..w).step_by(8) {
+            // SAFETY: by the caller.
+            unsafe {
+                let (p, q) = (&mut *a.add(y * 64 + x).cast::<[P; 8]>(), &*b.add(y * 64 + x).cast::<[P; 8]>());
+                for i in 0..8 {
+                    p[i] = P::new((p[i].int() + q[i].int() + 1) >> 1);
+                }
+            }
+        }
+    }
+}
+
 /// Sum and sum of squares, for the variance of 8x8 samples.
 #[inline]
 pub unsafe fn moments8<P: Pixel>(a: *const P, sa: usize) -> (u32, u32) {

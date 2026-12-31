@@ -14,10 +14,12 @@ use fffmpeg_vp9::mvpred::mode_type;
 use fffmpeg_vp9::parse::{filter_levels, quantizers, Above};
 use fffmpeg_vp9::picture::Progress;
 use fffmpeg_vp9::pixel::Pixel;
-use fffmpeg_vp9::tables::AC_QLOOKUP;
 use fffmpeg_vp9::probs::{CompressedInfo, Counts, Modes, Probs, ReferenceMode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// What a class of superblocks differs by from the next: the logarithm of a step.
+const CLASS: f32 = 0.15;
 
 /// How a frame is to be coded.
 #[derive(Clone, Debug)]
@@ -37,7 +39,7 @@ pub struct Plan {
     /// Factor for the worth of a bit.
     pub lambda: f64,
     pub color: (u8, bool),
-    /// For every 16x16 samples how much finer they should be: the logarithm of the step.
+    /// For every 16x16 samples how much more they matter than the average, as the logarithm of a step.
     pub finer: Option<Vec<f32>>,
 }
 
@@ -125,59 +127,22 @@ impl<P: Pixel> Coder<P> {
         p
     }
 
-    /// Puts the superblocks into segments with quantizers of their own.
-    fn segments(&self, h: &mut FrameHeader, finer: &[f32]) -> Vec<u8> {
+    /// Puts the superblocks into eight classes by how much they matter to other pictures.
+    fn classes(&self, finer: &[f32]) -> Vec<u8> {
         let (cols, rows) = (self.width.div_ceil(16), self.height.div_ceil(16));
-        let (sb_cols, sb_rows) = (cols.div_ceil(4), rows.div_ceil(4));
-        let mut wanted = Vec::with_capacity(sb_cols * sb_rows);
-        for r in 0..sb_rows {
-            for c in 0..sb_cols {
+        let mut map = Vec::new();
+        for r in (0..rows).step_by(4) {
+            for c in (0..cols).step_by(4) {
                 let (mut sum, mut n) = (0.0, 0);
-                for y in 4 * r..(4 * r + 4).min(rows) {
-                    for x in 4 * c..(4 * c + 4).min(cols) {
+                for y in r..(r + 4).min(rows) {
+                    for x in c..(c + 4).min(cols) {
                         sum += finer[y * cols + x];
                         n += 1;
                     }
                 }
-                wanted.push((sum / n as f32).clamp(-0.6, 0.6));
+                map.push((sum / n as f32 / CLASS + 4.0).round().clamp(0.0, 7.0) as u8);
             }
         }
-        let table = &AC_QLOOKUP[0];
-        let base = h.quant.base as usize;
-        // eight steps, a tenth of an octave apart or more
-        let least = wanted.iter().copied().fold(f32::MAX, f32::min);
-        let most = wanted.iter().copied().fold(f32::MIN, f32::max);
-        if most - least < 0.1 {
-            return Vec::new();
-        }
-        let unit = ((most - least) / 7.0).max(0.1);
-        let mut deltas = [0i16; 8];
-        for (i, d) in deltas.iter_mut().enumerate() {
-            let step = table[base] as f32 * (-(least + unit * i as f32)).exp2();
-            let q = table.iter().position(|s| *s as f32 >= step).unwrap_or(255).max(1);
-            *d = q as i16 - base as i16;
-        }
-        let map: Vec<u8> = wanted.iter().map(|w| (((w - least) / unit).round() as u8).min(7)).collect();
-        let mut count = [0u32; 8];
-        map.iter().for_each(|s| count[*s as usize] += 1);
-        let p = |a: u32, b: u32| if a + b == 0 { 255 } else { (256 * a / (a + b)).clamp(1, 255) as u8 };
-        let two = |i: usize| count[i] + count[i + 1];
-        h.seg = Segmentation {
-            enabled: true,
-            update_map: true,
-            tree_probs: [
-                p(two(0) + two(2), two(4) + two(6)),
-                p(two(0), two(2)),
-                p(two(4), two(6)),
-                p(count[0], count[1]),
-                p(count[2], count[3]),
-                p(count[4], count[5]),
-                p(count[6], count[7]),
-            ],
-            features: deltas.map(|d| [(d != 0).then_some(d), None, None, None]),
-            pred_probs: [255; 3],
-            ..Segmentation::default()
-        };
         map
     }
 
@@ -221,7 +186,7 @@ impl<P: Pixel> Coder<P> {
     /// Codes a picture, whose border is filled.
     pub fn encode(&mut self, plan: &Plan, src: &Pic<P>) -> Coded<P> {
         let mut h = self.header(plan);
-        let map = plan.finer.as_ref().map_or(Vec::new(), |f| self.segments(&mut h, f));
+        let classes = plan.finer.as_ref().map_or(Vec::new(), |f| self.classes(f));
         let independent = h.independent();
         if independent {
             self.contexts = std::array::from_fn(|_| Probs::default());
@@ -237,9 +202,12 @@ impl<P: Pixel> Coder<P> {
         let use_prev = self.last_shown && !h.error_resilient && !h.intra();
         let prev = self.last_grid.take().filter(|_| use_prev);
         let costs = Costs::new(&start, h.intra(), self.bit_depth);
-        let steps = quantizers(&h);
-        let step = steps[0][0][1] as f64 / 8.0;
-        let lambda = steps.map(|s| (s[0][1] as f64 / 8.0).powi(2) * plan.lambda).map(|l| l.max(0.001));
+        let steps = quantizers(&h)[0];
+        let step = steps[0][1] as f64 / 8.0;
+        let lambda: [f64; 8] = std::array::from_fn(|c| {
+            let finer = if classes.is_empty() { 0.0 } else { (c as f64 - 4.0) * CLASS as f64 };
+            (step * step * plan.lambda * (-2.0 * finer).exp2()).max(0.001)
+        });
         let refs: [Option<Arc<Pic<P>>>; 4] = std::array::from_fn(|i| {
             (i > 0 && !plan.key && plan.usable[i - 1]).then(|| self.slots[plan.refs[i - 1] as usize].clone()).flatten()
         });
@@ -253,10 +221,10 @@ impl<P: Pixel> Coder<P> {
             src,
             rec: &rec,
             refs: std::array::from_fn(|i| refs[i].as_deref()),
-            quant: steps.map(|s| s.map(Quantizer::new)),
+            quant: steps.map(Quantizer::new),
             lambda: lambda.map(Lambda::new),
             lambda_sad: lambda.map(|l| (l.sqrt() * 64.0).round().max(1.0) as u64),
-            segments: &map,
+            classes: &classes,
             effort: self.effort,
         };
         let counts = self.search(&shared);

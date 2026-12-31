@@ -156,6 +156,7 @@ macro_rules! lane {
 }
 
 lane!(
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     /// For samples of 8 bits: products fit in 32 bits.
     Narrow,
     i32
@@ -169,8 +170,12 @@ lane!(
 /// Eight at a time for samples of 8 bits.
 #[cfg(target_arch = "aarch64")]
 type Eight = crate::neon::Short;
+#[cfg(target_arch = "aarch64")]
+type Quad = crate::neon::Four;
 #[cfg(not(target_arch = "aarch64"))]
 type Eight = Narrow<8>;
+#[cfg(not(target_arch = "aarch64"))]
+type Quad = Narrow<4>;
 
 const SINPI: [i32; 4] = [5283, 9929, 13377, 15212];
 
@@ -214,7 +219,7 @@ fn pass<L: Lane, const N: usize>(
 }
 
 #[inline(always)]
-fn inverse<L: Lane, P: Pixel, const N: usize>(
+fn inverse<L: Lane, P: Pixel, const N: usize, const M: usize>(
     coefs: &mut [i32],
     rows: usize,
     cols: usize,
@@ -225,8 +230,8 @@ fn inverse<L: Lane, P: Pixel, const N: usize>(
     row_f: impl Fn(&mut [L; N], usize),
     col_f: impl Fn(&mut [L; N], usize),
 ) {
-    // rows of `N` numbers, `L::N` in one
-    let mut tmp = [L::zero(); 32 * 32 / 4];
+    // rows of `N` numbers, `L::N` in one: `M` of them
+    let mut tmp = [L::zero(); M];
     let wide = N / L::N;
     let mut v = [L::zero(); N];
     for at in (0..rows).step_by(L::N) {
@@ -290,7 +295,7 @@ pub unsafe fn inverse_add<P: Pixel>(
     if P::DEEP {
         typed::<Deep<4>, Deep<8>, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     } else {
-        typed::<Narrow<4>, Eight, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
+        typed::<Quad, Eight, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     }
 }
 
@@ -306,20 +311,21 @@ fn typed<L4: Lane, L8: Lane, P: Pixel>(
     max: i32,
 ) {
     macro_rules! go {
-        ($l:ty, $n:literal, $shift:literal, $dct:expr, $adst:expr) => {{
+        ($l:ty, $n:literal, $m:literal, $shift:literal, $dct:expr, $adst:expr) => {{
             let (dct, adst) = ($dct, $adst);
             match tx_type {
-                0 => inverse::<$l, P, $n>(coefs, rows, cols, $shift, dst, stride, max, dct, dct),
-                1 => inverse::<$l, P, $n>(coefs, rows, cols, $shift, dst, stride, max, dct, adst),
-                2 => inverse::<$l, P, $n>(coefs, rows, cols, $shift, dst, stride, max, adst, dct),
-                _ => inverse::<$l, P, $n>(coefs, rows, cols, $shift, dst, stride, max, adst, adst),
+                0 => inverse::<$l, P, $n, $m>(coefs, rows, cols, $shift, dst, stride, max, dct, dct),
+                1 => inverse::<$l, P, $n, $m>(coefs, rows, cols, $shift, dst, stride, max, dct, adst),
+                2 => inverse::<$l, P, $n, $m>(coefs, rows, cols, $shift, dst, stride, max, adst, dct),
+                _ => inverse::<$l, P, $n, $m>(coefs, rows, cols, $shift, dst, stride, max, adst, adst),
             }
         }};
     }
     match tx {
-        0 => go!(L4, 4, 4, |x: &mut [L4; 4], _| idct4(x), |x: &mut [L4; 4], _| iadst4(x)),
+        0 => go!(L4, 4, 4, 4, |x: &mut [L4; 4], _| idct4(x), |x: &mut [L4; 4], _| iadst4(x)),
         1 => go!(
             L8,
+            8,
             8,
             5,
             |x: &mut [L8; 8], known: usize| if known <= 4 { idct8_4(x) } else { idct8(x) },
@@ -328,6 +334,7 @@ fn typed<L4: Lane, L8: Lane, P: Pixel>(
         2 => go!(
             L8,
             16,
+            32,
             6,
             |x: &mut [L8; 16], known: usize| if known <= 4 {
                 idct16_4(x)
@@ -348,7 +355,7 @@ fn typed<L4: Lane, L8: Lane, P: Pixel>(
                     idct32(x)
                 }
             };
-            inverse::<L8, P, 32>(coefs, rows, cols, 6, dst, stride, max, dct, dct)
+            inverse::<L8, P, 32, 128>(coefs, rows, cols, 6, dst, stride, max, dct, dct)
         }
     }
 }
@@ -393,7 +400,7 @@ pub unsafe fn inverse_wht_add<P: Pixel>(coefs: &mut [i32; 1024], dst: *mut P, st
 /// quantizers are for (32x32: twice that, as the decoder halves).
 pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, deep: bool) {
     #[inline(always)]
-    fn two_d<L: Lane, const N: usize>(
+    fn two_d<L: Lane, const N: usize, const M: usize>(
         residual: &[i16],
         coefs: &mut [i32],
         up: i32,
@@ -402,7 +409,7 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
         col_f: impl Fn(&mut [L; N]),
         row_f: impl Fn(&mut [L; N]),
     ) {
-        let mut tmp = [L::zero(); 32 * 32 / 4];
+        let mut tmp = [L::zero(); M];
         let wide = N / L::N;
         let mut v = [L::zero(); N];
         for at in (0..N).step_by(L::N) {
@@ -435,26 +442,26 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
     #[inline(always)]
     fn typed<L4: Lane, L8: Lane>(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize) {
         macro_rules! go {
-            ($l:ty, $n:literal, $up:expr, $mid:expr, $down:expr, $dct:expr, $adst:expr) => {
+            ($l:ty, $n:literal, $m:literal, $up:expr, $mid:expr, $down:expr, $dct:expr, $adst:expr) => {
                 match tx_type {
-                    0 => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $dct, $dct),
-                    1 => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $adst, $dct),
-                    2 => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $dct, $adst),
-                    _ => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $adst, $adst),
+                    0 => two_d::<$l, $n, $m>(residual, coefs, $up, $mid, $down, $dct, $dct),
+                    1 => two_d::<$l, $n, $m>(residual, coefs, $up, $mid, $down, $adst, $dct),
+                    2 => two_d::<$l, $n, $m>(residual, coefs, $up, $mid, $down, $dct, $adst),
+                    _ => two_d::<$l, $n, $m>(residual, coefs, $up, $mid, $down, $adst, $adst),
                 }
             };
         }
         match tx {
-            0 => go!(L4, 4, 4, 0, -2, fdct4, fadst4),
-            1 => go!(L8, 8, 2, 0, -1, fdct8, fadst8),
-            2 => go!(L8, 16, 2, -2, 0, fdct16, fadst16),
-            _ => two_d::<L8, 32>(residual, coefs, 2, -4, 0, fdct32, fdct32),
+            0 => go!(L4, 4, 4, 4, 0, -2, fdct4, fadst4),
+            1 => go!(L8, 8, 8, 2, 0, -1, fdct8, fadst8),
+            2 => go!(L8, 16, 32, 2, -2, 0, fdct16, fadst16),
+            _ => two_d::<L8, 32, 128>(residual, coefs, 2, -4, 0, fdct32, fdct32),
         }
     }
     if deep {
         typed::<Deep<4>, Deep<8>>(residual, coefs, tx, tx_type)
     } else {
-        typed::<Narrow<4>, Eight>(residual, coefs, tx, tx_type)
+        typed::<Quad, Eight>(residual, coefs, tx, tx_type)
     }
 }
 

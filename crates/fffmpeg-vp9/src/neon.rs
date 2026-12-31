@@ -130,6 +130,100 @@ impl Lane for Short {
     }
 }
 
+/// Four of [`Short`].
+#[derive(Clone, Copy)]
+pub struct Four(int16x4_t);
+
+// SAFETY of all blocks here that do not say more: as above.
+impl Lane for Four {
+    type W = int32x4_t;
+    const N: usize = 4;
+    #[inline(always)]
+    fn zero() -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vdup_n_s16(0) })
+    }
+    #[inline(always)]
+    fn load(from: &[i32]) -> Self {
+        assert!(from.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        Four(unsafe { vmovn_s32(vld1q_s32(from.as_ptr())) })
+    }
+    #[inline(always)]
+    fn store(self, to: &mut [i32]) {
+        assert!(to.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        unsafe { vst1q_s32(to.as_mut_ptr(), vmovl_s16(self.0)) }
+    }
+    #[inline(always)]
+    fn load_short(from: &[i16]) -> Self {
+        assert!(from.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        Four(unsafe { vld1_s16(from.as_ptr()) })
+    }
+    #[inline(always)]
+    fn shift(self, left: i32) -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vrshl_s16(self.0, vdup_n_s16(left as i16)) })
+    }
+    #[inline(always)]
+    fn turn(v: &mut [Self]) {
+        let r: &mut [Self; 4] = v.try_into().unwrap();
+        // SAFETY: as above.
+        unsafe {
+            let two = |a: Four, b: Four| (vreinterpret_s32_s16(vtrn1_s16(a.0, b.0)), vreinterpret_s32_s16(vtrn2_s16(a.0, b.0)));
+            let ((a, b), (c, d)) = (two(r[0], r[1]), two(r[2], r[3]));
+            let four = |v| Four(vreinterpret_s16_s32(v));
+            *r = [four(vtrn1_s32(a, c)), four(vtrn1_s32(b, d)), four(vtrn2_s32(a, c)), four(vtrn2_s32(b, d))];
+        }
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vadd_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vsub_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vneg_s16(self.0) })
+    }
+    #[inline(always)]
+    fn mul(self, c: i32) -> int32x4_t {
+        // SAFETY: as above.
+        unsafe { vmull_n_s16(self.0, c as i16) }
+    }
+    #[inline(always)]
+    fn dot(a: Self, c: i32, b: Self, s: i32) -> int32x4_t {
+        // SAFETY: as above.
+        unsafe { vmlal_n_s16(a.mul(c), b.0, s as i16) }
+    }
+    #[inline(always)]
+    fn wadd(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+        // SAFETY: as above.
+        unsafe { vaddq_s32(a, b) }
+    }
+    #[inline(always)]
+    fn wsub(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+        // SAFETY: as above.
+        unsafe { vsubq_s32(a, b) }
+    }
+    #[inline(always)]
+    fn wneg(a: int32x4_t) -> int32x4_t {
+        // SAFETY: as above.
+        unsafe { vnegq_s32(a) }
+    }
+    #[inline(always)]
+    fn round(a: int32x4_t) -> Self {
+        // SAFETY: as above.
+        Four(unsafe { vrshrn_n_s32::<14>(a) })
+    }
+}
+
 /// [`Pixel::taps`] for 16 or 8 bytes. The filters that are not a copy have taps of 8 bits.
 ///
 /// # Safety

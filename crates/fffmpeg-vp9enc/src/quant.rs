@@ -101,72 +101,87 @@ pub fn quantize(
     }) else {
         return none;
     };
-    let mut ctx = ctx;
+    let mut row = &table[0][ctx.min(5)];
     let mut check = 1;
     // the cost of all up to here less the error if they were zero, and at the best end so far
     let mut run = 0i64;
     let mut best = lambda.rate(none.rate) as i64;
-    let mut best_rate = none.rate;
-    let mut best_dist = 0i64;
+    let mut found = (none.rate, 0i64, 0usize);
     let mut rate = 0u32;
     let mut gain = 0i64;
-    let mut count = 0;
-    let w_cache = &mut w.cache;
+    let cache = &mut w.cache;
+    let levels = &mut w.levels;
     for i in 0..=last {
         let e = &scan[i];
         let pos = e.pos as usize & (n - 1);
         if i > 0 {
-            ctx = (1 + w_cache[e.near[0] as usize & 1023] + w_cache[e.near[1] as usize & 1023]) as usize >> 1;
+            let ctx = (1 + cache[e.near[0] as usize & 1023] + cache[e.near[1] as usize & 1023]) as usize >> 1;
+            row = &table[band(tx, i)][ctx.min(5)];
+            // the block may end behind a coefficient that is not zero
+            if check == 1 {
+                let end = row[1][END] as u32;
+                let j = run + lambda.rate(end) as i64;
+                if j < best {
+                    best = j;
+                    found = (rate + end, gain, i);
+                }
+            }
         }
-        let row = &table[band(tx, i)][ctx.min(5)][check];
         let k = (i > 0) as usize;
         let c = coefs[pos];
         let m = c.unsigned_abs();
-        let step = q.step[k] as u32;
-        let zero_rate = row[0] as u32;
-        let mut choice = (0u32, zero_rate, 0i64);
-        let mut cost = lambda.rate(zero_rate) as i64;
+        let zero_rate = row[check][0] as u32;
+        let zero_cost = lambda.rate(zero_rate) as i64;
         if m as i32 > half[k] {
-            // rounded to the nearest
+            // rounded to the nearest, or the next smaller one where that was upwards
+            let step = q.step[k] as u32;
             let x = ((((m as u64) << large) + (step >> 1) as u64) * q.inverse[k] as u64 >> 24) as u32;
             let x = if deep { x } else { x.min(q.most[k] << large) };
-            let square = (m as i64 * m as i64) << dist;
-            for v in [x, x.wrapping_sub(1)] {
-                if v == 0 || v > x {
-                    continue;
-                }
-                let r = row[token(v)] as u32 + costs.levels.of(v);
+            let of = |v: u32| {
+                let t = token(v);
+                let r = row[check][t] as u32 + costs.levels.of(v);
                 let d = m as i64 - (v as i64 * step as i64 >> large);
-                let g = ((d * d) << dist) - square;
-                let j = lambda.rate(r) as i64 + g;
-                if j < cost {
-                    cost = j;
-                    choice = (v, r, g);
+                // (d squared less m squared)
+                let g = ((d - m as i64) * (d + m as i64)) << dist;
+                (lambda.rate(r) as i64 + g, r, g, v)
+            };
+            let mut one = of(x.max(1));
+            if x > 1 && x as u64 * step as u64 > (m as u64) << large {
+                let two = of(x - 1);
+                if two.0 < one.0 {
+                    one = two;
                 }
             }
-        }
-        let (v, r, g) = choice;
-        run += cost;
-        rate += r;
-        gain += g;
-        w.levels[i] = if c < 0 { -(v as i32) } else { v as i32 };
-        w_cache[pos] = ENERGY[token(v)];
-        check = (v != 0) as usize;
-        if v != 0 {
-            let mut end = 0;
-            if i + 1 < n {
-                let e = &scan[i + 1];
-                let ctx =
-                    (1 + w_cache[e.near[0] as usize & 1023] + w_cache[e.near[1] as usize & 1023]) as usize >> 1;
-                end = table[band(tx, i + 1)][ctx.min(5)][1][END] as u32;
-            }
-            let j = run + lambda.rate(end) as i64;
-            if j < best {
-                (best, best_rate, best_dist, count) = (j, rate + end, gain, i + 1);
+            let (j, r, g, v) = one;
+            if j < zero_cost {
+                run += j;
+                rate += r;
+                gain += g;
+                levels[i] = if c < 0 { -(v as i32) } else { v as i32 };
+                cache[pos] = ENERGY[token(v)];
+                check = 1;
+                continue;
             }
         }
+        run += zero_cost;
+        rate += zero_rate;
+        levels[i] = 0;
+        cache[pos] = 0;
+        check = 0;
     }
-    Coded { count, rate: best_rate, dist: (zero as i64 + best_dist).max(0) as u64, zero }
+    if last + 1 < n {
+        let e = &scan[last + 1];
+        let ctx = (1 + cache[e.near[0] as usize & 1023] + cache[e.near[1] as usize & 1023]) as usize >> 1;
+        let end = table[band(tx, last + 1)][ctx.min(5)][1][END] as u32;
+        if check == 1 && run + (lambda.rate(end) as i64) < best {
+            found = (rate + end, gain, last + 1);
+        }
+    } else if check == 1 && run < best {
+        // (a full block has no end)
+        found = (rate, gain, n);
+    }
+    let (rate, gain, count) = found;
+    Coded { count, rate, dist: (zero as i64 + gain).max(0) as u64, zero }
 }
 
 /// Without any loss: the coefficients of the lossless transform, which are multiples of the step.

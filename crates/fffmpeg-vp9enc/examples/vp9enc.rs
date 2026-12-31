@@ -29,6 +29,7 @@ fn main() {
     let effort = Effort {
         range: num("range", of.range as f64) as u8,
         drop: [num("drop", of.drop[0] as f64) as u64, num("dropall", of.drop[1] as f64) as u64],
+        close: num("close", of.close as f64) as u64,
         enough: num("enough", of.enough as f64) as u64,
         finalists: num("finalists", of.finalists as f64) as usize,
         tx_depth: num("tx", of.tx_depth as f64) as u8,

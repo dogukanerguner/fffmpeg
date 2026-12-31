@@ -41,6 +41,30 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     })
 }
 
+/// The level a decoder needs for a size and rate (annex A), as the MP4 container counts them. What the
+/// bitrate asks for is not known in advance.
+fn level(width: usize, height: usize, fps: f64) -> i32 {
+    const LEVELS: [(i32, u64, u64); 14] = [
+        (10, 829_440, 36_864),
+        (11, 2_764_800, 73_728),
+        (20, 4_608_000, 122_880),
+        (21, 9_216_000, 245_760),
+        (30, 20_736_000, 552_960),
+        (31, 36_864_000, 983_040),
+        (40, 83_558_400, 2_228_224),
+        (41, 160_432_128, 2_228_224),
+        (50, 311_951_360, 8_912_896),
+        (51, 588_251_136, 8_912_896),
+        (52, 1_176_502_272, 8_912_896),
+        (60, 1_176_502_272, 35_651_584),
+        (61, 2_353_004_544, 35_651_584),
+        (62, 4_706_009_088, 35_651_584),
+    ];
+    let size = (width.next_multiple_of(8) * height.next_multiple_of(8)) as u64;
+    let rate = (size as f64 * fps) as u64;
+    LEVELS.iter().find(|l| rate <= l.1 && size <= l.2).map_or(62, |l| l.0)
+}
+
 /// The rows of a plane, each with at least `width` samples of `bytes`.
 fn rows(p: &Plane, width: usize, height: usize, bytes: usize) -> Result<impl Iterator<Item = &[u8]>> {
     let n = width * bytes;
@@ -60,6 +84,7 @@ impl<P: Pixel> Vp9Encoder<P> {
         params.codec_tag = 0;
         params.pix_fmt = Some(format);
         params.profile = Some(if c.bit_depth > 8 { 2 } else { 0 });
+        params.level = Some(level(c.width, c.height, c.fps));
         params.extradata.clear();
         if let RateControl::Quality(_) | RateControl::Lossless = c.rate {
             params.bit_rate = 0;

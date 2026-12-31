@@ -73,13 +73,14 @@ impl<P: Pixel> Searcher<P> {
         let at = At { row: p.row, col: p.col, size: p.size };
         let refs = RefCosts::new(f, near);
         let range = Range::new(f.grid, p);
-        let ls = f.lambda_sad[p.segment as usize];
+        let ls = f.lambda_sad[self.class];
         let base = f.costs.skip[near.skip()][0] as u32 + f.costs.is_inter[near.is_inter()][1] as u32;
         let src = &f.src.planes[0];
         // SAFETY: inside the picture.
         let s = src.at(p.col * 8, p.row * 8);
         let mut known = [Known::default(); 4];
-        let mut list: Vec<Candidate> = Vec::with_capacity(24);
+        let mut list = std::mem::take(&mut self.list);
+        list.clear();
         // what the block around this one found
         let whole = self.ref_cost[p.depth];
         let limit = |percent: u64| {
@@ -101,7 +102,7 @@ impl<P: Pixel> Searcher<P> {
                 (k.near, k.ctx) = (best, ctx);
                 let modes = &f.costs.inter_mode[ctx];
                 let start = list.len();
-                let mut add = |s: &mut Self, mode: u8, mv: Mv, bits: u32| {
+                let mut add = |s: &mut Self, mode: u8, mv: Mv, bits: u32, cost: Option<u64>| {
                     if list[start..].iter().any(|c| c.mvs[0] == mv) {
                         return;
                     }
@@ -116,12 +117,15 @@ impl<P: Pixel> Searcher<P> {
                         rate,
                         cost: 0,
                     };
-                    c.cost = s.coarse(f, &c, p, src.stride, w, h);
+                    c.cost = match cost {
+                        Some(v) => v + ls * (rate - bits) as u64,
+                        None => s.coarse(f, &c, p, &range),
+                    };
                     list.push(c);
                 };
-                add(self, NEARESTMV, best[0], 0);
-                add(self, ZEROMV, Mv::ZERO, 0);
-                add(self, NEARMV, best[1], 0);
+                add(self, NEARESTMV, best[0], 0, None);
+                add(self, ZEROMV, Mv::ZERO, 0, None);
+                add(self, NEARMV, best[1], 0, None);
                 if whole[r as usize] > limit_new {
                     known[r as usize].new = Some(best[0]);
                     costs[r as usize] = list[start..].iter().map(|c| c.cost).min().unwrap_or(0);
@@ -129,11 +133,11 @@ impl<P: Pixel> Searcher<P> {
                 }
                 // what others found
                 let seeds = [best[0], best[1], Mv::ZERO, self.around[p.depth][r as usize]];
-                let mv = self.motion(f, pic, p, &range, &seeds, best[0], ls);
+                let (mv, cost) = self.motion(f, pic, p, &range, &seeds, best[0], ls);
                 self.around[p.depth][r as usize] = mv;
                 known[r as usize].new = Some(mv);
                 let bits = mv_bits(f, mv, best[0]);
-                add(self, NEWMV, mv, bits);
+                add(self, NEWMV, mv, bits, Some(cost));
                 costs[r as usize] = list[start..].iter().map(|c| c.cost).min().unwrap_or(0);
             }
             self.ref_cost[p.depth + 1] = costs;
@@ -177,68 +181,99 @@ impl<P: Pixel> Searcher<P> {
                             rate,
                             cost: 0,
                         };
-                        c.cost = self.coarse(f, &c, p, src.stride, w, h);
+                        c.cost = self.coarse(f, &c, p, &range);
                         list.push(c);
                     }
                 }
             }
-            let _ = s;
-            list.sort_by_key(|c| c.cost);
+            list.sort_unstable_by_key(|c| c.cost);
             let coarse = list.first().map_or(u64::MAX, |c| c.cost);
             // the best of them with every filter, then coded
             let filters = &f.costs.filter[near.filter()];
+            let mut chosen = 0;
             for (i, c) in list.iter().take(f.effort.finalists).enumerate() {
-                if i > 0 && c.cost / 5 > coarse / 4 {
+                if i > 0 && c.cost > coarse + coarse / 100 * f.effort.close {
                     break;
                 }
                 let mut c = *c;
-                let fractional = c.mvs.iter().any(|m| (m.row | m.col) & 7 != 0 || m.row & 15 != 0 || m.col & 15 != 0);
-                if fractional && f.h.filter == 4 {
-                    let mut least = c.cost + ls * filters[0] as u64;
-                    for v in 1..3u8 {
-                        let o = Candidate { filter: v, ..c };
-                        let cost = self.coarse(f, &o, p, src.stride, w, h) + ls * filters[v as usize] as u64;
-                        if cost < least {
-                            least = cost;
-                            c.filter = v;
-                        }
-                    }
-                } else if f.h.filter == 4 {
-                    // the cheapest
-                    c.filter = (0..3).min_by_key(|v| filters[*v as usize]).unwrap();
-                }
-                if f.h.filter == 4 {
-                    c.rate += filters[c.filter as usize] as u32;
-                } else {
+                let part = |m: &Mv| (m.row | m.col) & 15 != 0;
+                if f.h.filter < 4 {
                     c.filter = f.h.filter;
+                    compose(f, &c, p, 0, self.trial.samples.0[0].as_mut_ptr(), Y);
+                } else {
+                    if !c.mvs.iter().any(part) {
+                        // the cheapest
+                        c.filter = (0..3).min_by_key(|v| filters[*v as usize]).unwrap();
+                        compose(f, &c, p, 0, self.trial.samples.0[0].as_mut_ptr(), Y);
+                    } else if i > 0 {
+                        c.filter = chosen;
+                        compose(f, &c, p, 0, self.trial.samples.0[0].as_mut_ptr(), Y);
+                    } else {
+                        let mut least = u64::MAX;
+                        for v in 0..3u8 {
+                            let o = Candidate { filter: v, ..c };
+                            compose(f, &o, p, 0, self.pred.as_mut_ptr(), Y);
+                            let d = satd(s, src.stride, self.pred.as_ptr(), Y, w, h) as u64;
+                            let cost = d * 16384 + ls * filters[v as usize] as u64;
+                            if cost < least {
+                                least = cost;
+                                chosen = v;
+                                std::mem::swap(&mut self.pred, &mut self.trial.samples.0[0]);
+                            }
+                        }
+                        c.filter = chosen;
+                    }
+                    c.rate += filters[c.filter as usize] as u32;
                 }
                 self.fine(f, near, &c, p);
             }
+            self.list = list;
             coarse
         }
     }
 
-    /// Transformed difference and bits of a prediction of the luma.
-    unsafe fn coarse(&mut self, f: &Shared<P>, c: &Candidate, p: Place, stride: usize, w: usize, h: usize) -> u64 {
-        // SAFETY: by the caller.
+    /// Transformed difference and bits of a prediction of the luma, with a simple filter.
+    unsafe fn coarse(&mut self, f: &Shared<P>, c: &Candidate, p: Place, range: &Range) -> u64 {
+        let (w, h) = p.dims();
+        let src = &f.src.planes[0];
+        // SAFETY: by the caller; vectors in range lead into the border.
         unsafe {
-            let to = self.pred.as_mut_ptr();
-            compose(f, c, p, 0, to, Y);
-            let s = f.src.planes[0].at(p.col * 8, p.row * 8);
-            satd(s, stride, to, Y, w, h) as u64 * 16384 + f.lambda_sad[p.segment as usize] * c.rate as u64
+            let s = src.at(p.col * 8, p.row * 8);
+            let two = c.refs[1] > 0;
+            let mut from = (self.pred.as_ptr(), Y);
+            if range.has(c.mvs[0]) && (!two || range.has(c.mvs[1])) {
+                for list in 0..1 + two as usize {
+                    let rec = &f.refs[c.refs[list] as usize].unwrap().planes[0];
+                    let m = c.mvs[list];
+                    let at = rec.at(p.col * 8, p.row * 8) as *const P;
+                    let at = at.offset((m.row as isize >> 3) * rec.stride as isize + (m.col as isize >> 3));
+                    let (fx, fy) = (m.col as usize & 7, m.row as usize & 7);
+                    if !two && fx | fy == 0 {
+                        from = (at, rec.stride);
+                    } else if list == 0 {
+                        bilinear(at, rec.stride, self.pred.as_mut_ptr(), w, h, fx, fy);
+                    } else {
+                        let other = self.trial.samples.0[0].as_mut_ptr();
+                        bilinear(at, rec.stride, other, w, h, fx, fy);
+                        average(self.pred.as_mut_ptr(), other, w, h);
+                    }
+                }
+            } else {
+                compose(f, c, p, 0, self.pred.as_mut_ptr(), Y);
+            }
+            satd(s, src.stride, from.0, from.1, w, h) as u64 * 16384 + f.lambda_sad[self.class] * c.rate as u64
         }
     }
 
-    /// Codes a prediction, and keeps it if it is the best.
+    /// Codes a prediction, whose luma is in the trial, and keeps it if it is the best.
     unsafe fn fine(&mut self, f: &Shared<P>, near: &Neighbours, c: &Candidate, p: Place) {
-        let lambda = f.lambda[p.segment as usize];
+        let lambda = f.lambda[self.class];
         let skip = f.costs.skip[near.skip()];
         let fmt = f.h.format;
         let max = if f.modes.tx_mode == 0 { 0 } else { MAX_TX[p.size as usize].min(f.modes.tx_mode) };
         let uv_max = MAX_TX[SS_SIZE_LOOKUP[p.size as usize][fmt.sub_x as usize][fmt.sub_y as usize] as usize];
         let mut b = Block {
             size: p.size,
-            segment: p.segment,
             refs: c.refs,
             mode: c.mode,
             filter: c.filter,
@@ -247,16 +282,10 @@ impl<P: Pixel> Searcher<P> {
         };
         // SAFETY: by the caller, all of it.
         unsafe {
-            for plane in 0..3 {
-                let to = self.trial.samples.0[plane].as_mut_ptr();
-                compose(f, c, p, plane, to, STRIDE[plane]);
-            }
-            let e = Extent::of(f.h, &b, 0, p.row, p.col);
             let (w, h) = p.dims();
             let src = &f.src.planes[0];
             let s = src.at(p.col * 8, p.row * 8);
             residual(s, src.stride, self.trial.samples.0[0].as_ptr(), Y, w, h, &mut self.residual[..]);
-            let _ = e;
             // luma with several transform sizes
             let mut least = (u64::MAX, 0u8, 0u32, 0u64, 0u64);
             let mut kept: (Contexts, Vec<u16>, Vec<i32>) = (self.ctx, std::mem::take(&mut self.luma.counts), std::mem::take(&mut self.luma.levels));
@@ -297,6 +326,8 @@ impl<P: Pixel> Searcher<P> {
                 return;
             }
             for plane in 1..3 {
+                let to = self.trial.samples.0[plane].as_mut_ptr();
+                compose(f, c, p, plane, to, STRIDE[plane]);
                 let (r, d, z) = self.plane(f, &b, plane, p);
                 rate += r;
                 dist += d;
@@ -342,7 +373,7 @@ impl<P: Pixel> Searcher<P> {
         seeds: &[Mv],
         best: Mv,
         ls: u64,
-    ) -> Mv {
+    ) -> (Mv, u64) {
         let (w, h) = p.dims();
         let (src, rec) = (&f.src.planes[0], &pic.planes[0]);
         let (px, py) = (p.col * 8, p.row * 8);
@@ -465,7 +496,7 @@ impl<P: Pixel> Searcher<P> {
                     }
                 }
             }
-            now
+            (now, cost)
         }
     }
 }

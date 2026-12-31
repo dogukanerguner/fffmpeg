@@ -1,7 +1,7 @@
 //! Decides how a superblock is coded: partition, modes, vectors, transforms and coefficients, by what
 //! each costs in bits and in error.
 use crate::cost::Costs;
-use crate::kernels::{bilinear, residual, sad, satd, sse};
+use crate::kernels::{average, bilinear, residual, sad, satd, sse};
 use crate::pic::Pic;
 use crate::quant::{dequantize, exact, quantize, Lambda, Quantizer, Work, DIST};
 use crate::syntax::*;
@@ -24,6 +24,8 @@ mod inter;
 pub struct Effort {
     /// Predictions that are coded to compare them, after a coarse choice.
     pub finalists: usize,
+    /// Others than the best are coded if they seem worse by so many percent at most.
+    pub close: u64,
     /// Transform sizes below the largest that are tried.
     pub tx_depth: u8,
     /// Intra modes that are coded, on pictures without and with references.
@@ -50,6 +52,7 @@ impl Effort {
     pub fn of(speed: usize) -> Effort {
         Effort {
             finalists: [4, 3, 2, 2, 1][speed.min(4)],
+            close: [30, 25, 12, 8, 5][speed.min(4)],
             tx_depth: [2, 1, 1, 1, 0][speed.min(4)],
             intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
             halves: [2, 1, 1, 0][speed.min(3)],
@@ -75,14 +78,15 @@ pub struct Shared<'a, P> {
     pub rec: &'a Pic<P>,
     /// By reference from 1 on.
     pub refs: [Option<&'a Pic<P>>; 4],
-    /// By segment, luma or chroma.
-    pub quant: [[Quantizer; 2]; 8],
+    /// Luma, chroma.
+    pub quant: [Quantizer; 2],
+    /// The worth of a bit, by the class of the superblock.
     pub lambda: [Lambda; 8],
     /// For absolute differences: 64 times what a bit is worth.
     pub lambda_sad: [u64; 8],
     pub effort: Effort,
-    /// Of every superblock; empty: all 0.
-    pub segments: &'a [u8],
+    /// The class of every superblock; empty: all 0.
+    pub classes: &'a [u8],
 }
 
 const Y: usize = 64;
@@ -175,11 +179,14 @@ pub struct Searcher<P: Pixel> {
     trial: Box<Trial<P>>,
     /// The best luma of intra modes.
     luma: Box<Trial<P>>,
+    list: Vec<Candidate>,
     first_col: usize,
     /// Vectors found for the block around this one, by depth, reference.
     around: [[Mv; 4]; 6],
     /// What the references cost there, at the best.
     ref_cost: [[u64; 4]; 6],
+    /// Of this superblock.
+    class: usize,
     /// The smallest and largest size to try, log2 in units of 8 samples.
     sizes: (usize, usize),
 }
@@ -203,9 +210,11 @@ impl<P: Pixel> Default for Searcher<P> {
             best: Box::default(),
             trial: Box::default(),
             luma: Box::default(),
+            list: Vec::new(),
             first_col: 0,
             around: [[Mv::ZERO; 4]; 6],
             ref_cost: [[0; 4]; 6],
+            class: 0,
             sizes: (0, 3),
         }
     }
@@ -217,7 +226,6 @@ struct Place {
     row: usize,
     col: usize,
     size: u8,
-    segment: u8,
     /// How deep in the partition tree.
     depth: usize,
 }
@@ -242,9 +250,9 @@ impl<P: Pixel> Searcher<P> {
         self.first_col = cols.0;
         // SAFETY: by the caller.
         self.sizes = unsafe { likely_sizes(f, cols, row, col) };
-        let segment = f.segments.get(row / 8 * f.grid.cols.div_ceil(8) + col / 8).copied().unwrap_or(0);
+        self.class = f.classes.get(row / 8 * f.grid.cols.div_ceil(8) + col / 8).map_or(0, |c| *c as usize);
         // SAFETY: by the caller.
-        unsafe { self.node(f, cols, row, col, 3, segment, u64::MAX) }
+        unsafe { self.node(f, cols, row, col, 3, u64::MAX) }
     }
 
     fn save(&mut self, f: &Shared<P>, depth: usize, m: Mark, row: usize, col: usize) {
@@ -279,7 +287,6 @@ impl<P: Pixel> Searcher<P> {
         row: usize,
         col: usize,
         log2: usize,
-        segment: u8,
         limit: u64,
     ) -> u64 {
         let g = f.grid;
@@ -294,7 +301,7 @@ impl<P: Pixel> Searcher<P> {
         let mark = self.leaves.mark();
         let pctx = partition_context(&before.above_partition[col & 7..], &before.left_partition[row & 7..], log2);
         let costs = &f.costs.partition[pctx];
-        let lambda = f.lambda[segment as usize];
+        let lambda = f.lambda[self.class];
         let around = self.around[depth];
         // what a partition costs: at the edge of the picture there is less to choose from
         let price = |p: usize| match (has_rows, has_cols) {
@@ -309,7 +316,7 @@ impl<P: Pixel> Searcher<P> {
         let mut current = false;
         let mut whole = u64::MAX;
         let mut quiet = false;
-        let place = |row, col, size, depth| Place { row, col, size, segment, depth };
+        let place = |row, col, size, depth| Place { row, col, size, depth };
         // SAFETY: by the caller, all of it.
         unsafe {
             let must = !(has_rows && has_cols) && log2 > 0;
@@ -343,7 +350,7 @@ impl<P: Pixel> Searcher<P> {
                 let mut sum = lambda.rate(price(PARTITION_SPLIT));
                 if log2 > 0 {
                     for (r, c) in [(0, 0), (0, half), (half, 0), (half, half)] {
-                        let v = self.node(f, cols, row + r, col + c, log2 - 1, segment, best.saturating_sub(sum));
+                        let v = self.node(f, cols, row + r, col + c, log2 - 1, best.saturating_sub(sum));
                         sum = sum.saturating_add(v);
                         if sum >= best {
                             sum = u64::MAX;
@@ -479,8 +486,8 @@ impl<P: Pixel> Searcher<P> {
         let c = if lossless {
             exact(&mut self.work, &c[..], f.costs, table, ctx)
         } else {
-            let q = &f.quant[b.segment as usize][(plane > 0) as usize];
-            let l = f.lambda[b.segment as usize];
+            let q = &f.quant[(plane > 0) as usize];
+            let l = f.lambda[self.class];
             quantize(&mut self.work, &c[..], tx as usize, tx_type, f.costs, table, ctx, q, l, P::DEEP)
         };
         self.trial.counts.push(c.count as u16);
@@ -532,12 +539,12 @@ impl<P: Pixel> Searcher<P> {
     /// inter prediction costs by the coarse measure.
     unsafe fn intra(&mut self, f: &Shared<P>, near: &Neighbours, p: Place, kind: usize, coarse: u64) {
         let (w, h) = p.dims();
-        let lambda = f.lambda[p.segment as usize];
-        let lambda_sad = f.lambda_sad[p.segment as usize];
+        let lambda = f.lambda[self.class];
+        let lambda_sad = f.lambda_sad[self.class];
         let max = if f.modes.tx_mode == 0 { 0 } else { MAX_TX[p.size as usize].min(f.modes.tx_mode) };
         let group = SIZE_GROUP[p.size as usize] as usize;
         let small = is_sub8x8(p.size);
-        let mut b = Block { size: p.size, segment: p.segment, ..Block::default() };
+        let mut b = Block { size: p.size, ..Block::default() };
         let fmt = f.h.format;
         let uv_max = if small {
             0
@@ -696,8 +703,8 @@ impl<P: Pixel> Searcher<P> {
 
     /// Chooses the mode of the chroma planes and finishes the trial, which has the luma.
     unsafe fn intra_chroma(&mut self, f: &Shared<P>, b: &mut Block, near: &Neighbours, p: Place, luma: u64) {
-        let lambda = f.lambda[p.segment as usize];
-        let lambda_sad = f.lambda_sad[p.segment as usize];
+        let lambda = f.lambda[self.class];
+        let lambda_sad = f.lambda_sad[self.class];
         let depth = f.h.format.bit_depth;
         let costs = &f.costs.uv_mode[b.mode as usize];
         // SAFETY: by the caller, all of it.
@@ -799,7 +806,7 @@ impl<P: Pixel> Searcher<P> {
             put_nonzero(&mut self.trial.ctx, plane, (x0, y0), (x, y), step, &e, count > 0);
             if count > 0 {
                 let t = tx_type(b, plane, e.tx, x, y, f.h.lossless());
-                let q = &f.quant[b.segment as usize][(plane > 0) as usize];
+                let q = &f.quant[(plane > 0) as usize];
                 let l = &self.trial.levels[at..at + count];
                 add_back(l, e.tx as usize, t, q, &mut self.back, d, rec.stride, f.h);
             }
@@ -942,7 +949,7 @@ fn reconstruct<P: Pixel>(f: &Shared<P>, t: &mut Trial<P>, back: &mut [i32; 1024]
     let (mut counts, mut levels) = (t.counts.iter(), &t.levels[..]);
     for plane in 0..3 {
         let e = Extent::of(f.h, b, plane, t.leaf.row as usize, t.leaf.col as usize);
-        let q = &f.quant[b.segment as usize][(plane > 0) as usize];
+        let q = &f.quant[(plane > 0) as usize];
         for y in (0..e.inside.1).step_by(1 << e.tx) {
             for x in (0..e.inside.0).step_by(1 << e.tx) {
                 let n = *counts.next().unwrap() as usize;
