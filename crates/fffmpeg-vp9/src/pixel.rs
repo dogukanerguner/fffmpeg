@@ -9,33 +9,17 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + std::fmt::Debug + 's
     fn clip(v: i32, max: i32) -> Self {
         Self::new(v.clamp(0, max))
     }
-    /// [`crate::inter::convolve`], as fast as the processor can.
+    /// `N` samples, each from eight `step` apart, through a filter; `AVERAGE`: with what is there.
     ///
     /// # Safety
-    /// As stated there.
-    unsafe fn convolve(
+    /// The samples are there, and those written are the caller's alone.
+    unsafe fn taps<const N: usize, const AVERAGE: bool>(
         src: *const Self,
-        stride: usize,
+        step: usize,
         dst: *mut Self,
-        dst_stride: usize,
-        w: usize,
-        h: usize,
-        fx: &[i16; 8],
-        fy: &[i16; 8],
-        average: bool,
+        f: &[i16; 8],
         max: i32,
-    ) {
-        // SAFETY: by the caller.
-        unsafe { crate::inter::convolve(src, stride, dst, dst_stride, w, h, fx, fy, average, max) }
-    }
-    /// [`crate::loopfilter::filter`], as fast as the processor can.
-    ///
-    /// # Safety
-    /// As stated there.
-    unsafe fn filter(at: *mut Self, across: usize, along: usize, n: usize, size: u8, limits: [i16; 3], depth: u8) {
-        // SAFETY: by the caller.
-        unsafe { crate::loopfilter::filter(at, across, along, n, size, limits, depth) }
-    }
+    );
 }
 
 impl Pixel for u8 {
@@ -48,6 +32,39 @@ impl Pixel for u8 {
     fn int(self) -> i32 {
         self as i32
     }
+    #[inline(always)]
+    unsafe fn taps<const N: usize, const AVERAGE: bool>(
+        src: *const u8,
+        step: usize,
+        dst: *mut u8,
+        f: &[i16; 8],
+        _: i32,
+    ) {
+        // With 128 taken from the samples, no sum of products leaves 16 bits; the taps add up to
+        // 128, so that it is added again to the result.
+        let mut sum = [64i16; N];
+        for t in 0..8 {
+            // SAFETY: by the caller.
+            let s = unsafe { *src.add(t * step).cast::<[u8; N]>() };
+            for i in 0..N {
+                sum[i] = sum[i].wrapping_add((s[i] as i16 - 128).wrapping_mul(f[t]));
+            }
+        }
+        let mut out = [0u8; N];
+        for i in 0..N {
+            out[i] = ((sum[i] >> 7).clamp(-128, 127) + 128) as u8;
+        }
+        // SAFETY: by the caller.
+        unsafe {
+            if AVERAGE {
+                let there = *dst.cast::<[u8; N]>();
+                for i in 0..N {
+                    out[i] = ((out[i] as u16 + there[i] as u16 + 1) >> 1) as u8;
+                }
+            }
+            *dst.cast::<[u8; N]>() = out;
+        }
+    }
 }
 
 impl Pixel for u16 {
@@ -59,5 +76,36 @@ impl Pixel for u16 {
     #[inline(always)]
     fn int(self) -> i32 {
         self as i32
+    }
+    #[inline(always)]
+    unsafe fn taps<const N: usize, const AVERAGE: bool>(
+        src: *const u16,
+        step: usize,
+        dst: *mut u16,
+        f: &[i16; 8],
+        max: i32,
+    ) {
+        let mut sum = [64i32; N];
+        for t in 0..8 {
+            // SAFETY: by the caller.
+            let s = unsafe { *src.add(t * step).cast::<[u16; N]>() };
+            for i in 0..N {
+                sum[i] += s[i] as i32 * f[t] as i32;
+            }
+        }
+        let mut out = [0u16; N];
+        for i in 0..N {
+            out[i] = (sum[i] >> 7).clamp(0, max) as u16;
+        }
+        // SAFETY: by the caller.
+        unsafe {
+            if AVERAGE {
+                let there = *dst.cast::<[u16; N]>();
+                for i in 0..N {
+                    out[i] = (out[i] + there[i] + 1) >> 1;
+                }
+            }
+            *dst.cast::<[u16; N]>() = out;
+        }
     }
 }

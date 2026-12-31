@@ -53,25 +53,31 @@ pub unsafe fn predict<P: Pixel>(
     average: bool,
     max: i32,
 ) {
+    // (whole vectors: what lies behind the picture is the block's as well)
+    let w = if w > 8 { w.next_multiple_of(16) } else { w };
     let (fx, fy) = ((x & 15) as usize, (y & 15) as usize);
     let (x, y) = (x >> 4, y >> 4);
     // what the filters reach
     let (left, right) = if fx > 0 { (3, 4) } else { (0, 0) };
     let (up, down) = if fy > 0 { (3, 4) } else { (0, 0) };
     let outside = x < left || y < up || x + w as i32 - 1 + right > s.last.0 || y + h as i32 - 1 + down > s.last.1;
-    let mut buffer = [P::default(); PATCH * PATCH];
+    let mut buffer = std::mem::MaybeUninit::<[P; PATCH * PATCH]>::uninit();
     let (src, stride) = if outside {
-        // SAFETY: by the caller.
-        unsafe { patch(s, x - 3, y - 3, w + 7, h + 7, &mut buffer, PATCH) };
+        let to: *mut P = buffer.as_mut_ptr().cast();
+        // SAFETY: rows of the buffer, for which any bits are samples; and by the caller.
+        unsafe {
+            to.write_bytes(0, PATCH * (h + 7));
+            patch(s, x - 3, y - 3, w + 7, h + 7, std::slice::from_raw_parts_mut(to, PATCH * (h + 7)), PATCH);
+        }
         // SAFETY: inside the buffer.
-        (unsafe { buffer.as_ptr().add(3 * PATCH + 3) }, PATCH)
+        (unsafe { to.add(3 * PATCH + 3) } as *const P, PATCH)
     } else {
         // SAFETY: inside the plane.
         (unsafe { s.data.add(y as usize * s.stride + x as usize) }, s.stride)
     };
     let f = &SUBPEL_FILTERS[filter as usize & 3];
     // SAFETY: the samples the filters reach are there.
-    unsafe { P::convolve(src, stride, dst, dst_stride, w, h, &f[fx], &f[fy], average, max) }
+    unsafe { convolve(src, stride, dst, dst_stride, w, h, &f[fx], &f[fy], average, max) }
 }
 
 /// The two passes over a block of one phase each; a phase of zero is a copy.
@@ -79,7 +85,6 @@ pub unsafe fn predict<P: Pixel>(
 /// # Safety
 /// As for [`predict`]; `src` has three more rows and columns before and four behind where
 /// the filter is not a copy.
-#[inline(always)]
 pub unsafe fn convolve<P: Pixel>(
     src: *const P,
     stride: usize,
@@ -92,67 +97,70 @@ pub unsafe fn convolve<P: Pixel>(
     average: bool,
     max: i32,
 ) {
-    let row = |p: *const P, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
-    let put = |to: *mut P, from: &[P]| {
-        // SAFETY: by the caller.
-        let to = unsafe { std::slice::from_raw_parts_mut(to, w) };
-        if average {
-            for (t, f) in to.iter_mut().zip(from) {
-                *t = P::new((t.int() + f.int() + 1) >> 1);
-            }
-        } else {
-            to.copy_from_slice(&from[..w]);
-        }
-    };
     let across = fx[3] != 128;
     let down = fy[3] != 128;
     // SAFETY (all of it): by the caller.
     unsafe {
-        if !across && !down {
-            for j in 0..h {
-                put(dst.add(j * dst_stride), row(src.add(j * stride), w));
-            }
-            return;
-        }
-        let mut line = [P::default(); 64];
-        if !down {
-            for j in 0..h {
-                horizontal(row(src.add(j * stride).sub(3), w + 7), &mut line[..w], fx, max);
-                put(dst.add(j * dst_stride), &line);
-            }
-            return;
-        }
-        let mut tmp = [P::default(); 64 * (64 + 7)];
-        let (from, step) = if across {
-            for j in 0..h + 7 {
-                horizontal(row(src.add(j * stride).sub(3 * stride + 3), w + 7), &mut tmp[j * 64..][..w], fx, max);
-            }
-            (tmp.as_ptr(), 64)
-        } else {
-            (src.sub(3 * stride), stride)
-        };
-        for j in 0..h {
-            let rows: [&[P]; 8] = std::array::from_fn(|t| row(from.add((j + t) * step), w));
-            for (i, l) in line[..w].iter_mut().enumerate() {
-                let mut sum = 64;
-                for t in 0..8 {
-                    sum += rows[t][i].int() * fy[t] as i32;
+        match (across, down) {
+            (false, false) if average => {
+                for j in 0..h {
+                    let from = std::slice::from_raw_parts(src.add(j * stride), w);
+                    let to = std::slice::from_raw_parts_mut(dst.add(j * dst_stride), w);
+                    for (t, f) in to.iter_mut().zip(from) {
+                        *t = P::new((t.int() + f.int() + 1) >> 1);
+                    }
                 }
-                *l = P::clip(sum >> 7, max);
             }
-            put(dst.add(j * dst_stride), &line);
+            (false, false) => {
+                for j in 0..h {
+                    std::ptr::copy_nonoverlapping(src.add(j * stride), dst.add(j * dst_stride), w);
+                }
+            }
+            (true, false) => filter::<P>(src.sub(3), stride, 1, dst, dst_stride, w, h, fx, average, max),
+            (false, true) => filter::<P>(src.sub(3 * stride), stride, stride, dst, dst_stride, w, h, fy, average, max),
+            _ => {
+                let mut tmp = std::mem::MaybeUninit::<[P; 64 * (64 + 7)]>::uninit();
+                let tmp: *mut P = tmp.as_mut_ptr().cast();
+                filter::<P>(src.sub(3 * stride + 3), stride, 1, tmp, 64, w, h + 7, fx, false, max);
+                filter::<P>(tmp, 64, 64, dst, dst_stride, w, h, fy, average, max);
+            }
         }
     }
 }
 
+/// One pass: eight samples `step` apart make one.
 #[inline(always)]
-fn horizontal<P: Pixel>(from: &[P], to: &mut [P], f: &[i16; 8], max: i32) {
-    for (t, s) in to.iter_mut().zip(from.windows(8)) {
-        let mut sum = 64;
-        for i in 0..8 {
-            sum += s[i].int() * f[i] as i32;
+unsafe fn filter<P: Pixel>(
+    src: *const P,
+    stride: usize,
+    step: usize,
+    dst: *mut P,
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+    f: &[i16; 8],
+    average: bool,
+    max: i32,
+) {
+    // SAFETY: by the caller.
+    unsafe {
+        macro_rules! rows {
+            ($n:literal, $average:literal) => {
+                for j in 0..h {
+                    for i in (0..w).step_by($n) {
+                        P::taps::<$n, $average>(src.add(j * stride + i), step, dst.add(j * dst_stride + i), f, max);
+                    }
+                }
+            };
         }
-        *t = P::clip(sum >> 7, max);
+        match (w, average) {
+            (16.., false) => rows!(16, false),
+            (16.., true) => rows!(16, true),
+            (8.., false) => rows!(8, false),
+            (8.., true) => rows!(8, true),
+            (_, false) => rows!(4, false),
+            (_, true) => rows!(4, true),
+        }
     }
 }
 

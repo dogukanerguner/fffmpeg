@@ -64,9 +64,6 @@ pub unsafe fn superblock<P: Pixel>(
                     if b.level == 0 {
                         continue;
                     }
-                    // samples along the edge
-                    let along =
-                        if pass == 0 { ((grid.rows - r) * 8 >> sy).min(8) } else { ((grid.cols - c) * 8 >> sx).min(8) };
                     // SAFETY: inside the picture.
                     let at = unsafe { t.data.add((r * 8 >> sy) * t.stride + (c * 8 >> sx)) };
                     for half in 0..2 {
@@ -80,14 +77,13 @@ pub unsafe fn superblock<P: Pixel>(
                         let Some(e) = e else { continue };
                         // SAFETY: by the caller.
                         unsafe {
+                            // (always eight samples along the edge: the planes go on behind the picture)
                             if pass == 0 {
-                                P::filter(at.add(half * 4), 1, t.stride, along, e.size, limits.of(e.level), depth);
+                                filter::<P, true>(at.add(half * 4), t.stride, e.size, limits.of(e.level), depth);
                             } else {
-                                P::filter(
+                                filter::<P, false>(
                                     at.add(half * 4 * t.stride),
                                     t.stride,
-                                    1,
-                                    along,
                                     e.size,
                                     limits.of(e.level),
                                     depth,
@@ -152,82 +148,167 @@ fn find(b: &Block, plane: usize, edge: usize, block_edge: bool, tx_edge: bool, l
     Some(Edge { size: if last && base == 2 { 1 } else { base }, level: b.level })
 }
 
-/// Filters up to 8 samples along an edge (8.8.5). `across` leads from one sample to the next over the
-/// edge, `along` beside it.
+type V = [i16; 8];
+
+#[inline(always)]
+fn diff(a: &V, b: &V) -> V {
+    let mut d = [0; 8];
+    for k in 0..8 {
+        d[k] = (a[k] - b[k]).abs();
+    }
+    d
+}
+#[inline(always)]
+fn most(a: V, b: V) -> V {
+    let mut d = [0; 8];
+    for k in 0..8 {
+        d[k] = a[k].max(b[k]);
+    }
+    d
+}
+/// All bits where `a` is not more than `b`.
+#[inline(always)]
+fn up_to(a: &V, b: i16) -> V {
+    let mut d = [0; 8];
+    for k in 0..8 {
+        d[k] = if a[k] <= b { -1 } else { 0 };
+    }
+    d
+}
+#[inline(always)]
+fn both(a: V, b: V) -> V {
+    let mut d = [0; 8];
+    for k in 0..8 {
+        d[k] = a[k] & b[k];
+    }
+    d
+}
+#[inline(always)]
+fn none(a: &V) -> bool {
+    a.iter().fold(0, |x, y| x | y) == 0
+}
+
+/// Rows to columns.
+#[inline(always)]
+fn turned(mut r: [V; 8]) -> [V; 8] {
+    for _ in 0..3 {
+        let o = r;
+        for i in 0..4 {
+            let (a, b) = (&o[i], &o[i + 4]);
+            r[2 * i] = [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]];
+            r[2 * i + 1] = [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]];
+        }
+    }
+    r
+}
+
+#[inline(always)]
+unsafe fn load<P: Pixel>(at: *const P) -> V {
+    // SAFETY: by the caller.
+    let s = unsafe { *at.cast::<[P; 8]>() };
+    let mut v = [0; 8];
+    for k in 0..8 {
+        v[k] = s[k].int() as i16;
+    }
+    v
+}
+
+#[inline(always)]
+unsafe fn store<P: Pixel>(at: *mut P, v: &V) {
+    let mut s = [P::default(); 8];
+    for k in 0..8 {
+        s[k] = P::new(v[k] as i32);
+    }
+    // SAFETY: by the caller.
+    unsafe { *at.cast::<[P; 8]>() = s }
+}
+
+/// Filters 8 samples along an edge (8.8.5), a vertical one or a horizontal one.
 ///
 /// # Safety
 /// The samples up to 8 (size 2) or 4 on both sides are the caller's alone.
-#[inline(always)]
-pub unsafe fn filter<P: Pixel>(
+unsafe fn filter<P: Pixel, const VERTICAL: bool>(
     at: *mut P,
-    across: usize,
-    along: usize,
-    n: usize,
+    stride: usize,
     size: u8,
     [limit, blimit, thresh]: [i16; 3],
     depth: u8,
 ) {
-    type V = [i16; 8];
-    let up = depth as u32 - 8;
-    let reach = if size == 2 { 8 } else { 4 };
     // s[8 + i] is the sample i steps over the edge
     let mut s = [[0i16; 8]; 16];
-    // SAFETY: by the caller.
-    unsafe {
-        let first = at.sub(reach * across);
-        for (i, v) in s[8 - reach..8 + reach].iter_mut().enumerate() {
-            for (k, v) in v[..n].iter_mut().enumerate() {
-                *v = (*first.add(i * across + k * along)).int() as i16;
-            }
+    // `n` times eight samples across, from s[first] on
+    let read = |s: &mut [V; 16], first: usize| {
+        let eight: &mut [V; 8] = (&mut s[first..first + 8]).try_into().unwrap();
+        for (i, v) in eight.iter_mut().enumerate() {
+            // SAFETY: by the caller.
+            *v = unsafe {
+                if VERTICAL {
+                    load(at.add(i * stride).offset(first as isize - 8))
+                } else {
+                    load(at.offset((first + i) as isize * stride as isize - 8 * stride as isize))
+                }
+            };
         }
-    }
-    let diff = |a: usize, b: usize| -> V { std::array::from_fn(|k| (s[a][k] - s[b][k]).abs()) };
+        if VERTICAL {
+            *eight = turned(*eight);
+        }
+    };
+    read(&mut s, 4);
+    let up = depth as u32 - 8;
     let (l, bl, th) = (limit << up, blimit << up, thresh << up);
-    let mut mask = [0i16; 8];
-    let mut hev = [0i16; 8];
-    let (p10, q10) = (diff(6, 7), diff(9, 8));
-    let near = [diff(4, 5), diff(5, 6), p10, q10, diff(10, 9), diff(11, 10)];
-    let (pq0, pq1) = (diff(7, 8), diff(6, 9));
+    let (p10, q10) = (diff(&s[6], &s[7]), diff(&s[9], &s[8]));
+    let near = most(
+        most(most(diff(&s[4], &s[5]), diff(&s[5], &s[6])), most(p10, q10)),
+        most(diff(&s[10], &s[9]), diff(&s[11], &s[10])),
+    );
+    let (pq0, pq1) = (diff(&s[7], &s[8]), diff(&s[6], &s[9]));
+    let mut over = [0i16; 8];
     for k in 0..8 {
-        let m = near.iter().fold(0, |m, d| m.max(d[k]));
-        mask[k] = -((m <= l && pq0[k] * 2 + pq1[k] / 2 <= bl) as i16);
-        hev[k] = -((p10[k] > th || q10[k] > th) as i16);
+        over[k] = pq0[k] * 2 + (pq1[k] >> 1);
     }
-    mask[n..].fill(0);
-    if mask == [0; 8] {
+    let mask = both(up_to(&near, l), up_to(&over, bl));
+    if none(&mask) {
         return;
     }
+    let calm = up_to(&most(p10, q10), th);
     let one = 1 << up;
-    let flat_over = |pairs: &[(usize, usize)]| -> V {
-        std::array::from_fn(|k| -((pairs.iter().fold(0, |m, (a, b)| m.max((s[*a][k] - s[*b][k]).abs())) <= one) as i16))
-    };
     let mut flat = [0i16; 8];
     let mut flat2 = [0i16; 8];
     if size > 0 {
-        flat = flat_over(&[(6, 7), (9, 8), (5, 7), (10, 8), (4, 7), (11, 8)]);
-        for k in 0..8 {
-            flat[k] &= mask[k];
-        }
-        if size > 1 && flat != [0; 8] {
-            flat2 = flat_over(&[(0, 7), (15, 8), (1, 7), (14, 8), (2, 7), (13, 8), (3, 7), (12, 8)]);
-            for k in 0..8 {
-                flat2[k] &= flat[k];
+        let far = most(most(diff(&s[5], &s[7]), diff(&s[10], &s[8])), most(diff(&s[4], &s[7]), diff(&s[11], &s[8])));
+        flat = both(up_to(&most(far, most(p10, q10)), one), mask);
+        if size > 1 && !none(&flat) {
+            if VERTICAL {
+                let middle: [V; 8] = s[4..12].try_into().unwrap();
+                read(&mut s, 0);
+                read(&mut s, 8);
+                s[4..12].copy_from_slice(&middle);
+            } else {
+                for i in [0, 1, 2, 3, 12, 13, 14, 15] {
+                    // SAFETY: by the caller.
+                    s[i] = unsafe { load(at.offset((i as isize - 8) * stride as isize)) };
+                }
             }
+            let far = most(
+                most(most(diff(&s[0], &s[7]), diff(&s[15], &s[8])), most(diff(&s[1], &s[7]), diff(&s[14], &s[8]))),
+                most(most(diff(&s[2], &s[7]), diff(&s[13], &s[8])), most(diff(&s[3], &s[7]), diff(&s[12], &s[8]))),
+            );
+            flat2 = both(up_to(&far, one), flat);
         }
     }
     let mut out = s;
     let mut touched = 2;
     // narrow (8.8.5.2)
     {
-        let (low, high) = (-(128i16 << up), (128i16 << up) - 1);
         let mid = 128i16 << up;
+        let (low, high) = (-mid, mid - 1);
         for k in 0..8 {
             let (ps1, ps0, qs0, qs1) = (s[6][k] - mid, s[7][k] - mid, s[8][k] - mid, s[9][k] - mid);
-            let f = (ps1 - qs1).clamp(low, high) & hev[k];
+            let f = (ps1 - qs1).clamp(low, high) & !calm[k];
             let f = (f + 3 * (qs0 - ps0)).clamp(low, high) & mask[k] & !flat[k];
             let f1 = (f + 4).min(high) >> 3;
             let f2 = (f + 3).min(high) >> 3;
-            let f3 = ((f1 + 1) >> 1) & !hev[k];
+            let f3 = ((f1 + 1) >> 1) & calm[k];
             out[8][k] = (qs0 - f1).clamp(low, high) + mid;
             out[7][k] = (ps0 + f2).clamp(low, high) + mid;
             out[9][k] = (qs1 - f3).clamp(low, high) + mid;
@@ -239,20 +320,30 @@ pub unsafe fn filter<P: Pixel>(
             to[k] = to[k] & !m[k] | from[k] & m[k];
         }
     };
-    if flat != [0; 8] {
-        touched = 3;
+    if !none(&flat) {
+        touched = 4;
         wide::<3>(&s, &mut |i, v| blend(&mut out[i], v, &flat));
-        if flat2 != [0; 8] {
-            touched = 7;
+        if !none(&flat2) {
+            touched = 8;
             wide::<7>(&s, &mut |i, v| blend(&mut out[i], v, &flat2));
         }
     }
     // SAFETY: by the caller.
     unsafe {
-        let first = at.sub(touched * across);
-        for (i, v) in out[8 - touched..8 + touched].iter().enumerate() {
-            for (k, v) in v[..n].iter().enumerate() {
-                *first.add(i * across + k * along) = P::new(*v as i32);
+        if !VERTICAL {
+            for i in 8 - touched..8 + touched {
+                store(at.offset((i as isize - 8) * stride as isize), &out[i]);
+            }
+        } else if touched < 8 {
+            let r = turned(out[4..12].try_into().unwrap());
+            for (i, r) in r.iter().enumerate() {
+                store(at.add(i * stride).sub(4), r);
+            }
+        } else {
+            let (a, b) = (turned(out[..8].try_into().unwrap()), turned(out[8..].try_into().unwrap()));
+            for i in 0..8 {
+                store(at.add(i * stride).sub(8), &a[i]);
+                store(at.add(i * stride), &b[i]);
             }
         }
     }
