@@ -180,7 +180,21 @@ impl NalConv {
         i == data.len() && !ranges.is_empty()
     }
 
-    pub(crate) fn convert(&self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
+    /// The stream went over to other sets (joined files): those are the ones to repeat.
+    fn follow_sets<'a>(&mut self, nals: impl Iterator<Item = &'a [u8]>) {
+        let mut sets = Vec::new();
+        let mut new = false;
+        for nal in nals.filter(|n| self.is_param_set(n[0])) {
+            new |= !h26x::annexb_nals(&self.ps).contains(&nal);
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(nal);
+        }
+        if new {
+            self.ps = sets;
+        }
+    }
+
+    pub(crate) fn convert(&mut self, data: &[u8], key: bool, out: &mut Vec<u8>, ranges: &mut Vec<(usize, usize)>) {
         out.clear();
         out.reserve(data.len() + self.ps.len() + 16);
         if self.mp4 && self.mp4_nals(data, ranges) {
@@ -191,6 +205,9 @@ impl NalConv {
             }
             let has_aud = self.is_aud(data[ranges[0].0]);
             let has_sps = ranges.iter().any(|r| self.is_sps(data[r.0]));
+            if has_sps {
+                self.follow_sets(ranges.iter().map(|r| &data[r.0..r.1]));
+            }
             let add_ps = key && !has_sps && !self.ps.is_empty();
             if !self.hevc {
                 // As ffmpeg lays it out: the parameter sets stand right in front of the
@@ -266,6 +283,9 @@ impl NalConv {
                     break;
                 }
             }
+        }
+        if has_sps {
+            self.follow_sets(h26x::annexb_nals(data).into_iter());
         }
         let add_ps = key && !has_sps && !self.ps.is_empty();
         if !has_aud {
@@ -943,7 +963,7 @@ impl TsWriter {
         let codec = st.codec;
         if st.media != MediaType::Audio {
             // Video, subtitles and data: one PES packet each.
-            if let Some(c) = &st.conv {
+            if let Some(c) = &mut self.streams[idx].conv {
                 let mut scratch = std::mem::take(&mut self.scratch);
                 let mut ranges = std::mem::take(&mut self.ranges);
                 c.convert(&pkt.data, pkt.key, &mut scratch, &mut ranges);
@@ -1084,7 +1104,7 @@ mod tests {
             sps: vec![sps.to_vec()],
             pps: vec![pps.to_vec()],
         };
-        let c = NalConv::new(CodecId::H264, &cfg.to_avcc());
+        let mut c = NalConv::new(CodecId::H264, &cfg.to_avcc());
         assert!(c.mp4);
         let idr = [0x65u8, 0x88, 0x84, 0x21];
         let mut au = Vec::new();
@@ -1109,7 +1129,7 @@ mod tests {
         assert_eq!(kinds, [(9, 0x10), (6, 5), (7, 0x64), (8, 0xEE), (6, 0), (5, 0x88)]);
         // Annex B input that already has everything is passed through unchanged.
         let complete = out.clone();
-        let b = NalConv::new(CodecId::H264, &cfg.to_annexb());
+        let mut b = NalConv::new(CodecId::H264, &cfg.to_annexb());
         b.convert(&complete, false, &mut out, &mut ranges);
         assert_eq!(out, complete);
         // Annex B keyframe with a delimiter but without parameter sets.

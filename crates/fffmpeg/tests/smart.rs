@@ -624,6 +624,8 @@ fn a_plain_list_keeps_the_parameter_sets_of_every_file() {
     let d = Dir::new("plain-list");
     let a = source(&d, "a.mp4", &["-bf", "0", "-g", "24"], false);
     let b = source(&d, "b.mp4", &["-bf", "2", "-g", "24", "-refs", "4", "-x264-params", "weightp=0:cabac=0"], false);
+    // (keyframes that are not IDR pictures)
+    let o = source(&d, "open.mp4", &["-bf", "2", "-g", "24", "-refs", "3", "-x264-params", "open-gop=1"], false);
     let ts = d.path("b.ts");
     ffmpeg(&["-i", &b, "-c", "copy", &ts]);
     let md5 = |f: &str| pictures(f).into_iter().map(|p| p.1).collect::<Vec<_>>();
@@ -632,7 +634,7 @@ fn a_plain_list_keeps_the_parameter_sets_of_every_file() {
         String::from_utf8_lossy(&ok("ffprobe", &a).stdout).into_owned()
     };
     let list = d.path("list.txt");
-    for files in [[&a, &b, &a], [&b, &a, &b], [&a, &a, &a], [&a, &ts, &a], [&ts, &a, &b]] {
+    for files in [[&a, &b, &a], [&b, &a, &b], [&a, &a, &a], [&a, &ts, &a], [&ts, &a, &b], [&a, &o, &a]] {
         let text: String = files.iter().map(|f| format!("file '{f}'\n")).collect();
         std::fs::write(&list, text).unwrap();
         let want: Vec<String> = files.iter().flat_map(|f| md5(f)).collect();
@@ -644,7 +646,8 @@ fn a_plain_list_keeps_the_parameter_sets_of_every_file() {
             let (out, theirs) = (d.path(&format!("o.{ext}")), d.path(&format!("t.{ext}")));
             ok(FFFMPEG, &[&input[..], &["-c", "copy", &out]].concat());
             assert_eq!(md5(&out), want, "{ext}: {files:?}");
-            if !files.contains(&&ts) {
+            // (in a transport stream ours repeats the sets at every keyframe, not only at IDR pictures)
+            if !files.contains(&&ts) && !(ext == "ts" && files.contains(&&o)) {
                 ffmpeg(&[&input[3..], &["-c", "copy", &theirs]].concat());
                 assert_eq!(packets(&out), packets(&theirs), "{ext}: {files:?}: ffmpeg's packets");
             }
