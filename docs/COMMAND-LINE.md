@@ -402,7 +402,12 @@ of the end needs one behind it. ffmpeg has no counterpart.
 * The pictures are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Their times are the source's, to about a millisecond; ffmpeg moves the first
   picture to the next step of the frame rate, so the two can differ by part of a picture's length. Copied pictures are the source's, bit for bit. **The pictures
   coded anew are not lossless**: in 1080 of them from five 720p and 1080p camera clips the PSNR against the source's decoded pictures was 46.5 dB on average and 41.3 dB for the worst.
-  `-crf` (default 13) and `-preset` (default `faster`) apply to them; `-bf` and `-g` are ignored.
+  `-crf` (default 13) and `-preset` (default `faster`) apply to them; `-g` is ignored. They take 2 to 4 times as many bytes as the source's pictures around them,
+  because they are coded much finer than the source was. A coarser setting taken from the source's own quantisers was tried and is not used: sources with the
+  same quantiser but from different encoders needed very different settings. `-bf 2` allows B pictures where the source has them: about a fifth fewer bytes, and the
+  worst picture up to 2 dB lower.
+* `-ss`, `-t` and `-to` may stand in front of the input or behind it. Behind it, the part is `[ss, ss + t)` to the exact time; ffmpeg rounds
+  to steps of the frame rate and may have one picture more or less when a point does not lie on a picture.
 * The log says what was done: `smart cut: 645 pictures copied (…), 87 coded anew in 2 parts (…)`.
 * Time, on an Apple M5 that was busy with other work (load 5 to 32), median of 5 runs with the tools taking turns. Both files are a 1080p camera clip
   repeated, with a keyframe every 2.4 s and every 4.8 s, and no cut point is a keyframe. x264 is `ffmpeg -c:v libx264 -preset medium -crf 18 -c:a copy`; the results of both have the same number of pictures:
@@ -425,6 +430,33 @@ of the end needs one behind it. ffmpeg has no counterpart.
   Matroska, MPEG-TS and FLV were checked over all test streams; HLS, DASH, segments, AVI, NUT and raw H.264 with one stream each.
 * Sound is a stream of its own: `-c:a copy` cuts at the audio packet, as in ffmpeg.
 * Streams that cannot be copied are encoded as a whole, with a message; see [Known limitations](LIMITATIONS.md).
+
+**Joining files or parts of files.** A concat list with `inpoint` and `outpoint`, as ffmpeg's `-f concat` has it, is cut at the exact pictures and copied otherwise:
+
+```sh
+printf "file a.mp4\ninpoint 1.3\noutpoint 8.1\nfile b.mp4\ninpoint 2.1\noutpoint 9\n" > list.txt
+fffmpeg -f concat -i list.txt -c:v smart -c:a copy out.mp4
+```
+
+* The files may come from different encoders. Where their parameter sets have the same numbers, those of the later files get new ones,
+  in the sets and in the headers of the copied slices; the coded pictures stay as they are.
+* All files need the same picture size, sample format and depth, and at least the streams of the first. Otherwise the command ends with a message that names the
+  file, before anything is written. Different colour descriptions or pixel shapes give a warning.
+* A copied audio packet belongs to the entry that its middle lies in.
+* Points are given in the list: `-ss`, `-t` and `-to` and options that change the times are refused with a list.
+
+**Filters on a part of the time.** Filters that say when they are on (`enable=`), and `fade` with times, change only the pictures they are on for:
+
+```sh
+fffmpeg -i in.mp4 -c:v smart -vf "movie=logo.png[l];[in][l]overlay=20:20:enable='between(t,60,65)'" -c:a copy out.mp4
+fffmpeg -i in.mp4 -c:v smart -vf "fade=in:st=0:d=1,fade=out:st=58:d=2" -c:a copy out.mp4
+```
+
+* Coded anew are the pictures from the first changed one to the next IDR picture, for they are predicted from each other. With keyframes 5 s apart, a
+  logo for 2 s may mean 5 s of new pictures. For long ranges an encoder gives a smaller file.
+* The filters have to make one picture of one picture and know nothing of the others: `drawtext`, `drawbox`, `overlay`, `fade`, `eq`, `hue`, `negate`, `curves`, `delogo`,
+  blurs and similar ones. Filters that are always on, that look at several pictures (`tmix`), change the size or go by the picture number `n` are refused.
+* A second video or picture comes from `movie=` in the graph; `-filter_complex` is not supported. The output ends with the input, however long a `movie` is.
 
 #### H.264 encoding with libx264
 

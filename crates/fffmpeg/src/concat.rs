@@ -30,6 +30,8 @@ struct Open {
     time_bases: Vec<Rational>,
     /// Largest packet end seen, relative to `origin_us`.
     seen_end_us: i64,
+    /// Where the last picture ends, for exact cuts.
+    shown_end_us: i64,
     /// Per stream: samples of encoder delay in front of its next packet.
     priming: Vec<u32>,
     /// Exact cuts: streams that have reached the end of the entry.
@@ -191,7 +193,7 @@ impl ConcatDemuxer {
             .map(|s| if i > 0 && e.inpoint_us.is_none() { s.params.initial_padding } else { 0 })
             .collect();
         let done = vec![false; demuxer.streams().len()];
-        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0, priming, done })
+        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0, shown_end_us: 0, priming, done })
     }
 
     /// Length of entry `i` on the output timeline, if it can be known without reading it.
@@ -210,7 +212,11 @@ impl ConcatDemuxer {
     fn advance(&mut self) -> Result<()> {
         let open = self.open.take().ok_or(Error::Eof)?;
         let e = &self.entries[self.current];
-        let len = Self::planned_len(e, open.demuxer.as_ref()).unwrap_or(open.seen_end_us);
+        let mut len = Self::planned_len(e, open.demuxer.as_ref()).unwrap_or(open.seen_end_us);
+        if self.exact && self.len_wanted(self.current).is_none() {
+            // (a file may say it is shorter than its pictures are shown)
+            len = len.max(open.shown_end_us);
+        }
         self.offset_us += len;
         self.current += 1;
         if self.current >= self.entries.len() {
@@ -498,6 +504,7 @@ impl ConcatDemuxer {
                     let media = self.streams[si].media_type();
                     let half = rescale(p.duration.max(0), tb, Rational::MICROS) / 2;
                     let t = p.dts.or(p.pts).map(rel);
+                    let shown = p.pts.map(rel);
                     if let (Some(t), Some(len)) = (t, len) {
                         let over = match media {
                             // (without a decoding time a later packet may be shown earlier)
@@ -526,6 +533,9 @@ impl ConcatDemuxer {
                     }
                     if let Some(t) = t {
                         open.seen_end_us = open.seen_end_us.max(t + 2 * half);
+                    }
+                    if let (MediaType::Video, Some(shown)) = (media, shown) {
+                        open.shown_end_us = open.shown_end_us.max(shown + 2 * half);
                     }
                     self.at = (self.current, shift);
                     return Ok(p);

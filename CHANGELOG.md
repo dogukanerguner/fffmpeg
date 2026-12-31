@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when
+  the files come from different encoders. Files of another picture size or format are refused before anything is written.
+- `-c:v smart` takes **filters on a part of the time** (`-vf "drawbox=…:enable='between(t,5,8)'"`, `fade`): only the groups of pictures they reach into are coded anew.
+- `-c:v smart`: `-ss`, `-t` and `-to` behind the input, or `-t` behind it with `-ss` in front, kept one picture too many when the start was not on a picture.
+- `-c:v smart` takes `-bf 2`: B pictures in the parts coded anew, for about a fifth fewer bytes in them.
+- MPEG-TS: an access unit delimiter that is not the first unit of an H.264 picture in the source is moved to the front, where a second one was added, and parameter sets go in front of a
+  buffering period message that names them.
+
 ## 1.1.0 — 2026-12-31
 
 - **Exact cuts at about the speed of a copy**: `-c:v smart` with `-ss` / `-to` / `-t` copies an H.264 stream bit for bit and encodes only the pictures

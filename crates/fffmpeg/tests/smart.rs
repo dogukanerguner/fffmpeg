@@ -393,6 +393,31 @@ fn delimiters_and_sets_are_in_order_in_a_transport_stream() {
     assert!((0..48).all(|i| got[i].1 == all[24 + i].1));
 }
 
+/// The end of an output cut does not depend on where its first picture lies.
+#[test]
+fn a_cut_behind_the_input_ends_at_its_time() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("outcut");
+    let src = source(&d, "a.mp4", &["-bf", "2", "-g", "24", "-sc_threshold", "0"], false);
+    let out = d.path("o.mp4");
+    // pictures every 0.04 s: 1.72 to 2.96, and for the last one the time is counted from 0.7 s
+    for (before, behind, n) in [
+        (&[][..], &["-ss", "1.7", "-to", "3"][..], 32),
+        (&[], &["-ss", "1.72", "-t", "1.28"], 32),
+        (&["-ss", "0.7"], &["-ss", "1", "-t", "1.3"], 32),
+    ] {
+        let mut a = vec!["-v", "error", "-y"];
+        a.extend_from_slice(before);
+        a.extend_from_slice(&["-i", &src]);
+        a.extend_from_slice(behind);
+        a.extend_from_slice(&["-c:v", "smart", &out]);
+        ok(FFFMPEG, &a);
+        assert_eq!(pictures(&out).len(), n, "{before:?} {behind:?}");
+    }
+}
+
 /// Entries of several encoders, whose sets have the same numbers, become one stream.
 #[test]
 fn lists_are_joined_into_one_stream() {
@@ -464,7 +489,7 @@ fn filters_on_a_part_of_the_time_leave_the_rest() {
     let src = source(&d, "a.mp4", &["-bf", "3", "-g", "24", "-sc_threshold", "0"], false);
     let all = pictures(&src);
     let (out, reference) = (d.path("o.mp4"), d.path("r.mkv"));
-    let logo = "color=red:s=16x16[l];[in][l]overlay=8:8:enable='between(t,1.2,1.5)'[out]";
+    let logo = "color=red:s=16x16:d=3[l];[in][l]overlay=8:8:enable='between(t,1.2,1.5)'[out]";
     // (filter, pictures it changes, pictures up to the end of the groups it reaches into)
     for (filter, on, group) in [
         ("negate=enable='between(t,1.2,1.5)'", 30..38, 30..48),
@@ -515,6 +540,10 @@ fn filters_on_a_part_of_the_time_leave_the_rest() {
         assert_eq!(text.lines().count(), 120, "{filter}");
         assert!(worst > 36.0, "{filter} (on at {on:?}): {worst} dB");
     }
+    // a source without an end does not keep the pictures back
+    let endless = "color=red:s=16x16[l];[in][l]overlay=8:8:enable='between(t,1.2,1.5)'[out]";
+    ok(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-c:v", "smart", "-vf", endless, &out]);
+    assert_eq!(pictures(&out).len(), 120);
     for filter in ["hflip", "scale=96:54", "tmix=enable='lt(t,1)'", "negate=enable='lt(n,5)'"] {
         let gone = d.path("no.mp4");
         let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-c:v", "smart", "-vf", filter, &gone]);

@@ -26,7 +26,9 @@ This list is long on purpose.
 * `-c:v smart` (exact cuts that copy what they can) knows H.264 only, and copies from IDR pictures only. Encoded as a whole, with a message, are
   interlaced and monochrome streams, and MP4 files whose NAL unit lengths do not have 4 bytes. Streams with open
   groups of pictures are encoded up to the next IDR picture, which may be the whole cut. Refused are streams with intra refresh when `-ss` is in front of `-i`,
-  bit depths other than 8 and 10, lists of `-f concat`, filters, `-r` and `-frames`.
+  bit depths other than 8 and 10, `-r`, `-frames`, `-filter_complex`, filters that are on all the time or look at several pictures, and lists of `-f concat` whose files
+  differ in picture size, sample format or depth.
+* `-f concat` without `-c:v smart`: files whose H.264 parameter sets differ are not decoded correctly behind the first (ffmpeg does).
 * Two-pass rate control for encoders other than libx264, our own H.264 encoder, `mpeg1video` and `mpeg2video`.
 
 **Known differences from the ffmpeg command line**
