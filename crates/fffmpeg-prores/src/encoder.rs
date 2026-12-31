@@ -223,7 +223,7 @@ impl ProResEncoder {
                 Some(q) if q > 64.0 => return Err(bad("too large quantiser, maximum is 64".into())),
                 Some(q) => Size::Fixed(q.max(1.0) as f32 * rate::ROUNDED),
                 None => {
-                    let part = if bits.is_finite() { 1.0 } else { 0.98 };
+                    let part = if bits.is_finite() { 1.0 } else { 0.988 };
                     Size::Limit { bits, finest, coarsest: rate::COARSEST, part }
                 }
             };
