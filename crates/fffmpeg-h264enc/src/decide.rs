@@ -53,6 +53,9 @@ const B_COST: f64 = 0.5;
 const TREE_STRENGTH: f32 = 4.0;
 
 /// Pictures in display order that wait for a decision.
+/// How much finer than here the source's quantiser may be for its picture types to be taken.
+const FIT_MARGIN: f64 = 3.0;
+
 pub(crate) struct Decider {
     p: Arc<Params>,
     queue: VecDeque<InFrame>,
@@ -66,6 +69,8 @@ pub(crate) struct Decider {
     use_est: bool,
     /// Rate control wants to know what comes next.
     want_plan: bool,
+    /// Mean of the quantiser offsets the macroblock tree gave the last P picture (at first: the I picture).
+    tree_mean: f64,
 }
 
 impl Decider {
@@ -78,6 +83,7 @@ impl Decider {
             anchor: None,
             use_est,
             want_plan,
+            tree_mean: 0.0,
             p,
         }
     }
@@ -275,10 +281,10 @@ impl Decider {
         if self.anchor.is_none() || self.key_due(0) {
             return Some(self.group(pool, 0, SLICE_I, true));
         }
-        if self.p.guided & crate::config::GUIDE_TYPES != 0 {
+        if self.p.guided & crate::config::GUIDE_TYPES != 0 && self.source_is_coarse() {
             if let Some((a, slice_type)) = self.source_types() {
-                let idr = slice_type == SLICE_I
-                    && self.queue[a].display - self.last_idr_display >= self.p.min_keyint as i64;
+                let idr =
+                    slice_type == SLICE_I && self.queue[a].display - self.last_idr_display >= self.p.min_keyint as i64;
                 return Some(self.group(pool, a, slice_type, idr));
             }
         }
@@ -322,6 +328,36 @@ impl Decider {
         Some(self.group(pool, nb, SLICE_P, false))
     }
 
+    /// Is the source's quantiser at least about as coarse as the one here will be, as far as the
+    /// queue tells? See [`crate::config::GUIDE_FIT`] (without it: yes).
+    fn source_is_coarse(&self) -> bool {
+        if self.p.guided & crate::config::GUIDE_FIT == 0 {
+            return true;
+        }
+        let RateControl::Crf(crf) = self.p.rc else { return false };
+        if !self.p.mbtree {
+            return false;
+        }
+        let (mut source, mut here, mut n) = (0f64, 0f64, 0u32);
+        for f in &self.queue {
+            let (Some(g), Some(low)) = (&f.guide, &f.low) else { continue };
+            if let (2, Some(qp)) = (g.pict_type, g.qp) {
+                source += qp as f64;
+                here += low.aq.iter().map(|&a| a as f64).sum::<f64>() / low.aq.len().max(1) as f64;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return false;
+        }
+        // As `RateControl` has it for P pictures.
+        let rate =
+            6.0 * (1.0 - self.p.qcomp as f64) * crate::fmath::log2(self.p.fps.as_f64().clamp(10.0, 100.0) / 25.0);
+        let here = crf as f64 + rate + self.p.crf_offset + here / n as f64 * self.p.aq_strength as f64 + self.tree_mean;
+        let source = source / n as f64;
+        here <= source + FIT_MARGIN
+    }
+
     /// The next anchor and its type as the source stream had them: the first picture of the
     /// queue that was no B picture there, as far as runs of B pictures go here. `None` when
     /// a picture in question has no hints.
@@ -348,6 +384,9 @@ impl Decider {
     /// Take queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.
     fn group(&mut self, pool: Option<&Pool>, a: usize, slice_type: u8, idr: bool) -> Group {
         let [tree, mid_tree] = self.tree_offsets(pool, a);
+        if let Some(t) = tree.as_ref().filter(|_| slice_type == SLICE_P || self.tree_mean == 0.0) {
+            self.tree_mean = t.iter().map(|&v| v as f64).sum::<f64>() / t.len().max(1) as f64;
+        }
         let prev_anchor = self.anchor_low.clone();
         let mut costs = vec![0u64; a + 1];
         if self.use_est {

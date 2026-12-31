@@ -116,13 +116,13 @@ pub mod mbenc;
 pub mod me;
 pub mod par;
 pub mod pixel;
-pub mod prof;
 #[cfg(target_arch = "x86_64")]
 pub mod pixel_avx2;
 #[cfg(target_arch = "aarch64")]
 pub mod pixel_neon;
 #[cfg(target_arch = "x86_64")]
 pub mod pixel_sse2;
+pub mod prof;
 pub mod px;
 pub mod ratecontrol;
 pub mod rdoq;

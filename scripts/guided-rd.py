@@ -8,10 +8,12 @@ The system ffmpeg measures PSNR and SSIM against the DECODED SOURCE (what the en
 given), pictures matched by number. Printed per clip and preset: the points, the BD-rate of
 every variant against variant 0 (bits at equal PSNR / equal SSIM), and the processor
 time and instruction count ratios. Results are cached in a JSON file, so a run can be
-continued or extended.
+continued or extended. With --size WxH the harness scales the pictures down before it encodes
+them, and what is compared is that (`dec` then includes the scaling).
 
 usage: guided-rd.py OUT.json --clips a.h264:FPS[:FRAMES] ... --presets veryfast medium
-                    --crfs 20 24 28 32 --variants 0 1 3 ... [--jobs N] [--report-only]
+                    --crfs 20 24 28 32 --variants 0 1 3 ... [--jobs N] [--size WxH]
+                    [--report-only]
 
 environment:
   HARNESS  path of the harness (default: target/release/examples/guided)
@@ -27,6 +29,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +43,7 @@ os.rmdir(rd.TMP)
 HARNESS = os.environ.get('HARNESS', ROOT + '/target/release/examples/guided')
 TMP = tempfile.mkdtemp(prefix='guided-rd-')
 LOCK = threading.Lock()
+SIZE = ''
 
 
 def timed(cmd):
@@ -55,6 +59,10 @@ def measure(clip, fps, frames, preset, crf, variant, extra):
     tag = f'{os.path.basename(clip)}_{preset}_{crf}_{variant}'.replace('/', '_')
     out = f'{TMP}/{tag}.h264'
     n = f'frames={frames}' if frames else ''
+    ref = f'-i {clip}'
+    if SIZE:
+        n += f' size={SIZE}'
+        ref = f'-f rawvideo -pix_fmt yuv420p -s {SIZE} -i {TMP}/{os.path.basename(clip)}.yuv'
     if variant == 'dec':
         r, cpu, ins, cyc = timed(f'{HARNESS} {clip} {fps} {out} enc=0 {n}')
         return {'cpu': cpu, 'ins': ins, 'cyc': cyc}
@@ -69,7 +77,7 @@ def measure(clip, fps, frames, preset, crf, variant, extra):
     # The source is cut to the pictures that were coded: past the end of the shorter input
     # the filters go on comparing with its last picture.
     q = subprocess.run(
-        f'ffmpeg -nostdin -nostats -r {fps} -i {out} -r {fps} -i {clip} -lavfi '
+        f'ffmpeg -nostdin -nostats -r {fps} -i {out} -r {fps} {ref} -lavfi '
         f'"[0:v]setpts=N/FR/TB,split[a][c];[1:v]trim=end_frame={nf},setpts=N/FR/TB,split[b][d];'
         f'[a][b]psnr;[c][d]ssim" -f null -',
         shell=True, capture_output=True, text=True)
@@ -94,7 +102,10 @@ def main():
     ap.add_argument('--extra', default='')
     ap.add_argument('--jobs', type=int, default=1)
     ap.add_argument('--report-only', action='store_true')
+    ap.add_argument('--size', default='')
     a = ap.parse_args()
+    global SIZE
+    SIZE = a.size
     db = json.load(open(a.out)) if os.path.exists(a.out) else {}
     clips = [(c.split(':') + [''])[:3] for c in a.clips]
     todo = []
@@ -108,6 +119,12 @@ def main():
                     key = f'{name}|{preset}|{crf}|{v}'
                     if key not in db:
                         todo.append((key, (clip, fps, frames, preset, crf, v, a.extra)))
+    if SIZE and todo and not a.report_only:
+        for clip, fps, frames in clips:
+            # The pictures the encoder is given, to compare with.
+            lim = f'frames={frames}' if frames else ''
+            subprocess.run(f'{HARNESS} {clip} {fps} /dev/null enc=0 size={SIZE} {lim} raw={TMP}/{os.path.basename(clip)}.yuv',
+                           shell=True, check=True, capture_output=True)
     if not a.report_only:
         def work(item):
             key, args = item
@@ -119,10 +136,7 @@ def main():
         with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
             list(ex.map(work, todo))
     report(db, [os.path.basename(c[0]) for c in clips], a.presets, a.crfs, a.variants)
-    try:
-        os.rmdir(TMP)
-    except OSError:
-        pass
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 def report(db, names, presets, crfs, variants):

@@ -5,11 +5,11 @@
 //! `guided in.h264 FPS out.h264 [key=value ...]`
 //!
 //! The input is Annex B with an access unit delimiter in front of every picture
-//! (`ffmpeg -i in.mp4 -c copy -bsf:v h264_metadata=aud=insert -f h264 in.h264`).
+//! (`ffmpeg -i in.mp4 -c copy -bsf:v h264_mp4toannexb,h264_metadata=aud=insert -f h264 in.h264`).
 //! `frames=N` stops after N pictures, `enc=0` only decodes (to take that time off),
-//! `raw=FILE` also writes the pictures the encoder is given, `half=1` halves them in both
-//! directions first (2x2 means; the hints stay those of the full size, for `guided` with
-//! the flag for scaled pictures), `skip=N` leaves out the first N pictures (so that a fixed
+//! `raw=FILE` also writes the pictures the encoder is given, `size=WxH` scales them
+//! down first (area means; the hints stay those of the full size, for `guided` with the
+//! flag for scaled pictures), `skip=N` leaves out the first N pictures (so that a fixed
 //! run of B pictures falls differently on those of the source); everything else goes to the
 //! encoder.
 use fffmpeg_core::{
@@ -17,18 +17,30 @@ use fffmpeg_core::{
 };
 use std::io::Write;
 
-/// The picture at half the size: every sample the mean of four (8-bit planar formats).
-fn halve(f: &VideoFrame) -> VideoFrame {
-    let mut to = VideoFrame::new(f.format, f.width / 2, f.height / 2);
+/// The picture at another, smaller size: every sample the mean of the area it covers
+/// (8-bit planar formats).
+fn shrink(f: &VideoFrame, width: usize, height: usize) -> VideoFrame {
+    // What samples of one line go into each of the smaller one, with weights that sum to `from`.
+    let weights = |from: usize, to: usize| -> Vec<Vec<(usize, u64)>> {
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i * from, (i + 1) * from);
+                (a / to..b.div_ceil(to)).map(|k| (k, (b.min((k + 1) * to) - a.max(k * to)) as u64)).collect()
+            })
+            .collect()
+    };
+    let mut to = VideoFrame::new(f.format, width, height);
     for (p, (a, b)) in f.planes.iter().zip(to.planes.iter_mut()).enumerate() {
-        let (w, h) = (f.format.plane_row_bytes(p, to.width), f.format.plane_height(p, to.height));
-        let (ss, ds) = (a.stride, b.stride);
+        let (sw, sh) = (f.format.plane_row_bytes(p, f.width), f.format.plane_height(p, f.height));
+        let (w, h) = (f.format.plane_row_bytes(p, width), f.format.plane_height(p, height));
+        let (wx, wy) = (weights(sw, w), weights(sh, h));
+        let (ss, ds, all) = (a.stride, b.stride, (sw * sh) as u64);
         let dst = b.data.to_mut();
         for y in 0..h {
-            let (r0, r1) = (&a.data[2 * y * ss..], &a.data[(2 * y + 1) * ss..]);
             for x in 0..w {
-                let sum = r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32;
-                dst[y * ds + x] = ((sum + 2) >> 2) as u8;
+                let row = |j: usize| wx[x].iter().map(|&(i, v)| a.data[j * ss + i] as u64 * v).sum::<u64>();
+                let sum: u64 = wy[y].iter().map(|&(j, v)| row(j) * v).sum();
+                dst[y * ds + x] = ((sum + all / 2) / all) as u8;
             }
         }
     }
@@ -50,6 +62,10 @@ fn access_units(data: &[u8]) -> Vec<&[u8]> {
             i += 1;
         }
     }
+    // (Parameter sets in front of the first one belong to it.)
+    if let Some(first) = starts.first_mut() {
+        *first = 0;
+    }
     starts.push(data.len());
     starts.windows(2).map(|w| &data[w[0]..w[1]]).collect()
 }
@@ -66,7 +82,7 @@ fn main() {
     let mut dec = fffmpeg_h264::H264Decoder::with_threads(&CodecParameters::new(CodecId::H264), 1).unwrap();
     let mut max_frames = usize::MAX;
     let mut encode = true;
-    let mut half = false;
+    let mut size = None;
     let mut skip = 0usize;
     let mut raw = None;
     let mut options = Vec::new();
@@ -76,7 +92,10 @@ fn main() {
             "frames" => max_frames = v.parse().unwrap(),
             "enc" => encode = v != "0",
             "skip" => skip = v.parse().unwrap(),
-            "half" => half = v != "0",
+            "size" => {
+                let (w, h) = v.split_once('x').unwrap();
+                size = Some((w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap()));
+            }
             "raw" => raw = Some(std::io::BufWriter::new(std::fs::File::create(v).unwrap())),
             _ => options.push((k, v)),
         }
@@ -116,8 +135,8 @@ fn main() {
             skip -= 1;
             continue;
         }
-        if half {
-            f = halve(&f);
+        if let Some((w, h)) = size {
+            f = shrink(&f, w, h);
         }
         if let Some(raw) = &mut raw {
             raw.write_all(&f.to_packed_bytes()).unwrap();

@@ -292,7 +292,11 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
         guide: j.inp.guide.as_deref().zip(j.guide_ids.as_deref()).map(|(h, ids)| Guide {
             h,
             ids,
-            stages: p.guided,
+            stages: match (h.pict_type, j.slice_type) {
+                (1, SLICE_I) | (2, SLICE_P) | (3, SLICE_B) => p.guided,
+                _ if p.guided & crate::config::GUIDE_FIT != 0 => p.guided & crate::config::GUIDE_MV,
+                _ => p.guided,
+            },
             size8: [p.mb_w * 2, p.mb_h * 2],
         }),
         look: j.hint.as_ref().zip(j.inp.low.as_ref()).map(|(e, l)| (&e.mb_cost[..], &l.intra[..])),
@@ -691,8 +695,17 @@ impl H264Encoder {
         }
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
         let t0 = std::time::Instant::now();
-        let mut frame =
-            InFrame { pic, low: None, adj: None, ests: Vec::new(), display, pts, duration, force_key, guide: guide.clone() };
+        let mut frame = InFrame {
+            pic,
+            low: None,
+            adj: None,
+            ests: Vec::new(),
+            display,
+            pts,
+            duration,
+            force_key,
+            guide: guide.clone(),
+        };
         if self.use_est || want_aq {
             let mut k = 0;
             while k < self.retired.len() {

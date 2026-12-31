@@ -99,6 +99,8 @@ pub struct PicBuf {
     /// Unique ids of the referenced pictures, same layout as `ref_idx`; -1 = none.
     ref_id: RawBuf<i32>,
     mb_type: RawBuf<u16>,
+    /// Mean quantiser of the macroblocks in 256ths plus one, once the picture is decoded (0: unknown).
+    mean_qp: AtomicI32,
 
     /// Number of final luma rows per field parity, or [`DONE`].
     progress: [AtomicI32; 2],
@@ -136,6 +138,7 @@ impl PicBuf {
             ref_idx: RawBuf::new(-1, mbs * 8),
             ref_id: RawBuf::new(-1, mbs * 8),
             mb_type: RawBuf::new(0, mbs),
+            mean_qp: AtomicI32::new(0),
             progress: [AtomicI32::new(0), AtomicI32::new(0)],
             waiting: AtomicBool::new(false),
             lock: Mutex::new(()),
@@ -196,6 +199,12 @@ impl PicBuf {
         self.mb_type.ptr
     }
 
+    /// Remember the mean of the macroblocks' quantisers `qps`, for [`PicBuf::export_hints`].
+    pub fn set_mean_qp(&self, qps: &[u8]) {
+        let sum: u64 = qps.iter().map(|&q| q as u64).sum();
+        self.mean_qp.store((sum * 256 / qps.len().max(1) as u64) as i32 + 1, Ordering::Relaxed);
+    }
+
     /// The coding decisions of this picture, for an encoder that codes it again. Only once
     /// the picture is completely decoded, and only of a picture coded as a frame.
     pub fn export_hints(&self, h: &mut fffmpeg_core::hints::MbHints) {
@@ -215,6 +224,7 @@ impl PicBuf {
             return;
         }
         h.mb_type = types.to_vec();
+        h.qp = Some(self.mean_qp.load(Ordering::Relaxed)).filter(|&q| q > 0).map(|q| (q - 1) as f32 / 256.0);
         let w8 = self.mb_w * 2;
         for l in 0..2 {
             let mut mvs = vec![[0i16; 2]; mbs * 4];

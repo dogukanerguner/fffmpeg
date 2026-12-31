@@ -1206,6 +1206,9 @@ impl Ctx {
             let buf = &*self.cur_buf;
             if self.structure == PICT_FRAME {
                 buf.extend_rows(self.final_rows, to);
+                if last {
+                    buf.set_mean_qp(&self.qp_tab);
+                }
                 buf.publish(if last { DONE } else { to as i32 });
             } else {
                 // The border above the frame repeats the first row of the top field, the

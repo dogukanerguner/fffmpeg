@@ -32,12 +32,10 @@ pub struct MbHints {
     pub id: i32,
     /// 1 I, 2 P, 3 B; 0 unknown.
     pub pict_type: u8,
-    /// Size of the coded picture in bits (0: unknown).
-    pub bits: u32,
     /// Flags per macroblock, see the constants of this module.
     pub mb_type: Vec<u16>,
-    /// Quantiser per macroblock (empty: unknown).
-    pub qp: Vec<u8>,
+    /// Mean quantiser of the macroblocks (as the stream has it, for 8 bits), if known.
+    pub qp: Option<f32>,
     /// Per list, the motion vector (quarter samples) of every 8x8 block, four per macroblock
     /// in raster order of the picture's 8x8 blocks (`2 * mb_w` per row). Of blocks that are
     /// split further it is the vector of the top left 4x4 block.
