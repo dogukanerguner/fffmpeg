@@ -35,7 +35,6 @@ pub struct Target<P> {
 struct Edge {
     /// 0: 4 samples of each side count, 1: 8, 2: 16.
     size: u8,
-    level: u8,
 }
 
 /// Filters a superblock: first the vertical edges of a plane, then the horizontal ones.
@@ -47,7 +46,8 @@ pub unsafe fn superblock<P: Pixel>(
     h: &FrameHeader,
     grid: &Grid,
     limits: &Limits,
-    planes: &[Target<P>; 3],
+    planes: &[Target<P>],
+    level: impl Fn(&Block) -> u8,
     row: usize,
     col: usize,
 ) {
@@ -61,7 +61,8 @@ pub unsafe fn superblock<P: Pixel>(
                 for c in cols.clone().step_by(1 << sx) {
                     // SAFETY: inside the grid, which is complete.
                     let b = unsafe { grid.at(r, c) };
-                    if b.level == 0 {
+                    let level = level(b);
+                    if level == 0 {
                         continue;
                     }
                     // SAFETY: inside the picture.
@@ -79,13 +80,13 @@ pub unsafe fn superblock<P: Pixel>(
                         unsafe {
                             // (always eight samples along the edge: the planes go on behind the picture)
                             if pass == 0 {
-                                filter::<P, true>(at.add(half * 4), t.stride, e.size, limits.of(e.level), depth);
+                                filter::<P, true>(at.add(half * 4), t.stride, e.size, limits.of(level), depth);
                             } else {
                                 filter::<P, false>(
                                     at.add(half * 4 * t.stride),
                                     t.stride,
                                     e.size,
-                                    limits.of(e.level),
+                                    limits.of(level),
                                     depth,
                                 );
                             }
@@ -145,7 +146,7 @@ fn find(b: &Block, plane: usize, edge: usize, block_edge: bool, tx_edge: bool, l
         return None;
     }
     let base = if tx == 0 && edge % 8 == 0 { 1 } else { tx.min(2) };
-    Some(Edge { size: if last && base == 2 { 1 } else { base }, level: b.level })
+    Some(Edge { size: if last && base == 2 { 1 } else { base } })
 }
 
 type V = [i16; 8];

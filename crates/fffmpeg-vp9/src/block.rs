@@ -157,6 +157,16 @@ impl Grid {
         unsafe { self.blocks.set(row * self.cols + col, *b) }
     }
 
+    /// Changes every block.
+    pub fn each(&mut self, mut f: impl FnMut(&mut Block)) {
+        let blocks = self.blocks.get_mut();
+        for (i, o) in self.owner.get_mut().iter().enumerate() {
+            if *o as usize == i {
+                f(&mut blocks[i]);
+            }
+        }
+    }
+
     /// Every position belongs to an intra block.
     pub fn clear(&mut self) {
         self.owner.get_mut().iter_mut().enumerate().for_each(|(i, o)| *o = i as u32);

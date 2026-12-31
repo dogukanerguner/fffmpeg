@@ -148,7 +148,7 @@ fn picture<P: PlanesOf>(job: &Job, scratch: &mut Scratch<P>) {
             if h.lf.level > 0 {
                 for col in (0..h.mi_cols()).step_by(8) {
                     // SAFETY: as above; the rows that change are not announced yet.
-                    unsafe { superblock(h, &job.grid, &limits, &r.planes, row, col) };
+                    unsafe { superblock(h, &job.grid, &limits, &r.planes, |b| b.level, row, col) };
                 }
             }
             if end < rows {
@@ -378,7 +378,7 @@ fn INTRA_RIGHT(tx: u8) -> bool {
 }
 
 /// 8.5.2.2: in sixteenths of a sample of the plane.
-fn clamp_mv(h: &FrameHeader, b: &Block, mv: (i32, i32), (sx, sy): (u8, u8), row: usize, col: usize) -> (i32, i32) {
+pub fn clamp_mv(h: &FrameHeader, b: &Block, mv: (i32, i32), (sx, sy): (u8, u8), row: usize, col: usize) -> (i32, i32) {
     let one = |mv: i32, at: usize, len: u8, all: usize, sub: u8| {
         let (at, len) = (at as i32, len as i32);
         let to_start = -(at * 8 * 16) >> sub;

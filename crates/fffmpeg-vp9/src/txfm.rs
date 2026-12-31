@@ -409,7 +409,7 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
             0 => go!(L4, 4, 4, 0, 2, fdct4, fadst4),
             1 => go!(L8, 8, 3, 0, 2, fdct8, fadst8),
             2 => go!(L8, 16, 2, 2, 0, fdct16, fadst16),
-            _ => two_d::<L8, 32>(residual, coefs, 2, 3, 0, fdct32, fdct32),
+            _ => two_d::<L8, 32>(residual, coefs, 2, 4, 0, fdct32, fdct32),
         }
     }
     if deep {

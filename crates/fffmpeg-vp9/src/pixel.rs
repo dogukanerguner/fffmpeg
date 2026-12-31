@@ -5,6 +5,8 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + std::fmt::Debug + 's
     const DEEP: bool;
     fn new(v: i32) -> Self;
     fn int(self) -> i32;
+    /// The absolute difference.
+    fn distance(a: Self, b: Self) -> u16;
     #[inline(always)]
     fn clip(v: i32, max: i32) -> Self {
         Self::new(v.clamp(0, max))
@@ -23,6 +25,10 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + std::fmt::Debug + 's
 }
 
 impl Pixel for u8 {
+    #[inline(always)]
+    fn distance(a: u8, b: u8) -> u16 {
+        a.abs_diff(b) as u16
+    }
     const DEEP: bool = false;
     #[inline(always)]
     fn new(v: i32) -> u8 {
@@ -68,6 +74,10 @@ impl Pixel for u8 {
 }
 
 impl Pixel for u16 {
+    #[inline(always)]
+    fn distance(a: u16, b: u16) -> u16 {
+        a.abs_diff(b) as u16
+    }
     const DEEP: bool = true;
     #[inline(always)]
     fn new(v: i32) -> u16 {

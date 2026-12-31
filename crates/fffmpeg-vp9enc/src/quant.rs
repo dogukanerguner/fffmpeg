@@ -1,0 +1,214 @@
+//! Quantization that weighs what a coefficient costs against what it is good for.
+use crate::cost::{token, Costs, TxCosts, END, ENERGY};
+use fffmpeg_vp9::scan::{band, SCANS};
+
+/// Distortion and bits on one scale: squared error (in samples) times 2^18, and the cost in 1/256
+/// bits times this.
+#[derive(Clone, Copy, Debug)]
+pub struct Lambda(pub u64);
+
+/// What squared errors are multiplied by.
+pub const DIST: u32 = 18;
+
+impl Lambda {
+    pub fn new(per_bit: f64) -> Lambda {
+        Lambda((per_bit * 1024.0).round().max(1.0) as u64)
+    }
+    #[inline(always)]
+    pub fn rate(self, bits: u32) -> u64 {
+        self.0 * bits as u64
+    }
+}
+
+/// A transform block after quantization.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Coded {
+    /// Coefficients up to the last that is not zero.
+    pub count: usize,
+    /// In 1/256 bits.
+    pub rate: u32,
+    /// Squared error times 2^[`DIST`].
+    pub dist: u64,
+    /// The same without any coefficient.
+    pub zero: u64,
+}
+
+/// Quantizers for a plane: of the first coefficient and the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Quantizer {
+    pub step: [i32; 2],
+    /// 2^24 / step
+    inverse: [u32; 2],
+}
+
+impl Quantizer {
+    pub fn new(step: [i32; 2]) -> Quantizer {
+        Quantizer { step, inverse: step.map(|s| ((1u32 << 24) / s as u32) + 1) }
+    }
+}
+
+/// Working memory of the quantizer.
+pub struct Work {
+    cache: [u8; 1024],
+    pub levels: [i32; 1024],
+}
+
+impl Default for Work {
+    fn default() -> Work {
+        Work { cache: [0; 1024], levels: [0; 1024] }
+    }
+}
+
+/// Quantizes the coefficients of a transform block (row by row) into `w.levels`, in the order of
+/// coding. `ctx`: the context of the first.
+pub fn quantize(
+    w: &mut Work,
+    coefs: &[i32],
+    tx: usize,
+    tx_type: usize,
+    costs: &Costs,
+    table: &TxCosts,
+    ctx: usize,
+    q: &Quantizer,
+    lambda: Lambda,
+) -> Coded {
+    let n = 16 << (2 * tx);
+    let coefs = &coefs[..n];
+    // the scale of the coefficients is 8 times that of samples, with 32x32 4 times
+    let large = (tx == 3) as u32;
+    let dist = DIST - 6 + 2 * large;
+    // (a level stands for a step, or half of one)
+    let half = [q.step[0] >> (1 + large), q.step[1] >> (1 + large)];
+    let mut energy = 0u64;
+    let mut most = 0;
+    for c in coefs {
+        energy += (*c as i64 * *c as i64) as u64;
+        most = most.max(c.unsigned_abs());
+    }
+    let zero = energy << dist;
+    let none = Coded { count: 0, rate: table[0][ctx][1][END] as u32, dist: zero, zero };
+    if (most as i32) <= half[1].min(half[0]) {
+        return none;
+    }
+    let scan = SCANS[tx][tx_type];
+    // the last that can be more than zero
+    let Some(last) = (0..n).rev().find(|i| {
+        let c = coefs[scan[*i].pos as usize & (n - 1)].abs();
+        c > half[(*i > 0) as usize]
+    }) else {
+        return none;
+    };
+    let mut ctx = ctx;
+    let mut check = 1;
+    // the cost of all up to here less the error if they were zero, and at the best end so far
+    let mut run = 0i64;
+    let mut best = lambda.rate(none.rate) as i64;
+    let mut best_rate = none.rate;
+    let mut best_dist = 0i64;
+    let mut rate = 0u32;
+    let mut gain = 0i64;
+    let mut count = 0;
+    let w_cache = &mut w.cache;
+    for i in 0..=last {
+        let e = &scan[i];
+        let pos = e.pos as usize & (n - 1);
+        if i > 0 {
+            ctx = (1 + w_cache[e.near[0] as usize & 1023] + w_cache[e.near[1] as usize & 1023]) as usize >> 1;
+        }
+        let row = &table[band(tx, i)][ctx.min(5)][check];
+        let k = (i > 0) as usize;
+        let c = coefs[pos];
+        let m = c.unsigned_abs();
+        let step = q.step[k] as u32;
+        let zero_rate = row[0] as u32;
+        let mut choice = (0u32, zero_rate, 0i64);
+        let mut cost = lambda.rate(zero_rate) as i64;
+        if m as i32 > half[k] {
+            // rounded to the nearest
+            let x = ((((m as u64) << large) + (step >> 1) as u64) * q.inverse[k] as u64 >> 24) as u32;
+            let square = (m as i64 * m as i64) << dist;
+            for v in [x, x.wrapping_sub(1)] {
+                if v == 0 || v > x {
+                    continue;
+                }
+                let r = row[token(v)] as u32 + costs.levels.of(v);
+                let d = m as i64 - (v as i64 * step as i64 >> large);
+                let g = ((d * d) << dist) - square;
+                let j = lambda.rate(r) as i64 + g;
+                if j < cost {
+                    cost = j;
+                    choice = (v, r, g);
+                }
+            }
+        }
+        let (v, r, g) = choice;
+        run += cost;
+        rate += r;
+        gain += g;
+        w.levels[i] = if c < 0 { -(v as i32) } else { v as i32 };
+        w_cache[pos] = ENERGY[token(v)];
+        check = (v != 0) as usize;
+        if v != 0 {
+            let mut end = 0;
+            if i + 1 < n {
+                let e = &scan[i + 1];
+                let ctx =
+                    (1 + w_cache[e.near[0] as usize & 1023] + w_cache[e.near[1] as usize & 1023]) as usize >> 1;
+                end = table[band(tx, i + 1)][ctx.min(5)][1][END] as u32;
+            }
+            let j = run + lambda.rate(end) as i64;
+            if j < best {
+                (best, best_rate, best_dist, count) = (j, rate + end, gain, i + 1);
+            }
+        }
+    }
+    Coded { count, rate: best_rate, dist: (zero as i64 + best_dist).max(0) as u64, zero }
+}
+
+/// Without any loss: the coefficients of the lossless transform, which are multiples of the step.
+pub fn exact(w: &mut Work, coefs: &[i32], costs: &Costs, table: &TxCosts, ctx: usize) -> Coded {
+    let scan = SCANS[0][0];
+    let level = |i: usize| coefs[scan[i].pos as usize & 15] / 4;
+    let count = (0..16).rev().find(|i| level(*i) != 0).map_or(0, |i| i + 1);
+    let (mut ctx, mut check, mut rate) = (ctx, 1, 0);
+    for i in 0..=count.min(15) {
+        let e = &scan[i];
+        if i > 0 {
+            ctx = (1 + w.cache[e.near[0] as usize & 15] + w.cache[e.near[1] as usize & 15]) as usize >> 1;
+        }
+        let row = &table[band(0, i)][ctx.min(5)][check];
+        if i == count {
+            rate += row[END] as u32;
+            break;
+        }
+        let v = level(i);
+        let t = token(v.unsigned_abs());
+        rate += row[t] as u32 + if v != 0 { costs.levels.of(v.unsigned_abs()) } else { 0 };
+        w.levels[i] = v;
+        w.cache[e.pos as usize & 15] = ENERGY[t];
+        check = (v != 0) as usize;
+    }
+    let zero = coefs[..16].iter().map(|c| (*c as i64 * *c as i64) as u64).sum::<u64>() << (DIST - 4);
+    Coded { count, rate, dist: 0, zero }
+}
+
+/// The coefficients the decoder gets from levels: column by column into `out`, and how many rows and
+/// columns they need.
+#[inline]
+pub fn dequantize(levels: &[i32], tx: usize, tx_type: usize, q: &Quantizer, out: &mut [i32; 1024]) -> (usize, usize) {
+    let scan = SCANS[tx][tx_type];
+    let log2 = 2 + tx;
+    let mask = (1 << log2) - 1;
+    let (mut rows, mut cols) = (0, 0);
+    for (i, v) in levels.iter().enumerate() {
+        if *v != 0 {
+            let pos = scan[i].pos as usize;
+            let (r, c) = (pos >> log2, pos & mask);
+            rows |= r;
+            cols |= c;
+            let m = (v.unsigned_abs() as i64 * q.step[(i > 0) as usize] as i64) as i32 >> (tx == 3) as u32;
+            out[(c << log2 | r) & 1023] = if *v < 0 { -m } else { m };
+        }
+    }
+    ((rows + 1).next_power_of_two(), (cols + 1).next_power_of_two())
+}
