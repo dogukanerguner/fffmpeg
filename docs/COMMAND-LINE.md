@@ -400,13 +400,23 @@ with `libfffh264`, only the pictures between the start and the next keyframe, an
 of the end needs one behind it. ffmpeg has no counterpart.
 
 * The pictures and times are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Copied pictures are the source's, bit for bit. **The pictures
-  coded anew are not lossless**: @@QUALITY@@
+  coded anew are not lossless**: in 1080 of them from five 720p and 1080p camera clips the PSNR against the source's decoded pictures was 46.5 dB on average and 41.3 dB for the worst.
   `-crf` (default 13) and `-preset` (default `faster`) apply to them; `-bf` and `-g` are ignored.
 * The log says what was done: `smart cut: 645 pictures copied (…), 87 coded anew in 2 parts (…)`.
-* @@SPEED@@
+* Time, on an Apple M5 that was busy with other work (load 5 to 32), median of 5 runs with the tools taking turns. Both files are a 1080p camera clip
+  repeated, with a keyframe every 2.4 s and every 4.8 s, and no cut point is a keyframe. x264 is `ffmpeg -c:v libx264 -preset medium -crf 18 -c:a copy`; the results of both have the same number of pictures:
+
+  | Clip | `-c:v smart` | CPU | Size | Coded anew | ffmpeg, x264 | CPU | Size |
+  |---|---|---|---|---|---|---|---|
+  | 30 s of 10 min, 50 frames/s, 24 Mb/s | 0.38 s | 2.2 s | 95.6 MB | 23 of 1500 | 25.6 s | 188 s | 128.3 MB |
+  | 5 min of the same file | 0.95 s | 2.3 s | 920.4 MB | 23 of 15000 | 222.8 s | 1801 s | 1248.6 MB |
+  | 30 s of 60 min, 25 frames/s, 4.5 Mb/s | 0.83 s | 6.3 s | 22.9 MB | 89 of 750 | 11.8 s | 91 s | 25.3 MB |
+  | 5 min of the same file | 0.91 s | 5.9 s | 178.3 MB | 87 of 7500 | 102.5 s | 889 s | 246.4 MB |
+
+  `ffmpeg -c copy` needs 0.05 to 0.62 s for these, but its files begin 1.3 to 1.9 s before the start point.
 * The new pictures have parameter sets of their own beside the source's. Where the stream goes from one encoder to the other, the packet
-  has the sets in front of its slices; nothing else in a copied packet changes. The results were decoded with ffmpeg (software and
-  VideoToolbox), with AVFoundation, which QuickTime Player uses, and with our own decoder. Browsers, televisions and set-top players have not been tried.
+  has the sets in front of its slices; nothing else in a copied packet changes. The results were decoded with ffmpeg and with
+  our own decoder, and those in 8-bit 4:2:0 also with ffmpeg's VideoToolbox decoder and with AVFoundation, which QuickTime Player uses. Browsers, televisions and set-top players have not been tried.
 * Input: H.264 in progressive frames, 8 or 10 bits, 4:2:0, 4:2:2 or 4:4:4, from MP4, MOV, Matroska, FLV or MPEG-TS. Output: MP4, MOV,
   Matroska, MPEG-TS and FLV were checked over all test streams; HLS, DASH, segments, AVI, NUT and raw H.264 with one stream each.
 * Sound is a stream of its own: `-c:a copy` cuts at the audio packet, as in ffmpeg.
