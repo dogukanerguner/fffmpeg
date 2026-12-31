@@ -2,11 +2,25 @@
 //!
 //! All `unsafe` functions here: the pointers lead to `w` by `h` samples, rows being a stride apart,
 //! that nobody else writes.
+#[cfg(target_arch = "aarch64")]
+use crate::neon;
 use fffmpeg_vp9::pixel::Pixel;
+
+/// Runs the version for NEON if the samples have 8 bits (and `$ok`), and returns.
+macro_rules! fast {
+    ($ok:expr, $f:ident($a:ident, $sa:ident, $b:ident, $sb:ident $(, $r:expr)*)) => {
+        #[cfg(target_arch = "aarch64")]
+        if !P::DEEP && $ok {
+            // SAFETY: by the caller, and samples that are not deep are bytes.
+            return unsafe { neon::$f($a.cast(), $sa, $b.cast(), $sb $(, $r)*) };
+        }
+    };
+}
 
 /// Sum of absolute differences.
 #[inline]
 pub unsafe fn sad<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
+    fast!(true, sad(a, sa, b, sb, w, h));
     #[inline(always)]
     unsafe fn go<P: Pixel, const N: usize>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
         let mut sum = 0u32;
@@ -38,6 +52,7 @@ pub unsafe fn sad<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: u
 /// Sum of squared differences.
 #[inline]
 pub unsafe fn sse<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u64 {
+    fast!(w >= 8, sse(a, sa, b, sb, w, h));
     #[inline(always)]
     unsafe fn go<P: Pixel, const N: usize>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u64 {
         let mut sum = 0u64;
@@ -78,6 +93,7 @@ pub unsafe fn residual<P: Pixel>(
     h: usize,
     out: &mut [i16],
 ) {
+    fast!(w >= 8, residual(a, sa, b, sb, w, h, out));
     for (y, out) in out.chunks_exact_mut(w).take(h).enumerate() {
         // SAFETY: by the caller.
         let (a, b) = unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
@@ -93,8 +109,8 @@ type V = [i16; 8];
 fn butterfly(a: V, b: V) -> (V, V) {
     let (mut s, mut d) = ([0; 8], [0; 8]);
     for i in 0..8 {
-        s[i] = a[i].wrapping_add(b[i]);
-        d[i] = a[i].wrapping_sub(b[i]);
+        s[i] = a[i].saturating_add(b[i]);
+        d[i] = a[i].saturating_sub(b[i]);
     }
     (s, d)
 }
@@ -125,6 +141,7 @@ fn turned(mut r: [V; 8]) -> [V; 8] {
 /// blocks 4 wide or high: [`sad`].
 #[inline]
 pub unsafe fn satd<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
+    fast!(w >= 8 && h >= 8, satd(a, sa, b, sb, w, h));
     if w < 8 || h < 8 {
         // SAFETY: by the caller.
         return unsafe { sad(a, sa, b, sb, w, h) };
@@ -159,6 +176,31 @@ unsafe fn satd8<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize) -> u32
     (sum + 2) >> 2
 }
 
+/// Between samples by weights of eighths, into rows 64 apart: a quick stand-in for the filters.
+/// There is one more row and column.
+#[inline]
+pub unsafe fn bilinear<P: Pixel>(a: *const P, sa: usize, to: *mut P, w: usize, h: usize, fx: usize, fy: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if !P::DEEP && w >= 8 {
+        // SAFETY: by the caller, and samples that are not deep are bytes.
+        return unsafe { neon::bilinear(a.cast(), sa, to.cast(), w, h, fx, fy) };
+    }
+    let mut last = [0i32; 64];
+    for y in 0..=h {
+        for x in 0..w {
+            // SAFETY: by the caller.
+            unsafe {
+                let p = a.add(y * sa + x);
+                let v = if fx == 0 { (*p).int() } else { ((*p).int() * (8 - fx as i32) + (*p.add(1)).int() * fx as i32 + 4) >> 3 };
+                if y > 0 {
+                    *to.add((y - 1) * 64 + x) = P::new((last[x] * (8 - fy as i32) + v * fy as i32 + 4) >> 3);
+                }
+                last[x] = v;
+            }
+        }
+    }
+}
+
 /// Sum and sum of squares, for the variance of 8x8 samples.
 #[inline]
 pub unsafe fn moments8<P: Pixel>(a: *const P, sa: usize) -> (u32, u32) {
@@ -191,6 +233,27 @@ mod tests {
             unsafe {
                 assert_eq!(sad(a.as_ptr(), 64, b.as_ptr(), 64, w, h) as i64, d(i64::abs));
                 assert_eq!(sse(a.as_ptr(), 64, b.as_ptr(), 64, w, h) as i64, d(|v| v * v));
+            }
+        }
+        // the same from samples of 8 and 16 bits, that is from both versions
+        let deep = |v: &[u8]| v.iter().map(|v| *v as u16).collect::<Vec<u16>>();
+        let (da, db) = (deep(&a), deep(&b));
+        for (w, h) in [(4, 8), (8, 4), (8, 8), (8, 16), (16, 8), (32, 32), (64, 32), (64, 64)] {
+            // SAFETY: 64x64 samples.
+            unsafe {
+                let one = satd(a.as_ptr(), 64, b.as_ptr(), 64, w, h);
+                assert_eq!(one, satd(da.as_ptr(), 64, db.as_ptr(), 64, w, h));
+                let mut r = [vec![0; w * h], vec![0; w * h]];
+                residual(a.as_ptr(), 64, b.as_ptr(), 64, w, h, &mut r[0]);
+                residual(da.as_ptr(), 64, db.as_ptr(), 64, w, h, &mut r[1]);
+                assert_eq!(r[0], r[1]);
+                let (w, h) = (w.min(32), h.min(32));
+                for (fx, fy) in [(0, 0), (3, 0), (0, 5), (4, 4), (7, 1)] {
+                    let (mut one, mut two) = ([0u8; 64 * 64], [0u16; 64 * 64]);
+                    bilinear(a.as_ptr(), 64, one.as_mut_ptr(), w, h, fx, fy);
+                    bilinear(da.as_ptr(), 64, two.as_mut_ptr(), w, h, fx, fy);
+                    assert_eq!(deep(&one), two);
+                }
             }
         }
         // a constant difference has one coefficient: 64 times it, divided by 4

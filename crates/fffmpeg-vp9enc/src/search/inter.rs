@@ -80,10 +80,21 @@ impl<P: Pixel> Searcher<P> {
         let s = src.at(p.col * 8, p.row * 8);
         let mut known = [Known::default(); 4];
         let mut list: Vec<Candidate> = Vec::with_capacity(24);
+        // what the block around this one found
+        let whole = self.ref_cost[p.depth];
+        let limit = |percent: u64| {
+            let least = whole[1..].iter().copied().filter(|c| *c > 0).min().unwrap_or(0);
+            least + least * percent / 100
+        };
+        let (limit_new, limit_any) = (limit(f.effort.drop[0]), limit(f.effort.drop[1]));
+        let mut costs = [u64::MAX; 4];
         // SAFETY: by the caller, all of it.
         unsafe {
             for r in 1..4i8 {
                 let Some(pic) = f.refs[r as usize] else { continue };
+                if whole[r as usize] > limit_any {
+                    continue;
+                }
                 let (found, ctx) = search.candidates(at, r, None);
                 let best = search.best(at, found);
                 let k = &mut known[r as usize];
@@ -111,6 +122,11 @@ impl<P: Pixel> Searcher<P> {
                 add(self, NEARESTMV, best[0], 0);
                 add(self, ZEROMV, Mv::ZERO, 0);
                 add(self, NEARMV, best[1], 0);
+                if whole[r as usize] > limit_new {
+                    known[r as usize].new = Some(best[0]);
+                    costs[r as usize] = list[start..].iter().map(|c| c.cost).min().unwrap_or(0);
+                    continue;
+                }
                 // what others found
                 let seeds = [best[0], best[1], Mv::ZERO, self.around[p.depth][r as usize]];
                 let mv = self.motion(f, pic, p, &range, &seeds, best[0], ls);
@@ -118,12 +134,14 @@ impl<P: Pixel> Searcher<P> {
                 known[r as usize].new = Some(mv);
                 let bits = mv_bits(f, mv, best[0]);
                 add(self, NEWMV, mv, bits);
+                costs[r as usize] = list[start..].iter().map(|c| c.cost).min().unwrap_or(0);
             }
+            self.ref_cost[p.depth + 1] = costs;
             if f.modes.reference == ReferenceMode::Select {
                 let (fixed, var) = f.h.compound_refs();
                 let bias = f.h.sign_bias[fixed as usize] as usize;
                 for (v, r) in var.into_iter().enumerate() {
-                    if f.refs[r as usize].is_none() || f.refs[fixed as usize].is_none() {
+                    if known[r as usize].new.is_none() || known[fixed as usize].new.is_none() {
                         continue;
                     }
                     let mut pair = [r, r];
@@ -329,51 +347,71 @@ impl<P: Pixel> Searcher<P> {
         let (src, rec) = (&f.src.planes[0], &pic.planes[0]);
         let (px, py) = (p.col * 8, p.row * 8);
         let hp = f.h.high_precision && best.small() && f.effort.eighths;
+        let depth = p.depth;
         // SAFETY: by the caller, and vectors are kept in range, which the border covers.
         unsafe {
             let s = src.at(px, py);
             let to = rec.at(px, py) as *const P;
-            // whole samples
+            // whole samples; of large blocks every other row
+            let every = 1 + (h >= 32) as usize;
             let full = |m: Mv| -> u64 {
                 let at = to.offset((m.row as isize >> 3) * rec.stride as isize + (m.col as isize >> 3));
-                sad(s, src.stride, at, rec.stride, w, h) as u64 * 16384 + ls * mv_bits(f, m, best) as u64
+                let d = sad(s, src.stride * every, at, rec.stride * every, w, h / every) * every as u32;
+                d as u64 * 16384 + ls * mv_bits(f, m, best) as u64
             };
             let whole = |m: Mv| Mv { row: (m.row + 4) >> 3 << 3, col: (m.col + 4) >> 3 << 3 };
             let mut now = Mv::ZERO;
+            let mut from = Mv::ZERO;
             let mut cost = full(now);
             let mut tried = [Mv::ZERO; 8];
-            for (i, m) in seeds.iter().enumerate() {
-                let m = whole(*m);
+            for (i, seed) in seeds.iter().enumerate() {
+                let m = whole(*seed);
                 if tried[..i].contains(&m) || !range.has(m) {
                     continue;
                 }
                 tried[i] = m;
                 let c = full(m);
                 if c < cost {
-                    (now, cost) = (m, c);
+                    (now, cost, from) = (m, c, *seed);
                 }
             }
-            // a pattern that shrinks when it finds nothing better
-            let mut step = if cost / 16384 > (w * h * 4) as u64 { 16 } else { 4 };
+            // a pattern that shrinks when it finds nothing better; within a block that was searched
+            // already the next samples do
+            let error = cost / 16384;
+            let mut step = match depth {
+                0 => 16,
+                _ if error > (w * h * 6) as u64 => 8,
+                _ if error > (w * h * 2) as u64 => 2,
+                _ => 1,
+            };
+            let start = now;
             while step > 0 {
-                let mut moved = true;
-                let mut rounds = 0;
-                while moved && rounds < 12 {
-                    moved = false;
-                    rounds += 1;
-                    let from = now;
-                    for (r, c) in [(-1, 0), (0, -1), (0, 1), (1, 0), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
-                        if step == 1 && r != 0 && c != 0 && rounds > 1 {
-                            continue;
-                        }
-                        let m = Mv { row: from.row + r * step * 8, col: from.col + c * step * 8 };
+                for _ in 0..12 {
+                    let at = now;
+                    for (r, c) in [(-1, 0), (0, -1), (0, 1), (1, 0)] {
+                        let m = Mv { row: at.row + r * step * 8, col: at.col + c * step * 8 };
                         if !range.has(m) {
                             continue;
                         }
                         let c = full(m);
                         if c < cost {
                             (now, cost) = (m, c);
-                            moved = true;
+                        }
+                    }
+                    if now == at {
+                        break;
+                    }
+                }
+                if step > 1 {
+                    // the corners once
+                    let at = now;
+                    for (r, c) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                        let m = Mv { row: at.row + r * step * 8, col: at.col + c * step * 8 };
+                        if range.has(m) {
+                            let c = full(m);
+                            if c < cost {
+                                (now, cost) = (m, c);
+                            }
                         }
                     }
                 }
@@ -383,43 +421,47 @@ impl<P: Pixel> Searcher<P> {
             let buffer = self.pred.as_mut_ptr();
             let part = |m: Mv| -> u64 {
                 let at = to.offset((m.row as isize >> 3) * rec.stride as isize + (m.col as isize >> 3));
-                let (fx, fy) = ((m.col as usize & 7) * 2, (m.row as usize & 7) * 2);
+                let (fx, fy) = (m.col as usize & 7, m.row as usize & 7);
                 let d = if fx | fy == 0 {
                     satd(s, src.stride, at, rec.stride, w, h)
                 } else {
-                    let t = &SUBPEL_FILTERS[0];
-                    convolve(at, rec.stride, buffer, Y, w, h, &t[fx], &t[fy], false, (1 << f.h.format.bit_depth) - 1);
+                    bilinear(at, rec.stride, buffer, w, h, fx, fy);
                     satd(s, src.stride, buffer, Y, w, h)
                 };
                 d as u64 * 16384 + ls * mv_bits(f, m, best) as u64
             };
             cost = part(now);
-            for step in [4i16, 2, 1] {
-                if step == 1 && !hp {
+            let mut steps: &[i16] = &[4, 2, 1];
+            // the seed had a part already: go on from there
+            if now == start && from != now && range.has(from) {
+                let m = if hp { from } else { Mv { row: from.row & !1, col: from.col & !1 } };
+                let c = part(m);
+                if c < cost {
+                    (now, cost) = (m, c);
+                    steps = &[2, 1];
+                }
+            }
+            for step in steps {
+                if *step == 1 && !hp {
                     break;
                 }
-                for _ in 0..2 {
-                    let from = now;
-                    let mut side = [0u64; 4];
-                    for (i, (r, c)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
-                        let m = Mv { row: from.row + r * step, col: from.col + c * step };
-                        side[i] = if range.has(m) { part(m) } else { u64::MAX };
-                        if side[i] < cost {
-                            (now, cost) = (m, side[i]);
-                        }
-                    }
-                    // and the corner between the better sides
-                    let r = if side[0] < side[1] { -1 } else { 1 };
-                    let c = if side[2] < side[3] { -1 } else { 1 };
+                let from = now;
+                let mut side = [0u64; 4];
+                for (i, (r, c)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
                     let m = Mv { row: from.row + r * step, col: from.col + c * step };
-                    if range.has(m) {
-                        let v = part(m);
-                        if v < cost {
-                            (now, cost) = (m, v);
-                        }
+                    side[i] = if range.has(m) { part(m) } else { u64::MAX };
+                    if side[i] < cost {
+                        (now, cost) = (m, side[i]);
                     }
-                    if now == from {
-                        break;
+                }
+                // and the corner between the better sides
+                let r = if side[0] < side[1] { -1 } else { 1 };
+                let c = if side[2] < side[3] { -1 } else { 1 };
+                let m = Mv { row: from.row + r * step, col: from.col + c * step };
+                if range.has(m) {
+                    let v = part(m);
+                    if v < cost {
+                        (now, cost) = (m, v);
                     }
                 }
             }

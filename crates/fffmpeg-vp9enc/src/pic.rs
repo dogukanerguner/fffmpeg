@@ -18,7 +18,7 @@ pub struct Plane<P> {
 }
 
 impl<P: Pixel> Plane<P> {
-    fn new(width: usize, height: usize, full: (usize, usize), border: usize) -> Plane<P> {
+    pub(crate) fn new(width: usize, height: usize, full: (usize, usize), border: usize) -> Plane<P> {
         let stride = full.0 + 2 * border;
         let data = Shared::new(stride * (full.1 + 2 * border));
         Plane { data, origin: border * stride + border, stride, width, height, full, border }

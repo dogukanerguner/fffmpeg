@@ -1,7 +1,7 @@
 //! Decides how a superblock is coded: partition, modes, vectors, transforms and coefficients, by what
 //! each costs in bits and in error.
 use crate::cost::Costs;
-use crate::kernels::{residual, sad, satd, sse};
+use crate::kernels::{bilinear, residual, sad, satd, sse};
 use crate::pic::Pic;
 use crate::quant::{dequantize, exact, quantize, Lambda, Quantizer, Work, DIST};
 use crate::syntax::*;
@@ -36,6 +36,31 @@ pub struct Effort {
     pub quarters: bool,
     /// Search in eighths of a sample where vectors are small.
     pub eighths: bool,
+    /// How many sizes smaller or larger than their neighbours blocks may be; 0: any.
+    pub range: u8,
+    /// A reference is left out in the parts of a block if it was so much worse for the whole, in
+    /// percent: for a vector of its own, at all.
+    pub drop: [u64; 2],
+    /// When a block without residual is good enough not to be split, in quarters of a bit's worth.
+    pub enough: u64,
+}
+
+impl Effort {
+    /// For the speeds of libvpx, 0 (slowest) to 8 and more.
+    pub fn of(speed: usize) -> Effort {
+        Effort {
+            finalists: [4, 3, 2, 2, 1][speed.min(4)],
+            tx_depth: [2, 1, 1, 1, 0][speed.min(4)],
+            intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
+            halves: [2, 1, 1, 0][speed.min(3)],
+            smallest: (speed >= 6) as usize,
+            quarters: speed < 5,
+            eighths: speed < 5,
+            range: [0, 1][(speed > 0) as usize],
+            drop: [[60, 120], [20, 60], [10, 40]][speed.min(2)],
+            enough: 16,
+        }
+    }
 }
 
 /// What a frame is coded with, for all who work on it.
@@ -56,6 +81,8 @@ pub struct Shared<'a, P> {
     /// For absolute differences: 64 times what a bit is worth.
     pub lambda_sad: [u64; 8],
     pub effort: Effort,
+    /// Of every superblock; empty: all 0.
+    pub segments: &'a [u8],
 }
 
 const Y: usize = 64;
@@ -150,7 +177,11 @@ pub struct Searcher<P: Pixel> {
     luma: Box<Trial<P>>,
     first_col: usize,
     /// Vectors found for the block around this one, by depth, reference.
-    around: [[Mv; 4]; 5],
+    around: [[Mv; 4]; 6],
+    /// What the references cost there, at the best.
+    ref_cost: [[u64; 4]; 6],
+    /// The smallest and largest size to try, log2 in units of 8 samples.
+    sizes: (usize, usize),
 }
 
 impl<P: Pixel> Default for Searcher<P> {
@@ -173,7 +204,9 @@ impl<P: Pixel> Default for Searcher<P> {
             trial: Box::default(),
             luma: Box::default(),
             first_col: 0,
-            around: [[Mv::ZERO; 4]; 5],
+            around: [[Mv::ZERO; 4]; 6],
+            ref_cost: [[0; 4]; 6],
+            sizes: (0, 3),
         }
     }
 }
@@ -204,10 +237,14 @@ impl<P: Pixel> Searcher<P> {
     /// contexts before it, and then those behind it. The cost.
     pub unsafe fn superblock(&mut self, f: &Shared<P>, cols: (usize, usize), row: usize, col: usize) -> u64 {
         self.leaves.truncate(Mark::default());
-        self.around = [[Mv::ZERO; 4]; 5];
+        self.around = [[Mv::ZERO; 4]; 6];
+        self.ref_cost = [[0; 4]; 6];
         self.first_col = cols.0;
         // SAFETY: by the caller.
-        unsafe { self.node(f, cols, row, col, 3, 0, u64::MAX) }
+        self.sizes = unsafe { likely_sizes(f, cols, row, col) };
+        let segment = f.segments.get(row / 8 * f.grid.cols.div_ceil(8) + col / 8).copied().unwrap_or(0);
+        // SAFETY: by the caller.
+        unsafe { self.node(f, cols, row, col, 3, segment, u64::MAX) }
     }
 
     fn save(&mut self, f: &Shared<P>, depth: usize, m: Mark, row: usize, col: usize) {
@@ -272,12 +309,14 @@ impl<P: Pixel> Searcher<P> {
         let mut current = false;
         let mut whole = u64::MAX;
         let mut quiet = false;
-        let place = |row, col, size| Place { row, col, size, segment, depth };
+        let place = |row, col, size, depth| Place { row, col, size, segment, depth };
         // SAFETY: by the caller, all of it.
         unsafe {
-            if has_rows && has_cols || log2 == 0 {
+            let must = !(has_rows && has_cols) && log2 > 0;
+            self.ref_cost[depth + 1] = self.ref_cost[depth];
+            if !must && log2 <= self.sizes.1 {
                 let rate = lambda.rate(price(PARTITION_NONE));
-                let c = self.block(f, cols, place(row, col, SUBSIZE[PARTITION_NONE][log2]));
+                let c = self.block(f, cols, place(row, col, SUBSIZE[PARTITION_NONE][log2], depth));
                 let c = c.saturating_add(rate);
                 whole = c;
                 self.ctx.put_partition(row, col, n, SUBSIZE[PARTITION_NONE][log2]);
@@ -289,18 +328,18 @@ impl<P: Pixel> Searcher<P> {
                     current = true;
                 }
             }
-            let must = !(has_rows && has_cols) && log2 > 0;
+            let found_there = if whole == u64::MAX { around } else { self.around[depth] };
             let mut split = u64::MAX;
-            let deeper = if log2 > 0 { log2 > f.effort.smallest || must } else { f.effort.quarters && f.h.intra() };
+            let deeper = if log2 > 0 { log2 > f.effort.smallest.max(self.sizes.0) || must } else { f.effort.quarters && f.h.intra() };
             // a block without residual that is worth less than some bits is not worth splitting
-            let enough = quiet && whole < lambda.rate(256 * (6 + 2 * log2 as u32)).saturating_mul(4);
+            let enough = quiet && whole < lambda.rate(64 * (6 + 2 * log2 as u32)).saturating_mul(f.effort.enough);
             if deeper && !enough {
                 if current {
                     self.save(f, depth, mark, row, col);
                 }
                 self.leaves.truncate(mark);
                 self.ctx = before;
-                self.around[depth + 1] = if whole == u64::MAX { around } else { self.around[depth] };
+                self.around[depth + 1] = found_there;
                 let mut sum = lambda.rate(price(PARTITION_SPLIT));
                 if log2 > 0 {
                     for (r, c) in [(0, 0), (0, half), (half, 0), (half, half)] {
@@ -312,7 +351,7 @@ impl<P: Pixel> Searcher<P> {
                         }
                     }
                 } else {
-                    sum = sum.saturating_add(self.block(f, cols, place(row, col, BLOCK_4X4)));
+                    sum = sum.saturating_add(self.block(f, cols, place(row, col, BLOCK_4X4, depth + 1)));
                     self.ctx.put_partition(row, col, 1, BLOCK_4X4);
                 }
                 split = sum;
@@ -344,7 +383,7 @@ impl<P: Pixel> Searcher<P> {
                 }
                 self.leaves.truncate(mark);
                 self.ctx = before;
-                self.around[depth] = around;
+                self.around[depth + 1] = found_there;
                 let size = SUBSIZE[p][log2];
                 let mut sum = lambda.rate(price(p));
                 let second = if p == PARTITION_HORZ {
@@ -353,7 +392,7 @@ impl<P: Pixel> Searcher<P> {
                     has_cols.then_some((row, col + half))
                 };
                 for (r, c) in std::iter::once((row, col)).chain(second) {
-                    sum = sum.saturating_add(self.block(f, cols, place(r, c, size)));
+                    sum = sum.saturating_add(self.block(f, cols, place(r, c, size, depth + 1)));
                     if sum >= best {
                         sum = u64::MAX;
                         break;
@@ -831,6 +870,30 @@ impl<P: Pixel> Searcher<P> {
             }
         }
     }
+}
+
+/// The sizes blocks may have, by those around.
+unsafe fn likely_sizes<P>(f: &Shared<P>, cols: (usize, usize), row: usize, col: usize) -> (usize, usize) {
+    let (mut least, mut most) = (3, 0);
+    let mut look = |r: usize, c: usize| {
+        // SAFETY: by the caller: finished, and inside.
+        let s = unsafe { f.grid.at(r, c) }.size as usize;
+        let n = W8[s].max(H8[s]).ilog2() as usize;
+        least = least.min(n);
+        most = most.max(n);
+    };
+    let g = f.grid;
+    if f.effort.range == 0 || (col == cols.0 && row == 0) {
+        return (0, 3);
+    }
+    if col > cols.0 {
+        (row..(row + 8).min(g.rows)).for_each(|r| (col - 8..col).step_by(2).for_each(|c| look(r, c)));
+    }
+    if row > 0 {
+        (col..(col + 8).min(g.cols)).for_each(|c| (row - 8..row).step_by(2).for_each(|r| look(r, c)));
+    }
+    let slack = f.effort.range as usize;
+    (least.saturating_sub(slack), (most + slack).min(3))
 }
 
 #[inline]

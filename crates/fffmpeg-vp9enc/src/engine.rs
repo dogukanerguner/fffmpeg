@@ -6,11 +6,24 @@
 //! ahead of its time is shown later by a frame of one byte.
 use crate::frame::{Coder, Plan};
 use crate::pic::Pic;
+use crate::look::{Link, Look, Small};
+use crate::rate::{Cost, Rate};
 use crate::search::Effort;
 use fffmpeg_vp9::pixel::Pixel;
 use fffmpeg_vp9::tables::AC_QLOOKUP;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::sync::Arc;
+
+/// What decides about the quantizer.
+#[derive(Clone, Debug)]
+pub enum RateControl {
+    Lossless,
+    /// A quality: the step of the quantizer for a picture nobody is predicted from.
+    Quality(f64),
+    /// So many bits per picture on average, but never finer than a step.
+    Bitrate { bits: f64, finest: f64 },
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -18,9 +31,7 @@ pub struct Config {
     pub height: usize,
     pub bit_depth: u8,
     pub threads: usize,
-    /// Quality, 0..=63 as libvpx counts it; 0 with `lossless`.
-    pub crf: f64,
-    pub lossless: bool,
+    pub rate: RateControl,
     /// Distance of pictures without references at most; 0: all are.
     pub gop: usize,
     /// Pictures looked at ahead.
@@ -33,6 +44,9 @@ pub struct Config {
     pub tile_rows_log2: u8,
     pub error_resilient: bool,
     pub sharpness: u8,
+    /// Pictures without references where a scene begins.
+    pub scene_cuts: bool,
+    pub fps: f64,
     pub tune: Tune,
 }
 
@@ -45,18 +59,22 @@ pub struct Tune {
     /// levels between.
     pub levels: [f64; 6],
     pub group: usize,
+    /// How much finer pictures are coded that others are predicted from: the power of the step.
+    pub worth: f64,
+    /// The same for the differences within a picture.
+    pub local: f64,
 }
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: 0.13, levels: [0.55, 0.7, 0.9, 1.0, 1.1, 1.15], group: 16 }
+        Tune { lambda: 0.13, levels: [0.7, 0.8, 0.95, 1.0, 1.1, 1.15], group: 16, worth: 0.25, local: 0.25 }
     }
 }
 
-/// A picture with its number in the order of display.
-pub struct Source<P> {
-    pub pic: Arc<Pic<P>>,
-    pub force_key: bool,
+/// A picture in the order of display.
+struct Source<P> {
+    pic: Arc<Pic<P>>,
+    force_key: bool,
 }
 
 /// A coded packet, which shows one picture.
@@ -67,6 +85,30 @@ pub struct Packet {
     pub key: bool,
 }
 
+/// What the slots of the decoder have.
+type Slots = [Option<u64>; 8];
+
+/// One frame of the stream.
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Code(Step),
+    /// Shows a picture coded before.
+    Show { number: u64, slot: u8 },
+}
+
+/// How a picture is coded. `level`: 0 key, 1 end of a group, from 2 on those between.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    number: u64,
+    level: usize,
+    show: bool,
+    refresh: u8,
+    refs: [u8; 3],
+    usable: [bool; 3],
+    future: bool,
+    link: Link,
+}
+
 pub struct Engine<P: Pixel> {
     cfg: Config,
     coder: Coder<P>,
@@ -75,8 +117,11 @@ pub struct Engine<P: Pixel> {
     first: u64,
     /// Since the last key picture.
     since_key: usize,
-    /// What the slots have.
-    slots: [Option<u64>; 8],
+    slots: Slots,
+    look: Look,
+    rate: Rate,
+    /// Where the costs of a first pass go.
+    pub collect: Option<std::io::BufWriter<std::fs::File>>,
     /// Frames for the next packet.
     pending: Vec<Vec<u8>>,
     pub out: VecDeque<Packet>,
@@ -84,17 +129,111 @@ pub struct Engine<P: Pixel> {
     pub log: Vec<(u64, usize, u8, usize, u8)>,
 }
 
-/// The quantizer index for a step size (that of 8 bits).
+/// The quantizer index for a step size on the scale of 8 bits.
 pub fn index_of(step: f64) -> u8 {
-    AC_QLOOKUP[0].iter().position(|s| *s as f64 >= step).unwrap_or(255) as u8
+    let t = &AC_QLOOKUP[0];
+    let i = t.iter().position(|s| *s as f64 >= step).unwrap_or(255);
+    // the nearer of the two
+    if i > 0 && step - (t[i - 1] as f64) < t[i] as f64 - step { i as u8 - 1 } else { i as u8 }
 }
 
-/// The step the pictures of a quality have on average.
+/// The step libvpx has in mind for a quality of 0..=63.
 pub fn step_of(crf: f64) -> f64 {
-    // the scale of libvpx: 0..=63 for 0..=255
     let i = (crf * 4.0).clamp(1.0, 255.0);
     let (a, b) = (AC_QLOOKUP[0][i as usize] as f64, AC_QLOOKUP[0][(i as usize + 1).min(255)] as f64);
     a + (b - a) * i.fract()
+}
+
+/// The slot of the best picture among those that `f` accepts: the latest, or the earliest.
+fn find(slots: &Slots, latest: bool, f: impl Fn(u64) -> bool) -> Option<usize> {
+    let i = (0..8).filter(|i| slots[*i].is_some_and(&f));
+    if latest {
+        i.max_by_key(|i| (slots[*i], 8 - *i))
+    } else {
+        i.min_by_key(|i| (slots[*i], *i))
+    }
+}
+
+/// Plans a picture and brings the slots up to date.
+fn plan(slots: &mut Slots, number: u64, level: usize, show: bool, keep: bool) -> Step {
+    let key = level == 0;
+    let (mut refs, mut usable, mut future) = ([0u8; 3], [false; 3], false);
+    let mut link = Link { number, from: [None; 2] };
+    if let (false, Some(last)) = (key, find(slots, true, |n| n < number)) {
+        let before = slots[last].unwrap();
+        let second = find(slots, true, |n| n < before);
+        refs = [last as u8; 3];
+        usable[0] = true;
+        link.from[0] = Some(before);
+        if let Some(s) = second {
+            refs[1] = s as u8;
+            usable[1] = true;
+        }
+        if let Some(a) = find(slots, false, |n| n > number) {
+            refs[2] = a as u8;
+            usable[2] = true;
+            future = true;
+            link.from[1] = slots[a];
+        } else if let Some(t) = second.and_then(|s| find(slots, true, |n| Some(n) < slots[s])) {
+            refs[2] = t as u8;
+            usable[2] = true;
+        }
+    }
+    let mut refresh = if key { 0xff } else { 0 };
+    if keep && !key {
+        // a slot whose picture is in another one too, or the oldest
+        let slot = (0..8)
+            .find(|i| slots[*i].is_none() || (0..*i).any(|j| slots[j] == slots[*i]))
+            .or_else(|| (0..8).filter(|i| slots[*i] < Some(number)).min_by_key(|i| slots[*i]))
+            .unwrap_or(0);
+        refresh = 1 << slot;
+    }
+    for (i, s) in slots.iter_mut().enumerate() {
+        if refresh >> i & 1 == 1 {
+            *s = Some(number);
+        }
+    }
+    Step { number, level, show, refresh, refs, usable, future, link }
+}
+
+/// Plans the pictures from `a` to before `b`, which is coded.
+fn between(slots: &mut Slots, a: u64, b: u64, level: usize, acts: &mut Vec<Act>) {
+    if a >= b {
+        return;
+    }
+    let m = (a + b) / 2;
+    let now = m == a;
+    // kept if others are predicted from it
+    let step = plan(slots, m, level, now, b - a > 1);
+    acts.push(Act::Code(step));
+    between(slots, a, m, level + 1, acts);
+    if !now {
+        show(slots, m, acts);
+    }
+    between(slots, m + 1, b, level + 1, acts);
+}
+
+fn show(slots: &Slots, number: u64, acts: &mut Vec<Act>) {
+    let slot = slots.iter().position(|s| *s == Some(number)).expect("hidden pictures are kept") as u8;
+    acts.push(Act::Show { number, slot });
+}
+
+/// Plans the `n` pictures from `start` on.
+fn group(slots: &mut Slots, start: u64, n: usize) -> Vec<Act> {
+    let end = start + n as u64 - 1;
+    let mut acts = vec![Act::Code(plan(slots, end, 1, n == 1, true))];
+    if n > 1 {
+        between(slots, start, end, 2, &mut acts);
+        show(slots, end, &mut acts);
+    }
+    acts
+}
+
+fn links(acts: &[Act]) -> impl Iterator<Item = Link> + '_ {
+    acts.iter().filter_map(|a| match a {
+        Act::Code(s) => Some(s.link),
+        _ => None,
+    })
 }
 
 impl<P: Pixel> Engine<P> {
@@ -105,91 +244,119 @@ impl<P: Pixel> Engine<P> {
         coder.error_resilient = cfg.error_resilient;
         coder.sharpness = cfg.sharpness;
         Engine {
+            rate: Rate::new(&cfg),
             cfg,
             coder,
             queue: VecDeque::new(),
             first: 0,
             since_key: 0,
             slots: [None; 8],
+            look: Look::default(),
+            collect: None,
             pending: Vec::new(),
             out: VecDeque::new(),
             log: Vec::new(),
         }
     }
 
-    /// A picture to fill and give to [`Engine::push`].
-    pub fn picture(&mut self) -> Arc<Pic<P>> {
-        self.coder.picture()
+    pub fn rate_control(&self) -> &RateControl {
+        &self.cfg.rate
     }
 
-    /// The next picture in the order of display. Its border need not be filled.
-    pub fn push(&mut self, s: Source<P>) {
+    /// What a first pass found.
+    pub fn set_first_pass(&mut self, costs: Vec<Cost>) {
+        self.rate.first_pass = (!costs.is_empty()).then_some(costs);
+    }
+
+    /// The next picture in the order of display, filled by `fill`.
+    pub fn push(&mut self, force_key: bool, fill: impl FnOnce(&mut Pic<P>)) {
+        let pic = self.coder.picture(fill);
         // SAFETY: nobody uses the picture yet.
-        unsafe { s.pic.extend() };
-        self.queue.push_back(s);
+        unsafe { pic.extend() };
+        let number = self.first + self.queue.len() as u64;
+        self.look.add(number, Arc::new(Small::new(&pic, self.cfg.bit_depth)));
+        self.queue.push_back(Source { pic, force_key });
         while self.queue.len() > self.cfg.lag.max(1) {
-            self.group();
+            self.next();
         }
     }
 
     /// Codes all that is left.
     pub fn finish(&mut self) {
         while !self.queue.is_empty() {
-            self.group();
+            self.next();
         }
+    }
+
+    /// Whether a picture that waits starts anew.
+    fn is_key(&mut self, i: usize, since: usize) -> bool {
+        let number = self.first + i as u64;
+        number == 0
+            || self.queue[i].force_key
+            || since >= self.cfg.gop
+            || self.cfg.scene_cuts && self.look.is_cut(number)
+    }
+
+    /// The pictures from `i` on that are coded as a group.
+    fn length(&mut self, i: usize, since: usize) -> usize {
+        let most = if self.cfg.reorder { self.cfg.tune.group.min(self.cfg.lag.max(1)) } else { 1 };
+        let left = self.queue.len() - i;
+        (1..most.min(left)).find(|n| self.is_key(i + n, since + n)).unwrap_or(most.min(left)).max(1)
     }
 
     /// Codes the next group.
-    fn group(&mut self) {
+    fn next(&mut self) {
         let start = self.first;
-        if start == 0 || self.queue[0].force_key || self.since_key >= self.cfg.gop {
-            self.code(start, 0, true);
-            self.take(1);
-            self.since_key = 1;
-            return;
+        let key = self.is_key(0, self.since_key);
+        let mut slots = self.slots;
+        let acts = if key {
+            let s = plan(&mut slots, start, 0, true, true);
+            vec![Act::Code(s)]
+        } else {
+            let n = self.length(0, self.since_key);
+            group(&mut slots, start, n)
+        };
+        let n = acts.iter().filter(|a| matches!(a, Act::Code(_))).count();
+        let since = if key { 1 } else { self.since_key + n };
+        // and what is likely to follow, as far as it can be seen
+        let mut all: Vec<Link> = links(&acts).collect();
+        let (mut then, mut i, mut s) = (slots, n, since);
+        while i < self.queue.len() && !self.is_key(i, s) {
+            let m = self.length(i, s);
+            all.extend(links(&group(&mut then, start + i as u64, m)));
+            (i, s) = (i + m, s + m);
         }
-        let most = if self.cfg.reorder { self.cfg.tune.group.min(self.cfg.lag.max(1)) } else { 1 };
-        let mut n = most.min(self.queue.len()).min(self.cfg.gop - self.since_key).max(1);
-        if let Some(k) = self.queue.iter().take(n).skip(1).position(|s| s.force_key) {
-            n = k + 1;
+        let lossless = matches!(self.cfg.rate, RateControl::Lossless);
+        let worth = if lossless { HashMap::new() } else { self.look.worth(&all, self.cfg.threads) };
+        let base = self.rate.start(&mut self.look, &all, n, key);
+        if let Some(f) = &mut self.collect {
+            for l in &all[..n] {
+                let c = Rate::cost(&mut self.look, l);
+                // (a full disk shows at the end)
+                let _ = writeln!(f, "{} {:.0} {:.0} {}", l.number, c.intra, c.inter, c.key as u8);
+            }
         }
-        let end = start + n as u64 - 1;
-        self.code(end, 1, n == 1);
-        if n > 1 {
-            self.between(start, end, 2);
-            self.show(end);
+        for a in acts {
+            match a {
+                Act::Code(s) => {
+                    let w = worth.get(&s.number).map(|w| &w[..]);
+                    self.code(&s, w, base);
+                }
+                Act::Show { number, slot } => {
+                    // marker, profile, show_existing_frame, slot
+                    let byte = if self.cfg.bit_depth > 8 { 0x98 } else { 0x88 } | slot;
+                    self.pending.push(vec![byte]);
+                    self.packet(number, false);
+                }
+            }
         }
-        self.take(n);
-        self.since_key += n;
-    }
-
-    /// Codes and shows the pictures from `a` to before `b`, which is coded.
-    fn between(&mut self, a: u64, b: u64, level: usize) {
-        if a >= b {
-            return;
-        }
-        let m = (a + b) / 2;
-        let now = m == a;
-        self.code(m, level, now);
-        self.between(a, m, level + 1);
-        if !now {
-            self.show(m);
-        }
-        self.between(m + 1, b, level + 1);
-    }
-
-    fn take(&mut self, n: usize) {
+        self.slots = slots;
         self.queue.drain(..n);
         self.first += n as u64;
-    }
-
-    /// Shows a picture coded before.
-    fn show(&mut self, number: u64) {
-        let slot = self.slots.iter().position(|s| *s == Some(number)).expect("hidden pictures are kept");
-        // marker, profile, show_existing_frame, slot
-        let byte = if self.cfg.bit_depth > 8 { 0x98 } else { 0x88 } | slot as u8;
-        self.pending.push(vec![byte]);
-        self.packet(number, false);
+        self.since_key = since;
+        let first = self.first;
+        // (the one before the next is compared with it)
+        self.look.keep(|n| n + 1 >= first || slots.contains(&Some(n)));
     }
 
     fn packet(&mut self, shown: u64, key: bool) {
@@ -197,82 +364,34 @@ impl<P: Pixel> Engine<P> {
         self.out.push_back(Packet { data: superframe(frames), shown, key });
     }
 
-    /// Codes a picture. `level`: 0 key, 1 end of a group, from 2 on those between.
-    fn code(&mut self, number: u64, level: usize, show: bool) {
-        let source = self.queue[(number - self.first) as usize].pic.clone();
-        let key = level == 0;
-        // references: the nearest before, the nearest behind, and the next best
-        let known = |s: &Self, f: &dyn Fn(u64) -> bool, near: bool| {
-            let i = (0..8).filter(|i| s.slots[*i].is_some_and(f));
-            if near {
-                i.max_by_key(|i| (s.slots[*i], 8 - *i))
-            } else {
-                i.min_by_key(|i| (s.slots[*i], *i))
-            }
-        };
-        let mut refs = [0u8; 3];
-        let mut usable = [false; 3];
-        let mut future = false;
-        if !key {
-            let last = known(self, &|n| n < number, true).expect("a picture before");
-            let after = known(self, &|n| n > number, false);
-            let before = self.slots[last];
-            let second = known(self, &|n| Some(n) < before, true);
-            refs = [last as u8; 3];
-            usable[0] = true;
-            if let Some(s) = second {
-                refs[1] = s as u8;
-                usable[1] = true;
-            }
-            if let Some(a) = after {
-                refs[2] = a as u8;
-                usable[2] = true;
-                future = true;
-            } else if let Some(s) = second {
-                // a third from the past
-                let third = known(self, &|n| Some(n) < self.slots[s], true);
-                if let Some(t) = third {
-                    refs[2] = t as u8;
-                    usable[2] = true;
-                }
-            }
-        }
-        // kept if others are predicted from it or it is to be shown later
-        let keep = level <= 1 || !show || !self.cfg.reorder;
-        let mut refresh = 0;
-        if keep && !key {
-            // the oldest that is not one of the last two ends of groups
-            let slot = (0..8)
-                .find(|i| self.slots[*i].is_none() || (0..*i).any(|j| self.slots[j] == self.slots[*i]))
-                .or_else(|| (0..8).filter(|i| self.slots[*i] < Some(number)).min_by_key(|i| self.slots[*i]))
-                .unwrap();
-            refresh = 1 << slot;
-        }
+    fn code(&mut self, s: &Step, worth: Option<&[f32]>, base: f64) {
+        let source = self.queue[(s.number - self.first) as usize].pic.clone();
         let t = &self.cfg.tune;
-        let step = step_of(self.cfg.crf) * t.levels[level.min(5)];
-        let q_index = if self.cfg.lossless { 0 } else { index_of(step).max(1) };
+        let mean = worth.map_or(0.0, |w| w.iter().sum::<f32>() as f64 / w.len() as f64);
+        let step = base * t.levels[s.level.min(5)] * (-t.worth * mean).exp2();
+        let lossless = matches!(self.cfg.rate, RateControl::Lossless);
+        let q_index = if lossless { 0 } else { index_of(step).max(1) };
         let plan = Plan {
-            key,
-            show,
-            refresh,
-            refs,
-            usable,
-            future,
-            context: if level <= 1 { 0 } else { (level - 1).min(3) as u8 },
+            key: s.level == 0,
+            show: s.show,
+            refresh: s.refresh,
+            refs: s.refs,
+            usable: s.usable,
+            future: s.future,
+            context: if s.level <= 1 { 0 } else { (s.level - 1).min(3) as u8 },
             q_index,
             lambda: t.lambda,
             color: self.cfg.color,
+            finer: worth.filter(|_| t.local > 0.0 && !lossless).map(|w| {
+                w.iter().map(|v| (t.local * (*v as f64 - mean)) as f32).collect()
+            }),
         };
         let c = self.coder.encode(&plan, &source);
-        for i in 0..8 {
-            if key || refresh >> i & 1 == 1 {
-                self.slots[i] = Some(number);
-            }
-        }
-        self.log.push((number, level, q_index, c.data.len(), c.filter_level));
+        self.rate.coded(s.number, s.level == 0, c.data.len());
+        self.log.push((s.number, s.level, q_index, c.data.len(), c.filter_level));
         self.pending.push(c.data);
-        if show {
-            self.packet(number, key);
+        if s.show {
+            self.packet(s.number, plan.key);
         }
     }
 }

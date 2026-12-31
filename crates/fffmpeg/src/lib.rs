@@ -188,6 +188,8 @@ fn build_registry() -> Registry {
     fffmpeg_hevc::register(&mut reg);
     #[cfg(feature = "vp9")]
     fffmpeg_vp9::register(&mut reg);
+    #[cfg(feature = "vp9enc")]
+    fffmpeg_vp9enc::register(&mut reg);
     #[cfg(feature = "codecs-audio")]
     fffmpeg_codecs_audio::register(&mut reg);
     #[cfg(feature = "codecs-video")]

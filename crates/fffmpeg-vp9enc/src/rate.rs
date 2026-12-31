@@ -1,0 +1,116 @@
+//! Chooses the base step of the quantizer, group by group.
+use crate::engine::{Config, RateControl};
+use crate::look::{Link, Look};
+
+/// How fast the bits fall with the step.
+const POWER: f64 = 1.15;
+
+/// What a pass writes down about a picture, or what is estimated of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cost {
+    pub intra: f64,
+    pub inter: f64,
+    pub key: bool,
+}
+
+pub struct Rate {
+    kind: RateControl,
+    /// Bits a unit of cost takes at a step of 1: keys, others.
+    unit: [f64; 2],
+    known: [bool; 2],
+    /// Bits to spare from the pictures before.
+    credit: f64,
+    /// Pictures that a debt is spread over.
+    window: f64,
+    gop: f64,
+    base: f64,
+    /// Cost of the group under way, and its bits.
+    cost: f64,
+    bits: f64,
+    left: usize,
+    key: bool,
+    /// The costs of all pictures, from a first pass.
+    pub first_pass: Option<Vec<Cost>>,
+    done: usize,
+}
+
+impl Rate {
+    pub fn new(c: &Config) -> Rate {
+        Rate {
+            kind: c.rate.clone(),
+            unit: [0.9, 0.6],
+            known: [false; 2],
+            credit: 0.0,
+            window: (c.fps * 4.0).clamp(24.0, 240.0),
+            gop: (c.gop.max(1) as f64).min(c.fps * 10.0),
+            base: 0.0,
+            cost: 0.0,
+            bits: 0.0,
+            left: 0,
+            key: false,
+            first_pass: None,
+            done: 0,
+        }
+    }
+
+    /// Cost of a picture as the look-ahead sees it: predicted, and from itself.
+    pub fn cost(look: &mut Look, l: &Link) -> Cost {
+        let intra: f64 = look.small.get(&l.number).map_or(0.0, |s| s.intra.iter().map(|v| *v as f64).sum());
+        Cost { intra, inter: look.inter_cost(l).unwrap_or(intra), key: l.from[0].is_none() }
+    }
+
+    /// The step for the next `n` pictures, the first of `links`; the others are those behind.
+    pub fn start(&mut self, look: &mut Look, links: &[Link], n: usize, key: bool) -> f64 {
+        let (bits, finest) = match self.kind {
+            RateControl::Lossless => return 1.0,
+            RateControl::Quality(q) => return q,
+            RateControl::Bitrate { bits, finest } => (bits, finest),
+        };
+        let costs: Vec<Cost> = links.iter().map(|l| Rate::cost(look, l)).collect();
+        let of = |c: &Cost, u: &[f64; 2]| if c.key { c.intra * u[0] } else { c.inter * u[1] };
+        let (need, have) = if let Some(all) = &self.first_pass {
+            // all that is left has to share what is left
+            let rest = &all[self.done.min(all.len())..];
+            let need: f64 = rest.iter().map(|c| of(c, &self.unit)).sum();
+            (need, rest.len() as f64 * bits + self.credit)
+        } else {
+            let keys: f64 = costs.iter().filter(|c| c.key).map(|c| c.intra * self.unit[0]).sum();
+            let others: Vec<f64> = costs.iter().filter(|c| !c.key).map(|c| c.inter * self.unit[1]).collect();
+            let mean = if others.is_empty() { 0.3 * keys } else { others.iter().sum::<f64>() / others.len() as f64 };
+            let horizon = if key { self.gop } else { self.window };
+            (keys + mean * horizon, bits * horizon + self.credit)
+        };
+        // need * step^-POWER = have
+        let have = have.max(bits * n as f64 * 0.25);
+        let mut step = (need / have).max(1e-6).powf(1.0 / POWER);
+        if self.base > 0.0 && !key {
+            step = step.clamp(self.base * 0.7, self.base * 1.5);
+        }
+        self.base = step.clamp(finest.max(1.0), 1828.0);
+        self.cost = costs[..n.min(costs.len())].iter().map(|c| if c.key { c.intra } else { c.inter }).sum();
+        self.bits = 0.0;
+        self.left = n;
+        self.key = key;
+        self.base
+    }
+
+    /// A picture was coded.
+    pub fn coded(&mut self, _number: u64, _key: bool, bytes: usize) {
+        let RateControl::Bitrate { bits, .. } = self.kind else { return };
+        self.bits += bytes as f64 * 8.0;
+        self.credit += bits - bytes as f64 * 8.0;
+        self.left = self.left.saturating_sub(1);
+        self.done += 1;
+        if self.left == 0 && self.cost > 0.0 {
+            let k = if self.key { 0 } else { 1 };
+            let unit = self.bits / self.cost * self.base.powf(POWER);
+            let w = if self.known[k] { 0.5 } else { 1.0 };
+            if !self.known[1 - k] {
+                // most of the error is that of the scale
+                self.unit[1 - k] *= unit / self.unit[k].max(1e-9);
+            }
+            self.unit[k] += w * (unit - self.unit[k]);
+            self.known[k] = true;
+        }
+    }
+}

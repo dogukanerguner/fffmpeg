@@ -18,17 +18,23 @@ fn main() {
     let mut tune = Tune::default();
     tune.lambda = num("lambda", tune.lambda);
     tune.group = num("group", tune.group as f64) as usize;
+    tune.worth = num("worth", tune.worth);
+    tune.local = num("local", tune.local);
     if let Some(l) = get("levels") {
         for (t, v) in tune.levels.iter_mut().zip(l.split(',')) {
             *t = v.parse().unwrap();
         }
     }
+    let of = Effort::of(num("speed", 2.0) as usize);
     let effort = Effort {
-        finalists: num("finalists", 2.0) as usize,
-        tx_depth: num("tx", 1.0) as u8,
-        intra: [num("ki", 3.0) as usize, num("ii", 1.0) as usize],
-        halves: num("halves", 1.0) as u8,
-        smallest: 0,
+        range: num("range", of.range as f64) as u8,
+        drop: [num("drop", of.drop[0] as f64) as u64, num("dropall", of.drop[1] as f64) as u64],
+        enough: num("enough", of.enough as f64) as u64,
+        finalists: num("finalists", of.finalists as f64) as usize,
+        tx_depth: num("tx", of.tx_depth as f64) as u8,
+        intra: [num("ki", of.intra[0] as f64) as usize, num("ii", of.intra[1] as f64) as usize],
+        halves: num("halves", of.halves as f64) as u8,
+        smallest: num("smallest", of.smallest as f64) as usize,
         quarters: num("quarters", 1.0) > 0.0,
         eighths: num("eighths", 1.0) > 0.0,
     };
@@ -37,8 +43,16 @@ fn main() {
         height: h,
         bit_depth: 8,
         threads: num("threads", 1.0) as usize,
-        crf: num("crf", 30.0),
-        lossless: num("lossless", 0.0) > 0.0,
+        rate: if num("lossless", 0.0) > 0.0 {
+            RateControl::Lossless
+        } else if num("b", 0.0) > 0.0 {
+            let fps = n.parse::<f64>().unwrap() / d.parse::<f64>().unwrap();
+            RateControl::Bitrate { bits: num("b", 0.0) * 1000.0 / fps, finest: 1.0 }
+        } else {
+            RateControl::Quality(step_of(num("crf", 30.0)))
+        },
+        scene_cuts: num("cuts", 1.0) > 0.0,
+        fps: n.parse::<f64>().unwrap() / d.parse::<f64>().unwrap(),
         gop: num("g", 128.0) as usize,
         lag: num("lag", 25.0) as usize,
         reorder: num("reorder", 1.0) > 0.0,
@@ -77,14 +91,13 @@ fn main() {
         if input.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        let mut pic = e.picture();
-        let p = std::sync::Arc::get_mut(&mut pic).unwrap();
-        for i in 0..3 {
-            for y in 0..p.planes[i].height {
-                input.read_exact(p.planes[i].row_mut(y)).unwrap();
+        e.push(false, |p| {
+            for i in 0..3 {
+                for y in 0..p.planes[i].height {
+                    input.read_exact(p.planes[i].row_mut(y)).unwrap();
+                }
             }
-        }
-        e.push(Source { pic, force_key: false });
+        });
         write(&mut e);
     }
     e.finish();

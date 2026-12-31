@@ -572,6 +572,7 @@ dependencies = [
  "fffmpeg-vfx",
  "fffmpeg-videotoolbox",
  "fffmpeg-vp9",
+ "fffmpeg-vp9enc",
  "fffmpeg-x264",
  "mimalloc",
  "nix",
