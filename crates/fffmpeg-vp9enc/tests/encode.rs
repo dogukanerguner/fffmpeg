@@ -258,6 +258,7 @@ fn ffmpeg_agrees() {
         ("c", PixelFormat::Yuv420p10le, &[("crf", "30"), ("b", "0")]),
         ("d", YUV, &[("lossless", "1")]),
         ("e", YUV, &[("b", "200k"), ("cpu-used", "4"), ("error-resilient", "default"), ("lag-in-frames", "0")]),
+        ("f", YUV, &[("crf", "30"), ("b", "0"), ("error-resilient", "1"), ("g", "12")]),
     ] {
         let (w, h) = (530, 270);
         let c = encode(format, (w, h), 20, o);

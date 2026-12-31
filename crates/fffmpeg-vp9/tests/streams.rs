@@ -5,7 +5,7 @@ use fffmpeg_formats::hash::md5;
 use std::path::Path;
 
 /// File, frames, format, MD5.
-const STREAMS: [(&str, usize, PixelFormat, &str); 10] = [
+const STREAMS: [(&str, usize, PixelFormat, &str); 11] = [
     ("alpha", 5, PixelFormat::Yuva420p, "34180a2f38cebb41e6e540e3c0b78f9c"),
     // hidden pictures and prediction from two
     ("compound", 30, PixelFormat::Yuv420p, "a6c1dc22d99407bca4025476038ac822"),
@@ -13,6 +13,8 @@ const STREAMS: [(&str, usize, PixelFormat, &str); 10] = [
     ("deep440", 5, PixelFormat::Yuv440p12le, "8c23068601f74a063d6919184dfe4230"),
     ("dropped", 0, PixelFormat::Yuv420p, "56b77c4fb1ec1e40f3d90de3edd0f612"),
     ("lossless-gbr", 5, PixelFormat::Gbrp, "2b9f09669498053a6cf792811af88183"),
+    // directions of references in frames with error resilience, which decoders do not look at (made by our encoder)
+    ("resilient", 9, PixelFormat::Yuv420p, "03c906f8e204d17e09671e81b7a8a67b"),
     ("segments444", 5, PixelFormat::Yuv444p, "ca70dcdd269cdb0939b17bf74b11a1d7"),
     ("size-34x34", 10, PixelFormat::Yuv420p, "a6db081c2f8517e4ae989ef9b645d103"),
     ("size-9x7", 10, PixelFormat::Yuv420p, "ab2ff5170ee7fe6cf870a72386c29dd9"),

@@ -70,7 +70,7 @@ pub struct Tune {
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: 0.1, levels: [0.8, 0.9, 1.0, 1.0, 1.05, 1.1], group: 16, worth: 0.4, local: 0.4 }
+        Tune { lambda: 0.1, levels: [0.6, 0.85, 1.0, 1.0, 1.05, 1.1], group: 16, worth: 0.4, local: 0.4 }
     }
 }
 

@@ -159,7 +159,8 @@ impl<P: Pixel> Coder<P> {
             color: plan.key.then_some(plan.color),
             refresh: if plan.key { 0xff } else { plan.refresh },
             ref_idx: plan.refs,
-            sign_bias: [false, false, false, plan.future],
+            // (decoders do not agree with the specification on what it means in frames that resist errors)
+            sign_bias: [false, false, false, plan.future && !self.error_resilient],
             width: self.width,
             height: self.height,
             render: None,
@@ -195,7 +196,11 @@ impl<P: Pixel> Coder<P> {
         let start = self.contexts[context].clone();
         let modes = Modes {
             tx_mode: if h.lossless() { 0 } else { 4 },
-            reference: if plan.future && !plan.key { ReferenceMode::Select } else { ReferenceMode::Single },
+            reference: if plan.future && !plan.key && !h.error_resilient {
+                ReferenceMode::Select
+            } else {
+                ReferenceMode::Single
+            },
         };
         let grid = self.grid();
         let rec = self.picture(|_| ());

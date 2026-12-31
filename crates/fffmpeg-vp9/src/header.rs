@@ -321,7 +321,9 @@ impl Persistent {
                 h.refresh = r.read(8)? as u8;
                 for i in 0..3 {
                     h.ref_idx[i] = r.read(3)? as u8;
-                    h.sign_bias[i + 1] = flag(r)?;
+                    // The specification does not say it, but ffmpeg, libvpx and VideoToolbox all take the
+                    // directions for equal in frames with error resilience, whatever is written.
+                    h.sign_bias[i + 1] = flag(r)? && !error_resilient;
                 }
                 let mut found = None;
                 for i in h.ref_idx {
