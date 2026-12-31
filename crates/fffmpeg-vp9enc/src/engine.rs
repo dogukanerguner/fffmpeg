@@ -339,17 +339,23 @@ impl<P: Pixel> Engine<P> {
         let lossless = matches!(self.cfg.rate, RateControl::Lossless);
         let worth = if lossless { HashMap::new() } else { self.look.worth(&all, self.cfg.threads) };
         let base = self.rate.start(&mut self.look, &all, n, key);
-        for a in acts {
-            match a {
-                Act::Code(s) => {
-                    let w = worth.get(&s.number).map(|w| &w[..]);
-                    self.code(&s, w, base);
+        let mut acts = &acts[..];
+        while let [act, rest @ ..] = acts {
+            match (act, rest) {
+                // two pictures that nothing is predicted from, with another shown between them
+                (Act::Code(s), [Act::Show { number, slot }, Act::Code(t), behind @ ..])
+                    if s.show && t.show && s.refresh | t.refresh == 0 && context(s.level) == context(t.level) =>
+                {
+                    self.code(&[s, t], &worth, base, Some((*number, *slot)));
+                    acts = behind;
                 }
-                Act::Show { number, slot } => {
-                    // marker, profile, show_existing_frame, slot
-                    let byte = if self.cfg.bit_depth > 8 { 0x98 } else { 0x88 } | slot;
-                    self.pending.push(vec![byte]);
-                    self.packet(number, false);
+                (Act::Code(s), _) => {
+                    self.code(&[s], &worth, base, None);
+                    acts = rest;
+                }
+                (Act::Show { number, slot }, _) => {
+                    self.show(*number, *slot);
+                    acts = rest;
                 }
             }
         }
@@ -367,40 +373,62 @@ impl<P: Pixel> Engine<P> {
         self.out.push_back(Packet { data: superframe(frames), shown, key });
     }
 
-    fn code(&mut self, s: &Step, worth: Option<&[f32]>, base: f64) {
-        let source = self.queue[(s.number - self.first) as usize].pic.clone();
+    fn show(&mut self, number: u64, slot: u8) {
+        // marker, profile, show_existing_frame, slot
+        let byte = if self.cfg.bit_depth > 8 { 0x98 } else { 0x88 } | slot;
+        self.pending.push(vec![byte]);
+        self.packet(number, false);
+    }
+
+    /// Codes a picture, or two; `between` is shown behind the first.
+    fn code(&mut self, steps: &[&Step], worth: &HashMap<u64, Vec<f32>>, base: f64, mut between: Option<(u64, u8)>) {
         let t = &self.cfg.tune;
-        let mean = worth.map_or(0.0, |w| w.iter().sum::<f32>() as f64 / w.len() as f64);
-        let step = base * t.levels[s.level.min(5)] * (-t.worth * mean).exp2();
         let lossless = matches!(self.cfg.rate, RateControl::Lossless);
-        let q_index = if lossless { 0 } else { index_of(step).max(1) };
-        let plan = Plan {
-            key: s.level == 0,
-            show: s.show,
-            refresh: s.refresh,
-            refs: s.refs,
-            usable: s.usable,
-            future: s.future,
-            context: if s.level <= 1 { 0 } else { (s.level - 1).min(3) as u8 },
-            q_index,
-            lambda: t.lambda,
-            color: self.cfg.color,
-            finer: worth
-                .filter(|_| t.local > 0.0 && !lossless)
-                .map(|w| w.iter().map(|v| (t.local * (*v as f64 - mean)) as f32).collect()),
-        };
-        let c = self.coder.encode(&plan, &source);
-        self.rate.coded(s.number, s.level == 0, c.data.len());
-        self.log.push((s.number, s.level, q_index, c.data.len(), c.filter_level));
-        if let Some(f) = &mut self.collect {
-            // (a full disk shows at the end)
-            let _ = writeln!(f, "{} {:.0} {}", s.number, Rate::at_one(c.data.len(), base, plan.key), plan.key as u8);
+        let mut plans = Vec::with_capacity(2);
+        for s in steps {
+            let worth = worth.get(&s.number).map(|w| &w[..]);
+            let mean = worth.map_or(0.0, |w| w.iter().sum::<f32>() as f64 / w.len() as f64);
+            let step = base * t.levels[s.level.min(5)] * (-t.worth * mean).exp2();
+            let plan = Plan {
+                key: s.level == 0,
+                show: s.show,
+                refresh: s.refresh,
+                refs: s.refs,
+                usable: s.usable,
+                future: s.future,
+                context: context(s.level),
+                q_index: if lossless { 0 } else { index_of(step).max(1) },
+                lambda: t.lambda,
+                color: self.cfg.color,
+                finer: worth
+                    .filter(|_| t.local > 0.0 && !lossless)
+                    .map(|w| w.iter().map(|v| (t.local * (*v as f64 - mean)) as f32).collect()),
+            };
+            plans.push((plan, &*self.queue[(s.number - self.first) as usize].pic));
         }
-        self.pending.push(c.data);
-        if s.show {
-            self.packet(s.number, plan.key);
+        let q_index: Vec<u8> = plans.iter().map(|p| p.0.q_index).collect();
+        for ((c, s), q_index) in self.coder.encode(&plans).into_iter().zip(steps).zip(q_index) {
+            let key = s.level == 0;
+            self.rate.coded(s.number, key, c.data.len());
+            self.log.push((s.number, s.level, q_index, c.data.len(), c.filter_level));
+            if let Some(f) = &mut self.collect {
+                // (a full disk shows at the end)
+                let _ = writeln!(f, "{} {:.0} {}", s.number, Rate::at_one(c.data.len(), base, key), key as u8);
+            }
+            self.pending.push(c.data);
+            if s.show {
+                self.packet(s.number, key);
+            }
+            if let Some((number, slot)) = between.take() {
+                self.show(number, slot);
+            }
         }
     }
+}
+
+/// The probabilities a picture starts from, by its level.
+fn context(level: usize) -> u8 {
+    level.saturating_sub(1).min(3) as u8
 }
 
 /// Several frames in one packet (annex B).

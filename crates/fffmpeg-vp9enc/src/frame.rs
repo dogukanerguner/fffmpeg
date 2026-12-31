@@ -61,11 +61,31 @@ pub struct Coder<P: Pixel> {
     last_key: bool,
     grids: Vec<Arc<Grid>>,
     pictures: Vec<Arc<Pic<P>>>,
-    above: Above,
+    lanes: [Lane; 2],
     searchers: Vec<Mutex<Searcher<P>>>,
-    tokens: Vec<Mutex<Tokens>>,
     /// The filter level the last frame got per step of the quantizer.
     filter: f64,
+}
+
+/// What a frame needs for itself while it is searched.
+struct Lane {
+    above: Above,
+    tokens: Vec<Mutex<Tokens>>,
+}
+
+/// A frame before the search.
+struct Start<P: Pixel> {
+    h: FrameHeader,
+    classes: Vec<u8>,
+    probs: Probs,
+    costs: Costs,
+    modes: Modes,
+    grid: Arc<Grid>,
+    prev: Option<Arc<Grid>>,
+    rec: Arc<Pic<P>>,
+    refs: [Option<Arc<Pic<P>>>; 4],
+    step: f64,
+    lambda: [f64; 8],
 }
 
 /// A coded frame.
@@ -94,9 +114,8 @@ impl<P: Pixel> Coder<P> {
             last_key: false,
             grids: Vec::new(),
             pictures: Vec::new(),
-            above: Above::new(width.div_ceil(8)),
+            lanes: std::array::from_fn(|_| Lane { above: Above::new(width.div_ceil(8)), tokens: Vec::new() }),
             searchers: (0..threads.max(1)).map(|_| Mutex::default()).collect(),
-            tokens: Vec::new(),
             filter: 0.35,
         }
     }
@@ -184,16 +203,19 @@ impl<P: Pixel> Coder<P> {
         }
     }
 
-    /// Codes a picture, whose border is filled.
-    pub fn encode(&mut self, plan: &Plan, src: &Pic<P>) -> Coded<P> {
+    /// Everything that the search of a frame starts from.
+    fn start(&mut self, plan: &Plan, last: bool) -> Start<P> {
         let mut h = self.header(plan);
+        if !last {
+            // the next one goes on with the same probabilities, before this one is finished
+            h.refresh_context = false;
+            h.parallel = true;
+        }
         let classes = plan.finer.as_ref().map_or(Vec::new(), |f| self.classes(f));
-        let independent = h.independent();
-        if independent {
+        if h.independent() {
             self.contexts = std::array::from_fn(|_| Probs::default());
         }
-        let context = h.context as usize;
-        let start = self.contexts[context].clone();
+        let probs = self.contexts[h.context as usize].clone();
         let modes = Modes {
             tx_mode: if h.lossless() { 0 } else { 4 },
             reference: if plan.future && !plan.key && !h.error_resilient {
@@ -205,115 +227,163 @@ impl<P: Pixel> Coder<P> {
         let grid = self.grid();
         let rec = self.picture(|_| ());
         let use_prev = self.last_shown && !h.error_resilient && !h.intra();
-        let prev = self.last_grid.take().filter(|_| use_prev);
-        let costs = Costs::new(&start, h.intra(), self.bit_depth);
-        let steps = quantizers(&h)[0];
-        let step = steps[0][1] as f64 / 8.0;
-        let lambda: [f64; 8] = std::array::from_fn(|c| {
+        let prev = self.last_grid.replace(grid.clone()).filter(|_| use_prev);
+        self.last_shown = h.show;
+        let costs = Costs::new(&probs, h.intra(), self.bit_depth);
+        let step = quantizers(&h)[0][0][1] as f64 / 8.0;
+        let lambda = std::array::from_fn(|c| {
             let finer = if classes.is_empty() { 0.0 } else { (c as f64 - 4.0) * CLASS as f64 };
             (step * step * plan.lambda * (-2.0 * finer).exp2()).max(0.001)
         });
-        let refs: [Option<Arc<Pic<P>>>; 4] = std::array::from_fn(|i| {
+        let refs = std::array::from_fn(|i| {
             (i > 0 && !plan.key && plan.usable[i - 1]).then(|| self.slots[plan.refs[i - 1] as usize].clone()).flatten()
         });
-        let shared = Shared {
-            h: &h,
-            modes,
-            probs: &start,
-            costs: &costs,
-            grid: &grid,
-            prev: prev.as_deref(),
-            src,
-            rec: &rec,
-            refs: std::array::from_fn(|i| refs[i].as_deref()),
-            quant: steps.map(Quantizer::new),
-            lambda: lambda.map(Lambda::new),
-            lambda_sad: lambda.map(|l| (l.sqrt() * 64.0).round().max(1.0) as u64),
-            classes: &classes,
-            effort: self.effort,
-        };
-        let counts = self.search(&shared);
-        // ---- loop filter
-        if !h.lossless() {
-            h.lf.level = self.choose_filter(&h, &grid, src, &rec, step);
-            if h.lf.level > 0 {
-                self.filter_picture(&h, &grid, &rec);
-            }
-        }
-        // SAFETY: nobody else has the picture yet.
-        unsafe { rec.extend() };
-        // ---- headers
-        let info = CompressedInfo {
-            lossless: h.lossless(),
-            intra: h.intra(),
-            switchable_filter: h.filter == 4,
-            compound_allowed: h.compound_allowed(),
-            high_precision: h.high_precision,
-        };
-        let mut probs = start.clone();
-        let compressed = header::compressed(&mut probs, &counts, &modes, &info);
-        let mut data = header::uncompressed(&h, compressed.len());
-        data.extend_from_slice(&compressed);
-        self.write_tiles(&h, &probs, &mut data);
-        // ---- what the decoder does after a frame (8.4)
-        if !h.error_resilient && !h.parallel {
-            let mut p = start;
-            p.adapt_coefs(&counts, if !h.intra() && self.last_key { 128 } else { 112 });
-            if h.intra() {
-                (p.tx, p.skip) = (probs.tx, probs.skip);
-            } else {
-                p.adapt_others(&counts, h.filter == 4, modes.tx_mode == 4, h.high_precision);
-            }
-            probs = p;
-        }
-        if h.refresh_context {
-            self.contexts[context] = probs;
-        }
-        self.last_key = h.key;
-        self.last_shown = h.show;
-        self.last_grid = Some(grid);
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if h.refresh >> i & 1 == 1 {
-                *s = Some(rec.clone());
-            }
-        }
-        Coded { data, rec, filter_level: h.lf.level }
+        Start { h, classes, probs, costs, modes, grid, prev, rec, refs, step, lambda }
     }
 
-    /// Searches all superblocks, a row by each thread, each some superblocks behind the one above.
-    fn search(&mut self, f: &Shared<P>) -> Box<Counts> {
-        let (rows, cols) = (f.grid.rows.div_ceil(8), f.grid.cols.div_ceil(8));
-        let tiles = 1usize << self.tile_cols_log2;
-        self.tokens.resize_with(rows * tiles, Mutex::default);
-        // the contexts above the first row
-        for a in &mut self.above.nonzero {
-            a.get_mut().fill(0);
+    /// Codes a picture, whose border is filled; or two at the same time that no others are predicted
+    /// from, and that start from the same probabilities.
+    pub fn encode(&mut self, plans: &[(Plan, &Pic<P>)]) -> Vec<Coded<P>> {
+        let mut starts: Vec<Start<P>> =
+            plans.iter().enumerate().map(|(i, p)| self.start(&p.0, i + 1 == plans.len())).collect();
+        let shared: Vec<Shared<P>> = starts
+            .iter()
+            .zip(plans)
+            .map(|(s, p)| Shared {
+                h: &s.h,
+                modes: s.modes,
+                probs: &s.probs,
+                costs: &s.costs,
+                grid: &s.grid,
+                prev: s.prev.as_deref(),
+                src: p.1,
+                rec: &s.rec,
+                refs: std::array::from_fn(|i| s.refs[i].as_deref()),
+                quant: quantizers(&s.h)[0].map(Quantizer::new),
+                lambda: s.lambda.map(Lambda::new),
+                lambda_sad: s.lambda.map(|l| (l.sqrt() * 64.0).round().max(1.0) as u64),
+                classes: &s.classes,
+                effort: self.effort,
+            })
+            .collect();
+        let counts = self.search(&shared);
+        drop(shared);
+        // ---- loop filter, headers, and bits
+        let done: Vec<Mutex<(Vec<u8>, Probs, u8)>> = starts.iter().map(|_| Mutex::default()).collect();
+        let this = &*self;
+        let finish = |i: usize, s: &mut Start<P>| {
+            let h = &mut s.h;
+            let mut best = 0;
+            if !h.lossless() {
+                best = this.choose_filter(h, &s.grid, plans[i].1, &s.rec, s.step);
+                h.lf.level = best;
+                if best > 0 {
+                    this.filter_picture(h, &s.grid, &s.rec);
+                }
+            }
+            // SAFETY: nobody else has the picture yet.
+            unsafe { s.rec.extend() };
+            let info = CompressedInfo {
+                lossless: h.lossless(),
+                intra: h.intra(),
+                switchable_filter: h.filter == 4,
+                compound_allowed: h.compound_allowed(),
+                high_precision: h.high_precision,
+            };
+            let mut probs = s.probs.clone();
+            let compressed = header::compressed(&mut probs, &counts[i], &s.modes, &info);
+            let mut data = header::uncompressed(h, compressed.len());
+            data.extend_from_slice(&compressed);
+            this.write_tiles(h, &probs, &this.lanes[i], &mut data);
+            *done[i].lock().unwrap_or_else(|e| e.into_inner()) = (data, probs, best);
+        };
+        std::thread::scope(|scope| {
+            let mut each = starts.iter_mut().enumerate();
+            let first = each.next();
+            for (i, s) in each {
+                let finish = &finish;
+                scope.spawn(move || finish(i, s));
+            }
+            if let Some((i, s)) = first {
+                finish(i, s);
+            }
+        });
+        // ---- what the decoder does after a frame (8.4)
+        let mut out = Vec::with_capacity(plans.len());
+        for ((s, counts), done) in starts.into_iter().zip(counts).zip(done) {
+            let (data, mut probs, level) = done.into_inner().unwrap_or_else(|e| e.into_inner());
+            let h = s.h;
+            if !h.error_resilient && !h.parallel {
+                let mut p = s.probs;
+                p.adapt_coefs(&counts, if !h.intra() && self.last_key { 128 } else { 112 });
+                if h.intra() {
+                    (p.tx, p.skip) = (probs.tx, probs.skip);
+                } else {
+                    p.adapt_others(&counts, h.filter == 4, s.modes.tx_mode == 4, h.high_precision);
+                }
+                probs = p;
+            }
+            if h.refresh_context {
+                self.contexts[h.context as usize] = probs;
+            }
+            self.last_key = h.key;
+            if s.step > 1.0 {
+                // (as `choose_filter` counts it)
+                self.filter = 0.5 * self.filter + 0.5 * level as f64 / s.step * (1 << (self.bit_depth - 8)) as f64;
+            }
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if h.refresh >> i & 1 == 1 {
+                    *slot = Some(s.rec.clone());
+                }
+            }
+            out.push(Coded { data, rec: s.rec, filter_level: h.lf.level });
         }
-        self.above.partition.get_mut().fill(0);
-        let (above, tokens) = (&self.above, &self.tokens);
-        let progress: Vec<Progress> = (0..rows).map(|_| Progress::default()).collect();
+        out
+    }
+
+    /// Searches all superblocks, a row by each thread, each some superblocks behind the one above. In a
+    /// second frame they are behind the same ones of the first, whose motion they look at.
+    fn search(&mut self, frames: &[Shared<P>]) -> Vec<Box<Counts>> {
+        let grid = frames[0].grid;
+        let (rows, cols) = (grid.rows.div_ceil(8), grid.cols.div_ceil(8));
+        let tiles = 1usize << self.tile_cols_log2;
+        for lane in &mut self.lanes[..frames.len()] {
+            lane.tokens.resize_with(rows * tiles, Mutex::default);
+            // the contexts above the first row
+            for a in &mut lane.above.nonzero {
+                a.get_mut().fill(0);
+            }
+            lane.above.partition.get_mut().fill(0);
+        }
+        let lanes = &self.lanes;
+        let progress: Vec<Progress> = (0..rows * frames.len()).map(|_| Progress::default()).collect();
         let next = AtomicUsize::new(0);
-        let total = Mutex::new(Box::<Counts>::default());
+        let total: Vec<Mutex<Box<Counts>>> = frames.iter().map(|_| Mutex::default()).collect();
         let work = |s: &Mutex<Searcher<P>>| {
             let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-            let mut counts = Box::<Counts>::default();
+            let mut counts: Vec<Box<Counts>> = frames.iter().map(|_| Box::default()).collect();
             loop {
-                let row = next.fetch_add(1, Ordering::Relaxed);
-                if row >= rows {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= rows * frames.len() {
                     break;
                 }
+                let (frame, row) = (n / rows, n % rows);
+                let (f, Lane { above, tokens }) = (&frames[frame], &lanes[frame]);
                 for tile in 0..tiles {
-                    let of = |i| tile_offset(i, f.grid.cols, f.h.tile_cols_log2);
+                    let of = |i| tile_offset(i, grid.cols, f.h.tile_cols_log2);
                     let span = (of(tile), of(tile + 1));
                     let mut out = tokens[row * tiles + tile].lock().unwrap_or_else(|e| e.into_inner());
                     out.clear();
                     let mut ctx = Contexts::default();
                     for col in (span.0..span.1).step_by(8) {
                         if row > 0 {
-                            progress[row - 1].wait((col / 8 + 2).min(cols));
+                            progress[n - 1].wait((col / 8 + 2).min(cols));
+                        }
+                        if frame > 0 {
+                            progress[n - rows].wait(col / 8 + 1);
                         }
                         // SAFETY: the superblock is this thread's, and those around it are finished:
-                        // to the left by this thread, above as just waited for.
+                        // to the left by this thread, above and in the frame before as just waited for.
                         unsafe {
                             take_above(above, &mut ctx, col, true);
                             s.ctx = ctx;
@@ -324,30 +394,32 @@ impl<P: Pixel> Coder<P> {
                                 probs: f.probs,
                                 grid: f.grid,
                                 cols: span,
-                                counts: &mut counts,
+                                counts: &mut counts[frame],
                                 out: &mut out,
                             };
                             e.superblock(&s.leaves, &mut ctx, row * 8, col);
                             take_above(above, &mut ctx, col, false);
                         }
-                        progress[row].publish(col / 8 + 1);
+                        progress[n].publish(col / 8 + 1);
                     }
                 }
             }
-            total.lock().unwrap_or_else(|e| e.into_inner()).add(&counts);
+            for (t, c) in total.iter().zip(&counts) {
+                t.lock().unwrap_or_else(|e| e.into_inner()).add(c);
+            }
         };
-        let n = self.threads.min(rows);
+        let n = self.threads.min(rows * frames.len());
         std::thread::scope(|scope| {
             for s in &self.searchers[1..n] {
                 scope.spawn(|| work(s));
             }
             work(&self.searchers[0]);
         });
-        total.into_inner().unwrap_or_else(|e| e.into_inner())
+        total.into_iter().map(|t| t.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
     }
 
     /// The level of the loop filter that brings the picture nearest to the source.
-    fn choose_filter(&mut self, h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pic<P>, step: f64) -> u8 {
+    fn choose_filter(&self, h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pic<P>, step: f64) -> u8 {
         let depth = 1 << (self.bit_depth - 8);
         let guess = (self.filter * step / depth as f64).round().clamp(0.0, 63.0) as i32;
         let known: Mutex<[Option<u64>; 64]> = Mutex::new([None; 64]);
@@ -374,9 +446,6 @@ impl<P: Pixel> Coder<P> {
             }
             let k = known.lock().unwrap_or_else(|e| e.into_inner());
             best = (0..64).filter(|l| k[*l as usize].is_some()).min_by_key(|l| k[*l as usize]).unwrap();
-        }
-        if step > 1.0 {
-            self.filter = 0.5 * self.filter + 0.5 * best as f64 / step * depth as f64;
         }
         best as u8
     }
@@ -420,7 +489,7 @@ impl<P: Pixel> Coder<P> {
         });
     }
 
-    fn write_tiles(&self, h: &FrameHeader, probs: &Probs, data: &mut Vec<u8>) {
+    fn write_tiles(&self, h: &FrameHeader, probs: &Probs, lane: &Lane, data: &mut Vec<u8>) {
         let tiles = 1usize << h.tile_cols_log2;
         let tile_rows = 1usize << h.tile_rows_log2;
         let n = tiles * tile_rows;
@@ -435,7 +504,7 @@ impl<P: Pixel> Coder<P> {
             let of = |r| tile_offset(r, h.mi_rows(), h.tile_rows_log2).div_ceil(8);
             let mut e = BoolEncoder::default();
             for row in of(r)..of(r + 1) {
-                self.tokens[row * tiles + c].lock().unwrap_or_else(|e| e.into_inner()).write(probs, &mut e);
+                lane.tokens[row * tiles + c].lock().unwrap_or_else(|e| e.into_inner()).write(probs, &mut e);
             }
             *out[i].lock().unwrap_or_else(|e| e.into_inner()) = e.finish();
         };
