@@ -378,11 +378,13 @@ fn prores() {
             let format = ["-f", "rawvideo", "-pix_fmt", pixels];
             let [a, b] = ALL.map(|bin| decode(bin, &file, &format));
             assert_eq!(a.len(), b.len(), "{file}");
-            let off = a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(a, b)| {
-                u16::from_le_bytes([a[0], a[1]]).abs_diff(u16::from_le_bytes([b[0], b[1]]))
-            });
+            let off = a
+                .chunks_exact(2)
+                .zip(b.chunks_exact(2))
+                .map(|(a, b)| u16::from_le_bytes([a[0], a[1]]).abs_diff(u16::from_le_bytes([b[0], b[1]])));
             assert!(off.max() <= Some(1), "{file}");
-            let entries = "stream=codec_name,codec_long_name,profile,codec_tag_string,pix_fmt,width,height,field_order,\
+            let entries =
+                "stream=codec_name,codec_long_name,profile,codec_tag_string,pix_fmt,width,height,field_order,\
                            sample_aspect_ratio,bits_per_raw_sample,nb_frames,color_range";
             told.push(probe("ffprobe", &file, entries));
             told.push(probe(FFFPROBE, &file, entries));

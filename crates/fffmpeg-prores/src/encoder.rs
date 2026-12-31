@@ -116,6 +116,8 @@ pub struct ProResEncoder {
     settings: Arc<Settings>,
     /// Frames encoded at the same time; one: on the thread of the caller.
     at_once: usize,
+    /// Several threads work on each frame, also when many wait.
+    split: bool,
     pool: Option<rayon::ThreadPool>,
     running: VecDeque<Receiver<std::thread::Result<Packet>>>,
     queue: VecDeque<Packet>,
@@ -247,12 +249,12 @@ impl ProResEncoder {
             0 => rayon::current_num_threads(),
             n => n,
         };
-        // Two frames keep a thread pool busy between the parts of a frame that one thread does;
-        // small ones do not have enough work for many threads.
+        // A frame on each thread, except where they are so large that few must do.
         let at_once = match threads {
             1 => 1,
-            _ => (threads * 1500).div_ceil(mbs).clamp(3, threads.max(3) + 1),
+            _ => (100_000 / mbs).clamp(3, threads.clamp(3, 16)),
         };
+        let split = at_once < threads;
         Ok(ProResEncoder {
             params,
             time_base,
@@ -272,6 +274,7 @@ impl ProResEncoder {
                 spare: Mutex::new(Vec::new()),
             }),
             at_once,
+            split,
             pool: (cfg.threads > 1)
                 .then(|| rayon::ThreadPoolBuilder::new().num_threads(cfg.threads).build().ok())
                 .flatten(),
@@ -348,10 +351,12 @@ impl Encoder for ProResEncoder {
         }
         self.finish(self.at_once - 1);
         let (send, receive) = sync_channel(1);
+        // (with nothing else to do, the threads share the frame)
+        let share = self.split || self.running.len() < 2;
         let job = move || {
             // A panic must reach the caller; here it would end the process.
             let work = std::panic::AssertUnwindSafe(|| {
-                packet.data = s.encode(&f, true);
+                packet.data = s.encode(&f, share);
                 packet
             });
             let done = std::panic::catch_unwind(work);

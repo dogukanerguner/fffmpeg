@@ -6645,6 +6645,13 @@ fn run_plan(
             let gop_parallel = |d: &fffmpeg_core::registry::CodecDesc| {
                 dec_threads != 1 && !few_frames && crate::gopdec::is_supported(d.id) && d.name == "libopenh264"
             };
+            // Packets of these codecs are independent: decode them on several cores, in order.
+            let by_packet = |d: &fffmpeg_core::registry::CodecDesc| {
+                dec_threads != 1
+                    && crate::pardec::is_independent(d.id)
+                    && !(few_frames && d.id == CodecId::ProRes)
+                    && !d.name.contains("videotoolbox")
+            };
             let dec = match inp.opts.get_for("c", ident_of(&inp.streams, s)) {
                 Some(name) => {
                     let d = reg
@@ -6652,6 +6659,9 @@ fn run_plan(
                         .ok_or_else(|| Error::not_found(format!("unknown decoder '{name}'")))?;
                     if gop_parallel(d) {
                         crate::gopdec::GopParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
+                            .map(|p| Box::new(p) as Box<dyn Decoder>)
+                    } else if by_packet(d) {
+                        crate::pardec::ParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
                             .map(|p| Box::new(p) as Box<dyn Decoder>)
                     } else {
                         (d.decoder.unwrap())(&stream.params, &dopts)
@@ -6671,13 +6681,7 @@ fn run_plan(
                             Err(e) => Err(e),
                         }
                     }
-                    // Packets of these codecs are independent: decode them on several cores, in order.
-                    Some(d)
-                        if dec_threads != 1
-                            && crate::pardec::is_independent(d.id)
-                            && !(few_frames && d.id == CodecId::ProRes)
-                            && !d.name.contains("videotoolbox") =>
-                    {
+                    Some(d) if by_packet(d) => {
                         crate::pardec::ParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
                             .map(|p| Box::new(p) as Box<dyn Decoder>)
                     }

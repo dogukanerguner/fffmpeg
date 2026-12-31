@@ -40,7 +40,8 @@ impl VideoFilter for Negate {
             common::GBR8,
             common::YUV10,
             common::YUV12,
-            common::YUVA10, common::YUVA12,
+            common::YUVA10,
+            common::YUVA12,
             common::GRAY_DEEP,
             common::GBR_DEEP,
         ]))

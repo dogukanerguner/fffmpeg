@@ -165,7 +165,8 @@ impl VideoFilter for Fade {
                 common::GBR8,
                 common::YUV10,
                 common::YUV12,
-                common::YUVA10, common::YUVA12,
+                common::YUVA10,
+                common::YUVA12,
             ])
         } else {
             common::fmts(&[common::RGB8, common::GBR8])
