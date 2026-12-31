@@ -9,6 +9,11 @@
 - `-c:v smart` takes `-bf 2`: B pictures in the parts coded anew, for about a fifth fewer bytes in them.
 - MPEG-TS: an access unit delimiter that is not the first unit of an H.264 picture in the source is moved to the front, where a second one was added, and parameter sets go in front of a
   buffering period message that names them.
+- `-f concat`: files whose H.264 or HEVC **parameter sets differ** decode correctly and can be copied into MP4, Matroska and MPEG-TS. The sets of each file go into its packets: for H.264
+  as ffmpeg does it, for HEVC only where the files differ (ffmpeg's joined HEVC files decode wrongly behind the first file).
+- MP4: when an Annex B stream changes its parameter sets, all sets stay in the samples. MPEG-TS: the sets repeated at keyframes are the ones in force, not those of the header.
+- Filters with several video inputs convert the others to the **colour matrix** of the first, as ffmpeg does: an RGB logo on a BT.709 video was converted with BT.601.
+- VideoToolbox decoding: pictures around the seams of a joined list could come out in the wrong order where the times of the files overlap (`inpoint`).
 
 ## 1.1.0 — 2026-12-31
 

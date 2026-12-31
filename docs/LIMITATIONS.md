@@ -126,6 +126,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   the standard (ISO/IEC 23008-12) has it. ffmpeg leaves such a picture uncropped, so ours is the smaller one.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
+  Files with fewer streams than the first one are refused; ffmpeg takes them.
+* **Through RGB and back** (`format=rgb24,format=yuv420p`, `colorchannelmixer`): a video tagged BT.709 or BT.2020 comes back
+  converted with BT.601 and untagged; ffmpeg keeps its matrix. `scale=out_color_matrix=bt709` states it.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
   H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few

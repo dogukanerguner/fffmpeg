@@ -613,6 +613,13 @@ fn a_source_that_does_not_say_its_reorder_depth_loses_no_pictures() {
         // copies first, new pictures at the tail
         cut(&d, &src, 0.0, 3.6, "tail.mp4");
         cut(&d, &src, 0.96, 4.44, "tail.mp4");
+        // joined with itself, copies first
+        let (list, out) = (d.path("l.txt"), d.path("l.mp4"));
+        std::fs::write(&list, format!("file '{src}'\noutpoint 3.6\nfile '{src}'\ninpoint 0.4\n")).unwrap();
+        ok(FFFMPEG, &["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list, "-c:v", "smart", &out]);
+        let got = pictures(&out);
+        assert_eq!(got.len(), 90 + 110, "{name}: joined");
+        assert_eq!(own_pictures(&out), got.into_iter().map(|g| g.1).collect::<Vec<_>>(), "{name}: joined");
     }
 }
 

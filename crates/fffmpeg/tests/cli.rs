@@ -314,3 +314,21 @@ fn dry_run_plan_creates_nothing() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("Stream mapping"));
     assert!(!Path::new(&d.path("never.y4m")).exists());
 }
+
+/// An RGB logo on a video takes the matrix of the video.
+#[test]
+fn a_logo_is_converted_with_the_matrix_of_the_video() {
+    // luma of red: 16 + 219 * Kr
+    for (space, red) in [("bt709", 63u8), ("smpte170m", 81), ("bt2020nc", 74), ("unknown", 81)] {
+        let graph = format!(
+            "color=gray:s=64x64:d=0.04,format=yuv420p,setparams=colorspace={space}:range=tv[m];\
+             color=red:s=16x16:d=0.04,format=rgba[l];[m][l]overlay=0:0,format=yuv420p"
+        );
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_fffmpeg"))
+            .args(["-v", "error", "-f", "lavfi", "-i", &graph, "-frames:v", "1", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.stdout[5 * 64 + 5].abs_diff(red) <= 1, "{space}: {} instead of {red}", o.stdout[5 * 64 + 5]);
+    }
+}

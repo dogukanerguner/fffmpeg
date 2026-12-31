@@ -119,7 +119,6 @@ impl SmartJoin {
         let mut looks: Option<Sps> = None;
         let mut delay_us = 0;
         let mut records: Vec<AvcConfig> = Vec::new();
-        let mut waits_us: Vec<Option<i64>> = Vec::new();
         let mut new_numbers = 0;
         for part in parts {
             let Some(st) = part.streams.get(stream) else {
@@ -180,7 +179,6 @@ impl SmartJoin {
                         own_ids: (0, 0),
                     });
                     records.push(avc);
-                    waits_us.push(part.delay_us);
                     sources.len() - 1
                 }
             };
@@ -188,26 +186,22 @@ impl SmartJoin {
         }
         // ---- how many pictures wait: the same all the way, or decoders stumble over the change
         let mut rooms = Vec::new();
-        for (i, avc) in records.iter().enumerate() {
+        for avc in &records {
             for nal in &avc.sps {
                 let s = sps_of_nal(nal)?;
                 rooms.push(if s.bitstream_restriction {
                     (s.num_reorder_frames, s.max_dec_frame_buffering.max(s.max_num_ref_frames), s.level_idc, true)
                 } else {
-                    // Not said: what holds then (E.2.1), but no more than fit in the time between
-                    // decoding and showing, if that is known.
-                    let rate = sources[i].params.frame_rate;
-                    let waits = match waits_us[i] {
-                        Some(us) if rate.is_valid() => (us * rate.num + 500_000 * rate.den) / (1_000_000 * rate.den),
-                        _ => 16,
-                    };
-                    let waits = if s.poc_type == 2 { 0 } else { waits };
+                    // Not said: what holds then (E.2.1). The times do not tell: decoding times may be
+                    // closer together than pictures are.
                     let most = s.level_dpb_frames();
-                    ((waits.clamp(0, 16) as u32).min(most), most, s.level_idc, false)
+                    (if s.poc_type == 2 { 0 } else { most }, most, s.level_idc, false)
                 });
             }
         }
-        let room = rooms.iter().any(|r| (r.0, r.3) != (rooms[0].0, rooms[0].3)).then(|| Room {
+        // (the sets of new pictures always say it)
+        let differ = rooms.iter().any(|r| (r.0, r.3) != (rooms[0].0, rooms[0].3) || !r.3 && r.0 > 0);
+        let room = differ.then(|| Room {
             reorder: rooms.iter().map(|r| r.0).max().unwrap_or(0),
             frames: rooms.iter().map(|r| r.0.max(r.1)).max().unwrap_or(0),
             level: rooms.iter().map(|r| r.2 as u8).max().unwrap_or(0),
