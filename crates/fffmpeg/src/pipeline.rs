@@ -20,8 +20,8 @@ use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
 use fffmpeg_core::{
-    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Orientation,
-    Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
+    AudioData, CodecId, CodecParameters, ColorMatrix, ColorRange, Error, Frame, Input, MediaType, Metadata, Options,
+    Orientation, Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -3274,6 +3274,10 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
             let mut li = LinkInfo::video(p.width, p.height, p.pix_fmt.unwrap(), stream.clock_rate(), stream.time_base);
             li.sar = graph_sar(p.sar, stream);
             li.color = p.color;
+            if li.pix_fmt.is_rgb() {
+                // (a mark of what the samples are, not of a YUV picture before)
+                (li.color.range, li.color.matrix) = (ColorRange::Unspecified, ColorMatrix::Unspecified);
+            }
             Some(li)
         }
         MediaType::Audio if p.sample_rate > 0 && p.channels > 0 => Some(LinkInfo::audio(p.sample_rate, p.channels)),
@@ -3928,6 +3932,10 @@ fn create_encoder(
             p.frame_rate = known.unwrap_or(rate);
             p.sar = v.sar;
             p.color = v.color;
+            if !v.format.is_yuv() {
+                // (what the frame remembers of the YUV before)
+                (p.color.matrix, p.color.range) = (ColorMatrix::Unspecified, ColorRange::Full);
+            }
             p.bit_rate = job.bit_rate;
             // what a frame says of its fields, or an encoder that is told to code them
             let flags = job.options.get("flags").unwrap_or_default();
@@ -4013,7 +4021,7 @@ fn create_encoder(
 /// Hand one frame to the encoder and pass on what it produces. False: the muxer is gone.
 fn send_to_encoder(
     job: &EncJob,
-    frame: Frame,
+    mut frame: Frame,
     st: &mut EncState,
     tx: &mut BatchTx<MuxMsg>,
     shared: &Shared,
@@ -4024,6 +4032,12 @@ fn send_to_encoder(
     let enc = st.enc.as_mut().unwrap();
     if crate::debug_ts::on() {
         crate::debug_ts::encoder_takes(&job.stream_label(), &frame);
+    }
+    if let Frame::Video(v) = &mut frame {
+        if !v.format.is_yuv() {
+            // (the rest is what the picture remembers of the YUV before)
+            v.color.range = ColorRange::Full;
+        }
     }
     enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
@@ -6173,9 +6187,14 @@ fn run_plan(
                     accept = vec![alt];
                 }
             }
-            if o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse) == Some(ColorRange::Full) {
+            let asked = o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse);
+            if asked == Some(ColorRange::Full) {
                 graph.outputs[pad].full_range = true;
             }
+            // (what these write has no mark for full range)
+            graph.outputs[pad].limited_range = asked == Some(ColorRange::Limited)
+                || matches!(enc.id, CodecId::Ffv1 | CodecId::Mpeg1Video | CodecId::Mpeg2Video);
+            graph.outputs[pad].full_range &= !graph.outputs[pad].limited_range;
             if !accept.is_empty() {
                 graph.outputs[pad].accept = Some(accept);
             }

@@ -65,7 +65,6 @@ impl Decoder for WebpDecoder {
             f.time_base = time_base;
             f.key = true;
             f.pict_type = PictureType::I;
-            f.color = ColorInfo::full_range();
             f
         };
         if dec.is_animated() {

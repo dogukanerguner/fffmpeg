@@ -443,7 +443,11 @@ impl ColorMatrix {
 /// Colorimetry attached to video frames and streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct ColorInfo {
+    /// In a frame of RGB or gray, whose samples are always full range: the range of the YUV
+    /// picture that it was made of, like `matrix`.
     pub range: ColorRange,
+    /// In a frame of RGB or gray: the matrix of the YUV picture that it was made of. It says how to
+    /// go back, and is no property of the samples: encoders and muxers do not write it.
     pub matrix: ColorMatrix,
     /// ISO/IEC 23091-2 colour primaries code (2 = unspecified).
     pub primaries: u8,
