@@ -97,10 +97,14 @@ fn pictures(file: &str) -> Vec<(f64, String)> {
             "-xerror",
             "-err_detect",
             "explode",
+            "-copyts",
             "-i",
             file,
             "-map",
             "0:v:0",
+            // (times as the file has them, not in steps of the frame rate)
+            "-enc_time_base",
+            "demux",
             "-f",
             "framemd5",
             "-",
@@ -191,14 +195,14 @@ fn cut_copies_whole_groups_and_codes_the_ends() {
     ] {
         let src = source(&d, name, opts, false);
         // from a keyframe to a keyframe: nothing is coded anew
-        assert_eq!(cut(&d, &src, 0.96, 2.88, "a.mp4"), (48, 0), "{name}");
+        assert_eq!(cut(&d, &src, 0.96, 2.88, "out-a.mp4"), (48, 0), "{name}");
         // one picture behind a keyframe: the 23 pictures up to the next one are coded anew
-        let (same, new) = cut(&d, &src, 1.0, 2.88, "b.mp4");
+        let (same, new) = cut(&d, &src, 1.0, 2.88, "out-b.mp4");
         assert_eq!((same, new), (24, 23), "{name}");
         // one picture in front of a keyframe: one picture is coded anew
-        assert_eq!(cut(&d, &src, 0.92, 2.88, "c.mp4"), (48, 1), "{name}");
+        assert_eq!(cut(&d, &src, 0.92, 2.88, "out-c.mp4"), (48, 1), "{name}");
         // the end inside a group: without B pictures the packets in front of it are copied
-        let (same, new) = cut(&d, &src, 0.96, 3.4, "d.mp4");
+        let (same, new) = cut(&d, &src, 0.96, 3.4, "out-d.mp4");
         assert_eq!(same + new, 61, "{name}");
         if name != "b.mp4" {
             assert_eq!(new, 0, "{name}");
@@ -206,10 +210,10 @@ fn cut_copies_whole_groups_and_codes_the_ends() {
             assert!(new <= 3, "{name}: {new} pictures coded anew at the end");
         }
         // no IDR picture inside: everything is coded anew
-        let (same, new) = cut(&d, &src, 1.2, 1.8, "e.mp4");
+        let (same, new) = cut(&d, &src, 1.2, 1.8, "out-e.mp4");
         assert_eq!((same, new), (0, 15), "{name}");
         // into Matroska
-        let (same, new) = cut(&d, &src, 0.5, 4.0, "f.mkv");
+        let (same, new) = cut(&d, &src, 0.5, 4.0, "out-f.mkv");
         assert_eq!(same + new, 88, "{name}");
         assert!((73..=77).contains(&same), "{name}: {same} pictures copied");
     }
@@ -288,4 +292,88 @@ fn other_streams_and_options_are_refused() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("-c:v smart"), "{}", String::from_utf8_lossy(&o.stderr));
     let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-vf", "hflip", "-c:v", "smart", &out]);
     assert!(!o.status.success());
+}
+
+/// The frames ffprobe sees say the same about their colours, whoever coded them.
+#[test]
+fn new_pictures_are_described_like_the_copied_ones() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("colour");
+    let opts = "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off:chromaloc=2";
+    let src =
+        source(&d, "c.mp4", &["-g", "24", "-sc_threshold", "0", "-vf", "setsar=4/3", "-x264-params", opts], false);
+    let (same, new) = cut(&d, &src, 1.0, 2.88, "o.mp4");
+    assert_eq!((same, new), (24, 23));
+    let entries = "frame=color_range,color_space,color_primaries,color_transfer,chroma_location,sample_aspect_ratio";
+    let o = ok("ffprobe", &["-v", "error", "-show_entries", entries, "-of", "csv=p=0", &d.path("o.mp4")]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut kinds: Vec<&str> = text.lines().filter(|l| !l.is_empty()).map(|l| l.trim_end_matches(',')).collect();
+    kinds.dedup();
+    assert_eq!(kinds.len(), 1, "{kinds:?}");
+    assert!(kinds[0].contains("bt709") && kinds[0].contains("4:3"), "{kinds:?}");
+}
+
+/// A decoder that looks for parameter sets in the stream finds them where the encoder changes.
+#[test]
+fn sets_are_in_the_stream_where_the_encoder_changes() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("sets");
+    let src = source(&d, "s.mp4", &["-bf", "0", "-g", "24", "-sc_threshold", "0"], false);
+    assert_eq!(cut(&d, &src, 1.0, 3.84, "o.mp4"), (48, 23));
+    let data = std::fs::read(d.path("o.mp4")).unwrap();
+    let probe = ok(
+        "ffprobe",
+        &["-v", "error", "-select_streams", "v", "-show_entries", "packet=pos", "-of", "csv=p=0", &d.path("o.mp4")],
+    );
+    let first_nal: Vec<u8> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse::<usize>().ok())
+        .map(|pos| data[pos + 4] & 0x1f)
+        .collect();
+    let with_sets: Vec<usize> = (0..first_nal.len()).filter(|&i| first_nal[i] == 7).collect();
+    // the first new picture, and the first one of the source behind them; not the next group
+    assert_eq!(with_sets, [0, 23], "{first_nal:?}");
+}
+
+#[test]
+fn a_transport_stream_is_cut_as_exactly() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("ts");
+    let src = source(&d, "a.mp4", &["-bf", "2", "-g", "24", "-sc_threshold", "0"], false);
+    let ts = d.path("a.ts");
+    ffmpeg(&["-i", &src, "-c", "copy", &ts]);
+    let all = pictures(&src);
+    for (out, k) in [("o.mp4", 30), ("o.ts", 31)] {
+        let out = d.path(out);
+        let ss = format!("{:.3}", k as f64 * 0.04 - 0.01);
+        ok(FFFMPEG, &["-v", "error", "-y", "-ss", &ss, "-t", "2", "-i", &ts, "-c:v", "smart", &out]);
+        let got = pictures(&out);
+        assert_eq!(got.len(), 50, "{out}");
+        // copied from the IDR picture at 48 on
+        let same: Vec<usize> = (0..50).filter(|&i| got[i].1 == all[k + i].1).collect();
+        assert_eq!(same.first(), Some(&(48 - k)), "{out}");
+        assert!(same.len() >= 24, "{out}: {} copied", same.len());
+    }
+}
+
+#[test]
+fn intra_refresh_is_refused_where_it_cannot_be_decoded() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("refresh");
+    let src = source(&d, "r.mp4", &["-g", "24", "-x264-params", "intra-refresh=1"], false);
+    let out = d.path("o.mp4");
+    let o = run(FFFMPEG, &["-hide_banner", "-y", "-ss", "2.5", "-i", &src, "-c:v", "smart", &out]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("intra refresh"), "{}", String::from_utf8_lossy(&o.stderr));
+    // decoded from the beginning it is fine
+    ok(FFFMPEG, &["-v", "error", "-y", "-i", &src, "-ss", "2.5", "-t", "1", "-c:v", "smart", &out]);
+    assert_eq!(pictures(&out).len(), 25);
 }

@@ -2321,6 +2321,9 @@ struct CopyRoute {
     bare_aac: bool,
     /// `-c:v smart`: the packets go through a cut that codes the pictures at its ends anew.
     smart: Option<Box<crate::smart::SmartCut>>,
+    /// A smart cut into MP4: a start less than a millisecond behind zero, which an edit list
+    /// cannot express, is moved to zero by this much. `None` until the first packet.
+    smart_shift: Option<i64>,
 }
 
 enum Route {
@@ -2453,6 +2456,17 @@ impl CopyRoute {
                 p.pts = p.pts.map(|t| t - d);
                 p.dts = p.dts.map(|t| t - d);
             }
+            let shift = *self.smart_shift.get_or_insert_with(|| {
+                let first = p.pts.unwrap_or(0);
+                let us = rescale(first, p.time_base, Rational::MICROS);
+                if (1..1000).contains(&us) {
+                    first
+                } else {
+                    0
+                }
+            });
+            p.pts = p.pts.map(|t| t - shift);
+            p.dts = p.dts.map(|t| t - shift);
             p.stream_index = self.out_index;
             self.count += 1;
             let at = p.dts_or_pts().map_or(ts, |t| rescale(t, p.time_base, Rational::MICROS));
@@ -2686,7 +2700,8 @@ fn run_demuxer(
                 Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
                 Route::Copy(c) => {
                     let mut p = p;
-                    if !landed[si] {
+                    if !landed[si] && c.smart.is_none() {
+                        // (a smart cut is as exact as a re-encode, wherever the seek lands)
                         true
                     } else {
                         let stored = p.dts.is_some();
@@ -6236,6 +6251,11 @@ fn run_plan(
                             && !src.params.extradata.is_empty()
                             && !matches!(o.format.name, "adts" | "mpegts" | "hls" | "segment" | "tee"),
                         smart,
+                        smart_shift: (!matches!(
+                            o.format.name,
+                            "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "f4v" | "ismv"
+                        ))
+                        .then_some(0),
                     })));
                 }
                 Source::File(n) => {

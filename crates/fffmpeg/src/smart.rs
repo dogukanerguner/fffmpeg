@@ -1090,7 +1090,7 @@ mod tests {
         }
         let mut enc = fffmpeg_h264enc::make_encoder(&cfg).unwrap();
         let mut packets = Vec::new();
-        let mut drain = |enc: &mut Box<dyn Encoder>, packets: &mut Vec<Packet>| {
+        let drain = |enc: &mut Box<dyn Encoder>, packets: &mut Vec<Packet>| {
             while let Ok(p) = enc.receive_packet() {
                 packets.push(p);
             }
@@ -1108,7 +1108,7 @@ mod tests {
     fn decode(params: &CodecParameters, packets: &[Packet]) -> Vec<(i64, fffmpeg_core::VideoFrame)> {
         let mut dec = fffmpeg_h264::make_decoder(params, &Options::new()).unwrap();
         let mut out = Vec::new();
-        let mut drain = |dec: &mut Box<dyn Decoder>, out: &mut Vec<(i64, fffmpeg_core::VideoFrame)>| {
+        let drain = |dec: &mut Box<dyn Decoder>, out: &mut Vec<(i64, fffmpeg_core::VideoFrame)>| {
             while let Ok(Frame::Video(v)) = dec.receive_frame() {
                 out.push((v.pts.unwrap(), v));
             }
