@@ -18,13 +18,25 @@ impl SmartCut {
             "{label} -c:v smart needs the H.264 decoder and encoder, which this build lacks"
         )))
     }
+}
+
+impl SmartCut {
+    pub fn set_filter(&mut self, _: Option<range::RangeFilter>) {}
+}
+
+pub enum Smart {
+    Cut(Box<SmartCut>),
+    Join(Box<join::SmartJoin>),
+}
+
+impl Smart {
     pub fn extradata(&self) -> &[u8] {
         &[]
     }
     pub fn take_output(&mut self) -> Vec<Packet> {
         Vec::new()
     }
-    pub fn push(&mut self, _: Packet, _: bool) -> Result<bool> {
+    pub fn push(&mut self, _: Packet, _: bool, _: (usize, i64)) -> Result<bool> {
         Ok(false)
     }
     pub fn finish(&mut self) -> Result<()> {
@@ -34,3 +46,27 @@ impl SmartCut {
         String::new()
     }
 }
+
+pub mod join {
+    use super::*;
+
+    pub struct SmartJoin;
+
+    impl SmartJoin {
+        pub fn set_filter(&mut self, _: Option<range::RangeFilter>) {}
+        pub fn new(
+            _: &[fffmpeg_core::traits::Part],
+            _: usize,
+            _: Rational,
+            _: Options,
+            label: String,
+        ) -> Result<SmartJoin> {
+            Err(Error::unsupported(format!(
+                "{label} -c:v smart needs the H.264 decoder and encoder, which this build lacks"
+            )))
+        }
+    }
+}
+
+#[path = "smart/range.rs"]
+pub mod range;

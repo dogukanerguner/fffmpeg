@@ -36,8 +36,8 @@ pub fn reorder_frames(p: &Params) -> u32 {
 
 /// Size of the decoded picture buffer the stream needs, in frames.
 pub fn dpb_frames(p: &Params) -> u32 {
-    if p.bframes > 0 {
-        (p.refs as u32).max(2) + p.b_pyramid as u32
+    if p.bframes > 0 || p.b_headers > 0 {
+        (p.refs as u32).max(2) + (p.b_pyramid || p.b_headers == 2) as u32
     } else {
         p.refs as u32
     }

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 /// The payload of a NAL unit (behind its header byte) without emulation prevention bytes,
 /// at most `limit` bytes of it, followed by what the bit reader wants behind its data.
-fn rbsp(payload: &[u8], limit: usize) -> (Vec<u8>, usize) {
+pub(crate) fn rbsp(payload: &[u8], limit: usize) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(payload.len().min(limit) + PADDING);
     let mut zeros = 0;
     for &b in payload {

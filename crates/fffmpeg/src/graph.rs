@@ -317,6 +317,7 @@ const TIMELINE: &[&str] = &[
     "displace",
     "drawbox",
     "drawgrid",
+    "drawtext",
     "edgedetect",
     "eq",
     "erosion",
@@ -707,6 +708,11 @@ const FILTER_OPTIONS: &str = include_str!("filter_options.txt");
 fn filter_options(filter: &str) -> Option<impl Iterator<Item = &'static str>> {
     let mut lines = FILTER_OPTIONS.lines().map(|l| l.split(' '));
     lines.find_map(|mut l| (l.next() == Some(filter)).then_some(l))
+}
+
+/// The options of a filter as its arguments give them, those without a name under ffmpeg's.
+pub(crate) fn filter_args(filter: &str, args: &str) -> fffmpeg_core::Options {
+    fffmpeg_core::registry::parse_filter_args(args, &positional_names(filter, &[]))
 }
 
 /// What arguments without a name stand for, one after the other: ffmpeg's order, with the

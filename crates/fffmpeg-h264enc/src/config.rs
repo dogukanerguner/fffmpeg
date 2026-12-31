@@ -268,6 +268,9 @@ pub struct Params {
     /// reorders more keeps one output delay.
     pub signal_reorder: u32,
     pub signal_dpb: u32,
+    /// Without B pictures: headers as with them, so that both make one stream (`b-headers`; 1: B pictures
+    /// are no references, 2: they are).
+    pub b_headers: u32,
     /// The colour description and the place of the chroma samples exactly as another stream
     /// gives them (`vui-signal`, `vui-chroma-loc`): `video_format`, full range, codes of
     /// primaries, transfer and matrix; types of the top and bottom field. `Some(None)`: not given.
@@ -293,7 +296,7 @@ impl Params {
         8
     }
     pub fn poc_type(&self) -> u32 {
-        if self.bframes > 0 {
+        if self.bframes > 0 || self.b_headers > 0 {
             0
         } else {
             2
@@ -777,6 +780,7 @@ impl Params {
             first_idr_pic_id: 0,
             signal_reorder: 0,
             signal_dpb: 0,
+            b_headers: 0,
             vui_signal: None,
             vui_chroma_loc: None,
         };
@@ -933,6 +937,7 @@ impl Params {
         p.first_idr_pic_id = num::<u32>(o, &["idr-pic-id"])?.unwrap_or(0) & 0xffff;
         p.signal_reorder = num::<u32>(o, &["reorder-frames"])?.unwrap_or(0).min(16);
         p.signal_dpb = num::<u32>(o, &["dpb-frames"])?.unwrap_or(0).min(16);
+        p.b_headers = num::<u32>(o, &["b-headers"])?.unwrap_or(0).min(2);
         let numbers = |v: &str| -> Result<Vec<u32>> {
             v.split(':')
                 .map(|n| n.parse().map_err(|_| Error::arg(format!("libfffh264: '{v}' is not a list of numbers"))))

@@ -24,18 +24,23 @@
 //! picture (open groups of pictures, recovery points) does not start a copy, and neither do
 //! field pictures, slices of sets that are not known, or a stream that comes without a
 //! record of its sets.
+pub mod join;
+pub mod range;
+
 use crate::log_warn;
 use fffmpeg_core::h26x::{annexb_to_length_prefixed, is_annexb, length_prefixed_nals, AvcConfig};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::traits::{Decoder, Encoder, EncoderConfig};
 use fffmpeg_core::{CodecId, CodecParameters, Error, Frame, Options, Packet, PixelFormat, Rational, Result};
 use fffmpeg_h264::probe::{Arrival, Sets};
-use std::collections::{BTreeMap, BTreeSet};
+use fffmpeg_h264::renumber::Renumber;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
 pub const DEFAULT_CRF: &str = "13";
-/// Their preset: with CRF 13 half the time of `medium` with CRF 14, and a little closer to the
-/// source, for a fifth more bits in these few pictures.
+/// Their preset. `medium` gives 2 to 10 % fewer bytes for 2.6 times the CPU time. The quantiser of
+/// the source is no guide to a coarser setting: sources of one quantiser but from different
+/// encoders need very different ones.
 pub const DEFAULT_PRESET: &str = "faster";
 
 /// A group of pictures that holds more than this is not kept in memory for copying: it is
@@ -60,6 +65,8 @@ pub struct Window {
     pub ss_out: i64,
     /// `-t` / `-to` of the output: counted from the first picture kept.
     pub len_out: Option<i64>,
+    /// Pictures from here on go, wherever the first one lies.
+    until: Option<i64>,
     first_in: Option<i64>,
     first_out: Option<i64>,
 }
@@ -73,7 +80,12 @@ pub enum Verdict {
 
 impl Window {
     pub fn new(trim_in: bool, cut_in: i64, len_in: Option<i64>, ss_out: i64, len_out: Option<i64>) -> Window {
-        Window { trim_in, cut_in, len_in, ss_out, len_out, first_in: None, first_out: None }
+        Window { trim_in, cut_in, len_in, ss_out, len_out, until: None, first_in: None, first_out: None }
+    }
+
+    /// The pictures from `from` on that are shown before `until`.
+    pub fn range(from: Option<i64>, until: Option<i64>) -> Window {
+        Window { trim_in: from.is_some(), cut_in: from.unwrap_or(0), until, ..Window::default() }
     }
 
     /// In front of the start.
@@ -86,6 +98,17 @@ impl Window {
         let ticks = |us: i64| rescale(us, Rational::MICROS, tb).max((us > 0) as i64);
         self.len_in = self.len_in.map(ticks);
         self.len_out = self.len_out.map(ticks);
+        // (the first tick that is not in front of it)
+        self.until = self.until.map(|us| {
+            let mut t = rescale(us, Rational::MICROS, tb);
+            while rescale(t, tb, Rational::MICROS) < us {
+                t += 1;
+            }
+            while rescale(t - 1, tb, Rational::MICROS) >= us {
+                t -= 1;
+            }
+            t
+        });
         self
     }
 
@@ -110,10 +133,7 @@ impl Window {
     pub fn bound(&self) -> Option<i64> {
         let a = self.first_in.zip(self.len_in).map(|(f, e)| f + e);
         let b = self.first_out.zip(self.len_out).map(|(f, e)| f + e);
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [a, b, self.until].into_iter().flatten().min()
     }
 
     pub fn judge(&self, t: i64, ticks: i64) -> Verdict {
@@ -144,6 +164,46 @@ pub fn copy_prefix(pts: &[i64], bound: Option<i64>) -> usize {
     }
 }
 
+/// A cut, or several that make up one stream.
+pub enum Smart {
+    Cut(Box<SmartCut>),
+    Join(Box<join::SmartJoin>),
+}
+
+impl Smart {
+    pub fn extradata(&self) -> &[u8] {
+        match self {
+            Smart::Cut(c) => c.extradata(),
+            Smart::Join(j) => j.extradata(),
+        }
+    }
+    pub fn take_output(&mut self) -> Vec<Packet> {
+        match self {
+            Smart::Cut(c) => c.take_output(),
+            Smart::Join(j) => j.take_output(),
+        }
+    }
+    /// `part`: see [`fffmpeg_core::Demuxer::part`].
+    pub fn push(&mut self, p: Packet, stored_dts: bool, part: (usize, i64)) -> Result<bool> {
+        match self {
+            Smart::Cut(c) => c.push(p, stored_dts),
+            Smart::Join(j) => j.push(p, stored_dts, part),
+        }
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        match self {
+            Smart::Cut(c) => c.finish(),
+            Smart::Join(j) => j.finish(),
+        }
+    }
+    pub fn summary(&self) -> String {
+        match self {
+            Smart::Cut(c) => c.summary(),
+            Smart::Join(j) => j.summary(),
+        }
+    }
+}
+
 /// What the cut has done, for the summary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -155,6 +215,23 @@ pub struct Stats {
     pub segments: u64,
 }
 
+impl Stats {
+    fn line(&self, label: &str) -> String {
+        let total = (self.copied + self.encoded).max(1);
+        format!(
+            "{label} smart cut: {} pictures copied ({} bytes), {} coded anew in {} part{} ({} bytes): {:.2}% of the \
+             pictures are the source's",
+            self.copied,
+            self.copied_bytes,
+            self.encoded,
+            self.segments,
+            if self.segments == 1 { "" } else { "s" },
+            self.encoded_bytes,
+            100.0 * self.copied as f64 / total as f64
+        )
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum State {
     /// Nothing is wanted yet: the packets since the last keyframe wait in `held`.
@@ -164,6 +241,18 @@ enum State {
     /// The group of pictures in `held` is copied when it is complete.
     Copy,
     Done,
+}
+
+/// Where a cut goes in a stream that is joined from several ([`crate::join`]).
+#[derive(Default)]
+pub struct Place {
+    /// Numbers of the new pictures' sets.
+    pub own_ids: (u32, u32),
+    /// New numbers for the sets of the source.
+    pub renumber: Option<Renumber>,
+    /// IDR pictures coded for the parts in front, and `idr_pic_id` of the packet in front if it is one.
+    pub idr_count: u32,
+    pub last_idr: Option<u32>,
 }
 
 pub struct SmartCut {
@@ -190,6 +279,10 @@ pub struct SmartCut {
     enc: Option<Box<dyn Encoder>>,
     /// Durations of the packets that went into the decoder, by presentation time.
     durations: BTreeMap<i64, i64>,
+    /// Times of the pictures that went into the encoder, a packet still to come for each.
+    fed: VecDeque<i64>,
+    /// Those of them whose packets have not come out.
+    under_way: BTreeSet<i64>,
     /// Presentation time minus decoding time of the first keyframe: the new packets keep it.
     delay: Option<i64>,
     last_dts: Option<i64>,
@@ -213,6 +306,12 @@ pub struct SmartCut {
     /// Packets the decoder could not take.
     errors: u64,
     seen_key: bool,
+    /// Its sets in the output stream, if others there have their numbers.
+    renumber: Option<Renumber>,
+    /// Filters that are on for a part of the time.
+    filter: Option<range::RangeFilter>,
+    /// Something else is in front in the output: the first packet brings its sets.
+    joined: bool,
     out: Vec<Packet>,
     pub stats: Stats,
     label: String,
@@ -251,6 +350,18 @@ fn has_nal(data: &[u8], kind: u8) -> bool {
     length_prefixed_nals(data, 4).is_ok_and(|n| n.iter().any(|n| n.first().is_some_and(|b| b & 0x1f == kind)))
 }
 
+/// A packet whose parameter sets have other numbers.
+fn renumbered(data: &[u8], map: &Renumber) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    for nal in length_prefixed_nals(data, 4)? {
+        if let Some(n) = map.nal(nal)? {
+            out.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            out.extend_from_slice(&n);
+        }
+    }
+    Ok(out)
+}
+
 /// Put parameter sets in front of a picture, behind its access unit delimiter if it has one.
 fn put_sets(data: &mut Vec<u8>, sets: &[Vec<u8>]) {
     let at = match length_prefixed_nals(data, 4) {
@@ -271,9 +382,21 @@ impl SmartCut {
     pub fn new(
         params: &CodecParameters,
         tb: Rational,
+        options: Options,
+        window: Window,
+        label: String,
+    ) -> Result<SmartCut> {
+        SmartCut::new_at(params, tb, options, window, label, None)
+    }
+
+    /// The same as a part of a stream that others are part of.
+    pub fn new_at(
+        params: &CodecParameters,
+        tb: Rational,
         mut options: Options,
         window: Window,
         label: String,
+        place: Option<Place>,
     ) -> Result<SmartCut> {
         if params.codec_id != CodecId::H264 {
             return Err(Error::arg(format!(
@@ -316,7 +439,10 @@ impl SmartCut {
         if sets.all_sps().any(|s| s.format.chroma == 0) {
             no_copy = Some(String::from("the stream is monochrome, which libfffh264 does not write"));
         }
+        let joined = place.is_some();
+        let Place { own_ids: given_ids, renumber, idr_count, last_idr } = place.unwrap_or_default();
         let own_ids = match sets.free_ids() {
+            _ if joined => given_ids,
             Some(ids) if no_copy.is_none() => ids,
             _ => {
                 no_copy.get_or_insert_with(|| String::from("the stream uses every parameter set number"));
@@ -331,8 +457,15 @@ impl SmartCut {
         if !options.contains("preset") {
             options.set("preset", DEFAULT_PRESET);
         }
-        // The pictures are few: their order is that of the source, and none waits for another.
-        options.set("bf", "0");
+        // B pictures (`-bf`) take a fifth less, but the worst of them are a little worse: only on
+        // request, and where the source has them as well, for nothing may wait longer for its
+        // turn than in the source.
+        let waits = first.filter(|s| s.bitstream_restriction && s.poc_type != 2).map_or(0, |s| s.num_reorder_frames);
+        let wanted = options.get("bf").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0) > 0;
+        options.set("bf", if wanted && waits > 0 { "2" } else { "0" });
+        options.set("b-pyramid", if waits > 1 { "normal" } else { "none" });
+        // (so that the sets are the same if there is no room for them after all)
+        options.set("weightb", "0");
         options.set("g", "1000000");
         options.set("sps-id", own_ids.0.to_string());
         options.set("pps-id", own_ids.1.to_string());
@@ -381,11 +514,13 @@ impl SmartCut {
             dec: None,
             enc: None,
             durations: BTreeMap::new(),
+            fed: VecDeque::new(),
+            under_way: BTreeSet::new(),
             delay: None,
             last_dts: None,
             last_pts_out: None,
-            last_idr: None,
-            idr_count: 0,
+            last_idr,
+            idr_count,
             held_idr: None,
             own_sets: Sets::new(),
             lead: Vec::new(),
@@ -395,6 +530,9 @@ impl SmartCut {
             hidden: BTreeSet::new(),
             errors: 0,
             seen_key: false,
+            renumber,
+            filter: None,
+            joined,
             out: Vec::new(),
             stats: Stats::default(),
             label,
@@ -445,6 +583,30 @@ impl SmartCut {
         Ok(cut)
     }
 
+    /// Pictures that `filter` changes are filtered and coded anew.
+    pub fn set_filter(&mut self, filter: Option<range::RangeFilter>) {
+        self.filter = filter;
+    }
+
+    pub fn take_filter(&mut self) -> Option<range::RangeFilter> {
+        self.filter.take()
+    }
+
+    /// The record of the new pictures alone.
+    pub fn own_extradata(&self) -> &[u8] {
+        &self.own_extradata
+    }
+
+    /// How long pictures are decoded before they are shown, once the first packet is in.
+    pub fn delay(&self) -> i64 {
+        self.delay.unwrap_or(0)
+    }
+
+    /// For the next part of a joined stream: see [`Place`].
+    pub fn idr_state(&self) -> (u32, Option<u32>) {
+        (self.idr_count, self.last_idr)
+    }
+
     /// The configuration record of the output stream.
     pub fn extradata(&self) -> &[u8] {
         &self.extradata
@@ -470,6 +632,12 @@ impl SmartCut {
             _ => IDR_PIC_ID + self.idr_count,
         };
         cfg.options.set("idr-pic-id", (id & 0xffff).to_string());
+        // (each of the pictures that wait takes a tick between two decoding times)
+        if self.seen_key && self.delay.unwrap_or(0) < 4 && cfg.options.get("bf") != Some("0") {
+            let refs = cfg.options.get("b-pyramid") == Some("normal");
+            cfg.options.set("bf", "0");
+            cfg.options.set("b-headers", if refs { "2" } else { "1" });
+        }
         cfg.global_header = true;
         fffmpeg_h264enc::make_encoder(&cfg)
     }
@@ -503,7 +671,11 @@ impl SmartCut {
                             7 => fffmpeg_h264::probe::sps_of_nal(nal).map(|s| s.id as u32).ok() == Some(self.own_ids.0),
                             _ => fffmpeg_h264::probe::pps_ids(nal).map(|i| i.0) == Some(self.own_ids.1),
                         };
-                        if taken {
+                        if self.renumber.is_some() {
+                            self.forbid(
+                                "the stream brings another parameter set on the way, and it is joined with others",
+                            );
+                        } else if taken {
                             self.forbid("the stream brings a parameter set with the number of the new pictures' set");
                         } else if self.sets.all_sps().any(|s| !s.frame_mbs_only) {
                             self.forbid("the stream goes on in fields (interlaced)");
@@ -538,11 +710,23 @@ impl SmartCut {
         }
     }
 
+    /// When the new picture shown at `pts`, the next to come out of the encoder, is decoded: in the
+    /// order of the pictures as they went in, the delay of the source earlier. Pictures that come
+    /// at irregular times may leave less room in front of one that waits (B pictures).
+    fn decoding_time(&mut self, pts: i64) -> i64 {
+        let at = self.fed.pop_front().unwrap_or(pts) - self.delay.unwrap_or(0);
+        self.under_way.remove(&pts);
+        match self.under_way.first() {
+            Some(&next) if next < pts => at.min(next - 2),
+            _ => at.min(pts),
+        }
+    }
+
     /// Write a packet. `copied`: it is the source's.
     fn emit(&mut self, mut p: Packet, copied: bool, idr: Option<u32>) -> Result<()> {
         let pts = p.pts.ok_or_else(|| Error::invalid("-c:v smart: a packet has no timestamp"))?;
         if !copied {
-            p.dts = Some(pts - self.delay.unwrap_or(0));
+            p.dts = Some(self.decoding_time(pts));
         }
         if let (Some(d), Some(last)) = (p.dts, self.last_dts) {
             if d <= last {
@@ -564,7 +748,8 @@ impl SmartCut {
                 // (At the very front, muxers of streams with start codes add the sets themselves,
                 // but in front of an access unit delimiter they would belong to nothing.)
                 let front = self.last_dts.is_none() && has_nal(&p.data, 9);
-                if (self.last_own || self.lead != self.told || front) && !has_nal(&p.data, 7) {
+                let first = self.last_dts.is_none() && self.joined;
+                if (self.last_own || self.lead != self.told || front || first) && !has_nal(&p.data, 7) {
                     put_sets(&mut p.data, &self.lead);
                 }
                 self.told = self.lead.clone();
@@ -577,10 +762,13 @@ impl SmartCut {
                     pts as f64 * self.tb.as_f64()
                 );
             }
+            if let Some(map) = &self.renumber {
+                p.data = renumbered(&p.data, map)?;
+            }
             self.stats.copied += 1;
             self.stats.copied_bytes += p.size() as u64;
         } else {
-            if idr.is_some() && !self.last_own && self.no_copy.is_none() {
+            if idr.is_some() && !self.last_own && (self.no_copy.is_none() || self.joined) {
                 put_sets(&mut p.data, &self.own_sets.nals());
             }
             self.last_own = true;
@@ -670,6 +858,9 @@ impl SmartCut {
             }
             Verdict::Keep => {}
         }
+        if let Some(f) = self.filter.as_mut().filter(|f| f.changes(pts)) {
+            v = f.apply(v, self.params.frame_rate)?;
+        }
         if self.enc.is_none() {
             let enc = self.make_encoder(v.format, v.width, v.height)?;
             if enc.params().extradata != self.own_extradata {
@@ -687,6 +878,8 @@ impl SmartCut {
             self.stats.segments += 1;
         }
         v.key = false;
+        self.fed.push_back(pts);
+        self.under_way.insert(pts);
         let enc = self.enc.as_mut().unwrap();
         enc.send_frame_owned(Frame::Video(v))?;
         self.drain_encoder()
@@ -747,8 +940,11 @@ impl SmartCut {
         }
         let pts: Vec<i64> = held.iter().map(|p| p.pts.unwrap_or(0)).collect();
         let bound = self.window.bound();
-        let n = copy_prefix(&pts, bound);
-        let rest = bound.map_or(0, |b| pts[n..].iter().filter(|&&t| t < b).count());
+        // A picture that a filter changes ends the copy like the end of the cut does; the group
+        // is coded anew from there on, for its pictures are predicted from each other.
+        let changed = self.filter.as_ref().and_then(|f| pts.iter().copied().filter(|&t| f.changes(t)).min());
+        let n = copy_prefix(&pts, [bound, changed].into_iter().flatten().min());
+        let rest = pts[n..].iter().filter(|&&t| bound.is_none_or(|b| t < b)).count();
         for (i, p) in held.iter().enumerate().take(n) {
             let idr = if i == 0 { self.held_idr } else { None };
             self.emit(p.clone(), true, idr)?;
@@ -963,20 +1159,7 @@ impl SmartCut {
 
     /// One line for the log.
     pub fn summary(&self) -> String {
-        let s = &self.stats;
-        let total = (s.copied + s.encoded).max(1);
-        format!(
-            "{} smart cut: {} pictures copied ({} bytes), {} coded anew in {} part{} ({} bytes): {:.2}% of the pictures \
-             are the source's",
-            self.label,
-            s.copied,
-            s.copied_bytes,
-            s.encoded,
-            s.segments,
-            if s.segments == 1 { "" } else { "s" },
-            s.encoded_bytes,
-            100.0 * s.copied as f64 / total as f64
-        )
+        self.stats.line(&self.label)
     }
 }
 
