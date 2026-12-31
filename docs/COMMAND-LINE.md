@@ -700,7 +700,7 @@ fffmpeg -c:v libvpx-vp9 -i out.webm out.mov                                     
 * **Quality and rate:** `-crf` (0–63) with `-b:v 0`, `-b:v` alone, both (the bit rate, but not finer than the CRF), `-lossless 1`; CRF 32 if nothing is said, as in ffmpeg.
   `-pass 1` / `-pass 2` with a bit rate: in nine trials of 2 to 6 seconds the second pass was within 2.4 % of the rate wherever the encoder could go that low; one pass missed it by up to 23 %
   on clips that short. The statistics file is the encoder's own, and the first pass takes about as long as `-cpu-used 4`.
-* **Time:** `-deadline best | good | realtime`, `-cpu-used` 0 to 4 (higher values are like 4), `-threads`. The stream does not depend on the number of threads. `-row-mt` changes nothing: rows always run side by side.
+* **Time:** `-deadline best | good | realtime`, `-cpu-used` 0 to 5 (higher values are like 5), `-threads`. The stream does not depend on the number of threads. `-row-mt` changes nothing: rows always run side by side.
 * **Structure:** `-g`, `-auto-alt-ref 0` (no hidden pictures), `-lag-in-frames` (up to 25), `-tile-columns`, `-tile-rows`, `-error-resilient`, `-sharpness`, `-force_key_frames`.
 * **Formats:** `yuv420p`, `yuva420p`, `yuv420p10le`. Other formats need `-pix_fmt`.
 * **Without effect**, with a warning: `-maxrate` / `-minrate` / `-bufsize`, `-qmin` / `-qmax`, `-aq-mode`, `-tune`, `-tune-content`, `-arnr-…`, `-frame-parallel`,
@@ -709,7 +709,18 @@ fffmpeg -c:v libvpx-vp9 -i out.webm out.mov                                     
 Against libvpx-vp9 in ffmpeg 8.1.2 with the options of the first line above at CRF 20, 30, 40 and 50, both with two threads: five clips of 60 pictures in 1280x720, four from cameras and one of motion graphics, on an
 Apple M5. Bits at equal quality (BD-rate, luma), and processor time:
 
-RDTABLE
+| Clip | bits, PSNR | bits, SSIM | processor time |
+|---|---|---|---|
+| crowd | −15.5 % | −19.8 % | 0.96× |
+| rush hour | −14.8 % | −22.6 % | 1.07× |
+| ducks | −33.8 % | −33.6 % | 0.72× |
+| four people | −16.7 % | −16.3 % | 0.59× |
+| motion graphics | −25.2 % | −5.8 % | 0.61× |
+| mean | **−21.2 %** | **−19.6 %** | **0.79×** |
 
-The motion graphics clip is the weak one: its dark, almost flat areas lose more structure at high CRF than with libvpx. Sixty pictures are little, and no one has
+At the same CRF the PSNR is 0.8 dB lower to 1.6 dB higher. That is one pass of libvpx, as the command has it; its two passes are better: against them (same options, `-pass 1` and `-pass 2`) the mean
+is −9.8 % by PSNR and +2.7 % by SSIM, and the motion graphics clip needs 56 % more bits by SSIM. The elapsed time with all ten cores, the whole command at CRF 30 and 1080p, is about the same: 0.97 times ffmpeg's for
+the motion graphics, 0.88 for the crowd, and 1.22 for the rush hour, because the work is not spread as well as libvpx spreads it.
+
+The motion graphics clip is the weak one: its dark, almost flat areas lose more structure at high CRF than with libvpx, and with `-cpu-used 4` it needs 13 % more bits by SSIM than libvpx at 4. Sixty pictures are little, and no one has
 judged the pictures by eye. On x86-64 the encoder has only been compiled, not run; it has no vector code of its own there and will be slower than these numbers.
