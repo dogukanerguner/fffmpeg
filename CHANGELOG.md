@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2027-01-01
 
 - **Apple ProRes in software, on every platform**: a decoder and the encoders `prores_ks`, `prores` and `prores_aw`, written from SMPTE RDD 36, for all profiles from
   Proxy to 4444 XQ, with alpha channel and with two fields. Commands such as `-c:v prores_ks -profile:v 4444 -vendor apl0 -pix_fmt yuva444p10le` work as with ffmpeg: same options,
@@ -11,6 +11,16 @@
 - Pixel formats `yuva422p12le` and `yuva444p12le`.
 - MP4 and MOV: a `colr` atom is written when primaries, transfer and matrix are all known, as ffmpeg does; it took `-movflags write_colr` before.
 - AVI takes ProRes; MXF files with ProRes name their profile.
+- A video that goes **through RGB or gray and back** (`format=rgb24,format=yuv420p`, `colorchannelmixer`, `curves`, `hstack` with a PNG) keeps its colour matrix and range, as in ffmpeg.
+  BT.709 and BT.2020 came back as BT.601 without a mark, up to 15 levels off in the colours tried; full range came back limited.
+- With several inputs the first one that has a matrix decides, also when it is RGB made of YUV; `hstack`, `vstack`, `xstack` and `mix` no longer pass on primaries and transfer, as in ffmpeg.
+- `scale`: `in_color_matrix` and `in_range` say how to read the input and no longer change what the output is marked as; `out_color_matrix` from RGB to RGB counts for the way back to YUV.
+- Gray made of BT.709 or BT.2020 video has the values of ffmpeg, with BT.601 luma; so has a fill colour drawn on gray.
+- `drawbox` and `drawgrid` draw on packed RGB in the exact colour; they went through YUV.
+- FFV1, MPEG-1 and MPEG-2 video are written in limited range, as in ffmpeg. `-color_range tv` converts a full-range source.
+- PNG: primaries and transfer are written and read (`cICP`, `sRGB`, `cHRM`, `gAMA`), so a screenshot of an HDR video says that it is one. Matroska: RGB video is marked as such.
+- `-c:v libfffh264 -guided auto`: an H.264 source's motion vectors, partitions, references and picture types guide the encoder in a transcode without scaling. On 18 clips it took
+  0.90 times the instructions with `medium` and 0.84 times with `slow` (medians), at 2 to 3 % fewer bits for the same quality; no gain in time with `veryfast`. Off by default.
 
 ## 1.2.0 — 2026-12-31
 

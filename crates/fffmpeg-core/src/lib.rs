@@ -13,6 +13,7 @@ pub mod flog;
 pub mod force_key;
 pub mod frame;
 pub mod h26x;
+pub mod hints;
 pub mod io;
 pub mod mpeg;
 pub mod options;

@@ -557,6 +557,26 @@ browsers and hardware decoders play only 4:2:0, which `-pix_fmt yuv420p` gives (
 
 `-crf 0` with 8 bits and `-qp 0` are lossless, as with libx264 (High 4:4:4 Predictive, which few players take).
 
+**`-guided auto`** (off by default) is for transcodes from H.264 to H.264 at the same size: the decoder hands the
+source's motion vectors, partitions, references, skips and picture types to the encoder, which starts its search from
+them. The source's picture types are taken only where its quantiser is coarser than the new one by at least what
+its structure costs more. With a filter that changes the pictures, and for sources that are not H.264, it does nothing.
+
+Measured on 18 sources that were not used in making it (x264 with four kinds of settings, VideoToolbox, `libfffh264`;
+832x480 to 1920x1080, 48 to 60 pictures each, two with 10 bits) at CRF 20, 24, 28 and 32, one thread, against the same
+encoder without it. Quality is measured against the decoded source:
+
+| | instructions, median (range) | bits at equal PSNR, median (worst clip) |
+|---|---|---|
+| `slow` | 0.84× (0.53–1.00) | −2.5 % (−0.4 %) |
+| `medium` | 0.90× (0.66–1.02) | −2.8 % (+1.5 %) |
+| `veryfast` | 1.04× (0.90–1.31) | −2.8 % (−0.4 %) |
+
+So it saves time with `medium` and slower and none with `veryfast`, and hardly any for sources without B pictures. Two of the
+216 single points were worse by more than 2 %: +6 % and +7 % bits at equal PSNR. **The same CRF does not give the same file size**: next
+to a coarse source the pictures come out up to 3 dB closer to it, in files from half as large to 42 % larger. With `-b:v` the picture types are the
+encoder's own, and seven clips with `medium` took 0.87–1.03× the instructions and 0 to 1.7 % fewer bits.
+
 Not there: interlaced coding, RGB without conversion to YUV (`libx264rgb`).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15

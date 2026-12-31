@@ -252,8 +252,8 @@ pub fn fill_color(fmt: PixelFormat, color: &ColorInfo, rgba: [u8; 4]) -> Fill {
             }
         }
         PixelKind::Gray | PixelKind::Mono | PixelKind::Palette => {
-            let full = ColorInfo { range: fffmpeg_core::ColorRange::Full, ..*color };
-            let l = q(rgb_to_yuv_f(rgb, &full)[0]);
+            // (gray is full range and has the luma of BT.601)
+            let l = q(rgb_to_yuv_f(rgb, &ColorInfo::full_range())[0]);
             let mut p = put(l);
             if fmt == PixelFormat::Ya8 {
                 p.push(rgba[3]);

@@ -914,6 +914,8 @@ impl Ctx {
         self.list_mbs = self.mbs;
         self.window = usize::MAX;
         self.cur_buf = pic;
+        // (That of the picture the buffer had before.)
+        pic.set_mean_qp(&[], 0);
         self.cur_is_ref = st.is_ref;
         self.begin_common(st);
     }
@@ -1117,6 +1119,10 @@ impl Ctx {
             let field = self.structure != PICT_FRAME;
             self.set_mb_structure(field, self.structure == PICT_BOTTOM);
             self.fill_missing(usize::MAX);
+        }
+        if !self.cur_buf.is_null() && self.structure == PICT_FRAME {
+            // SAFETY: `cur_buf` is valid from `begin_picture` until `abandon_picture`.
+            unsafe { &*self.cur_buf }.set_mean_qp(&self.qp_tab, self.qp_off);
         }
         self.finish_deblock();
         self.abandon_picture();

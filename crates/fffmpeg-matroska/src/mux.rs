@@ -352,6 +352,8 @@ impl MatroskaMuxer {
                     ColorMatrix::Bt601 => 5,
                     ColorMatrix::Smpte170m => 6,
                     ColorMatrix::Bt2020 => 9,
+                    // (`gbr`)
+                    ColorMatrix::Unspecified if par.pix_fmt.is_some_and(|f| f.is_rgb()) => 0,
                     ColorMatrix::Unspecified => 2,
                 };
                 let range = match c.range {

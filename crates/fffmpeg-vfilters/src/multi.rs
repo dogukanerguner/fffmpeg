@@ -1095,6 +1095,8 @@ impl Stack {
             }
             let lead = lead.unwrap_or(0);
             let mut o = self.compose(&frames)?;
+            // (as in ffmpeg: a new picture, which says nothing of its primaries and transfer)
+            (o.color.primaries, o.color.transfer) = (2, 2);
             o.pts = frames[lead].pts;
             o.time_base = frames[lead].time_base;
             o.duration = frames[lead].duration;

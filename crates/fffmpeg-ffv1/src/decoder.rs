@@ -5,8 +5,8 @@ use crate::line::{few_steps, kernels, predict, Cell, PlaneAt, Rect, Rows, Sample
 use crate::range::{Context, Ones, RangeDecoder, Transitions, DEFAULT_ONE, FAST, FRESH};
 use crate::simd;
 use fffmpeg_core::{
-    flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational, Result,
-    VideoFrame,
+    flog, CodecParameters, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat,
+    Rational, Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -241,6 +241,10 @@ impl Ffv1Decoder {
                 frame = assemble(f, &pieces, base);
             }
             frame.color = self.params.color;
+            if !frame.format.is_yuv() {
+                // (the marks of such a file say what the samples are, not how to make YUV of them)
+                (frame.color.range, frame.color.matrix) = (ColorRange::Unspecified, ColorMatrix::Unspecified);
+            }
             if self.params.sar.num > 0 && self.params.sar != Rational::new(1, 1) {
                 frame.sar = self.params.sar;
             }

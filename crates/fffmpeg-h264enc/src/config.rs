@@ -256,6 +256,10 @@ pub struct Params {
     pub verify: bool,
     /// Write the reconstructed pictures (display order) to this file.
     pub dump_recon: Option<String>,
+    /// What is taken from the hints of the source stream (`guided`), when the frames carry any
+    /// ([`fffmpeg_core::hints`]): a sum of the `GUIDE_*` flags. 0: nothing, the frames'
+    /// hints are not looked at.
+    pub guided: u32,
     /// `seq_parameter_set_id` and `pic_parameter_set_id` of the sets written (`sps-id`, `pps-id`):
     /// other than zero where the stream is put between pictures of another encoder, whose
     /// sets stay valid beside these.
@@ -277,6 +281,41 @@ pub struct Params {
     pub vui_signal: Option<Option<(u8, bool, Option<[u8; 3]>)>>,
     pub vui_chroma_loc: Option<[u32; 2]>,
 }
+
+/// The source's vectors are starting points of the motion search.
+pub const GUIDE_MV: u32 = 1;
+/// ... and where there are any, the search only looks around the best starting point.
+pub const GUIDE_QUICK: u32 = 2;
+/// Macroblocks the source coded in one piece (or skipped) are not split.
+pub const GUIDE_PART: u32 = 4;
+/// Macroblocks the source predicted from other pictures are not tried intra coded.
+pub const GUIDE_INTER: u32 = 8;
+/// Picture types are the source's.
+pub const GUIDE_TYPES: u32 = 16;
+/// Intra macroblocks of I pictures are coded the way the source's were (16x16, 8x8, 4x4).
+pub const GUIDE_INTRA: u32 = 32;
+/// Only the first reference and those the source's macroblock used are searched.
+pub const GUIDE_REFS: u32 = 64;
+/// Hints of larger pictures are taken for those of these pictures before they were scaled
+/// down (which the caller has to know: whoever scales passes the hints on).
+pub const GUIDE_SCALED: u32 = 128;
+/// As [`GUIDE_PART`], only for macroblocks the source skipped.
+pub const GUIDE_PART_SKIP: u32 = 256;
+/// As [`GUIDE_INTER`], only for macroblocks the source skipped.
+pub const GUIDE_INTER_SKIP: u32 = 512;
+
+/// Conditions on the others. The source's picture types ([`GUIDE_TYPES`]) are taken only
+/// where its quantiser is not much finer than the one here, and by so much coarser as its
+/// structure costs more than ours: then its pictures are close to what their references
+/// predict, and it pays to have ours in the same places; a fine source is like any other. And
+/// in a picture of another type than the source's, or where the source's macroblock refers to
+/// pictures that are no references here, only the vectors ([`GUIDE_MV`]) are used: the rest
+/// says nothing about it.
+pub const GUIDE_FIT: u32 = 1024;
+/// `-guided auto`: the combination that was measured (docs/COMMAND-LINE.md). No clip of the
+/// confirmation set took more bits at equal quality over CRF 20 to 32 than +1.5 %.
+pub const GUIDE_AUTO: u32 =
+    GUIDE_MV | GUIDE_QUICK | GUIDE_PART | GUIDE_TYPES | GUIDE_REFS | GUIDE_INTER_SKIP | GUIDE_FIT;
 
 impl Params {
     /// `QpBdOffset`: how far quantisers go below 0.
@@ -775,6 +814,7 @@ impl Params {
             full_range: false,
             verify: false,
             dump_recon: None,
+            guided: 0,
             sps_id: 0,
             pps_id: 0,
             first_idr_pic_id: 0,
@@ -929,6 +969,14 @@ impl Params {
         }
         p.verify = flag(o, &["verify"])?.unwrap_or(false);
         p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
+        p.guided = match opt(o, &["guided"]) {
+            None | Some("off") => 0,
+            Some("auto") => GUIDE_AUTO,
+            // A sum of flags, for experiments.
+            Some(v) => v
+                .parse()
+                .map_err(|_| Error::arg(format!("libfffh264: invalid value '{v}' for option 'guided' (auto, off)")))?,
+        };
         p.sps_id = num::<u32>(o, &["sps-id"])?.unwrap_or(0);
         p.pps_id = num::<u32>(o, &["pps-id"])?.unwrap_or(0);
         if p.sps_id > 31 || p.pps_id > 255 {

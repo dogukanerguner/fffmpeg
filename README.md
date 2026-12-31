@@ -19,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.2**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.3**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.
@@ -36,6 +36,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   and are faster on every machine of the tables except where listed under "level" and "behind".
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).
+  Single clips can differ: on one of motion graphics, with `-preset faster`, it needs 12 % fewer bits at equal PSNR but 9 % more at equal SSIM.
 * Things ffmpeg does not have: see [the list](#things-ffmpeg-does-not-have).
 
 **Level with ffmpeg** (within ±10 %, or depending on the processor)

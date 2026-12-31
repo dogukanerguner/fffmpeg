@@ -20,8 +20,8 @@ use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
 use fffmpeg_core::{
-    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Orientation,
-    Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
+    AudioData, CodecId, CodecParameters, ColorMatrix, ColorRange, Error, Frame, Input, MediaType, Metadata, Options,
+    Orientation, Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -3274,6 +3274,10 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
             let mut li = LinkInfo::video(p.width, p.height, p.pix_fmt.unwrap(), stream.clock_rate(), stream.time_base);
             li.sar = graph_sar(p.sar, stream);
             li.color = p.color;
+            if li.pix_fmt.is_rgb() {
+                // (a mark of what the samples are, not of a YUV picture before)
+                (li.color.range, li.color.matrix) = (ColorRange::Unspecified, ColorMatrix::Unspecified);
+            }
             Some(li)
         }
         MediaType::Audio if p.sample_rate > 0 && p.channels > 0 => Some(LinkInfo::audio(p.sample_rate, p.channels)),
@@ -3928,6 +3932,10 @@ fn create_encoder(
             p.frame_rate = known.unwrap_or(rate);
             p.sar = v.sar;
             p.color = v.color;
+            if !v.format.is_yuv() {
+                // (what the frame remembers of the YUV before)
+                (p.color.matrix, p.color.range) = (ColorMatrix::Unspecified, ColorRange::Full);
+            }
             p.bit_rate = job.bit_rate;
             // what a frame says of its fields, or an encoder that is told to code them
             let flags = job.options.get("flags").unwrap_or_default();
@@ -4014,7 +4022,7 @@ fn create_encoder(
 /// Hand one frame to the encoder and pass on what it produces. False: the muxer is gone.
 fn send_to_encoder(
     job: &EncJob,
-    frame: Frame,
+    mut frame: Frame,
     st: &mut EncState,
     tx: &mut BatchTx<MuxMsg>,
     shared: &Shared,
@@ -4025,6 +4033,12 @@ fn send_to_encoder(
     let enc = st.enc.as_mut().unwrap();
     if crate::debug_ts::on() {
         crate::debug_ts::encoder_takes(&job.stream_label(), &frame);
+    }
+    if let Frame::Video(v) = &mut frame {
+        if !v.format.is_yuv() {
+            // (the rest is what the picture remembers of the YUV before)
+            v.color.range = ColorRange::Full;
+        }
     }
     enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
@@ -6138,6 +6152,9 @@ fn run_plan(
     // How many encoders that take longer than a decoder a stream goes to, as it is.
     let mut held_back: HashMap<(usize, usize), usize> = HashMap::new();
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
+    // Input streams whose decoder is to pass on how the pictures were coded: an encoder
+    // asked for it (`-guided`) and gets the pictures as they are decoded.
+    let mut guiding: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for gp in graphs {
         let GraphPlan { mut graph, complex, desc, inputs: g_inputs, outputs: g_outputs, .. } = gp;
         // pixel format constraints of the consumers
@@ -6174,9 +6191,14 @@ fn run_plan(
                     accept = vec![alt];
                 }
             }
-            if o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse) == Some(ColorRange::Full) {
+            let asked = o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse);
+            if asked == Some(ColorRange::Full) {
                 graph.outputs[pad].full_range = true;
             }
+            // (what these write has no mark for full range)
+            graph.outputs[pad].limited_range = asked == Some(ColorRange::Limited)
+                || matches!(enc.id, CodecId::Ffv1 | CodecId::Mpeg1Video | CodecId::Mpeg2Video);
+            graph.outputs[pad].full_range &= !graph.outputs[pad].limited_range;
             if !accept.is_empty() {
                 graph.outputs[pad].accept = Some(accept);
             }
@@ -6463,6 +6485,16 @@ fn run_plan(
                             *held_back.entry(src).or_insert(0) += 1;
                         }
                     }
+                    // The hints of the source stream are about its pictures: a filter that makes
+                    // others of them (another size, another time, other content) ends that.
+                    if enc.name == "libfffh264"
+                        && options.get("guided").is_some_and(|v| !matches!(v, "0" | "off"))
+                        && graph_jobs[graph].graph.only_formats()
+                    {
+                        if let Some(src) = graph_src[graph] {
+                            guiding.insert(src);
+                        }
+                    }
                     let mut tx = BatchTx::new(tx);
                     // When this encoder is all that a decoder works for, and the graph in
                     // between only passes frames on, the pictures are dropped at the decoder
@@ -6635,6 +6667,9 @@ fn run_plan(
             // (all that the pictures are for takes longer than decoding them)
             if stream.params.codec_id == CodecId::Av1 && held_back.get(&(f, s)) == Some(&sinks.len()) {
                 dopts.set("encoder_follows", "1");
+            }
+            if stream.params.codec_id == CodecId::H264 && guiding.contains(&(f, s)) {
+                dopts.set("export_hints", "1");
             }
             if inp.key_only {
                 // handled in front of the decoder

@@ -421,6 +421,7 @@ gop_timecode
 graph
 graph_file
 guess_layout_max
+guided
 h
 handshake_timeout
 hash

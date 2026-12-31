@@ -354,30 +354,35 @@ fn mid_format(input: PixelFormat, want: PixelFormat) -> Option<PixelFormat> {
 }
 
 impl Scale {
-    fn in_color(&self, c: ColorInfo) -> ColorInfo {
-        let mut c = c;
-        if self.in_range != ColorRange::Unspecified {
-            c.range = self.in_range;
-        }
-        if self.in_matrix != ColorMatrix::Unspecified {
-            c.matrix = self.in_matrix;
+    /// The colour that the samples of the input are taken to have. (What RGB and gray remember of
+    /// the YUV before is not for the options to change.)
+    fn in_color(&self, fmt: PixelFormat, own: ColorInfo) -> ColorInfo {
+        let mut c = own;
+        if fmt.is_yuv() {
+            if self.in_range != ColorRange::Unspecified {
+                c.range = self.in_range;
+            }
+            if self.in_matrix != ColorMatrix::Unspecified {
+                c.matrix = self.in_matrix;
+            }
         }
         c
     }
 
-    fn out_color(&self, fmt: PixelFormat, input: ColorInfo) -> ColorInfo {
-        let mut c = input;
-        if fmt.is_rgb() && self.mid.is_some_and(|f| f.is_yuv()) {
-            // the range and the matrix of RGB say nothing about the YUV made of it
-            (c.range, c.matrix) = (self.out_range, self.out_matrix);
+    /// The colour of the samples made of an input that says `own`: in the range that the input
+    /// is taken to have, but in the matrix that it says.
+    fn out_color(&self, fmt: PixelFormat, own: ColorInfo) -> ColorInfo {
+        self.tag(ColorInfo { range: self.in_color(fmt, own).range, ..own })
+    }
+
+    /// What the output says of its colour: the options for the input do not count.
+    fn tag(&self, own: ColorInfo) -> ColorInfo {
+        let mut c = own;
+        if self.out_range != ColorRange::Unspecified {
+            c.range = self.out_range;
         }
-        if fmt.is_yuv() || fmt.is_gray() {
-            if self.out_range != ColorRange::Unspecified {
-                c.range = self.out_range;
-            }
-            if self.out_matrix != ColorMatrix::Unspecified {
-                c.matrix = self.out_matrix;
-            }
+        if self.out_matrix != ColorMatrix::Unspecified {
+            c.matrix = self.out_matrix;
         }
         c
     }
@@ -499,7 +504,9 @@ impl Scale {
     fn change_matrix(&mut self, src: &VideoFrame, fmt: PixelFormat, target: ColorInfo) -> Result<VideoFrame> {
         let (w, h) = (self.out_w, self.out_h);
         let (tw, th) = if src.width * src.height > w * h { (w, h) } else { (src.width, src.height) };
-        let rgb = self.step(src, PixelFormat::Bgr24, tw, th, src.color)?;
+        let mut rgb = self.step(src, PixelFormat::Bgr24, tw, th, src.color)?;
+        // (or it would remember the matrix that it came from)
+        rgb.color = target;
         self.step(&rgb, fmt, w, h, target)
     }
 
@@ -588,8 +595,10 @@ impl Filter for Scale {
         self.mid = None;
         if let Some(want) = self.want_fmt {
             // (a change of the range alone runs through the scaler, too)
-            let from = self.in_color(inp.color);
-            let range = (inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full())
+            let from = self.in_color(inp.pix_fmt, inp.color);
+            let to = self.out_color(inp.pix_fmt, inp.color);
+            let range = (inp.pix_fmt.is_yuv()
+                && (to.is_full() != from.is_full() || to.matrix.coefficients() != from.matrix.coefficients()))
                 || (inp.pix_fmt.is_gray() && want.is_yuv() && self.out_range == ColorRange::Full)
                 || (inp.pix_fmt.is_rgb()
                     && want.is_yuv()
@@ -604,7 +613,7 @@ impl Filter for Scale {
         out.width = w;
         out.height = h;
         out.sar = self.out_sar;
-        out.color = self.out_color(inp.pix_fmt, self.in_color(inp.color));
+        out.color = self.tag(inp.color);
         Ok(vec![out])
     }
     fn input_eof(&mut self, pad: usize, _out: &mut FilterOutput) -> Result<()> {
@@ -622,13 +631,16 @@ impl Filter for Scale {
         if self.out_w == 0 {
             return Err(Error::invalid("scale: not configured"));
         }
-        src.color = self.in_color(src.color);
+        let tag = self.tag(src.color);
         let target = self.out_color(src.format, src.color);
+        src.color = self.in_color(src.format, src.color);
         let same_size = src.width == self.out_w && src.height == self.out_h;
         let fmt = self.mid.unwrap_or(src.format);
-        let mut dst = if fmt.is_yuv()
+        // (gray has the luma of BT.601)
+        let to = if fmt.is_gray() { ColorMatrix::Unspecified } else { target.matrix };
+        let mut dst = if !fmt.is_rgb()
             && src.format.is_yuv()
-            && target.matrix.coefficients() != src.color.matrix.coefficients()
+            && to.coefficients() != src.color.matrix.coefficients()
             && sws::Scaler::supports(src.format, fmt)
         {
             self.change_matrix(&src, fmt, target)?
@@ -670,6 +682,7 @@ impl Filter for Scale {
             }
             dst.color = target;
         }
+        dst.color = tag;
         if let Some(want) = self.want_fmt {
             if self.mid.is_some() && dst.format != want {
                 let mut conv = fffmpeg_core::pixconv::convert(&dst, want)?;

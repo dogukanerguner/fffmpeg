@@ -1176,8 +1176,6 @@ impl Filter for Format {
         out.pix_fmt = fmt;
         if c.range != ColorRange::Unspecified {
             out.color.range = c.range;
-        } else if fmt.is_yuv() != inp.pix_fmt.is_yuv() {
-            out.color.range = if fmt.is_yuv() { ColorRange::Limited } else { ColorRange::Unspecified };
         }
         Ok(vec![out])
     }
