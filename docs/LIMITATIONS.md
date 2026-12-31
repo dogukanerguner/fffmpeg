@@ -131,6 +131,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   range. So `setparams=range=tv` on a JPEG or a full-range H.264 file changes the mark alone; ffmpeg converts the samples.
   `format=yuvj420p` stays full range in front of `-pix_fmt yuv420p`, where ffmpeg goes back to limited range. `xfade` from a
   limited-range video to a JPEG with 4:4:4 chroma keeps the matrix of the video; ffmpeg takes that of the JPEG.
+* **`paletteuse`** followed by YUV is up to 6 levels off ffmpeg in single samples (3 at the 99.9th percentile).
 * **HEVC with `-colorspace`**: when the source has other primaries and transfer than BT.709, `-colorspace bt709` marks the
   transfer as BT.709 as well.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
