@@ -87,7 +87,7 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 * **Containers:** MP4 / MOV, Matroska / WebM, MPEG-TS, HLS (with Low-Latency HLS), DASH, MXF, AVI, FLV, ASF, Ogg, WAV, FLAC, MP3,
   image sequences, GIF, subtitles, and more.
 * **Codecs written here in Rust:** H.264 (decoder and the encoder `libfffh264`), H.265 decoder, MPEG-2, MPEG-4 part 2 decoder,
-  AAC, AC-3 / E-AC-3, FLAC, ALAC, WavPack, FFV1, JPEG, PNG and other pictures, PCM.
+  Apple ProRes, AAC, AC-3 / E-AC-3, FLAC, ALAC, WavPack, FFV1, JPEG, PNG and other pictures, PCM.
 * **Bridged:** AV1 (rav1d, rav1e, SVT-AV1), Opus, Vorbis, MP3, WebP, OpenH264, libx264 when installed, Apple's hardware codecs on macOS.
 * **More than 200 filters** in ffmpeg's syntax, with complex graphs and its expression language.
 * **Streaming:** RTMP, SRT, RTSP, RTP / SRTP, WHIP, HLS and DASH outputs.

@@ -11,7 +11,7 @@ This list is long on purpose.
   SRTP with `rtsp://`, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
-  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 part 2 video
+  scalable extensions; no VP8/VP9 *software* codecs; no MPEG-4 part 2 video
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -73,7 +73,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
-  `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
+  `mpeg4`, `dnxhd`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
   is written); ffmpeg fails with "muxer does not support non seekable output".
@@ -201,7 +201,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
   order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
   than its sound is kept whole, with silence, (ffmpeg ends it early; so do we when only the one or two pictures are too many that a
-  copy with `-t` takes for B pictures), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+  copy with `-t` takes for B pictures), and there is no ProRes (it is read from MXF, not written), DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
   With MPEG-2 the longest group of pictures in the descriptor is the real one (ffmpeg writes one more with `-g 1`). No `mxf_d10`.
 * **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
   ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
