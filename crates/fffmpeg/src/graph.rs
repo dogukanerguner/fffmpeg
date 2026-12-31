@@ -5,7 +5,7 @@ use fffmpeg_core::pixconv;
 use fffmpeg_core::pixfmt::PixelKind;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
 use fffmpeg_core::{
-    AudioData, ColorInfo, ColorRange, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat,
+    AudioData, ColorInfo, ColorMatrix, ColorRange, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -169,6 +169,8 @@ struct Node {
     fed: Vec<Option<LinkInfo>>,
     /// The colour range the pictures of a pad are converted to.
     in_range: Vec<Option<ColorRange>>,
+    /// The matrix that the pictures of an input are converted to (several video inputs).
+    in_matrix: Vec<Option<ColorMatrix>>,
     /// The scalers in front of this node were asked for full range already.
     asked_range: bool,
     in_connected: Vec<bool>,
@@ -849,6 +851,7 @@ impl Graph {
                     in_info: vec![None; in_media.len()],
                     fed: vec![None; in_media.len()],
                     in_range: vec![None; in_media.len()],
+                    in_matrix: vec![None; in_media.len()],
                     asked_range: false,
                     in_connected: vec![false; in_media.len()],
                     in_eof: vec![false; in_media.len()],
@@ -1517,6 +1520,14 @@ impl Graph {
             return false;
         }
         let info = |v: &[Option<LinkInfo>], p: usize| v.get(p).cloned().flatten();
+        // They come in one matrix as well, that of the first YUV input: an RGB logo on a BT.709 video
+        // is made BT.709.
+        if let Some(m) = pads.iter().find_map(|p| info(&node.fed, *p).filter(|l| l.pix_fmt.is_yuv())) {
+            for &p in &pads {
+                self.nodes[i].in_matrix[p] = Some(m.color.matrix);
+            }
+        }
+        let node = &self.nodes[i];
         let yuv = |p: usize| info(&node.fed, p).filter(|l| l.pix_fmt.is_yuv());
         if !pads.iter().any(|p| yuv(*p).is_some_and(|l| l.color.is_full())) {
             // what is not marked joins what is: all of it is limited range then
@@ -1685,6 +1696,7 @@ impl Graph {
             out_media: vec![media],
             fed: vec![Some(have.clone())],
             in_range: vec![None],
+            in_matrix: vec![None],
             asked_range: false,
             in_info: vec![Some(have)],
             in_connected: vec![true],
@@ -1746,9 +1758,30 @@ impl Graph {
                     let full = *r == ColorRange::Full;
                     exp.pix_fmt.is_yuv() && if v.format.is_yuv() { v.color.is_full() != full } else { full }
                 });
-                let mut v = if let Some(range) = range {
-                    let color = ColorInfo { range, ..ColorInfo::UNSPECIFIED };
-                    pixconv::convert_with(&v, exp.pix_fmt, color)?
+                let matrix = match t {
+                    Target::Node(n, pad) => self.nodes[n].in_matrix[pad],
+                    _ => None,
+                }
+                .filter(|m| {
+                    let has = if v.format.is_yuv() { v.color.matrix } else { ColorMatrix::Unspecified };
+                    exp.pix_fmt.is_yuv() && !exp.pix_fmt.is_gray() && m.coefficients() != has.coefficients()
+                });
+                let mut v = if range.is_some() || matrix.is_some() {
+                    // (what is not marked counts as BT.601, and is not marked afterwards either)
+                    let to = matrix.map_or(ColorMatrix::Unspecified, |m| match m {
+                        ColorMatrix::Unspecified => ColorMatrix::Smpte170m,
+                        m => m,
+                    });
+                    let color = ColorInfo {
+                        range: range.unwrap_or(ColorRange::Unspecified),
+                        matrix: to,
+                        ..ColorInfo::UNSPECIFIED
+                    };
+                    let mut v = pixconv::convert_with(&v, exp.pix_fmt, color)?;
+                    if let Some(m) = matrix {
+                        v.color.matrix = m;
+                    }
+                    v
                 } else if v.format != exp.pix_fmt {
                     if pixconv::Converter::remembers(exp.pix_fmt) {
                         let i = converters.iter().position(|(o, _)| *o == t).unwrap_or_else(|| {
