@@ -1803,7 +1803,10 @@ mod tests {
                 let c = convert_with(&rgb, nv, full).unwrap();
                 assert_eq!(c.color, convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap().color);
                 let c = convert(&c, PixelFormat::Yuv420p).unwrap();
-                assert_eq!(plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap()), 0);
+                // (as in swscale, only planar output has the rounding of `Params::high_halves`)
+                let most = u8::from(sws::Params::usual().high_halves);
+                let diff = plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap());
+                assert!(diff <= most.into(), "{nv} {w}x{h}: {diff}");
             }
         }
         let yuv = random(PixelFormat::Yuv420p, 48, 20, 5);
