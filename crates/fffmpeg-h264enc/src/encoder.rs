@@ -2,7 +2,7 @@
 use super::deblock::Deblock;
 use super::decide::{Decider, Group, InFrame};
 use super::frame::{Picture, Plane, Recon};
-use super::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
+use super::mbenc::{Contexts, FrameEnc, Guide, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
 use super::px::*;
 use super::transform::quant_tables;
 use crate::bits::write_nal;
@@ -92,6 +92,8 @@ struct Job {
     base_qp: f64,
     hint: Option<Arc<Est>>,
     hint_scale: [i32; 2],
+    /// Where the pictures of the source stream are here, see [`H264Encoder::guide_ids`].
+    guide_ids: Option<Arc<Vec<(i32, i64)>>>,
     /// See [`FrameEnc::reach`].
     reach: usize,
     st: Arc<MbState>,
@@ -287,6 +289,16 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
             j.hint.as_ref().filter(|_| j.slice_type == SLICE_B).map(|e| &e.mv[scaled as usize ^ 1][..]),
         ],
         hint_scale: j.hint_scale,
+        guide: j.inp.guide.as_deref().zip(j.guide_ids.as_deref()).map(|(h, ids)| Guide {
+            h,
+            ids,
+            stages: match (h.pict_type, j.slice_type) {
+                (1, SLICE_I) | (2, SLICE_P) | (3, SLICE_B) => p.guided,
+                _ if p.guided & crate::config::GUIDE_FIT != 0 => p.guided & crate::config::GUIDE_MV,
+                _ => p.guided,
+            },
+            size8: [p.mb_w * 2, p.mb_h * 2],
+        }),
         look: j.hint.as_ref().zip(j.inp.low.as_ref()).map(|(e, l)| (&e.mb_cost[..], &l.intra[..])),
         contexts,
         reach: j.reach,
@@ -321,7 +333,13 @@ fn behind(p: &Params, j: &Job, filter: &Deblock, last_qp: &AtomicU8, qp_sum: &At
 /// many before it, so that so many can be under way.
 const LATE: u64 = 10;
 
+/// Pictures of the source stream whose place here is remembered, see [`H264Encoder::guide_ids`].
+const GUIDE_IDS: usize = 256;
+
 pub struct H264Encoder {
+    /// By the low bits of the number a picture has in the source stream's hints: that
+    /// number and the display index the picture has here.
+    guide_ids: Arc<Vec<(i32, i64)>>,
     p: Arc<Params>,
     params: CodecParameters,
     /// Macroblock states and quantiser maps that no picture uses at the moment.
@@ -572,6 +590,7 @@ impl H264Encoder {
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
+            guide_ids: Arc::new(vec![(-1, 0); GUIDE_IDS]),
             free_sts: Vec::new(),
             free_qp: Vec::new(),
             coded: 0,
@@ -661,13 +680,32 @@ impl H264Encoder {
     }
 
     /// Queue a picture with its look-ahead data and encode what is ready.
-    fn enqueue(&mut self, pic: Picture, pts: i64, duration: i64) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        pic: Picture,
+        pts: i64,
+        duration: i64,
+        guide: Option<Arc<fffmpeg_core::hints::MbHints>>,
+    ) -> Result<()> {
         let force_key = self.forced.wants_key(pts, self.p.time_base);
         let display = self.next_display;
         self.next_display += 1;
+        if let Some(g) = &guide {
+            Arc::make_mut(&mut self.guide_ids)[g.id as usize % GUIDE_IDS] = (g.id, display);
+        }
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
         let t0 = std::time::Instant::now();
-        let mut frame = InFrame { pic, low: None, adj: None, ests: Vec::new(), display, pts, duration, force_key };
+        let mut frame = InFrame {
+            pic,
+            low: None,
+            adj: None,
+            ests: Vec::new(),
+            display,
+            pts,
+            duration,
+            force_key,
+            guide: guide.clone(),
+        };
         if self.use_est || want_aq {
             let mut k = 0;
             while k < self.retired.len() {
@@ -711,6 +749,7 @@ impl H264Encoder {
                         pts,
                         duration,
                         force_key,
+                        guide,
                     },
                 );
                 let side = self.side[0].clone();
@@ -1156,6 +1195,7 @@ impl H264Encoder {
             base_qp,
             hint,
             hint_scale,
+            guide_ids: (self.p.guided != 0).then(|| self.guide_ids.clone()),
             reach,
             hdr,
             stats: [0; 3],
@@ -1668,7 +1708,20 @@ impl Encoder for H264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         self.pts_fifo.push_back(pts);
-        let mut r = self.enqueue(pic, pts, duration);
+        // Hints of another picture size are of no use, unless the picture is the source's
+        // scaled down and that is to be tried.
+        let guide = v.hints.as_ref().filter(|h| {
+            let n = h.mb_w * h.mb_h;
+            let same = (h.mb_w, h.mb_h) == (self.p.mb_w, self.p.mb_h);
+            let smaller = h.mb_w >= self.p.mb_w && h.mb_h >= self.p.mb_h;
+            self.p.guided != 0
+                && (same || smaller && self.p.guided & crate::config::GUIDE_SCALED != 0)
+                && n > 0
+                && h.mb_type.len() == n
+                && h.id >= 0
+                && (0..2).all(|l| h.mv[l].len() == 4 * n && h.ref_id[l].len() == 4 * n)
+        });
+        let mut r = self.enqueue(pic, pts, duration, guide.cloned());
         // Do not keep the picture that is in the entropy stage until the next one comes.
         while self.p.zerolatency && r.is_ok() && !self.pending.is_empty() {
             r = self.finish_one();
@@ -1714,6 +1767,7 @@ impl Encoder for H264Encoder {
                     ms(t[4])
                 );
             }
+            crate::prof::report();
             if self.verifier.is_some() {
                 let dummy = Packet::new(0, Vec::new());
                 self.verify(&dummy, true)?;
@@ -1862,6 +1916,114 @@ mod tests {
                 assert!(meta.iter().all(|m| m.1 <= m.0), "{opts:?}: dts <= pts");
             }
         }
+    }
+
+    /// The pictures of a stream of ours with these options as the decoder gives them out,
+    /// with hints.
+    fn decoded_with_hints(w: usize, h: usize, n: usize, opts: &[(&str, &str)]) -> Vec<VideoFrame> {
+        use fffmpeg_core::Decoder;
+        // The source stream, one packet per picture.
+        let mut enc = H264Encoder::new(&config(w, h, opts)).unwrap();
+        let mut dec = fffmpeg_h264::H264Decoder::with_threads(&CodecParameters::new(CodecId::H264), 1).unwrap();
+        dec.set_hints(true);
+        let mut frames = Vec::new();
+        let mut pump = |enc: &mut H264Encoder, dec: &mut fffmpeg_h264::H264Decoder| {
+            while let Ok(p) = enc.receive_packet() {
+                dec.send_packet(&p).unwrap();
+                while let Ok(Frame::Video(f)) = dec.receive_frame() {
+                    frames.push(f);
+                }
+            }
+        };
+        for i in 0..n {
+            enc.send_frame(&Frame::Video(picture(w, h, i))).unwrap();
+            pump(&mut enc, &mut dec);
+        }
+        enc.flush().unwrap();
+        pump(&mut enc, &mut dec);
+        dec.flush().unwrap();
+        while let Ok(Frame::Video(f)) = dec.receive_frame() {
+            frames.push(f);
+        }
+        assert_eq!(frames.len(), n);
+        for (i, f) in frames.iter_mut().enumerate() {
+            f.pts = Some(i as i64);
+            f.time_base = Rational::new(1, 25);
+        }
+        frames
+    }
+
+    /// Pictures that come from the decoder with the decisions of their stream
+    /// ([`fffmpeg_core::hints`]): without `guided` they change nothing, with it the stream is
+    /// another one that the decoder reproduces as well, and hints of another picture size are
+    /// passed over.
+    #[test]
+    fn guided_by_the_source_stream() {
+        let (w, h, n) = (96, 80, 16);
+        let frames = decoded_with_hints(w, h, n, &[("preset", "medium"), ("crf", "24"), ("refs", "3")]);
+        for f in &frames {
+            let g = f.hints.as_ref().expect("the decoder was asked for hints");
+            assert_eq!((g.mb_w, g.mb_h, g.mb_type.len()), (6, 5, 30));
+            assert!(g.pict_type != 0);
+            assert!(g.qp.is_some_and(|q| (10.0..45.0).contains(&q)), "mean quantiser {:?}", g.qp);
+        }
+        assert!(
+            frames.iter().any(|f| f.hints.as_ref().unwrap().ref_id[0].iter().any(|&r| r >= 0)),
+            "some macroblock is predicted from another picture"
+        );
+        let bare = || {
+            frames.iter().map(|f| {
+                let mut f = f.clone();
+                f.hints = None;
+                f
+            })
+        };
+        for preset in ["veryfast", "medium", "slow"] {
+            let base = [("preset", preset), ("crf", "26"), ("verify", "1")];
+            let plain = encode_pictures(w, h, bare(), &base).0;
+            // Not asked for: the hints are not looked at.
+            assert!(encode_pictures(w, h, frames.iter().cloned(), &base).0 == plain, "{preset}: hints without guided");
+            let mut differs = false;
+            for guided in ["1", "3", "67", "127", "auto"] {
+                let mut o = base.to_vec();
+                o.push(("guided", guided));
+                let (data, meta) = encode_pictures(w, h, frames.iter().cloned(), &o);
+                assert_eq!(meta.len(), n, "{preset} guided {guided}");
+                differs |= data != plain;
+                // Asked for, and there are none.
+                assert!(encode_pictures(w, h, bare(), &o).0 == plain, "{preset}: guided without hints");
+            }
+            assert!(differs, "{preset}: guidance does something");
+            let mut o = base.to_vec();
+            o.push(("guided", "off"));
+            assert!(encode_pictures(w, h, frames.iter().cloned(), &o).0 == plain, "{preset}: guided off");
+            // Hints of pictures of another size.
+            let odd = frames.iter().map(|f| {
+                let mut f = f.clone();
+                let mut g = (**f.hints.as_ref().unwrap()).clone();
+                g.mb_w += 1;
+                f.hints = Some(Arc::new(g));
+                f
+            });
+            let mut o = base.to_vec();
+            o.push(("guided", "127"));
+            assert!(encode_pictures(w, h, odd, &o).0 == plain, "{preset}: hints of another size");
+        }
+    }
+
+    /// `-guided auto` takes the picture types of a coarse source, not those of a fine one: a
+    /// source of P pictures only costs more than our own structure.
+    #[test]
+    fn guided_types_have_to_pay() {
+        let (w, h, n) = (96, 80, 24);
+        let in_order = |source: &str, crf: &str, guided: &str| {
+            let frames = decoded_with_hints(w, h, n, &[("bf", "0"), ("crf", source)]);
+            let meta = encode_pictures(w, h, frames.into_iter(), &[("crf", crf), ("guided", guided)]).1;
+            meta.windows(2).all(|p| p[1].0 > p[0].0)
+        };
+        assert!(!in_order("44", "14", "off"), "B pictures of our own");
+        assert!(in_order("44", "14", "auto"), "a coarse source is followed");
+        assert!(!in_order("14", "34", "auto"), "a fine one is not");
     }
 
     /// Fades to black and white and back, coded with explicit weights: the decoder agrees

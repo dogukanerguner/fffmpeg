@@ -60,6 +60,9 @@ impl<T> Drop for RawBuf<T> {
     }
 }
 
+/// The mean quantiser of a picture is not known.
+const NO_QP: i32 = i32::MIN;
+
 /// Sample planes and motion data of one picture, shared between the thread that decodes
 /// the picture and the threads that predict from it.
 ///
@@ -99,6 +102,8 @@ pub struct PicBuf {
     /// Unique ids of the referenced pictures, same layout as `ref_idx`; -1 = none.
     ref_id: RawBuf<i32>,
     mb_type: RawBuf<u16>,
+    /// Mean quantiser of the macroblocks in 256ths, once the picture is decoded, or [`NO_QP`].
+    mean_qp: AtomicI32,
 
     /// Number of final luma rows per field parity, or [`DONE`].
     progress: [AtomicI32; 2],
@@ -136,6 +141,7 @@ impl PicBuf {
             ref_idx: RawBuf::new(-1, mbs * 8),
             ref_id: RawBuf::new(-1, mbs * 8),
             mb_type: RawBuf::new(0, mbs),
+            mean_qp: AtomicI32::new(NO_QP),
             progress: [AtomicI32::new(0), AtomicI32::new(0)],
             waiting: AtomicBool::new(false),
             lock: Mutex::new(()),
@@ -194,6 +200,56 @@ impl PicBuf {
     #[inline]
     pub fn mb_type(&self) -> *mut u16 {
         self.mb_type.ptr
+    }
+
+    /// Remember the mean of the macroblocks' quantisers `qps`, which have `offset` added, for
+    /// [`PicBuf::export_hints`]; without any it is unknown.
+    pub fn set_mean_qp(&self, qps: &[u8], offset: i32) {
+        let sum: i64 = qps.iter().map(|&q| q as i64).sum();
+        let mean = (sum * 256).checked_div(qps.len() as i64).map_or(NO_QP, |m| m as i32 - offset * 256);
+        self.mean_qp.store(mean, Ordering::Relaxed);
+    }
+
+    /// The coding decisions of this picture, for an encoder that codes it again. Only once
+    /// the picture is completely decoded, and only of a picture coded as a frame.
+    pub fn export_hints(&self, h: &mut fffmpeg_core::hints::MbHints) {
+        let mbs = self.mb_w * self.mb_h;
+        (h.mb_w, h.mb_h) = (self.mb_w, self.mb_h);
+        // SAFETY: the tables hold `mbs` entries (16 vectors and 4 references per list each),
+        // and nobody writes a picture that is complete.
+        let (types, mv, ids) = unsafe {
+            (
+                std::slice::from_raw_parts(self.mb_type.ptr, mbs),
+                std::slice::from_raw_parts(self.mv.ptr, mbs * 32),
+                std::slice::from_raw_parts(self.ref_id.ptr, mbs * 8),
+            )
+        };
+        if types.iter().any(|t| t & (1 << 11) != 0) {
+            // Field macroblocks: their vectors mean something else.
+            return;
+        }
+        h.mb_type = types.to_vec();
+        h.qp = Some(self.mean_qp.load(Ordering::Relaxed)).filter(|&q| q != NO_QP).map(|q| q as f32 / 256.0);
+        let w8 = self.mb_w * 2;
+        for l in 0..2 {
+            let mut mvs = vec![[0i16; 2]; mbs * 4];
+            let mut refs = vec![-1i32; mbs * 4];
+            for mb in 0..mbs {
+                let (x, y) = (mb % self.mb_w, mb / self.mb_w);
+                for b in 0..4 {
+                    let to = (y * 2 + (b >> 1)) * w8 + x * 2 + (b & 1);
+                    let id = ids[(l * mbs + mb) * 4 + b];
+                    if id >= 0 && types[mb] & 7 == 0 {
+                        let v = mv[(l * mbs + mb) * 16 + (b >> 1) * 8 + (b & 1) * 2];
+                        mvs[to] = [v.x, v.y];
+                        // (Reference ids are four times the picture's plus its structure.)
+                        refs[to] = id >> 2;
+                    }
+                }
+            }
+            h.mv[l] = mvs;
+            h.ref_id[l] = refs;
+        }
     }
 
     /// Number of final luma rows of field `f` ([`DONE`] when it is complete).

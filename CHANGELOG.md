@@ -10,6 +10,8 @@
 - `drawbox` and `drawgrid` draw on packed RGB in the exact colour; they went through YUV.
 - FFV1, MPEG-1 and MPEG-2 video are written in limited range, as in ffmpeg. `-color_range tv` converts a full-range source.
 - PNG: primaries and transfer are written and read (`cICP`, `sRGB`, `cHRM`, `gAMA`), so a screenshot of an HDR video says that it is one. Matroska: RGB video is marked as such.
+- `-c:v libfffh264 -guided auto`: an H.264 source's motion vectors, partitions, references and picture types guide the encoder in a transcode without scaling. On 18 clips it took
+  0.90 times the instructions with `medium` and 0.84 times with `slow` (medians), at 2 to 3 % fewer bits for the same quality; no gain in time with `veryfast`. Off by default.
 
 ## 1.2.0 — 2026-12-31
 

@@ -23,6 +23,8 @@ pub(crate) struct InFrame {
     pub duration: i64,
     /// The caller wants a key picture here.
     pub force_key: bool,
+    /// How the source stream coded this picture, if it is to guide.
+    pub guide: Option<Arc<fffmpeg_core::hints::MbHints>>,
 }
 
 /// An anchor picture and the B pictures displayed before it, decided and ready to be coded.
@@ -51,6 +53,10 @@ const B_COST: f64 = 0.5;
 const TREE_STRENGTH: f32 = 4.0;
 
 /// Pictures in display order that wait for a decision.
+/// How much finer than here the source's quantiser may be for its picture types to be taken
+/// where they cost nothing extra.
+const FIT_MARGIN: f64 = 3.0;
+
 pub(crate) struct Decider {
     p: Arc<Params>,
     queue: VecDeque<InFrame>,
@@ -64,6 +70,8 @@ pub(crate) struct Decider {
     use_est: bool,
     /// Rate control wants to know what comes next.
     want_plan: bool,
+    /// Mean of the quantiser offsets the macroblock tree gave the last P picture (at first: the I picture).
+    tree_mean: f64,
 }
 
 impl Decider {
@@ -76,6 +84,7 @@ impl Decider {
             anchor: None,
             use_est,
             want_plan,
+            tree_mean: 0.0,
             p,
         }
     }
@@ -273,9 +282,22 @@ impl Decider {
         if self.anchor.is_none() || self.key_due(0) {
             return Some(self.group(pool, 0, SLICE_I, true));
         }
+        let mut next = None;
+        if self.p.guided & crate::config::GUIDE_TYPES != 0 {
+            next = self.source_types(0);
+            if self.p.guided & crate::config::GUIDE_FIT != 0 {
+                next = next.and_then(|source| self.if_it_fits(pool, source));
+            }
+        }
+        let (a, slice_type) = next.unwrap_or_else(|| self.own_types(pool));
+        let idr = slice_type == SLICE_I && self.queue[a].display - self.last_idr_display >= self.p.min_keyint as i64;
+        Some(self.group(pool, a, slice_type, idr))
+    }
+
+    /// The next anchor and its type by the estimates of the look-ahead.
+    fn own_types(&mut self, pool: Option<&Pool>) -> (usize, u8) {
         if self.scenecut(0) {
-            let idr = self.queue[0].display - self.last_idr_display >= self.p.min_keyint as i64;
-            return Some(self.group(pool, 0, SLICE_I, idr));
+            return (0, SLICE_I);
         }
         // A run of B pictures followed by a P picture; the run does not cross a
         // key picture or a scene cut.
@@ -310,12 +332,112 @@ impl Decider {
                 }
             }
         }
-        Some(self.group(pool, nb, SLICE_P, false))
+        (nb, SLICE_P)
+    }
+
+    /// The next anchor and its type as the source stream had them (`source`), if that is
+    /// worth it here, see [`crate::config::GUIDE_FIT`].
+    ///
+    /// What there is to gain depends on how much coarser the source's quantiser is than the
+    /// one here: so much of its pictures is what their references predict. Against that
+    /// stands what the look-ahead expects its structure to cost more than ours, with fewer B
+    /// pictures for one. `r` times the bits are what a quantiser finer by 6 log2(r) costs.
+    fn if_it_fits(&mut self, pool: Option<&Pool>, source: (usize, u8)) -> Option<(usize, u8)> {
+        let coarser = self.source_coarser()?;
+        if coarser < -FIT_MARGIN {
+            return None;
+        }
+        let own = self.own_types(pool);
+        if own == source {
+            return Some(source);
+        }
+        let last = own.0.max(source.0);
+        let ours = self.pattern_cost(pool, last, |_, k| Some((k + own.0, if k == 0 { own.1 } else { SLICE_P })))?;
+        let theirs = self.pattern_cost(pool, last, |s, k| s.source_types(k))?;
+        // The estimates are good to some 3 %.
+        let finer = 6.0 * crate::fmath::log2(0.97 * theirs / ours);
+        (finer <= coarser.max(0.0)).then_some(source)
+    }
+
+    /// Estimated cost of queue entries `0..=last` with anchors and types from `next` (for the
+    /// entry after an anchor: the next anchor). In terms that the bits are proportional to.
+    fn pattern_cost(
+        &mut self,
+        pool: Option<&Pool>,
+        last: usize,
+        next: impl Fn(&Self, usize) -> Option<(usize, u8)>,
+    ) -> Option<f64> {
+        // As in rate control, for headers and skips.
+        let still = (8 * self.p.mb_w * self.p.mb_h) as f64;
+        let (mut r0, mut from, mut sum) = (self.anchor_low.clone()?, 0, 0.0);
+        while from <= last {
+            let (a, slice_type) = next(self, from)?;
+            let a = a.min(last);
+            let r1 = self.queue[a].low.clone()?;
+            sum += still + if slice_type == SLICE_I { r1.intra_sum } else { self.est(pool, a, &r0, None).cost } as f64;
+            for k in from..a {
+                sum += (still + self.est(pool, k, &r0, Some(&r1)).cost as f64) * B_COST;
+            }
+            (r0, from) = (r1, a + 1);
+        }
+        Some(sum)
+    }
+
+    /// By how much the source's quantiser is coarser than the one here will be, as far as the
+    /// queue tells.
+    fn source_coarser(&self) -> Option<f64> {
+        let RateControl::Crf(crf) = self.p.rc else { return None };
+        if !self.p.mbtree {
+            return None;
+        }
+        let (mut source, mut here, mut n) = (0f64, 0f64, 0u32);
+        for f in &self.queue {
+            let (Some(g), Some(low)) = (&f.guide, &f.low) else { continue };
+            if let (2, Some(qp)) = (g.pict_type, g.qp) {
+                source += qp as f64;
+                here += low.aq.iter().map(|&a| a as f64).sum::<f64>() / low.aq.len().max(1) as f64;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        // As `RateControl` has it for P pictures.
+        let rate =
+            6.0 * (1.0 - self.p.qcomp as f64) * crate::fmath::log2(self.p.fps.as_f64().clamp(10.0, 100.0) / 25.0);
+        let here = crf as f64 + rate + self.p.crf_offset + here / n as f64 * self.p.aq_strength as f64 + self.tree_mean;
+        Some(source / n as f64 - here)
+    }
+
+    /// The next anchor and its type as the source stream had them, from queue entry `from`,
+    /// which follows an anchor: the first picture that was no B picture there, as far as
+    /// runs of B pictures go here. `None` when a picture in question has no hints.
+    fn source_types(&self, from: usize) -> Option<(usize, u8)> {
+        let ty = |k: usize| self.queue[k].guide.as_ref().map(|g| g.pict_type).filter(|&t| t != 0);
+        if ty(from)? == 1 {
+            return Some((from, SLICE_I));
+        }
+        let last = (from + self.p.bframes).min(self.queue.len() - 1);
+        for k in from..=last {
+            if k > from && self.key_due(k) {
+                return Some((k - 1, SLICE_P));
+            }
+            match ty(k)? {
+                3 => {}
+                // The B pictures before an I picture of the source would predict from it.
+                1 if k > from => return Some((k - 1, SLICE_P)),
+                _ => return Some((k, SLICE_P)),
+            }
+        }
+        Some((last, SLICE_P))
     }
 
     /// Take queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.
     fn group(&mut self, pool: Option<&Pool>, a: usize, slice_type: u8, idr: bool) -> Group {
         let [tree, mid_tree] = self.tree_offsets(pool, a);
+        if let Some(t) = tree.as_ref().filter(|_| slice_type == SLICE_P || self.tree_mean == 0.0) {
+            self.tree_mean = t.iter().map(|&v| v as f64).sum::<f64>() / t.len().max(1) as f64;
+        }
         let prev_anchor = self.anchor_low.clone();
         let mut costs = vec![0u64; a + 1];
         if self.use_est {
