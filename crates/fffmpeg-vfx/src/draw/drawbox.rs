@@ -230,7 +230,7 @@ impl DrawBox {
 impl VideoFilter for DrawBox {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // (gray and planar RGB go through one of these, as in ffmpeg)
-        Some(common::fmts(&[common::YUV8, common::YUVA8, PACKED]))
+        Some(common::fmts(&[PACKED, common::YUV8, common::YUVA8]))
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {

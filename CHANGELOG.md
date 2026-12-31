@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A video that goes **through RGB or gray and back** (`format=rgb24,format=yuv420p`, `colorchannelmixer`, `curves`, `hstack` with a PNG) keeps its colour matrix and range, as in ffmpeg.
+  BT.709 and BT.2020 came back as BT.601 without a mark, up to 15 levels off in the colours tried; full range came back limited.
+- With several inputs the first one that has a matrix decides, also when it is RGB made of YUV; `hstack`, `vstack`, `xstack` and `mix` no longer pass on primaries and transfer, as in ffmpeg.
+- `scale`: `in_color_matrix` and `in_range` say how to read the input and no longer change what the output is marked as; `out_color_matrix` from RGB to RGB counts for the way back to YUV.
+- Gray made of BT.709 or BT.2020 video has the values of ffmpeg, with BT.601 luma; so has a fill colour drawn on gray.
+- `drawbox` and `drawgrid` draw on packed RGB in the exact colour; they went through YUV.
+- FFV1, MPEG-1 and MPEG-2 video are written in limited range, as in ffmpeg. `-color_range tv` converts a full-range source.
+- PNG: primaries and transfer are written and read (`cICP`, `sRGB`, `cHRM`, `gAMA`), so a screenshot of an HDR video says that it is one. Matroska: RGB video is marked as such.
+
 ## 1.2.0 — 2026-12-31
 
 - `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when
