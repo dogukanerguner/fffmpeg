@@ -458,6 +458,13 @@ fffmpeg -i in.mp4 -c:v smart -vf "fade=in:st=0:d=1,fade=out:st=58:d=2" -c:a copy
   blurs and similar ones. Filters that are always on, that look at several pictures (`tmix`), change the size or go by the picture number `n` are refused.
 * A second video or picture comes from `movie=` in the graph; `-filter_complex` is not supported. The output ends with the input, however long a `movie` is.
 
+Time of both, on an Apple M5 that was busy with other work (load 20 to 33), median of 3 runs with the tools taking turns, 1080p25 camera clip with a keyframe every 4.8 s:
+
+| Job | `-c:v smart` | Size | ffmpeg, x264 `medium` CRF 18 | Size | ffmpeg, x264 `ultrafast` CRF 18 | Size |
+|---|---|---|---|---|---|---|
+| A logo for 5 s of 60 s | 3.6 s | 46.6 MB | 54.5 s | 48.3 MB | 4.6 s | 115.8 MB |
+| Two parts joined, 46 s | 2.6 s | 36.0 MB | 28.0 s | 38.7 MB | 3.3 s | 91.7 MB |
+
 #### H.264 encoding with libx264
 
 When libx264 is installed at build time (`brew install x264`, `apt install libx264-dev`),

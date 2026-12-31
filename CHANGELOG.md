@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-31
 
 - `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when
   the files come from different encoders. Files of another picture size or format are refused before anything is written.
@@ -13,6 +13,7 @@
   as ffmpeg does it, for HEVC only where the files differ (ffmpeg's joined HEVC files decode wrongly behind the first file).
 - MP4: when an Annex B stream changes its parameter sets, all sets stay in the samples. MPEG-TS: the sets repeated at keyframes are the ones in force, not those of the header.
 - Filters with several video inputs convert the others to the **colour matrix** of the first, as ffmpeg does: an RGB logo on a BT.709 video was converted with BT.601.
+- MP4: a damaged file with an extreme start time no longer overflows when its length is asked for.
 - VideoToolbox decoding: pictures around the seams of a joined list could come out in the wrong order where the times of the files overlap (`inpoint`).
 
 ## 1.1.0 — 2026-12-31

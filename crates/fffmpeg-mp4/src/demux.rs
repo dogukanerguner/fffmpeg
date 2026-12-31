@@ -1236,8 +1236,10 @@ impl Demuxer for Mp4Demuxer {
                 .streams
                 .iter()
                 .filter(|s| matches!(s.media_type(), MediaType::Video | MediaType::Audio))
-                .filter_map(|s| Some((us(s.start_time?, s), us(s.start_time? + s.duration.filter(|d| *d > 0)?, s))));
-            timed.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).map(|(start, end)| end - start)
+                .filter_map(|s| {
+                    Some((us(s.start_time?, s), us(s.start_time?.saturating_add(s.duration.filter(|d| *d > 0)?), s)))
+                });
+            timed.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).map(|(start, end)| end.saturating_sub(start))
         };
         let d = longest.max(span);
         match d {
