@@ -845,6 +845,25 @@ impl<'a> MbEnc<'a> {
         best.map(|b| b.1)
     }
 
+    /// Does what the source did with this macroblock say something about it here? That takes
+    /// the same reference pictures: from another one the motion between may be divided
+    /// otherwise, and what was left out there may be needed.
+    fn guide_same_refs(&self) -> bool {
+        let f = self.f;
+        let Some(g) = &f.guide else { return false };
+        if g.stages & crate::config::GUIDE_FIT == 0 {
+            return true;
+        }
+        let ours = |d: i64| f.refs.iter().any(|l| l.iter().any(|r| r.display == d));
+        (0..4).all(|b| {
+            let at = g.block(self.mbx * 2 + (b & 1), self.mby * 2 + (b >> 1));
+            (0..2).all(|l| {
+                let id = g.h.ref_id[l][at];
+                id < 0 || g.display(id).is_some_and(ours)
+            })
+        })
+    }
+
     /// Did the source code this macroblock in one piece, so that splitting it is not tried?
     fn guide_whole(&self) -> bool {
         use fffmpeg_core::hints::*;
@@ -852,6 +871,7 @@ impl<'a> MbEnc<'a> {
         t & INTRA == 0
             && (self.guide_on(crate::config::GUIDE_PART) && t & (P16X16 | SKIP | DIRECT) != 0
                 || self.guide_on(crate::config::GUIDE_PART_SKIP) && t & SKIP != 0)
+            && self.guide_same_refs()
     }
 
     /// Did the source predict this macroblock from other pictures, so that intra coding is not tried?
@@ -861,6 +881,7 @@ impl<'a> MbEnc<'a> {
         t & INTRA == 0
             && (self.guide_on(crate::config::GUIDE_INTER) && t != 0
                 || self.guide_on(crate::config::GUIDE_INTER_SKIP) && t & SKIP != 0)
+            && self.guide_same_refs()
     }
 
     /// The way the source coded this macroblock, if that was intra and is to be taken.
@@ -895,7 +916,7 @@ impl<'a> MbEnc<'a> {
                 }
             }
         }
-        any
+        any && self.guide_same_refs()
     }
 
     /// SATD of both chroma planes for one vector into list 0 reference `r`. The prediction is
@@ -956,7 +977,7 @@ impl<'a> MbEnc<'a> {
         } else {
             cands
         };
-        let guided = guided && self.guide_on(crate::config::GUIDE_QUICK);
+        let guided = guided && self.guide_on(crate::config::GUIDE_QUICK) && self.guide_same_refs();
         // Where the blocks around had nothing of a wide search it is not worth it, but now and then.
         let mbi = f.st.g.mb(self.mbx, self.mby);
         let mut wide = p.me_wide << MORE;

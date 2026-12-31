@@ -304,11 +304,13 @@ pub const GUIDE_PART_SKIP: u32 = 256;
 /// As [`GUIDE_INTER`], only for macroblocks the source skipped.
 pub const GUIDE_INTER_SKIP: u32 = 512;
 
-/// Two conditions on the others. The source's picture types ([`GUIDE_TYPES`]) are taken only
-/// where its quantiser is not much finer than the one here: then its B pictures are close to
-/// what their references predict, and it pays to have ours in the same places; a fine source
-/// is like any other. And in a picture of another type than the source's only the vectors
-/// ([`GUIDE_MV`]) are used, the rest says nothing about it.
+/// Conditions on the others. The source's picture types ([`GUIDE_TYPES`]) are taken only
+/// where its quantiser is not much finer than the one here, and by so much coarser as its
+/// structure costs more than ours: then its pictures are close to what their references
+/// predict, and it pays to have ours in the same places; a fine source is like any other. And
+/// in a picture of another type than the source's, or where the source's macroblock refers to
+/// pictures that are no references here, only the vectors ([`GUIDE_MV`]) are used: the rest
+/// says nothing about it.
 pub const GUIDE_FIT: u32 = 1024;
 
 impl Params {

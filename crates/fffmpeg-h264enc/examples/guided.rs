@@ -10,7 +10,8 @@
 //! `raw=FILE` also writes the pictures the encoder is given, `size=WxH` scales them
 //! down first (area means; the hints stay those of the full size, for `guided` with the
 //! flag for scaled pictures), `skip=N` leaves out the first N pictures (so that a fixed
-//! run of B pictures falls differently on those of the source); everything else goes to the
+//! run of B pictures falls differently on those of the source), `b=N` is the bitrate target
+//! in bit/s; everything else goes to the
 //! encoder.
 use fffmpeg_core::{
     CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Packet, Rational, VideoFrame,
@@ -84,6 +85,7 @@ fn main() {
     let mut encode = true;
     let mut size = None;
     let mut skip = 0usize;
+    let mut bit_rate = 0;
     let mut raw = None;
     let mut options = Vec::new();
     for kv in &a[4..] {
@@ -91,6 +93,7 @@ fn main() {
         match k {
             "frames" => max_frames = v.parse().unwrap(),
             "enc" => encode = v != "0",
+            "b" => bit_rate = v.parse().unwrap(),
             "skip" => skip = v.parse().unwrap(),
             "size" => {
                 let (w, h) = v.split_once('x').unwrap();
@@ -152,6 +155,7 @@ fn main() {
         let enc = enc.get_or_insert_with(|| {
             let mut params = CodecParameters::video(CodecId::H264, f.width, f.height, f.format);
             params.frame_rate = fps;
+            params.bit_rate = bit_rate;
             let mut cfg = EncoderConfig::new(params, Rational::new(fps.den, fps.num));
             for (k, v) in &options {
                 cfg.options.set(*k, *v);

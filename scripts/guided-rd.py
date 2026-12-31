@@ -55,6 +55,11 @@ def timed(cmd):
     return r, cpu, int(i.group(1)) if i else 0, int(c.group(1)) if c else 0
 
 
+def quality(crf):
+    """A point `b2000` is a bitrate target in kbit/s, everything else a CRF."""
+    return f'b={crf[1:]}000' if crf.startswith('b') else f'crf={crf}'
+
+
 def measure(clip, fps, frames, preset, crf, variant, extra):
     tag = f'{os.path.basename(clip)}_{preset}_{crf}_{variant}'.replace('/', '_')
     out = f'{TMP}/{tag}.h264'
@@ -66,7 +71,7 @@ def measure(clip, fps, frames, preset, crf, variant, extra):
     if variant == 'dec':
         r, cpu, ins, cyc = timed(f'{HARNESS} {clip} {fps} {out} enc=0 {n}')
         return {'cpu': cpu, 'ins': ins, 'cyc': cyc}
-    r, cpu, ins, cyc = timed(f'{HARNESS} {clip} {fps} {out} preset={preset} crf={crf} threads=1 guided={variant} {extra} {n}')
+    r, cpu, ins, cyc = timed(f'{HARNESS} {clip} {fps} {out} preset={preset} {quality(crf)} threads=1 guided={variant} {extra} {n}')
     m = re.search(r'frames=(\d+) hinted=(\d+) bytes=(\d+)', r.stdout)
     if r.returncode != 0 or not m:
         sys.stderr.write(f'FAILED {tag}: {r.stdout[-300:]} {r.stderr[-300:]}\n')
