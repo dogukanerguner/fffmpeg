@@ -31,13 +31,21 @@ pub fn transpose(m: &mut [[i16; 8]; 8]) {
         let r: [__m128i; 8] = std::array::from_fn(|i| _mm_loadu_si128(m[i].as_ptr().cast()));
         let a: [__m128i; 8] = std::array::from_fn(|i| {
             let (x, y) = (r[i / 4 * 4 + i % 2], r[i / 4 * 4 + i % 2 + 2]);
-            if i % 4 < 2 { _mm_unpacklo_epi16(x, y) } else { _mm_unpackhi_epi16(x, y) }
+            if i % 4 < 2 {
+                _mm_unpacklo_epi16(x, y)
+            } else {
+                _mm_unpackhi_epi16(x, y)
+            }
         });
         // a: rows (0,2), (1,3) low, then high, of each half
         let b: [__m128i; 8] = std::array::from_fn(|i| {
             let base = i / 4 * 4 + i % 4 / 2 * 2;
             let (x, y) = (a[base], a[base + 1]);
-            if i % 2 == 0 { _mm_unpacklo_epi16(x, y) } else { _mm_unpackhi_epi16(x, y) }
+            if i % 2 == 0 {
+                _mm_unpacklo_epi16(x, y)
+            } else {
+                _mm_unpackhi_epi16(x, y)
+            }
         });
         for i in 0..8 {
             let (x, y) = (b[i / 2], b[i / 2 + 4]);

@@ -17,16 +17,15 @@ use crate::header::{slices_of_row, FrameHeader, Matrix, FLAT, SCANS};
 use crate::rate::{self, matrices, Size};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
-    fourcc, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Encoder, EncoderConfig, Error, Frame, Options,
-    Packet, PixelFormat, Rational, Result, VideoFrame,
+    fourcc, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Encoder, EncoderConfig, Error, Frame,
+    Options, Packet, PixelFormat, Rational, Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 
-pub static FORMATS: &[PixelFormat] =
-    &[PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le, PixelFormat::Yuva444p10le];
+pub static FORMATS: &[PixelFormat] = &[PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le, PixelFormat::Yuva444p10le];
 
 /// Which of ffmpeg's encoders is asked for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,9 +79,8 @@ fn choice(
         return Ok(Some(v));
     }
     let name = kind.name();
-    let v: f64 = text
-        .parse()
-        .map_err(|_| Error::arg(format!("{name}: Undefined constant or missing '(' in '{text}'")))?;
+    let v: f64 =
+        text.parse().map_err(|_| Error::arg(format!("{name}: Undefined constant or missing '(' in '{text}'")))?;
     if v < *range.start() as f64 || v > *range.end() as f64 {
         return Err(Error::arg(format!(
             "{name}: Value {v:.6} for parameter '{key}' out of range [{} - {}]",
@@ -139,8 +137,7 @@ impl ProResEncoder {
         let ks = kind == Kind::Ks;
         let full_chroma = format != PixelFormat::Yuv422p10le;
         let profile = if ks {
-            let names =
-                [("auto", -1), ("proxy", 0), ("lt", 1), ("standard", 2), ("hq", 3), ("4444", 4), ("4444xq", 5)];
+            let names = [("auto", -1), ("proxy", 0), ("lt", 1), ("standard", 2), ("hq", 3), ("4444", 4), ("4444xq", 5)];
             choice(kind, o, "profile", &names, -1..=5)?.filter(|v| *v >= 0)
         } else {
             let v = choice(kind, o, "profile", &[], i64::from(i32::MIN)..=i64::from(i32::MAX))?.filter(|v| *v != -99);
@@ -212,7 +209,7 @@ impl ProResEncoder {
             if (1..128).contains(&bits) {
                 return Err(bad("too few bits per MB, please set at least 128".into()));
             }
-            let finest = if profile == 0 { 4.0 } else { 1.0 };
+            let finest = if profile == 0 { 3.0 } else { 1.0 };
             // (with an alpha plane ffmpeg's encoder always takes the finest quantiser)
             let bits = match bits {
                 _ if alpha_bits != 0 => f32::INFINITY,
@@ -229,11 +226,9 @@ impl ProResEncoder {
         } else {
             let (finest, coarsest) = rate::range_aw(profile);
             size = match size {
-                Size::Limit { .. } => Size::Limit {
-                    bits: rate::bits_aw(profile),
-                    finest,
-                    coarsest: (coarsest * rate::ROUNDED).round(),
-                },
+                Size::Limit { .. } => {
+                    Size::Limit { bits: rate::bits_aw(profile), finest, coarsest: (coarsest * rate::ROUNDED).round() }
+                }
                 s => s,
             };
         }
@@ -293,11 +288,7 @@ impl ProResEncoder {
     /// Wait until at most `most` frames are being encoded.
     fn finish(&mut self, most: usize) {
         while let Some(r) = self.running.front() {
-            let done = if self.running.len() > most {
-                r.recv().ok()
-            } else {
-                r.try_recv().ok()
-            };
+            let done = if self.running.len() > most { r.recv().ok() } else { r.try_recv().ok() };
             let Some(done) = done else { break };
             self.running.pop_front();
             match done {
@@ -410,8 +401,6 @@ struct Slice {
     factor: f32,
     /// Sizes (bits) by quantiser, estimated.
     known: Vec<(u8, f32)>,
-    /// Coded size by estimated size.
-    right: f32,
     /// What it takes whatever the quantiser is: header and alpha, in bytes.
     fixed: usize,
     alpha: Vec<u8>,
@@ -508,7 +497,6 @@ impl Settings {
                         from,
                         factor: 1.0,
                         known: Vec::new(),
-                        right: 1.0,
                         fixed: if self.alpha_bits != 0 { 8 } else { 6 },
                         alpha: Vec::new(),
                         quantiser: 0,
@@ -557,9 +545,8 @@ impl Settings {
         // the quantisers
         let mut books: Vec<Option<Box<[Quantiser; 2]>>> = Vec::new();
         books.resize_with(225, || None);
-        let quantisers = |round: f32, q: u8| {
-            Box::new(weights.each_ref().map(|w| Quantiser::new(w, code::scale_of(q), round)))
-        };
+        let quantisers =
+            |round: f32, q: u8| Box::new(weights.each_ref().map(|w| Quantiser::new(w, code::scale_of(q), round)));
         let parts = |s: &Slice| {
             let c = &coeffs[s.from..][..s.mbs * per_mb];
             let (y, rest) = c.split_at(s.mbs * luma);
@@ -604,8 +591,11 @@ impl Settings {
             code_all(&mut slices, &books);
         } else {
             let mut q = 4.0f32;
-            for _round in 0..4 {
-                q = self.solve(&mut slices, budget, coarsest, q, |s, i| {
+            // what the estimates have to add up to
+            // (with the weights of Proxy the estimate is a little high)
+            let mut goal = budget * if self.luma[63] == 63 { 1.045 } else { 0.985 };
+            for _ in 0..5 {
+                q = self.solve(&mut slices, goal, coarsest, q, |s, i| {
                     let book = books[usize::from(i)].get_or_insert_with(|| quantisers(ROUND, i));
                     parts(s).iter().map(|&(k, c)| code::estimate(c, &book[k])).sum()
                 });
@@ -614,13 +604,11 @@ impl Settings {
                 }
                 code_all(&mut slices, &books);
                 let size: f32 = slices.iter().map(|s| 8.0 * (s.data.len() - s.fixed - s.alpha.len()) as f32).sum();
-                if size <= budget && (size >= budget * 0.99 || slices.iter().all(|s| s.quantiser == 1)) {
+                let ends = |q: u8| slices.iter().all(|s| s.quantiser == q);
+                if size <= budget && (size >= budget * 0.975 || ends(1)) || size > budget && ends(coarsest as u8) {
                     break;
                 }
-                for s in &mut slices {
-                    let guess = s.known.iter().find(|k| k.0 == s.quantiser).map_or(1.0, |k| k.1);
-                    s.right = 8.0 * (s.data.len() - s.fixed - s.alpha.len()) as f32 / guess.max(1.0);
-                }
+                goal *= (budget * 0.99 / size).clamp(0.5, 2.0);
             }
         }
         drop(planes);
@@ -675,26 +663,35 @@ impl Settings {
                         bits
                     }
                 };
-                sum += bits * s.right;
+                sum += bits;
             }
             sum
         };
-        // `low` is too fine, `high` is not
-        let (mut low, mut high) = (0.3f32, coarsest * 2.0);
+        // `low` is too fine; `high` is not, or the coarsest there is
+        let (mut low, mut high) = (0.0f32, coarsest * 4.0);
         let mut q = start;
-        for _ in 0..12 {
+        for round in 0..16 {
             let bits = size(q);
             if bits > budget {
                 low = q;
             } else {
                 high = q;
             }
-            if high / low < 1.004 || bits <= budget && bits > budget * 0.998 {
+            if high < low * 1.004 || high <= 0.3 || bits <= budget && bits > budget * 0.996 {
                 break;
             }
-            // the size goes about with the power -0.7 of the step
-            let guess = q * (bits / budget).max(1e-3).powf(1.4);
-            q = if guess > low * 1.001 && guess < high * 0.999 { guess } else { (low * high).sqrt() };
+            // the size goes about with the power -0.7 of the step; the later steps halve
+            let guess = q * (bits / budget).clamp(0.05, 20.0).powf(1.4);
+            q = if round < 5 && guess > low * 1.002 && guess < high * 0.998 {
+                guess
+            } else if low == 0.0 {
+                high * 0.5
+            } else if high > coarsest * 2.0 {
+                low * 1.5
+            } else {
+                (low * high).sqrt()
+            };
+            q = q.min(coarsest * 4.0);
         }
         for s in slices.iter_mut() {
             let i = index(s, high);

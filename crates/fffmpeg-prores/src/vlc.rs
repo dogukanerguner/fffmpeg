@@ -147,7 +147,8 @@ impl Together {
                             let n = level as i32 + 1;
                             let n = if sign == 1 { -n } else { n };
                             let next = pair_after(run as i32, level as i32) as u32;
-                            t[from..from + (1 << (LOOK - len))].fill((n as u32) << 24 | (run + 1) << 16 | next << 8 | len);
+                            t[from..from + (1 << (LOOK - len))]
+                                .fill((n as u32) << 24 | (run + 1) << 16 | next << 8 | len);
                         }
                     }
                 }
@@ -220,7 +221,10 @@ mod tests {
                     continue;
                 }
                 let n = level as i32 + 1;
-                assert_eq!((s.len() as u32, s.forward() as u32, s.level()), (len, run + 1, if sign == 1 { -n } else { n }));
+                assert_eq!(
+                    (s.len() as u32, s.forward() as u32, s.level()),
+                    (len, run + 1, if sign == 1 { -n } else { n })
+                );
                 assert_eq!(s.next(), pair_after(run as i32, level as i32));
             }
         }

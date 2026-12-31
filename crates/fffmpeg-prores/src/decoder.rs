@@ -2,8 +2,8 @@
 use crate::header::{strip, FrameHeader, Picture};
 use crate::slice::{Tables, Target, Work};
 use fffmpeg_core::{
-    fourcc, CodecParameters, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
-    PixelFormat, Result, VideoFrame,
+    fourcc, CodecParameters, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat,
+    Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -26,8 +26,7 @@ pub struct ProResDecoder {
 /// the 4444 profiles, 10 for the others. The stream itself does not say which it is.
 pub fn pixel_format(h: &FrameHeader, tag: u32) -> PixelFormat {
     let known = |tags: &[&[u8; 4]]| tags.iter().any(|t| fourcc(t) == tag);
-    let deep = known(&[b"ap4h", b"ap4x"])
-        || (h.full_chroma && !known(&[b"apch", b"apcn", b"apcs", b"apco"]));
+    let deep = known(&[b"ap4h", b"ap4x"]) || (h.full_chroma && !known(&[b"apch", b"apcn", b"apcs", b"apco"]));
     match (h.full_chroma, h.alpha_bits != 0, deep) {
         (false, false, false) => PixelFormat::Yuv422p10le,
         (false, false, true) => PixelFormat::Yuv422p12le,
