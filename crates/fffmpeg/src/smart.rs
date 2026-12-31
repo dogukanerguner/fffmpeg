@@ -33,7 +33,10 @@ use fffmpeg_h264::probe::{Arrival, Sets};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
-pub const DEFAULT_CRF: &str = "14";
+pub const DEFAULT_CRF: &str = "13";
+/// Their preset: with CRF 13 half the time of `medium` with CRF 14, and a little closer to the
+/// source, for a fifth more bits in these few pictures.
+pub const DEFAULT_PRESET: &str = "faster";
 
 /// A group of pictures that holds more than this is not kept in memory for copying: it is
 /// decoded and coded anew.
@@ -324,6 +327,9 @@ impl SmartCut {
         let first = sets.all_sps().next();
         if !options.contains("crf") && !options.contains("qp") && !options.contains("b") {
             options.set("crf", DEFAULT_CRF);
+        }
+        if !options.contains("preset") {
+            options.set("preset", DEFAULT_PRESET);
         }
         // The pictures are few: their order is that of the source, and none waits for another.
         options.set("bf", "0");
