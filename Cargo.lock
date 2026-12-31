@@ -839,6 +839,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fffmpeg-vp9"
+version = "1.2.0"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-formats",
+ "fffmpeg-matroska",
+]
+
+[[package]]
 name = "fffmpeg-x264"
 version = "1.2.0"
 dependencies = [
