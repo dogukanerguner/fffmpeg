@@ -32,7 +32,7 @@ fn main() {
         close: num("close", of.close as f64) as u64,
         enough: num("enough", of.enough as f64) as u64,
         finalists: num("finalists", of.finalists as f64) as usize,
-        tx_depth: num("tx", of.tx_depth as f64) as u8,
+        tx_depth: [num("ktx", of.tx_depth[0] as f64) as u8, num("tx", of.tx_depth[1] as f64) as u8],
         intra: [num("ki", of.intra[0] as f64) as usize, num("ii", of.intra[1] as f64) as usize],
         halves: num("halves", of.halves as f64) as u8,
         smallest: num("smallest", of.smallest as f64) as usize,

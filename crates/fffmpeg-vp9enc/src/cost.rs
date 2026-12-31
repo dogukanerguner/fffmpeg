@@ -64,16 +64,26 @@ pub const END: usize = 11;
 /// Token of a magnitude (0..=10: zero, one, two, three, four, categories 1 to 6).
 #[inline(always)]
 pub fn token(v: u32) -> usize {
-    match v {
-        0..=4 => v as usize,
-        5..=6 => 5,
-        7..=10 => 6,
-        11..=18 => 7,
-        19..=34 => 8,
-        35..=66 => 9,
-        _ => 10,
-    }
+    TOKEN[v.min(67) as usize] as usize
 }
+
+static TOKEN: [u8; 68] = {
+    let mut t = [0; 68];
+    let mut v = 0;
+    while v < 68 {
+        t[v] = match v {
+            0..=4 => v as u8,
+            5..=6 => 5,
+            7..=10 => 6,
+            11..=18 => 7,
+            19..=34 => 8,
+            35..=66 => 9,
+            _ => 10,
+        };
+        v += 1;
+    }
+    t
+};
 
 /// How a token raises the context of those behind it.
 pub static ENERGY: [u8; 11] = [0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5];

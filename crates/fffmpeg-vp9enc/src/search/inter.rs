@@ -289,7 +289,7 @@ impl<P: Pixel> Searcher<P> {
             // luma with several transform sizes
             let mut least = (u64::MAX, 0u8, 0u32, 0u64, 0u64);
             let mut kept: (Contexts, Vec<u16>, Vec<i32>) = (self.ctx, std::mem::take(&mut self.luma.counts), std::mem::take(&mut self.luma.levels));
-            for tx in (max.saturating_sub(f.effort.tx_depth)..=max).rev() {
+            for tx in (max.saturating_sub(f.effort.tx_depth[1])..=max).rev() {
                 b.tx = tx;
                 self.trial.ctx = self.ctx;
                 self.trial.counts.clear();

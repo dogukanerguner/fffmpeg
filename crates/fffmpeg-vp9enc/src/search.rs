@@ -26,8 +26,8 @@ pub struct Effort {
     pub finalists: usize,
     /// Others than the best are coded if they seem worse by so many percent at most.
     pub close: u64,
-    /// Transform sizes below the largest that are tried.
-    pub tx_depth: u8,
+    /// Transform sizes below the largest that are tried: predicted from the same picture, from others.
+    pub tx_depth: [u8; 2],
     /// Intra modes that are coded, on pictures without and with references.
     pub intra: [usize; 2],
     /// Halves of blocks: 0 never, 1 if whole and split are close, 2 always.
@@ -53,7 +53,7 @@ impl Effort {
         Effort {
             finalists: [4, 3, 2, 2, 1][speed.min(4)],
             close: [30, 25, 12, 8, 5][speed.min(4)],
-            tx_depth: [2, 1, 1, 1, 0][speed.min(4)],
+            tx_depth: [[2, 2], [1, 1], [1, 1], [1, 0], [0, 0]][speed.min(4)],
             intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
             halves: [2, 1, 1, 0][speed.min(3)],
             smallest: (speed >= 6) as usize,
@@ -651,7 +651,7 @@ impl<P: Pixel> Searcher<P> {
                 b.mode = *m;
                 let r = base + mode_cost(0, &b.sub_modes, *m);
                 let mut last = u64::MAX;
-                for tx in (max.saturating_sub(f.effort.tx_depth)..=max).rev() {
+                for tx in (max.saturating_sub(f.effort.tx_depth[0])..=max).rev() {
                     b.tx = tx;
                     b.uv_tx = tx.min(uv_max);
                     let t = if f.modes.tx_mode == 4 && max > 0 { f.costs.tx[max as usize][near.tx(max)][tx as usize] } else { 0 };

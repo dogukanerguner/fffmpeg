@@ -1,6 +1,6 @@
 //! Quantization that weighs what a coefficient costs against what it is good for.
 use crate::cost::{token, Costs, TxCosts, END, ENERGY};
-use fffmpeg_vp9::scan::{band, SCANS};
+use fffmpeg_vp9::scan::{band, BAND_4X4, BAND_LARGE, SCANS};
 
 /// Distortion and bits on one scale: squared error (in samples) times 2^18, and the cost in 1/256
 /// bits times this.
@@ -32,6 +32,20 @@ pub struct Coded {
     /// The same without any coefficient.
     pub zero: u64,
 }
+
+/// The band of every coefficient in the order of coding: 4x4, larger.
+static BANDS: [[u8; 1024]; 2] = {
+    let mut t = [[5; 1024]; 2];
+    let mut i = 0;
+    while i < 21 {
+        t[1][i] = BAND_LARGE[i];
+        if i < 16 {
+            t[0][i] = BAND_4X4[i];
+        }
+        i += 1;
+    }
+    t
+};
 
 /// Quantizers for a plane: of the first coefficient and the others.
 #[derive(Clone, Copy, Debug)]
@@ -111,12 +125,14 @@ pub fn quantize(
     let mut gain = 0i64;
     let cache = &mut w.cache;
     let levels = &mut w.levels;
-    for i in 0..=last {
-        let e = &scan[i];
+    let bands = if tx == 0 { &BANDS[0] } else { &BANDS[1] };
+    // (the masks only tell the compiler what holds anyway)
+    let scan_here = &scan[..=last];
+    for (i, e) in scan_here.iter().enumerate() {
         let pos = e.pos as usize & (n - 1);
         if i > 0 {
             let ctx = (1 + cache[e.near[0] as usize & 1023] + cache[e.near[1] as usize & 1023]) as usize >> 1;
-            row = &table[band(tx, i)][ctx.min(5)];
+            row = &table[bands[i & 1023] as usize][ctx.min(5)];
             // the block may end behind a coefficient that is not zero
             if check == 1 {
                 let end = row[1][END] as u32;
@@ -130,34 +146,41 @@ pub fn quantize(
         let k = (i > 0) as usize;
         let c = coefs[pos];
         let m = c.unsigned_abs();
-        let zero_rate = row[check][0] as u32;
+        let costs_here = &row[check];
+        let zero_rate = costs_here[0] as u32;
         let zero_cost = lambda.rate(zero_rate) as i64;
         if m as i32 > half[k] {
-            // rounded to the nearest, or the next smaller one where that was upwards
             let step = q.step[k] as u32;
-            let x = ((((m as u64) << large) + (step >> 1) as u64) * q.inverse[k] as u64 >> 24) as u32;
-            let x = if deep { x } else { x.min(q.most[k] << large) };
-            let of = |v: u32| {
-                let t = token(v);
-                let r = row[check][t] as u32 + costs.levels.of(v);
+            let scaled = (m as u64) << large;
+            let of = |v: u32, t: usize, extra: u32| {
+                let r = costs_here[t] as u32 + extra;
                 let d = m as i64 - (v as i64 * step as i64 >> large);
                 // (d squared less m squared)
                 let g = ((d - m as i64) * (d + m as i64)) << dist;
                 (lambda.rate(r) as i64 + g, r, g, v)
             };
-            let mut one = of(x.max(1));
-            if x > 1 && x as u64 * step as u64 > (m as u64) << large {
-                let two = of(x - 1);
-                if two.0 < one.0 {
-                    one = two;
+            let one = if scaled * 2 < step as u64 * 3 {
+                // (what follows a one is the sign)
+                of(1, 1, 256)
+            } else {
+                // rounded to the nearest, or the next smaller one where that was upwards
+                let x = ((scaled + (step >> 1) as u64) * q.inverse[k] as u64 >> 24) as u32;
+                let x = if deep { x } else { x.min(q.most[k] << large) };
+                let mut one = of(x, token(x), costs.levels.of(x));
+                if x as u64 * step as u64 > scaled {
+                    let two = of(x - 1, token(x - 1), costs.levels.of(x - 1));
+                    if two.0 < one.0 {
+                        one = two;
+                    }
                 }
-            }
+                one
+            };
             let (j, r, g, v) = one;
             if j < zero_cost {
                 run += j;
                 rate += r;
                 gain += g;
-                levels[i] = if c < 0 { -(v as i32) } else { v as i32 };
+                levels[i & 1023] = if c < 0 { -(v as i32) } else { v as i32 };
                 cache[pos] = ENERGY[token(v)];
                 check = 1;
                 continue;
@@ -165,7 +188,7 @@ pub fn quantize(
         }
         run += zero_cost;
         rate += zero_rate;
-        levels[i] = 0;
+        levels[i & 1023] = 0;
         cache[pos] = 0;
         check = 0;
     }
