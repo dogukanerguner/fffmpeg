@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-31
 
 - **Exact cuts at about the speed of a copy**: `-c:v smart` with `-ss` / `-to` / `-t` copies an H.264 stream bit for bit and encodes only the pictures
   between the start and the next keyframe, and the few at the end that need it. Cutting 5 minutes out of a 10-minute and a 60-minute 1080p file took 0.95 s and 0.91 s, where ffmpeg with libx264 (medium, CRF 18) took 223 s and 102 s.

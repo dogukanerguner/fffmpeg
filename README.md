@@ -19,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.0**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.1**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.
@@ -96,6 +96,8 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 
 ### Things ffmpeg does not have
 
+* **`-c:v smart`** — exact cuts of H.264 that copy every picture they can and encode only
+  those at the ends ([how it works](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart)).
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
   transcoded to, without creating any file.
 * **`-chunks N|auto`** — chunk-parallel encoding. The video is cut into chunks that are
