@@ -6202,6 +6202,17 @@ fn run_plan(
                             )));
                         }
                         let inp = &inputs[file];
+                        if o.fo.get_for("r", st.ident).is_some() || inp.opts.get("r").is_some() {
+                            return Err(Error::arg(format!(
+                                "{label} -r does not go with -c:v smart, which keeps the times of the pictures."
+                            )));
+                        }
+                        if inp.format.name == "concat" {
+                            return Err(Error::arg(format!(
+                                "{label} -c:v smart does not cut a concat list, whose files may be coded differently; cut \
+                                 the files one by one, or name an encoder."
+                            )));
+                        }
                         let window = crate::smart::Window::new(inp.seeking, inp.cut_us, inp.end_us, o.ss_us, o.end_us);
                         let options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
                         let cut = crate::smart::SmartCut::new(&src.params, src.time_base, options, window, label)?;

@@ -290,6 +290,11 @@ fn other_streams_and_options_are_refused() {
     let o = run(FFFMPEG, &["-hide_banner", "-y", "-ss", "0.3", "-i", &src, "-c:v", "smart", &out]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("-c:v smart"), "{}", String::from_utf8_lossy(&o.stderr));
+    let list = d.path("l.txt");
+    let h264 = source(&d, "h.mp4", &[], false);
+    std::fs::write(&list, "file h.mp4\nfile h.mp4\n").unwrap();
+    let o = run(FFFMPEG, &["-hide_banner", "-y", "-f", "concat", "-i", &list, "-c:v", "smart", &out]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("concat list"), "{h264}");
     let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-vf", "hflip", "-c:v", "smart", &out]);
     assert!(!o.status.success());
 }
