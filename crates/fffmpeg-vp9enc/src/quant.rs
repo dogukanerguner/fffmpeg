@@ -39,11 +39,13 @@ pub struct Quantizer {
     pub step: [i32; 2],
     /// 2^24 / step
     inverse: [u32; 2],
+    /// The largest level whose coefficient has 16 bits.
+    most: [u32; 2],
 }
 
 impl Quantizer {
     pub fn new(step: [i32; 2]) -> Quantizer {
-        Quantizer { step, inverse: step.map(|s| ((1u32 << 24) / s as u32) + 1) }
+        Quantizer { step, inverse: step.map(|s| ((1u32 << 24) / s as u32) + 1), most: step.map(|s| 32767 / s as u32) }
     }
 }
 
@@ -71,6 +73,7 @@ pub fn quantize(
     ctx: usize,
     q: &Quantizer,
     lambda: Lambda,
+    deep: bool,
 ) -> Coded {
     let n = 16 << (2 * tx);
     let coefs = &coefs[..n];
@@ -126,6 +129,7 @@ pub fn quantize(
         if m as i32 > half[k] {
             // rounded to the nearest
             let x = ((((m as u64) << large) + (step >> 1) as u64) * q.inverse[k] as u64 >> 24) as u32;
+            let x = if deep { x } else { x.min(q.most[k] << large) };
             let square = (m as i64 * m as i64) << dist;
             for v in [x, x.wrapping_sub(1)] {
                 if v == 0 || v > x {

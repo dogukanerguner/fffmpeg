@@ -18,6 +18,8 @@ pub mod inter;
 pub mod intra;
 pub mod loopfilter;
 pub mod mvpred;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod parse;
 pub mod picture;
 pub mod pixel;

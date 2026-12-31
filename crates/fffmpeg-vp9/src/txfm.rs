@@ -10,6 +10,40 @@ pub trait Lane: Copy {
     fn zero() -> Self;
     fn load(from: &[i32]) -> Self;
     fn store(self, to: &mut [i32]);
+    /// From numbers of 16 bits.
+    #[inline(always)]
+    fn load_short(from: &[i16]) -> Self {
+        let mut lane = [0i32; 8];
+        lane[..Self::N].iter_mut().zip(&from[..Self::N]).for_each(|(l, r)| *l = *r as i32);
+        Self::load(&lane)
+    }
+    /// Times a power of two; a negative one divides and rounds.
+    fn shift(self, left: i32) -> Self;
+    /// Rows to columns of `N` by `N` numbers.
+    #[inline(always)]
+    fn turn(v: &mut [Self]) {
+        let mut lanes = [[0i32; 8]; 8];
+        for (v, l) in v.iter().zip(&mut lanes) {
+            v.store(l);
+        }
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = Self::load(&lanes.map(|l| l[i]));
+        }
+    }
+    /// Adds this, divided by `1 << shift`, to `N` samples.
+    ///
+    /// # Safety
+    /// They are there and the caller's alone.
+    #[inline(always)]
+    unsafe fn add_to<P: Pixel>(self, to: *mut P, shift: u32, max: i32) {
+        let mut lane = [0i32; 8];
+        self.shift(-(shift as i32)).store(&mut lane);
+        // SAFETY: by the caller.
+        let to = unsafe { std::slice::from_raw_parts_mut(to, Self::N) };
+        for (d, r) in to.iter_mut().zip(&lane) {
+            *d = P::clip(d.int().wrapping_add(*r), max);
+        }
+    }
     fn add(self, o: Self) -> Self;
     fn sub(self, o: Self) -> Self;
     fn neg(self) -> Self;
@@ -43,6 +77,13 @@ macro_rules! lane {
             #[inline(always)]
             fn store(self, to: &mut [i32]) {
                 *to.first_chunk_mut().unwrap() = self.0;
+            }
+            #[inline(always)]
+            fn shift(mut self, left: i32) -> Self {
+                for v in &mut self.0 {
+                    *v = if left >= 0 { *v << left } else { v.wrapping_add(1 << (-left - 1)) >> -left };
+                }
+                self
             }
             #[inline(always)]
             fn add(mut self, o: Self) -> Self {
@@ -125,6 +166,12 @@ lane!(
     i64
 );
 
+/// Eight at a time for samples of 8 bits.
+#[cfg(target_arch = "aarch64")]
+type Eight = crate::neon::Short;
+#[cfg(not(target_arch = "aarch64"))]
+type Eight = Narrow<8>;
+
 const SINPI: [i32; 4] = [5283, 9929, 13377, 15212];
 
 /// 8.7.1.6
@@ -178,34 +225,32 @@ fn inverse<L: Lane, P: Pixel, const N: usize>(
     row_f: impl Fn(&mut [L; N], usize),
     col_f: impl Fn(&mut [L; N], usize),
 ) {
-    let mut tmp = [0i32; 32 * 32];
+    // rows of `N` numbers, `L::N` in one
+    let mut tmp = [L::zero(); 32 * 32 / 4];
+    let wide = N / L::N;
     let mut v = [L::zero(); N];
     for at in (0..rows).step_by(L::N) {
         // `coefs` is stored column by column, so lanes are rows
         pass(coefs, at, cols, &mut v, &row_f);
-        for (j, x) in v.iter().enumerate() {
-            let mut lane = [0i32; 8];
-            x.store(&mut lane);
-            for (k, y) in lane[..L::N].iter().enumerate() {
-                tmp[(at + k) * N + j] = *y;
+        for (j, block) in v.chunks_exact_mut(L::N).enumerate() {
+            L::turn(block);
+            for (k, y) in block.iter().enumerate() {
+                tmp[(at + k) * wide + j] = *y;
             }
         }
     }
     for c in 0..cols {
         coefs[c * N..c * N + rows].fill(0);
     }
-    let round = 1 << (shift - 1);
     let rows = rows.next_multiple_of(L::N);
     for at in (0..N).step_by(L::N) {
-        pass(&tmp, at, rows, &mut v, &col_f);
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = if i < rows { tmp[i * wide + at / L::N] } else { L::zero() };
+        }
+        col_f(&mut v, rows);
         for (i, x) in v.iter().enumerate() {
-            let mut lane = [0i32; 8];
-            x.store(&mut lane);
             // SAFETY: the caller's block has `N` rows of `N` samples.
-            let to = unsafe { std::slice::from_raw_parts_mut(dst.add(i * stride + at), L::N) };
-            for (d, r) in to.iter_mut().zip(&lane) {
-                *d = P::clip(d.int() + (r.wrapping_add(round) >> shift), max);
-            }
+            unsafe { x.add_to(dst.add(i * stride + at), shift, max) };
         }
     }
 }
@@ -245,7 +290,7 @@ pub unsafe fn inverse_add<P: Pixel>(
     if P::DEEP {
         typed::<Deep<4>, Deep<8>, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     } else {
-        typed::<Narrow<4>, Narrow<8>, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
+        typed::<Narrow<4>, Eight, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     }
 }
 
@@ -351,44 +396,38 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
     fn two_d<L: Lane, const N: usize>(
         residual: &[i16],
         coefs: &mut [i32],
-        up: u32,
-        mid: u32,
-        down: u32,
+        up: i32,
+        mid: i32,
+        down: i32,
         col_f: impl Fn(&mut [L; N]),
         row_f: impl Fn(&mut [L; N]),
     ) {
-        let mut tmp = [0i32; 32 * 32];
+        let mut tmp = [L::zero(); 32 * 32 / 4];
+        let wide = N / L::N;
         let mut v = [L::zero(); N];
-        let half = (1 << mid) >> 1;
         for at in (0..N).step_by(L::N) {
             for (i, v) in v.iter_mut().enumerate() {
-                let mut lane = [0i32; 8];
-                for (l, r) in lane[..L::N].iter_mut().zip(&residual[i * N + at..]) {
-                    *l = (*r as i32) << up;
-                }
-                *v = L::load(&lane);
+                *v = L::load_short(&residual[i * N + at..]).shift(up);
             }
             col_f(&mut v);
             // turned, for the rows
-            for (i, v) in v.iter().enumerate() {
-                let mut lane = [0i32; 8];
-                v.store(&mut lane);
-                for (k, l) in lane[..L::N].iter().enumerate() {
-                    tmp[(at + k) * N + i] = (*l + half) >> mid;
+            for (j, block) in v.chunks_exact_mut(L::N).enumerate() {
+                L::turn(block);
+                for (k, y) in block.iter().enumerate() {
+                    tmp[(at + k) * wide + j] = if mid < 0 { y.shift(mid) } else { *y };
                 }
             }
         }
-        let round = (1 << down) >> 1;
         for at in (0..N).step_by(L::N) {
             for (j, v) in v.iter_mut().enumerate() {
-                *v = L::load(&tmp[j * N + at..]);
+                *v = tmp[j * wide + at / L::N];
             }
             row_f(&mut v);
-            for (j, v) in v.iter().enumerate() {
-                let mut lane = [0i32; 8];
-                v.store(&mut lane);
-                for (k, l) in lane[..L::N].iter().enumerate() {
-                    coefs[(at + k) * N + j] = (*l + round) >> down;
+            for (j, block) in v.chunks_exact_mut(L::N).enumerate() {
+                L::turn(block);
+                for (k, y) in block.iter().enumerate() {
+                    let y = if down < 0 { y.shift(down) } else { *y };
+                    y.store(&mut coefs[(at + k) * N + j * L::N..]);
                 }
             }
         }
@@ -396,7 +435,7 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
     #[inline(always)]
     fn typed<L4: Lane, L8: Lane>(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize) {
         macro_rules! go {
-            ($l:ty, $n:literal, $up:literal, $mid:literal, $down:literal, $dct:expr, $adst:expr) => {
+            ($l:ty, $n:literal, $up:expr, $mid:expr, $down:expr, $dct:expr, $adst:expr) => {
                 match tx_type {
                     0 => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $dct, $dct),
                     1 => two_d::<$l, $n>(residual, coefs, $up, $mid, $down, $adst, $dct),
@@ -406,16 +445,16 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
             };
         }
         match tx {
-            0 => go!(L4, 4, 4, 0, 2, fdct4, fadst4),
-            1 => go!(L8, 8, 3, 0, 2, fdct8, fadst8),
-            2 => go!(L8, 16, 2, 2, 0, fdct16, fadst16),
-            _ => two_d::<L8, 32>(residual, coefs, 2, 4, 0, fdct32, fdct32),
+            0 => go!(L4, 4, 4, 0, -2, fdct4, fadst4),
+            1 => go!(L8, 8, 2, 0, -1, fdct8, fadst8),
+            2 => go!(L8, 16, 2, -2, 0, fdct16, fadst16),
+            _ => two_d::<L8, 32>(residual, coefs, 2, -4, 0, fdct32, fdct32),
         }
     }
     if deep {
         typed::<Deep<4>, Deep<8>>(residual, coefs, tx, tx_type)
     } else {
-        typed::<Narrow<4>, Narrow<8>>(residual, coefs, tx, tx_type)
+        typed::<Narrow<4>, Eight>(residual, coefs, tx, tx_type)
     }
 }
 

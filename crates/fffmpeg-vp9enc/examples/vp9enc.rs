@@ -106,6 +106,7 @@ fn main() {
         for l in &e.log {
             println!("{l:?}");
         }
+        e.rate.log.iter().for_each(|l| println!("{l:?}"));
     }
     println!("{count} frames, {bytes} bytes, {:.2} s", start.elapsed().as_secs_f64());
 }

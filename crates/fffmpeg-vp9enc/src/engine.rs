@@ -119,7 +119,7 @@ pub struct Engine<P: Pixel> {
     since_key: usize,
     slots: Slots,
     look: Look,
-    rate: Rate,
+    pub rate: Rate,
     /// Where the costs of a first pass go.
     pub collect: Option<std::io::BufWriter<std::fs::File>>,
     /// Frames for the next packet.

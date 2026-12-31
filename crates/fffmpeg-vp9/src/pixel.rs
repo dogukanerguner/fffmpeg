@@ -46,9 +46,14 @@ impl Pixel for u8 {
         f: &[i16; 8],
         _: i32,
     ) {
+        #[cfg(target_arch = "aarch64")]
+        if N >= 8 {
+            // SAFETY: by the caller.
+            return unsafe { crate::neon::taps::<N, AVERAGE>(src, step, dst, f) };
+        }
         // With 128 taken from the samples, no sum of products leaves 16 bits; the taps add up to
         // 128, so that it is added again to the result.
-        let mut sum = [64i16; N];
+        let mut sum = [0i16; N];
         for t in 0..8 {
             // SAFETY: by the caller.
             let s = unsafe { *src.add(t * step).cast::<[u8; N]>() };
@@ -58,7 +63,7 @@ impl Pixel for u8 {
         }
         let mut out = [0u8; N];
         for i in 0..N {
-            out[i] = ((sum[i] >> 7).clamp(-128, 127) + 128) as u8;
+            out[i] = ((sum[i].wrapping_add(64) >> 7).clamp(-128, 127) + 128) as u8;
         }
         // SAFETY: by the caller.
         unsafe {
@@ -95,7 +100,7 @@ impl Pixel for u16 {
         f: &[i16; 8],
         max: i32,
     ) {
-        let mut sum = [64i32; N];
+        let mut sum = [0i32; N];
         for t in 0..8 {
             // SAFETY: by the caller.
             let s = unsafe { *src.add(t * step).cast::<[u16; N]>() };
@@ -105,7 +110,7 @@ impl Pixel for u16 {
         }
         let mut out = [0u16; N];
         for i in 0..N {
-            out[i] = (sum[i] >> 7).clamp(0, max) as u16;
+            out[i] = ((sum[i] + 64) >> 7).clamp(0, max) as u16;
         }
         // SAFETY: by the caller.
         unsafe {

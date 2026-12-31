@@ -481,7 +481,7 @@ impl<P: Pixel> Searcher<P> {
         } else {
             let q = &f.quant[b.segment as usize][(plane > 0) as usize];
             let l = f.lambda[b.segment as usize];
-            quantize(&mut self.work, &c[..], tx as usize, tx_type, f.costs, table, ctx, q, l)
+            quantize(&mut self.work, &c[..], tx as usize, tx_type, f.costs, table, ctx, q, l, P::DEEP)
         };
         self.trial.counts.push(c.count as u16);
         self.trial.levels.extend_from_slice(&self.work.levels[..c.count]);
