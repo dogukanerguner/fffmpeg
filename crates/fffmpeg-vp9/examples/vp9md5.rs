@@ -20,6 +20,11 @@ fn main() {
         match dec.receive_frame() {
             Ok(Frame::Video(f)) => {
                 n += 1;
+                if let Ok(to) = std::env::var("VP9_DUMP") {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(to).unwrap();
+                    file.write_all(&f.to_packed_bytes()).unwrap();
+                }
                 if !quiet {
                     let md5 = fffmpeg_formats::hash::md5(&f.to_packed_bytes());
                     let hex: String = md5.iter().map(|b| format!("{b:02x}")).collect();

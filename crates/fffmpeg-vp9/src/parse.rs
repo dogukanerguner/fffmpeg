@@ -166,14 +166,17 @@ pub fn parse_tile(
     // SAFETY: the columns of a tile are written by its parser only, and tiles above each other are
     // parsed one after the other.
     unsafe {
-        let end = if cols.1 == h.mi_cols() { f.above.partition.len() } else { cols.1 };
-        let n = end - cols.0;
-        for (i, a) in f.above.nonzero.iter().enumerate() {
-            let sub = if i > 0 { h.format.sub_x } else { 0 };
-            a.ptr().add(2 * cols.0 >> sub).write_bytes(0, 2 * n >> sub);
+        // (tiles go on with the contexts of those above them)
+        if tile_row == 0 {
+            let end = if cols.1 == h.mi_cols() { f.above.partition.len() } else { cols.1 };
+            let n = end - cols.0;
+            for (i, a) in f.above.nonzero.iter().enumerate() {
+                let sub = if i > 0 { h.format.sub_x } else { 0 };
+                a.ptr().add(2 * cols.0 >> sub).write_bytes(0, 2 * n >> sub);
+            }
+            f.above.partition.ptr().add(cols.0).write_bytes(0, n);
+            f.above.seg_pred.ptr().add(cols.0).write_bytes(0, n);
         }
-        f.above.partition.ptr().add(cols.0).write_bytes(0, n);
-        f.above.seg_pred.ptr().add(cols.0).write_bytes(0, n);
         for row in (rows.0..rows.1).step_by(8) {
             p.left = Left::default();
             let start = Start { blocks: p.out.blocks.len(), counts: p.out.counts.len(), coefs: p.out.coefs.len() };
