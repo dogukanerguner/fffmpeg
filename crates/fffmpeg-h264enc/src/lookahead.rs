@@ -174,7 +174,7 @@ impl LowRes {
 fn aq_offset(energy: f32) -> f32 {
     const FLAT: f32 = 1.9;
     const GRAIN: f32 = 4.7;
-    const BOOST: f32 = 3.0;
+    const BOOST: f32 = 3.3;
     let grain = (energy - FLAT).clamp(0.0, 1.0) * (GRAIN - energy).clamp(0.0, 1.0);
     (0.8 * (energy.max(FLAT) - 6.4) - BOOST * grain).clamp(-12.0, 8.0)
 }

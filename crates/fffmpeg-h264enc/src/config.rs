@@ -674,7 +674,8 @@ impl Params {
             qmin: -qp_bd,
             qmax: 51,
             ip_factor: 1.4,
-            pb_factor: 1.4,
+            // (measured: with the slower presets it costs camera clips more than it gains)
+            pb_factor: if pi < 5 { 1.4 } else { 1.3 },
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
@@ -731,10 +732,12 @@ impl Params {
             // Without psychovisual tuning small residuals count for what they are.
             skip_bias: if !psy && pi >= 3 { 26 } else { 16 },
             skip_bits: match pi {
-                0..=2 => 0,
+                0 | 1 => 0,
+                2 => 80,
+                3 => 30,
                 _ => 40,
             },
-            skip_gain: if psy { 16 } else { 32 },
+            skip_gain: 32,
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
