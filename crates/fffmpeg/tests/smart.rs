@@ -550,3 +550,104 @@ fn filters_on_a_part_of_the_time_leave_the_rest() {
         assert!(!o.status.success() && !std::path::Path::new(&gone).exists(), "{filter}");
     }
 }
+
+/// Take the VUI out of the SPS in the record of an MP4 file (Main profile): the stream then says nothing
+/// about how many pictures wait for others, as VideoToolbox's do not.
+fn without_vui(file: &str) {
+    let mut d = std::fs::read(file).unwrap();
+    let at = d.windows(4).position(|w| w == b"avcC").unwrap() + 4 + 6;
+    let len = u16::from_be_bytes([d[at], d[at + 1]]) as usize;
+    let sps = &mut d[at + 2..at + 2 + len];
+    let bits: Vec<bool> = sps.iter().flat_map(|b| (0..8).map(move |i| b >> (7 - i) & 1 == 1)).collect();
+    let mut p = 32; // header, profile, constraints, level
+    let ue = |p: &mut usize| {
+        let zeros = bits[*p..].iter().take_while(|b| !**b).count();
+        let v = bits[*p + zeros..*p + 2 * zeros + 1].iter().fold(0usize, |v, b| v << 1 | *b as usize) - 1;
+        *p += 2 * zeros + 1;
+        v
+    };
+    ue(&mut p);
+    ue(&mut p);
+    assert_eq!(ue(&mut p), 0, "picture order count type");
+    (0..2).for_each(|_| _ = ue(&mut p));
+    p += 1;
+    (0..2).for_each(|_| _ = ue(&mut p));
+    assert!(bits[p]);
+    p += 2;
+    p += 1;
+    if bits[p - 1] {
+        (0..4).for_each(|_| _ = ue(&mut p));
+    }
+    assert!(bits[p], "the VUI is there");
+    // no VUI, stop bit, zeros
+    for i in p..len * 8 {
+        let mask = 0x80u8 >> (i % 8);
+        sps[i / 8] = if i == p + 1 { sps[i / 8] | mask } else { sps[i / 8] & !mask };
+    }
+    std::fs::write(file, d).unwrap();
+}
+
+#[test]
+fn a_source_that_does_not_say_its_reorder_depth_loses_no_pictures() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("silent");
+    // order count type 0 without a B picture, and with them
+    for (name, bias) in [("p.mp4", "bframes=1:b-bias=-100"), ("b.mp4", "bframes=3")] {
+        let src = source(&d, name, &["-profile:v", "main", "-g", "24", "-x264-params", bias], false);
+        without_vui(&src);
+        let all = pictures(&src);
+        assert_eq!(all.len(), 120);
+        // with copies first, in the middle and last, and with new pictures first
+        for (ss, t) in [("0", 120), ("0.4", 110)] {
+            for on in ["lt(t,0.3)", "between(t,1.2,1.5)", "gt(t,3.9)", "between(t,1.2,1.3)+between(t,3,3.1)"] {
+                let out = d.path("o.mp4");
+                let filter = format!("negate=enable='{on}'");
+                ok(FFFMPEG, &["-v", "error", "-y", "-ss", ss, "-i", &src, "-c:v", "smart", "-vf", &filter, &out]);
+                let got = pictures(&out);
+                assert_eq!(got.len(), t, "{name} from {ss}, {on}");
+                assert_eq!(own_pictures(&out), got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "{name} {on}");
+            }
+        }
+        // copies first, new pictures at the tail
+        cut(&d, &src, 0.0, 3.6, "tail.mp4");
+        cut(&d, &src, 0.96, 4.44, "tail.mp4");
+    }
+}
+
+#[test]
+fn a_plain_list_keeps_the_parameter_sets_of_every_file() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("plain-list");
+    let a = source(&d, "a.mp4", &["-bf", "0", "-g", "24"], false);
+    let b = source(&d, "b.mp4", &["-bf", "2", "-g", "24", "-refs", "4", "-x264-params", "weightp=0:cabac=0"], false);
+    let ts = d.path("b.ts");
+    ffmpeg(&["-i", &b, "-c", "copy", &ts]);
+    let md5 = |f: &str| pictures(f).into_iter().map(|p| p.1).collect::<Vec<_>>();
+    let packets = |f: &str| {
+        let a = ["-v", "error", "-show_packets", "-show_data_hash", "md5", "-show_entries", "packet=data_hash", f];
+        String::from_utf8_lossy(&ok("ffprobe", &a).stdout).into_owned()
+    };
+    let list = d.path("list.txt");
+    for files in [[&a, &b, &a], [&b, &a, &b], [&a, &a, &a], [&a, &ts, &a], [&ts, &a, &b]] {
+        let text: String = files.iter().map(|f| format!("file '{f}'\n")).collect();
+        std::fs::write(&list, text).unwrap();
+        let want: Vec<String> = files.iter().flat_map(|f| md5(f)).collect();
+        let decoded = d.path("d.mkv");
+        let input = ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list];
+        ok(FFFMPEG, &[&input[..], &["-fps_mode", "passthrough", "-c:v", "ffv1", &decoded]].concat());
+        assert_eq!(md5(&decoded), want, "decoded: {files:?}");
+        for ext in ["mp4", "mkv", "ts"] {
+            let (out, theirs) = (d.path(&format!("o.{ext}")), d.path(&format!("t.{ext}")));
+            ok(FFFMPEG, &[&input[..], &["-c", "copy", &out]].concat());
+            assert_eq!(md5(&out), want, "{ext}: {files:?}");
+            if !files.contains(&&ts) {
+                ffmpeg(&[&input[3..], &["-c", "copy", &theirs]].concat());
+                assert_eq!(packets(&out), packets(&theirs), "{ext}: {files:?}: ffmpeg's packets");
+            }
+        }
+    }
+}

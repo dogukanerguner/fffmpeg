@@ -48,6 +48,7 @@ fn sets_of(codec: CodecId, extradata: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
         CodecId::Hevc => hevc_sets(extradata),
         _ => None,
     }
+    .or(extradata.is_empty().then(|| (0, Vec::new())))
 }
 
 impl InBand {

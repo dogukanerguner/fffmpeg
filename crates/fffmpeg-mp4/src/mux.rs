@@ -174,6 +174,9 @@ struct MTrack {
     /// Codec configuration payload for the sample entry (avcC body, esds DSI, ...).
     config: Vec<u8>,
     config_ready: bool,
+    /// A packet brought parameter sets that the record does not have: from then on all stay in the packets,
+    /// as those of the record may have been replaced.
+    sets_change: bool,
     config_decided: bool,
     /// Incoming H.264 / HEVC packets are Annex B and get converted.
     annexb: bool,
@@ -626,11 +629,18 @@ impl Mp4Muxer {
                         Self::config_from_nals(t, &nals, hevc);
                     }
                     let known = Self::config_sets(t, hevc);
+                    let is_ps = |nal: &[u8]| {
+                        if hevc {
+                            matches!((nal[0] >> 1) & 0x3f, 32..=34)
+                        } else {
+                            matches!(nal[0] & 0x1f, 7 | 8)
+                        }
+                    };
+                    let stored = |nal: &[u8]| known.iter().any(|k| k.as_slice() == nal);
+                    t.sets_change |= nals.iter().any(|n| is_ps(n) && !stored(n));
                     let mut out = Vec::with_capacity(data.len() + 8);
                     for nal in nals {
-                        let is_ps =
-                            if hevc { matches!((nal[0] >> 1) & 0x3f, 32..=34) } else { matches!(nal[0] & 0x1f, 7 | 8) };
-                        if is_ps && known.iter().any(|k| k.as_slice() == nal) {
+                        if !t.sets_change && is_ps(nal) && stored(nal) {
                             continue;
                         }
                         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -2867,6 +2877,7 @@ impl Muxer for Mp4Muxer {
                 track_id: self.tracks.len() as u32 + 1,
                 config: Vec::new(),
                 config_ready: !lazy,
+                sets_change: false,
                 config_decided: false,
                 annexb: false,
                 pcm_frame: fixed.unwrap_or(0),
