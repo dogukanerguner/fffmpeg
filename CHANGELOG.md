@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Exact cuts at about the speed of a copy**: `-c:v smart` with `-ss` / `-to` / `-t` copies an H.264 stream bit for bit and encodes only the pictures
+  between the start and the next keyframe, and the few at the end that need it. @@SPEED@@
+  The pictures coded anew are not lossless: @@QUALITY@@
+
 ## 1.0.0 — 2026-12-30
 
 The first version called 1.0: the README's status section says where FFFmpeg is ahead of ffmpeg, level with it, behind it, and what is missing.

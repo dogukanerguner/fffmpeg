@@ -23,6 +23,12 @@ This list is long on purpose.
   HEVC (unless `-c:v hevc` is given before `-i`), AV1 where the Mac has a decoder for it (unless `-c:v libdav1d` or `av1`) and
   ProRes use VideoToolbox; the "Stream mapping" lines name the decoder. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
+* `-c:v smart` (exact cuts that copy what they can) knows H.264 only, and copies from IDR pictures only. Encoded as a whole, with a message, are
+  interlaced and monochrome streams, and MP4 files whose NAL unit lengths do not have 4 bytes. Streams with open
+  groups of pictures are encoded up to the next IDR picture, which may be the whole cut. Refused are streams with intra refresh when `-ss` is in front of `-i`,
+  bit depths other than 8 and 10, lists of `-f concat`, filters, `-r` and `-frames`. When the parameter sets of the source change on the way (two
+  recordings behind one another), ffmpeg plays the cut correctly but our own decoder can lose pictures behind the change, as it does with
+  the source.
 * Two-pass rate control for encoders other than libx264, our own H.264 encoder, `mpeg1video` and `mpeg2video`.
 
 **Known differences from the ffmpeg command line**

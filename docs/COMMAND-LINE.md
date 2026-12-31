@@ -388,6 +388,30 @@ it to about 100 frames/s). Unlike ffmpeg, a connection that is reset or times ou
 with exit status 1 after what arrived has been written. Unix sockets are not available on Windows.
 Sockets have only been run on macOS so far.
 
+#### Exact cuts without encoding everything (`-c:v smart`)
+
+```sh
+fffmpeg -ss 1:23.4 -to 4:56.7 -i in.mp4 -c:v smart -c:a copy out.mp4
+```
+
+An H.264 stream can only be copied from a keyframe on, so `-c copy` starts too early and an exact cut has
+to encode the whole part. `-c:v smart` is as exact as an encode but copies every group of pictures it can. It decodes and encodes,
+with `libfffh264`, only the pictures between the start and the next keyframe, and the last few where a B picture in front
+of the end needs one behind it. ffmpeg has no counterpart.
+
+* The pictures and times are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Copied pictures are the source's, bit for bit. **The pictures
+  coded anew are not lossless**: @@QUALITY@@
+  `-crf` (default 13) and `-preset` (default `faster`) apply to them; `-bf` and `-g` are ignored.
+* The log says what was done: `smart cut: 645 pictures copied (…), 87 coded anew in 2 parts (…)`.
+* @@SPEED@@
+* The new pictures have parameter sets of their own beside the source's. Where the stream goes from one encoder to the other, the packet
+  has the sets in front of its slices; nothing else in a copied packet changes. The results were decoded with ffmpeg (software and
+  VideoToolbox), with AVFoundation, which QuickTime Player uses, and with our own decoder. Browsers, televisions and set-top players have not been tried.
+* Input: H.264 in progressive frames, 8 or 10 bits, 4:2:0, 4:2:2 or 4:4:4, from MP4, MOV, Matroska, FLV or MPEG-TS. Output: MP4, MOV,
+  Matroska, MPEG-TS and FLV were checked over all test streams; HLS, DASH, segments, AVI, NUT and raw H.264 with one stream each.
+* Sound is a stream of its own: `-c:a copy` cuts at the audio packet, as in ffmpeg.
+* Streams that cannot be copied are encoded as a whole, with a message; see [Known limitations](LIMITATIONS.md).
+
 #### H.264 encoding with libx264
 
 When libx264 is installed at build time (`brew install x264`, `apt install libx264-dev`),
