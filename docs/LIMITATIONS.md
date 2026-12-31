@@ -75,6 +75,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Missing encoders that scripts ask for by name**: `libvpx` (VP8),
   `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
+* **VP9 encoder** (`libfffvp9`, also as `libvpx-vp9`): no buffer model (`-maxrate`, `-minrate` and `-bufsize` only warn), no 4:2:2 or 4:4:4 (they are converted, with a warning), no 12 bits,
+  no pictures of changing size, no noise filter for the hidden pictures, and nothing of its own for screen content. Of motion graphics at high CRF it keeps less structure in dark, flat areas than libvpx. On
+  x86-64 neither it nor the decoder has vector code beyond what the compiler makes, and their speed there has not been measured.
+* **VP9 decoder**: about 1.5 times ffmpeg's processor time (one 1080p clip, one thread, Apple M5). A damaged picture is an error; nothing is concealed.
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
   is written); ffmpeg fails with "muxer does not support non seekable output".
 * **Log lines**: error messages, exit statuses, the `-progress` block and the final status line follow
