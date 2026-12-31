@@ -216,6 +216,23 @@ impl AvcConfig {
     }
 }
 
+/// The parameter sets of an `hvcC` record, and the bytes of the NAL unit lengths.
+pub fn hevc_sets(extradata: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
+    let be16 = |i: usize| Some(u16::from_be_bytes([*extradata.get(i)?, *extradata.get(i + 1)?]) as usize);
+    let mut sets = Vec::new();
+    let mut i = 23;
+    for _ in 0..*extradata.get(22)? {
+        let count = be16(i + 1)?;
+        i += 3;
+        for _ in 0..count {
+            let len = be16(i)?;
+            sets.push(extradata.get(i + 2..i + 2 + len)?.to_vec());
+            i += 2 + len;
+        }
+    }
+    Some(((extradata[21] & 3) as usize + 1, sets))
+}
+
 /// Remove emulation prevention bytes (`00 00 03` → `00 00`) from a NAL payload.
 pub fn unescape_rbsp(nal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal.len());

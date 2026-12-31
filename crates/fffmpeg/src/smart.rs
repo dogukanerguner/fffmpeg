@@ -33,7 +33,8 @@ use fffmpeg_core::rational::rescale;
 use fffmpeg_core::traits::{Decoder, Encoder, EncoderConfig};
 use fffmpeg_core::{CodecId, CodecParameters, Error, Frame, Options, Packet, PixelFormat, Rational, Result};
 use fffmpeg_h264::probe::{Arrival, Sets};
-use fffmpeg_h264::renumber::{Renumber, Room};
+use fffmpeg_h264::ps::Sps;
+use fffmpeg_h264::renumber::{with_room, Renumber, Room};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
@@ -331,7 +332,7 @@ pub struct SmartCut {
     label: String,
 }
 
-fn pix_fmt_of(sps: &fffmpeg_h264::ps::Sps) -> Option<PixelFormat> {
+fn pix_fmt_of(sps: &Sps) -> Option<PixelFormat> {
     Some(match (sps.format.chroma, sps.format.depth) {
         // (what the decoder hands out for monochrome)
         (0, 8) => PixelFormat::Yuv420p,
@@ -454,7 +455,7 @@ impl SmartCut {
             no_copy = Some(String::from("the stream is monochrome, which libfffh264 does not write"));
         }
         let joined = place.is_some();
-        let Place { own_ids: given_ids, renumber, idr_count, last_idr, room } = place.unwrap_or_default();
+        let Place { own_ids: given_ids, mut renumber, idr_count, last_idr, mut room } = place.unwrap_or_default();
         let own_ids = match sets.free_ids() {
             _ if joined => given_ids,
             Some(ids) if no_copy.is_none() => ids,
@@ -498,6 +499,15 @@ impl SmartCut {
                 };
                 (a.0.max(r), a.1.max(d))
             });
+            // The new pictures' sets say how many pictures wait. Where the source's leave it out,
+            // ffmpeg starts without a delay and loses pictures when a later set brings one: so
+            // the source's sets say what holds without a word (E.2.1) as well.
+            let silent = |s: &Sps| (!s.bitstream_restriction && s.poc_type != 2) || s.num_reorder_frames != reorder;
+            if !joined && no_copy.is_none() && sets.all_sps().any(silent) {
+                let level = sets.all_sps().map(|s| s.level_idc as u8).max().unwrap_or(0);
+                room = Some(Room { reorder, frames: dpb, level });
+                renumber = Some(Renumber::default().with_room(room));
+            }
             let signal = match sps.signal {
                 None => String::from("0"),
                 Some((f, r, None)) => format!("{f}:{}", r as u8),
@@ -584,6 +594,9 @@ impl SmartCut {
             (Some(src), None) => {
                 let mut all = src.clone();
                 all.nal_length_size = 4;
+                if let Some(r) = room.filter(|_| !joined) {
+                    all.sps = all.sps.iter().map(|n| with_room(n, r)).collect::<Result<_>>()?;
+                }
                 all.sps.extend(own.sps.iter().cloned());
                 all.pps.extend(own.pps.iter().cloned());
                 all.to_avcc_full()

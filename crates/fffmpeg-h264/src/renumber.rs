@@ -169,6 +169,7 @@ pub fn with_room(nal: &[u8], room: Room) -> Result<Vec<u8>> {
 }
 
 /// What the numbers of a stream's sets become.
+#[derive(Default)]
 pub struct Renumber {
     sps: BTreeMap<u32, (u32, Sps)>,
     pps: BTreeMap<u32, (u32, Pps)>,
@@ -208,6 +209,13 @@ impl Renumber {
     /// A NAL unit of the stream with the new numbers. `None`: it goes (a message that is about
     /// a set by its number and nothing else).
     pub fn nal(&self, nal: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.keeps_numbers() {
+            // (also sets that the stream brings only later)
+            return Ok(Some(match (nal.first().map_or(0, |b| b & 0x1f), self.room) {
+                (7, Some(r)) => with_room(nal, r)?,
+                _ => nal.to_vec(),
+            }));
+        }
         let unknown = || Error::invalid("H.264: a slice or set names a parameter set that is not known");
         Ok(Some(match nal.first().map_or(0, |b| b & 0x1f) {
             7 => {
@@ -218,7 +226,6 @@ impl Renumber {
                     None => nal,
                 }
             }
-            _ if self.keeps_numbers() => nal.to_vec(),
             8 => {
                 let (id, sps) = crate::probe::pps_ids(nal).ok_or_else(unknown)?;
                 let (id, sps) = (self.pps.get(&id).ok_or_else(unknown)?, self.sps.get(&sps).ok_or_else(unknown)?);

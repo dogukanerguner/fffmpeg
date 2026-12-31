@@ -10,10 +10,11 @@
 //! ```
 //! All files must have the same streams (same codecs, in the same order), exactly as
 //! with ffmpeg. Relative paths are resolved against the directory of the list file.
+use fffmpeg_core::h26x::{annexb_nals, hevc_sets, is_annexb, length_prefixed_nals, AvcConfig};
 use fffmpeg_core::rational::parse_time;
 use fffmpeg_core::registry::ProbeData;
 use fffmpeg_core::traits::{Demuxer, Part};
-use fffmpeg_core::{rescale, Error, Input, MediaType, Metadata, Options, Packet, Rational, Result, Stream};
+use fffmpeg_core::{rescale, CodecId, Error, Input, MediaType, Metadata, Options, Packet, Rational, Result, Stream};
 use std::path::Path;
 
 struct Entry {
@@ -23,7 +24,99 @@ struct Entry {
     outpoint_us: Option<i64>,
 }
 
+/// Parameter sets that go into the packets of an entry: the joined stream has one record, that
+/// of the first file, and the sets of the others would be lost with their files.
+struct InBand {
+    hevc: bool,
+    /// Bytes of the NAL unit lengths (0: start codes) in the file, and in the joined stream.
+    from: usize,
+    to: usize,
+    sets: Vec<Vec<u8>>,
+    /// The first keyframe of the entry has not been seen.
+    fresh: bool,
+}
+
+/// NAL unit lengths and sets as `extradata` has them.
+fn sets_of(codec: CodecId, extradata: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
+    if is_annexb(extradata) {
+        return Some((0, annexb_nals(extradata).into_iter().map(<[u8]>::to_vec).collect()));
+    }
+    match codec {
+        CodecId::H264 => {
+            AvcConfig::parse(extradata).ok().map(|c| (c.nal_length_size, c.sps.into_iter().chain(c.pps).collect()))
+        }
+        CodecId::Hevc => hevc_sets(extradata),
+        _ => None,
+    }
+}
+
+impl InBand {
+    /// `differ`: some file of the list has other sets than the first.
+    fn new(first: &Stream, own: &Stream, differ: bool) -> Option<InBand> {
+        let codec = own.params.codec_id;
+        if first.params.codec_id != codec {
+            return None;
+        }
+        let (to, _) = sets_of(codec, &first.params.extradata)?;
+        let (from, sets) = sets_of(codec, &own.params.extradata)?;
+        // ffmpeg puts the sets of every H.264 file with a record in the packets, and leaves HEVC alone:
+        // there they are added only where something is wrong without them.
+        let wanted = match codec {
+            CodecId::H264 => from > 0,
+            _ => differ,
+        };
+        (wanted || from != to).then_some(InBand { hevc: codec == CodecId::Hevc, from, to, sets, fresh: true })
+    }
+
+    fn convert(&mut self, p: &mut Packet) {
+        let nals = match self.from {
+            0 => annexb_nals(&p.data),
+            n => match length_prefixed_nals(&p.data, n) {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+        };
+        let hevc = self.hevc;
+        let kind = |n: &[u8]| if hevc { n[0] >> 1 & 0x3f } else { n[0] & 0x1f };
+        let set = |k: u8| if hevc { (32..=34).contains(&k) } else { k == 7 || k == 8 };
+        // An IDR picture (H.264), or one that decoding may start at (HEVC).
+        let entry = |k: u8| if hevc { (16..=23).contains(&k) } else { k == 5 };
+        let slice = |k: u8| if hevc { k < 32 } else { (1..=5).contains(&k) };
+        let start = nals.iter().any(|n| entry(kind(n))) || self.fresh && p.key;
+        let add = start && !nals.iter().any(|n| set(kind(n)));
+        if !add && self.from == self.to {
+            self.fresh &= !start;
+            return;
+        }
+        // Right in front of the picture, as ffmpeg has it; but a buffering period needs its set (H.264
+        // D.2.2), and HEVC wants them in front of every message.
+        let at = nals.iter().position(|n| match kind(n) {
+            6 if !hevc => n.get(1) == Some(&0),
+            39 if hevc => true,
+            k => slice(k),
+        });
+        let mut out = Vec::with_capacity(p.data.len() + 128);
+        let mut put = |nal: &[u8]| {
+            match self.to {
+                0 => out.extend_from_slice(&[0, 0, 0, 1]),
+                n => out.extend_from_slice(&(nal.len() as u32).to_be_bytes()[4 - n..]),
+            }
+            out.extend_from_slice(nal);
+        };
+        for (i, nal) in nals.iter().enumerate() {
+            if add && Some(i) == at {
+                self.sets.iter().for_each(|s| put(s));
+            }
+            put(nal);
+        }
+        self.fresh &= !start;
+        p.data = out.into();
+    }
+}
+
 struct Open {
+    /// Per stream: what its packets need to go on in the joined stream.
+    in_band: Vec<Option<InBand>>,
     demuxer: Box<dyn Demuxer>,
     /// Timestamp (µs, in the file's own timeline) that maps to the start of this entry.
     origin_us: i64,
@@ -52,6 +145,8 @@ pub struct ConcatDemuxer {
     ahead: std::collections::VecDeque<Packet>,
     /// The cuts are exact to the picture ([`Demuxer::parts`]).
     exact: bool,
+    /// The files have different H.264 or HEVC parameter sets.
+    differ: bool,
     /// Entry and shift of the packet read last.
     at: (usize, i64),
 }
@@ -193,7 +288,13 @@ impl ConcatDemuxer {
             .map(|s| if i > 0 && e.inpoint_us.is_none() { s.params.initial_padding } else { 0 })
             .collect();
         let done = vec![false; demuxer.streams().len()];
-        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0, shown_end_us: 0, priming, done })
+        let in_band = demuxer
+            .streams()
+            .iter()
+            .enumerate()
+            .map(|(k, s)| InBand::new(self.streams.get(k).unwrap_or(s), s, self.differ))
+            .collect();
+        Ok(Open { in_band, demuxer, origin_us, time_bases, seen_end_us: 0, shown_end_us: 0, priming, done })
     }
 
     /// Length of entry `i` on the output timeline, if it can be known without reading it.
@@ -318,6 +419,7 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         total_us: None,
         ahead: Default::default(),
         exact: false,
+        differ: false,
         at: (0, 0),
     };
     // Total duration: needs every file's length. Opening is cheap for indexed containers.
@@ -332,6 +434,13 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
                 };
                 if i == 0 {
                     first = Some(o);
+                } else if let Some(f) = &first {
+                    let record = |s: &Stream| match s.params.codec_id {
+                        c @ (CodecId::H264 | CodecId::Hevc) => sets_of(c, &s.params.extradata),
+                        _ => None,
+                    };
+                    let mut pairs = f.demuxer.streams().iter().zip(o.demuxer.streams());
+                    d.differ |= pairs.any(|(a, b)| record(a) != record(b));
                 }
             }
             Err(e) if i == 0 => return Err(e),
@@ -341,7 +450,8 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
             break;
         }
     }
-    let first = first.unwrap();
+    let mut first = first.unwrap();
+    first.in_band = first.demuxer.streams().iter().map(|s| InBand::new(s, s, d.differ)).collect();
     // as in ffmpeg the joined file has no tags of its own; the streams keep theirs
     d.streams = first
         .demuxer
@@ -592,6 +702,9 @@ impl ConcatDemuxer {
                     p.time_base = dst_tb;
                     if let Some(skip) = open.priming.get_mut(si) {
                         p.skip_samples = std::mem::take(skip);
+                    }
+                    if let Some(Some(b)) = open.in_band.get_mut(si) {
+                        b.convert(&mut p);
                     }
                     if let Some(t) = ts {
                         let end = t + rescale(p.duration.max(0), dst_tb, Rational::MICROS);

@@ -194,15 +194,16 @@ impl SmartJoin {
                 rooms.push(if s.bitstream_restriction {
                     (s.num_reorder_frames, s.max_dec_frame_buffering.max(s.max_num_ref_frames), s.level_idc, true)
                 } else {
-                    // Not said: as many as fit in the time between decoding and showing.
+                    // Not said: what holds then (E.2.1), but no more than fit in the time between
+                    // decoding and showing, if that is known.
                     let rate = sources[i].params.frame_rate;
                     let waits = match waits_us[i] {
                         Some(us) if rate.is_valid() => (us * rate.num + 500_000 * rate.den) / (1_000_000 * rate.den),
                         _ => 16,
                     };
                     let waits = if s.poc_type == 2 { 0 } else { waits };
-                    let refs = s.max_num_ref_frames;
-                    ((waits.clamp(0, 16) as u32).min(refs), refs, s.level_idc, false)
+                    let most = s.level_dpb_frames();
+                    ((waits.clamp(0, 16) as u32).min(most), most, s.level_idc, false)
                 });
             }
         }
