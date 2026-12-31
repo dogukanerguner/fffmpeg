@@ -2,7 +2,6 @@
 use crate::config::{parse, warn_once};
 use crate::engine::{Engine, RateControl};
 use crate::pic::Pic;
-use crate::rate::Cost;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
@@ -80,7 +79,7 @@ impl<P: Pixel> Vp9Encoder<P> {
                 let file = std::fs::File::create(&name)
                     .map_err(|e| Error::arg(format!("libfffvp9: cannot write the statistics file {name}: {e}")))?;
                 let mut file = std::io::BufWriter::new(file);
-                writeln!(file, "# fffmpeg libfffvp9 first pass: cost from itself, cost predicted, key")?;
+                writeln!(file, "# fffmpeg libfffvp9 first pass: picture, bits at a step of 1, key")?;
                 engine.collect = Some(file);
             } else if matches!(engine.rate_control(), RateControl::Bitrate { .. }) {
                 engine.set_first_pass(read_costs(&name)?);
@@ -194,7 +193,7 @@ fn fill<P: Pixel>(to: &mut [P], from: &[u8]) {
     }
 }
 
-fn read_costs(name: &str) -> Result<Vec<Cost>> {
+fn read_costs(name: &str) -> Result<Vec<(f64, bool)>> {
     let text = std::fs::read_to_string(name)
         .map_err(|e| Error::arg(format!("libfffvp9: cannot read the statistics of the first pass ({name}): {e}")))?;
     let wrong = || Error::arg(format!("libfffvp9: {name} is not from a first pass of this encoder"));
@@ -205,15 +204,15 @@ fn read_costs(name: &str) -> Result<Vec<Cost>> {
     for line in text.lines().skip(1) {
         let mut f = line.split_whitespace();
         let mut next = || f.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
-        let (Some(number), Some(intra), Some(inter), Some(key)) = (next(), next(), next(), next()) else {
+        let (Some(_), Some(bits), Some(key)) = (next(), next(), next()) else {
             return Err(wrong());
         };
-        out.push((number as u64, Cost { intra, inter, key: key > 0.0 }));
+        out.push((bits, key > 0.0));
     }
     if out.is_empty() {
         warn_once(format!("[libfffvp9] The statistics in {name} are empty: coded as in one pass."));
     }
-    Ok(out.into_iter().map(|c| c.1).collect())
+    Ok(out)
 }
 
 impl<P: Pixel> Encoder for Vp9Encoder<P> {

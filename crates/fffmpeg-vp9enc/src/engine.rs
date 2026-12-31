@@ -7,7 +7,7 @@
 use crate::frame::{Coder, Plan};
 use crate::pic::Pic;
 use crate::look::{Link, Look, Small};
-use crate::rate::{Cost, Rate};
+use crate::rate::Rate;
 use crate::search::Effort;
 use fffmpeg_vp9::pixel::Pixel;
 use fffmpeg_vp9::tables::AC_QLOOKUP;
@@ -264,8 +264,8 @@ impl<P: Pixel> Engine<P> {
     }
 
     /// What a first pass found.
-    pub fn set_first_pass(&mut self, costs: Vec<Cost>) {
-        self.rate.first_pass = (!costs.is_empty()).then_some(costs);
+    pub fn set_first_pass(&mut self, bits: Vec<(f64, bool)>) {
+        self.rate.set_first_pass(bits);
     }
 
     /// The next picture in the order of display, filled by `fill`.
@@ -329,13 +329,6 @@ impl<P: Pixel> Engine<P> {
         let lossless = matches!(self.cfg.rate, RateControl::Lossless);
         let worth = if lossless { HashMap::new() } else { self.look.worth(&all, self.cfg.threads) };
         let base = self.rate.start(&mut self.look, &all, n, key);
-        if let Some(f) = &mut self.collect {
-            for l in &all[..n] {
-                let c = Rate::cost(&mut self.look, l);
-                // (a full disk shows at the end)
-                let _ = writeln!(f, "{} {:.0} {:.0} {}", l.number, c.intra, c.inter, c.key as u8);
-            }
-        }
         for a in acts {
             match a {
                 Act::Code(s) => {
@@ -389,6 +382,10 @@ impl<P: Pixel> Engine<P> {
         let c = self.coder.encode(&plan, &source);
         self.rate.coded(s.number, s.level == 0, c.data.len());
         self.log.push((s.number, s.level, q_index, c.data.len(), c.filter_level));
+        if let Some(f) = &mut self.collect {
+            // (a full disk shows at the end)
+            let _ = writeln!(f, "{} {:.0} {}", s.number, Rate::at_one(c.data.len(), base, plan.key), plan.key as u8);
+        }
         self.pending.push(c.data);
         if s.show {
             self.packet(s.number, plan.key);

@@ -136,7 +136,6 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         "realtime" => (speed.unwrap_or(1.0) as usize).max(5),
         other => return Err(bad(format!("unknown deadline '{other}' (best, good, realtime)"))),
     };
-    let effort = Effort::of(speed);
 
     // ---- quality
     let lossless = flag(o, &["lossless"])?.unwrap_or(false);
@@ -224,7 +223,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
             lag,
             reorder,
             color: (space, color.range == ColorRange::Full),
-            effort,
+            // the statistics of a first pass do not need the best of streams
+            effort: if matches!(pass, Some((1, _))) { Effort::of(speed.max(4)) } else { Effort::of(speed) },
             tile_cols_log2: tile_cols.clamp(least, most),
             tile_rows_log2: tile_rows,
             error_resilient: resilient,

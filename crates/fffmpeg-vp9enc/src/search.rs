@@ -32,8 +32,6 @@ pub struct Effort {
     pub intra: [usize; 2],
     /// Halves of blocks: 0 never, 1 if whole and split are close, 2 always.
     pub halves: u8,
-    /// Smallest block in units of 8 samples, log2.
-    pub smallest: usize,
     /// Blocks below 8x8.
     pub quarters: bool,
     /// Search in eighths of a sample where vectors are small.
@@ -56,7 +54,6 @@ impl Effort {
             tx_depth: [[2, 2], [1, 1], [1, 1], [1, 0], [0, 0]][speed.min(4)],
             intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
             halves: [2, 1, 0][speed.min(2)],
-            smallest: (speed >= 6) as usize,
             quarters: speed < 5,
             eighths: speed < 5,
             range: [0, 1][(speed > 0) as usize],
@@ -337,7 +334,7 @@ impl<P: Pixel> Searcher<P> {
             }
             let found_there = if whole == u64::MAX { around } else { self.around[depth] };
             let mut split = u64::MAX;
-            let deeper = if log2 > 0 { log2 > f.effort.smallest.max(self.sizes.0) || must } else { f.effort.quarters && f.h.intra() };
+            let deeper = if log2 > 0 { log2 > self.sizes.0 || must } else { f.effort.quarters && f.h.intra() };
             // a block without residual that is worth less than some bits is not worth splitting
             let enough = quiet && whole < lambda.rate(64 * (6 + 2 * log2 as u32)).saturating_mul(f.effort.enough);
             if deeper && !enough {

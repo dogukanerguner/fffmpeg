@@ -35,7 +35,6 @@ fn main() {
         tx_depth: [num("ktx", of.tx_depth[0] as f64) as u8, num("tx", of.tx_depth[1] as f64) as u8],
         intra: [num("ki", of.intra[0] as f64) as usize, num("ii", of.intra[1] as f64) as usize],
         halves: num("halves", of.halves as f64) as u8,
-        smallest: num("smallest", of.smallest as f64) as usize,
         quarters: num("quarters", 1.0) > 0.0,
         eighths: num("eighths", 1.0) > 0.0,
     };

@@ -5,7 +5,7 @@ use crate::look::{Link, Look};
 /// How fast the bits fall with the step: keys, others.
 const POWER: [f64; 2] = [0.85, 1.15];
 
-/// What a pass writes down about a picture, or what is estimated of it.
+/// What the look-ahead estimates of a picture.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cost {
     pub intra: f64,
@@ -29,8 +29,8 @@ pub struct Rate {
     bits: f64,
     left: usize,
     key: bool,
-    /// The costs of all pictures, from a first pass.
-    pub first_pass: Option<Vec<Cost>>,
+    /// What all pictures took in a first pass, as bits at a step of 1, and whether they were keys.
+    first_pass: Option<Vec<(f64, bool)>>,
     done: usize,
     /// (key, step, cost, bits per cost at a step of 1) by group, for reports.
     pub log: Vec<(bool, f64, f64, f64)>,
@@ -57,6 +57,19 @@ impl Rate {
         }
     }
 
+    pub fn set_first_pass(&mut self, bits: Vec<(f64, bool)>) {
+        if !bits.is_empty() {
+            self.unit = [1.0; 2];
+            self.known = [true; 2];
+            self.first_pass = Some(bits);
+        }
+    }
+
+    /// The bits of a picture at a step of 1, as well as they can be told from those at another.
+    pub fn at_one(bytes: usize, step: f64, key: bool) -> f64 {
+        bytes as f64 * 8.0 * step.powf(POWER[!key as usize])
+    }
+
     /// Cost of a picture as the look-ahead sees it: predicted, and from itself.
     pub fn cost(look: &mut Look, l: &Link) -> Cost {
         let intra: f64 = look.small.get(&l.number).map_or(0.0, |s| s.intra.iter().map(|v| *v as f64).sum());
@@ -75,7 +88,7 @@ impl Rate {
         let (keys, others, have) = if let Some(all) = &self.first_pass {
             // all that is left has to share what is left
             let rest = &all[self.done.min(all.len())..];
-            let sum = |key: bool| -> f64 { rest.iter().filter(|c| c.key == key).map(|c| if key { c.intra } else { c.inter }).sum() };
+            let sum = |key: bool| -> f64 { rest.iter().filter(|c| c.1 == key).map(|c| c.0).sum() };
             (sum(true) * u[0], sum(false) * u[1], rest.len() as f64 * bits + self.credit)
         } else {
             let keys: f64 = costs.iter().filter(|c| c.key).map(|c| c.intra * u[0]).sum();
@@ -101,7 +114,10 @@ impl Rate {
             step = step.clamp(self.base * 0.7, self.base * 1.5);
         }
         self.base = if let RateControl::Quality(q) = self.kind { q } else { step.clamp(finest.max(1.0), 1828.0) };
-        self.cost = costs[..n.min(costs.len())].iter().map(|c| if c.key { c.intra } else { c.inter }).sum();
+        self.cost = match &self.first_pass {
+            Some(all) => all.iter().skip(self.done).take(n).map(|c| c.0).sum(),
+            None => costs.iter().take(n).map(|c| if c.key { c.intra } else { c.inter }).sum(),
+        };
         self.bits = 0.0;
         self.left = n;
         self.key = key;
