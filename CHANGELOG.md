@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **VP9 decoder** in Rust, written from the specification: profiles 0 to 3 (8, 10 and 12 bits, 4:2:0 to 4:4:4 and RGB), scaled references, tiles,
+  several threads. It gives ffmpeg's pictures bit for bit on all platforms, and is the default for VP9 (VideoToolbox: `-c:v vp9_videotoolbox`). `-c:v libvpx-vp9` in front of
+  `-i` reads the transparency of WebM files (`yuva420p`), as in ffmpeg.
+- **VP9 encoder** `libfffvp9`, also under the name `libvpx-vp9`: `-crf` with `-b:v 0`, `-b:v`, both, `-lossless`, two passes, `-deadline`, `-cpu-used`, `yuv420p`, `yuv420p10le`, and
+  `yuva420p` for transparent WebM. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#vp9-encoding-libfffvp9).
+- Matroska and WebM: transparency of VP9 is read and written. MP4: the level of a VP9 stream is computed from its size and rate where it was always 1.0.
+
 ## 1.2.0 — 2026-12-31
 
 - `-c:v smart` **joins files**: a list for `-f concat` with `inpoint` and `outpoint` becomes one stream in which only the pictures at the cut points are coded anew, also when

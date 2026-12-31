@@ -61,7 +61,16 @@ impl Lane for Short {
             let ((b4, b6), (b5, b7)) = (four(a4, a6), four(a5, a7));
             let low = |a, b| Short(vreinterpretq_s16_s64(vtrn1q_s64(a, b)));
             let high = |a, b| Short(vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
-            *r = [low(b0, b4), low(b1, b5), low(b2, b6), low(b3, b7), high(b0, b4), high(b1, b5), high(b2, b6), high(b3, b7)];
+            *r = [
+                low(b0, b4),
+                low(b1, b5),
+                low(b2, b6),
+                low(b3, b7),
+                high(b0, b4),
+                high(b1, b5),
+                high(b2, b6),
+                high(b3, b7),
+            ];
         }
     }
     #[inline(always)]
@@ -171,7 +180,9 @@ impl Lane for Four {
         let r: &mut [Self; 4] = v.try_into().unwrap();
         // SAFETY: as above.
         unsafe {
-            let two = |a: Four, b: Four| (vreinterpret_s32_s16(vtrn1_s16(a.0, b.0)), vreinterpret_s32_s16(vtrn2_s16(a.0, b.0)));
+            let two = |a: Four, b: Four| {
+                (vreinterpret_s32_s16(vtrn1_s16(a.0, b.0)), vreinterpret_s32_s16(vtrn2_s16(a.0, b.0)))
+            };
             let ((a, b), (c, d)) = (two(r[0], r[1]), two(r[2], r[3]));
             let four = |v| Four(vreinterpret_s16_s32(v));
             *r = [four(vtrn1_s32(a, c)), four(vtrn1_s32(b, d)), four(vtrn2_s32(a, c)), four(vtrn2_s32(b, d))];

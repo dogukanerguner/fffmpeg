@@ -16,7 +16,9 @@ fn main() {
         for f in split_superframe(&p.data) {
             match state.parse(f) {
                 Ok(Header::Frame(h, _)) => {
-                    (0..REFS).filter(|i| h.refresh >> i & 1 == 1).for_each(|i| state.sizes[i] = Some((h.width, h.height)));
+                    (0..REFS)
+                        .filter(|i| h.refresh >> i & 1 == 1)
+                        .for_each(|i| state.sizes[i] = Some((h.width, h.height)));
                     println!(
                     "{n:4} {:7} bytes {}{}{} q {:3} {:?} lf {:2}/{} {:?} refresh {:08b} refs {:?} bias {:?} hp {} filter {} ctx {} upd {} par {} seg {} tiles {}x{}",
                     f.len(),
@@ -39,7 +41,8 @@ fn main() {
                     h.seg.enabled,
                     1 << h.tile_cols_log2,
                     1 << h.tile_rows_log2
-                )}
+                )
+                }
                 Ok(_) => println!("{n:4} show existing"),
                 Err(e) => println!("{n:4} {e}"),
             }

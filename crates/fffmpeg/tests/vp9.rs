@@ -89,8 +89,9 @@ fn transparent_webm() {
 #[test]
 fn ten_bits_passes_and_options() {
     let Some(d) = setup("options", "yuv420p10le") else { return };
+    // (that it is not libvpx, and what does nothing)
     let said = encode(&d, &["-pix_fmt", "yuv420p10le", "-an", "-arnr-strength", "3"], "a.webm");
-    assert!(said.contains("arnr-strength"), "{said}");
+    assert!(said.contains("libfffvp9") && said.contains("arnr-strength"), "{said}");
     assert_eq!(probe(&d, "a.webm"), "vp9,Profile 2,322,180,yuv420p10le,30\n");
     sums(&d, "a.webm", "yuv420p10le", &[]);
     for (pass, to) in [("1", ["-f", "null", "-"]), ("2", ["-f", "webm", "two.webm"])] {

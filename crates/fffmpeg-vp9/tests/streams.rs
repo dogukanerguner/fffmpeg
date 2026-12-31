@@ -113,8 +113,7 @@ fn damaged_streams() {
 fn public_test_vectors() {
     let Ok(dir) = std::env::var("FFFMPEG_VP9_VECTORS_DIR") else { return };
     // sums of the largest layer only, an old kind of 4:4:4 (ffmpeg refuses it as well), a WebM file by the name of .ivf
-    const OTHER: [&str; 3] =
-        ["vp90-2-22-svc_1280x720_3.ivf", "vp91-2-04-yv444.webm", "vp90-2-13-largescaling.ivf"];
+    const OTHER: [&str; 3] = ["vp90-2-22-svc_1280x720_3.ivf", "vp91-2-04-yv444.webm", "vp90-2-13-largescaling.ivf"];
     let (mut good, mut bad) = (0, Vec::new());
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -125,9 +124,10 @@ fn public_test_vectors() {
         }
         let (params, packets) = packets(&path);
         let (frames, _) = decode(&params, &packets, "4");
-        let equal = frames.iter().map(|f| hex(&f.to_packed_bytes())).eq(sums
-            .lines()
-            .filter_map(|l| l.split_whitespace().next().map(String::from)));
+        let equal = frames
+            .iter()
+            .map(|f| hex(&f.to_packed_bytes()))
+            .eq(sums.lines().filter_map(|l| l.split_whitespace().next().map(String::from)));
         if equal {
             good += 1;
         } else {

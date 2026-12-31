@@ -587,7 +587,12 @@ impl<P: Pixel> Searcher<P> {
                             for (j, s) in s.chunks_mut(4).enumerate() {
                                 s.copy_from_slice(py.row(px + x * 4, qy + y * 4 + j, 4));
                             }
-                            kept = (s, self.trial.ctx, self.trial.levels[before.2..].to_vec(), self.trial.counts[before.1]);
+                            kept = (
+                                s,
+                                self.trial.ctx,
+                                self.trial.levels[before.2..].to_vec(),
+                                self.trial.counts[before.1],
+                            );
                         }
                     }
                     b.sub_modes[i] = least.1;
@@ -610,7 +615,8 @@ impl<P: Pixel> Searcher<P> {
             let e = Extent::of(f.h, &Block { tx: max, ..b }, 0, p.row, p.col);
             copy_plane(sy, py, px, qy, w, h);
             let mut order = [(u64::MAX, 0u8); 10];
-            let modes: &[u8] = if kind == 1 { &[DC_PRED, V_PRED, H_PRED, TM_PRED] } else { &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] };
+            let modes: &[u8] =
+                if kind == 1 { &[DC_PRED, V_PRED, H_PRED, TM_PRED] } else { &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] };
             let mut n = 0;
             for list in [modes, &[D45_PRED, D135_PRED, D117_PRED, D153_PRED, D207_PRED, D63_PRED][..]] {
                 if n == 10 {
@@ -622,7 +628,15 @@ impl<P: Pixel> Searcher<P> {
                         for x in (0..e.inside.0).step_by(step) {
                             let have = (e.x4 + x > 0 && (near.left.is_some() || x > 0), e.y4 + y > 0);
                             self.neighbours(f, 0, &e, (x, y), have, max);
-                            intra::predict(*m, max as usize, &self.edges, have, self.pred.as_mut_ptr(), Y, fmt.bit_depth);
+                            intra::predict(
+                                *m,
+                                max as usize,
+                                &self.edges,
+                                have,
+                                self.pred.as_mut_ptr(),
+                                Y,
+                                fmt.bit_depth,
+                            );
                             let s = sy.at(px + 4 * x, qy + 4 * y);
                             sum += satd(s, sy.stride, self.pred.as_ptr(), Y, 4 * step, 4 * step) as u64;
                         }
@@ -651,7 +665,11 @@ impl<P: Pixel> Searcher<P> {
                 for tx in (max.saturating_sub(f.effort.tx_depth[0])..=max).rev() {
                     b.tx = tx;
                     b.uv_tx = tx.min(uv_max);
-                    let t = if f.modes.tx_mode == 4 && max > 0 { f.costs.tx[max as usize][near.tx(max)][tx as usize] } else { 0 };
+                    let t = if f.modes.tx_mode == 4 && max > 0 {
+                        f.costs.tx[max as usize][near.tx(max)][tx as usize]
+                    } else {
+                        0
+                    };
                     self.trial.ctx = self.ctx;
                     self.trial.counts.clear();
                     self.trial.levels.clear();

@@ -28,9 +28,7 @@ pub unsafe fn sad<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: u
             let mut row = 0u32;
             for x in (0..w).step_by(N) {
                 // SAFETY: by the caller.
-                let (p, q) = unsafe {
-                    (*a.add(y * sa + x).cast::<[P; N]>(), *b.add(y * sb + x).cast::<[P; N]>())
-                };
+                let (p, q) = unsafe { (*a.add(y * sa + x).cast::<[P; N]>(), *b.add(y * sb + x).cast::<[P; N]>()) };
                 for i in 0..N {
                     row += P::distance(p[i], q[i]) as u32;
                 }
@@ -60,9 +58,7 @@ pub unsafe fn sse<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: u
             let mut row = 0u32;
             for x in (0..w).step_by(N) {
                 // SAFETY: by the caller.
-                let (p, q) = unsafe {
-                    (*a.add(y * sa + x).cast::<[P; N]>(), *b.add(y * sb + x).cast::<[P; N]>())
-                };
+                let (p, q) = unsafe { (*a.add(y * sa + x).cast::<[P; N]>(), *b.add(y * sb + x).cast::<[P; N]>()) };
                 for i in 0..N {
                     let d = P::distance(p[i], q[i]) as u32;
                     row += d * d;
@@ -84,19 +80,12 @@ pub unsafe fn sse<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: u
 
 /// `a - b`, tightly packed.
 #[inline]
-pub unsafe fn residual<P: Pixel>(
-    a: *const P,
-    sa: usize,
-    b: *const P,
-    sb: usize,
-    w: usize,
-    h: usize,
-    out: &mut [i16],
-) {
+pub unsafe fn residual<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize, out: &mut [i16]) {
     fast!(w >= 8, residual(a, sa, b, sb, w, h, out));
     for (y, out) in out.chunks_exact_mut(w).take(h).enumerate() {
         // SAFETY: by the caller.
-        let (a, b) = unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
+        let (a, b) =
+            unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
         for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
             *o = (a.int() - b.int()) as i16;
         }
@@ -191,7 +180,11 @@ pub unsafe fn bilinear<P: Pixel>(a: *const P, sa: usize, to: *mut P, w: usize, h
             // SAFETY: by the caller.
             unsafe {
                 let p = a.add(y * sa + x);
-                let v = if fx == 0 { (*p).int() } else { ((*p).int() * (8 - fx as i32) + (*p.add(1)).int() * fx as i32 + 4) >> 3 };
+                let v = if fx == 0 {
+                    (*p).int()
+                } else {
+                    ((*p).int() * (8 - fx as i32) + (*p.add(1)).int() * fx as i32 + 4) >> 3
+                };
                 if y > 0 {
                     *to.add((y - 1) * 64 + x) = P::new((last[x] * (8 - fy as i32) + v * fy as i32 + 4) >> 3);
                 }

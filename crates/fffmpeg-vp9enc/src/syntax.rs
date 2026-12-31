@@ -89,9 +89,7 @@ impl Tokens {
     /// Codes them.
     pub fn write(&self, probs: &Probs, e: &mut BoolEncoder) {
         // SAFETY: `Probs` has bytes only, hence no padding.
-        let p = unsafe {
-            std::slice::from_raw_parts(probs as *const Probs as *const u8, std::mem::size_of::<Probs>())
-        };
+        let p = unsafe { std::slice::from_raw_parts(probs as *const Probs as *const u8, std::mem::size_of::<Probs>()) };
         for t in &self.0 {
             let v = (t >> 3) as usize;
             let prob = match t >> 1 & 3 {
@@ -514,10 +512,7 @@ impl Emit<'_> {
 pub unsafe fn neighbours(g: &Grid, cols: (usize, usize), row: usize, col: usize) -> Neighbours<'_> {
     // SAFETY: by the caller.
     unsafe {
-        Neighbours {
-            above: (row > 0).then(|| g.at(row - 1, col)),
-            left: (col > cols.0).then(|| g.at(row, col - 1)),
-        }
+        Neighbours { above: (row > 0).then(|| g.at(row - 1, col)), left: (col > cols.0).then(|| g.at(row, col - 1)) }
     }
 }
 

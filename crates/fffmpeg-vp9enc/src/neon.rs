@@ -190,17 +190,18 @@ pub unsafe fn bilinear(a: *const u8, sa: usize, to: *mut u8, w: usize, h: usize,
         let (y1, y0) = (vdup_n_u8(fy as u8), vdup_n_u8(8 - fy as u8));
         let mix = |a: uint8x8_t, b: uint8x8_t, wa, wb| vrshrn_n_u16::<3>(vmlal_u8(vmull_u8(a, wa), b, wb));
         let mix16 = |a: uint8x16_t, b: uint8x16_t, wa, wb| {
-            vcombine_u8(
-                mix(vget_low_u8(a), vget_low_u8(b), wa, wb),
-                mix(vget_high_u8(a), vget_high_u8(b), wa, wb),
-            )
+            vcombine_u8(mix(vget_low_u8(a), vget_low_u8(b), wa, wb), mix(vget_high_u8(a), vget_high_u8(b), wa, wb))
         };
         if w >= 16 {
             for x in (0..w).step_by(16) {
                 let (a, to) = (a.add(x), to.add(x));
                 let row = |y: usize| {
                     let p = a.add(y * sa);
-                    if fx == 0 { vld1q_u8(p) } else { mix16(vld1q_u8(p), vld1q_u8(p.add(1)), x0, x1) }
+                    if fx == 0 {
+                        vld1q_u8(p)
+                    } else {
+                        mix16(vld1q_u8(p), vld1q_u8(p.add(1)), x0, x1)
+                    }
                 };
                 let mut last = row(0);
                 for y in 0..h {
@@ -219,7 +220,11 @@ pub unsafe fn bilinear(a: *const u8, sa: usize, to: *mut u8, w: usize, h: usize,
         } else {
             let row = |y: usize| {
                 let p = a.add(y * sa);
-                if fx == 0 { vld1_u8(p) } else { mix(vld1_u8(p), vld1_u8(p.add(1)), x0, x1) }
+                if fx == 0 {
+                    vld1_u8(p)
+                } else {
+                    mix(vld1_u8(p), vld1_u8(p.add(1)), x0, x1)
+                }
             };
             let mut last = row(0);
             for y in 0..h {

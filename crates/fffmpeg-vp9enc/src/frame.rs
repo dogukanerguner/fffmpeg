@@ -354,7 +354,9 @@ impl<P: Pixel> Coder<P> {
         for width in [4, 2, 1] {
             let list: Vec<i32> = [best, best - width, best + width]
                 .into_iter()
-                .filter(|l| (0..64).contains(l) && known.lock().unwrap_or_else(|e| e.into_inner())[*l as usize].is_none())
+                .filter(|l| {
+                    (0..64).contains(l) && known.lock().unwrap_or_else(|e| e.into_inner())[*l as usize].is_none()
+                })
                 .collect();
             if self.threads > 1 {
                 std::thread::scope(|s| {
@@ -392,7 +394,15 @@ impl<P: Pixel> Coder<P> {
                 }
                 // SAFETY: the rows above are far enough ahead, so that nobody else is near.
                 unsafe {
-                    superblock(h, grid, &limits, &planes, |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)], row * 8, col * 8)
+                    superblock(
+                        h,
+                        grid,
+                        &limits,
+                        &planes,
+                        |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)],
+                        row * 8,
+                        col * 8,
+                    )
                 };
                 progress[row].publish(col + 1);
             }
@@ -497,7 +507,15 @@ fn filtered_error<P: Pixel>(h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pi
             for col in (0..grid.cols).step_by(8) {
                 // SAFETY: the buffer is this function's.
                 unsafe {
-                    superblock(&h, grid, &limits, &t, |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)], row, col)
+                    superblock(
+                        &h,
+                        grid,
+                        &limits,
+                        &t,
+                        |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)],
+                        row,
+                        col,
+                    )
                 };
             }
         }

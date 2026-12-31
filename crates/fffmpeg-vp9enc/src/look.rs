@@ -160,7 +160,8 @@ impl Small {
                     for k in 0..2 {
                         let t = &from[k].plane;
                         let m = (by[k].mv[i].0 as i32, by[k].mv[i].1 as i32);
-                        let at = t.at(c * N, r * N).offset((m.0 as isize >> 1) * t.stride as isize + (m.1 as isize >> 1));
+                        let at =
+                            t.at(c * N, r * N).offset((m.0 as isize >> 1) * t.stride as isize + (m.1 as isize >> 1));
                         half(at, t.stride, m, &mut p[k]);
                     }
                     let mut mean = [0u8; N * N];
@@ -231,7 +232,11 @@ impl Look {
         for l in links {
             for r in l.from.iter().flatten() {
                 let k = (l.number, *r);
-                if !self.found.contains_key(&k) && !todo.contains(&k) && self.small.contains_key(&k.0) && self.small.contains_key(r) {
+                if !self.found.contains_key(&k)
+                    && !todo.contains(&k)
+                    && self.small.contains_key(&k.0)
+                    && self.small.contains_key(r)
+                {
                     todo.push(k);
                 }
             }
@@ -296,7 +301,8 @@ impl Look {
                 l.number,
                 own.iter().zip(&s.intra).map(|(p, i)| ((p + *i as f32 + 8.0) / (*i as f32 + 8.0)).log2()).collect(),
             );
-            let found = l.from.map(|r| r.and_then(|r| Some((r, self.search(l.number, r)?, self.small.get(&r)?.clone()))));
+            let found =
+                l.from.map(|r| r.and_then(|r| Some((r, self.search(l.number, r)?, self.small.get(&r)?.clone()))));
             let both = match &found {
                 [Some(a), Some(b)] => Some(s.both([&a.2, &b.2], [&a.1, &b.1])),
                 _ => None,

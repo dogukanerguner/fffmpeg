@@ -5,8 +5,8 @@
 //! it follow from the middle outwards, each predicted from both sides. A picture that was coded
 //! ahead of its time is shown later by a frame of one byte.
 use crate::frame::{Coder, Plan};
-use crate::pic::Pic;
 use crate::look::{Link, Look, Small};
+use crate::pic::Pic;
 use crate::rate::Rate;
 use crate::search::Effort;
 use fffmpeg_vp9::pixel::Pixel;
@@ -22,7 +22,10 @@ pub enum RateControl {
     /// A quality: the step of the quantizer for a picture nobody is predicted from.
     Quality(f64),
     /// So many bits per picture on average, but never finer than a step.
-    Bitrate { bits: f64, finest: f64 },
+    Bitrate {
+        bits: f64,
+        finest: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -93,7 +96,10 @@ type Slots = [Option<u64>; 8];
 enum Act {
     Code(Step),
     /// Shows a picture coded before.
-    Show { number: u64, slot: u8 },
+    Show {
+        number: u64,
+        slot: u8,
+    },
 }
 
 /// How a picture is coded. `level`: 0 key, 1 end of a group, from 2 on those between.
@@ -134,7 +140,11 @@ pub fn index_of(step: f64) -> u8 {
     let t = &AC_QLOOKUP[0];
     let i = t.iter().position(|s| *s as f64 >= step).unwrap_or(255);
     // the nearer of the two
-    if i > 0 && step - (t[i - 1] as f64) < t[i] as f64 - step { i as u8 - 1 } else { i as u8 }
+    if i > 0 && step - (t[i - 1] as f64) < t[i] as f64 - step {
+        i as u8 - 1
+    } else {
+        i as u8
+    }
 }
 
 /// The step libvpx has in mind for a quality of 0..=63.
@@ -375,9 +385,9 @@ impl<P: Pixel> Engine<P> {
             q_index,
             lambda: t.lambda,
             color: self.cfg.color,
-            finer: worth.filter(|_| t.local > 0.0 && !lossless).map(|w| {
-                w.iter().map(|v| (t.local * (*v as f64 - mean)) as f32).collect()
-            }),
+            finer: worth
+                .filter(|_| t.local > 0.0 && !lossless)
+                .map(|w| w.iter().map(|v| (t.local * (*v as f64 - mean)) as f32).collect()),
         };
         let c = self.coder.encode(&plan, &source);
         self.rate.coded(s.number, s.level == 0, c.data.len());

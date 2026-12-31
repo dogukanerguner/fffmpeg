@@ -11,11 +11,11 @@ This list is long on purpose.
   SRTP with `rtsp://`, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
-  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 part 2 video
+  scalable extensions; no ProRes software codec, no VP8 decoder; no MPEG-4 part 2 video
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
-  no VP8/VP9 encoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
+  no VP8 encoder; the VP9 encoder codes 4:2:0 with 8 and 10 bits only; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
   FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
@@ -72,7 +72,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   encoder. The default bit rate is next to that of `aac` (72 kb/s mono, 128 stereo, 320 for 5.1), and with
   `-c:a aac_at` ffmpeg's for that encoder (128 kb/s, or the nearest AudioToolbox has). Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
-* **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
+* **Missing encoders that scripts ask for by name**: `libvpx` (VP8),
   `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it

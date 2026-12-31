@@ -69,6 +69,7 @@ There are no encoders for Theora, VP8 and WMV, so `.ogv` cannot be written, and 
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.265 / HEVC (4:0:0 to 4:4:4, 8, 10 and 12 bits; HEIC pictures) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
+| VP9 (decoder: profiles 0 to 3, 8, 10 and 12 bits, transparency in WebM; encoder `libfffvp9`: 4:2:0 with 8 and 10 bits, transparency) | ✓ | ✓ | this repository (`fffmpeg-vp9`, `fffmpeg-vp9enc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -77,6 +78,7 @@ finds one (`brew install svt-av1`; without it AV1 is encoded by rav1e, which is 
 slower; `FFFMPEG_NO_SVTAV1=1` turns the lookup off). `cargo build --no-default-features --features native`
 gives a build with only the code from this repository.
 
+The encoder and decoder name `libvpx-vp9` is served by the VP9 codec of this repository, and the log says so.
 The encoder names `libopus`, `libvorbis` and `libmp3lame` exist for command line
 compatibility; in a default build they are served by the Rust libraries above, not by the
 C libraries of the same name. Real LAME (LGPL, C) is available behind `--features lame`.

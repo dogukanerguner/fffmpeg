@@ -122,7 +122,14 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     let mut deadline = opt(o, &["deadline", "quality"]).unwrap_or("good").to_ascii_lowercase();
     if let Ok(us) = deadline.parse::<i64>() {
         // as libvpx reads microseconds
-        deadline = if us == 0 { "best" } else if us == 1 { "realtime" } else { "good" }.to_string();
+        deadline = if us == 0 {
+            "best"
+        } else if us == 1 {
+            "realtime"
+        } else {
+            "good"
+        }
+        .to_string();
     }
     let mut speed = num(o, &["cpu-used", "speed"], -16.0..=16.0)?.or(match opt(o, &["cpu-used", "speed"]) {
         Some("-1") => Some(1.0),
@@ -157,10 +164,9 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     let rate = match (crf, bit_rate) {
         _ if lossless => RateControl::Lossless,
         (Some(q), 0) => RateControl::Quality(step_of(q)),
-        (q, b) if b > 0 => RateControl::Bitrate {
-            bits: b as f64 * fps.den as f64 / fps.num as f64,
-            finest: step_of(q.unwrap_or(0.0)),
-        },
+        (q, b) if b > 0 => {
+            RateControl::Bitrate { bits: b as f64 * fps.den as f64 / fps.num as f64, finest: step_of(q.unwrap_or(0.0)) }
+        }
         // as ffmpeg
         _ => RateControl::Quality(step_of(32.0)),
     };

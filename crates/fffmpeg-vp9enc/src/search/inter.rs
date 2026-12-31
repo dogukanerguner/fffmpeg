@@ -55,21 +55,10 @@ impl RefCosts {
 impl<P: Pixel> Searcher<P> {
     /// Tries the predictions from other pictures; the best is left in `best` (without
     /// reconstruction). The cost of the coarse measure.
-    pub(super) unsafe fn inter(
-        &mut self,
-        f: &Shared<P>,
-        cols: (usize, usize),
-        near: &Neighbours,
-        p: Place,
-    ) -> u64 {
+    pub(super) unsafe fn inter(&mut self, f: &Shared<P>, cols: (usize, usize), near: &Neighbours, p: Place) -> u64 {
         let (w, h) = p.dims();
-        let search = MvSearch {
-            grid: f.grid,
-            prev: f.prev,
-            sign_bias: f.h.sign_bias,
-            high_precision: f.h.high_precision,
-            cols,
-        };
+        let search =
+            MvSearch { grid: f.grid, prev: f.prev, sign_bias: f.h.sign_bias, high_precision: f.h.high_precision, cols };
         let at = At { row: p.row, col: p.col, size: p.size };
         let refs = RefCosts::new(f, near);
         let range = Range::new(f.grid, p);
@@ -106,7 +95,8 @@ impl<P: Pixel> Searcher<P> {
                     if list[start..].iter().any(|c| c.mvs[0] == mv) {
                         return;
                     }
-                    let rate = base + refs.single + refs.one[r as usize] + modes[(mode - NEARESTMV) as usize] as u32 + bits;
+                    let rate =
+                        base + refs.single + refs.one[r as usize] + modes[(mode - NEARESTMV) as usize] as u32 + bits;
                     let mut c = Candidate {
                         mode,
                         refs: [r, 0],
@@ -170,7 +160,8 @@ impl<P: Pixel> Searcher<P> {
                         } else {
                             0
                         };
-                        let rate = base + refs.compound + refs.two[v] + modes[(mode - NEARESTMV) as usize] as u32 + bits;
+                        let rate =
+                            base + refs.compound + refs.two[v] + modes[(mode - NEARESTMV) as usize] as u32 + bits;
                         let mut c = Candidate {
                             mode,
                             refs: pair,
@@ -272,14 +263,8 @@ impl<P: Pixel> Searcher<P> {
         let fmt = f.h.format;
         let max = if f.modes.tx_mode == 0 { 0 } else { MAX_TX[p.size as usize].min(f.modes.tx_mode) };
         let uv_max = MAX_TX[SS_SIZE_LOOKUP[p.size as usize][fmt.sub_x as usize][fmt.sub_y as usize] as usize];
-        let mut b = Block {
-            size: p.size,
-            refs: c.refs,
-            mode: c.mode,
-            filter: c.filter,
-            mvs: [c.mvs; 4],
-            ..Block::default()
-        };
+        let mut b =
+            Block { size: p.size, refs: c.refs, mode: c.mode, filter: c.filter, mvs: [c.mvs; 4], ..Block::default() };
         // SAFETY: by the caller, all of it.
         unsafe {
             let (w, h) = p.dims();
@@ -288,7 +273,8 @@ impl<P: Pixel> Searcher<P> {
             residual(s, src.stride, self.trial.samples.0[0].as_ptr(), Y, w, h, &mut self.residual[..]);
             // luma with several transform sizes
             let mut least = (u64::MAX, 0u8, 0u32, 0u64, 0u64);
-            let mut kept: (Contexts, Vec<u16>, Vec<i32>) = (self.ctx, std::mem::take(&mut self.luma.counts), std::mem::take(&mut self.luma.levels));
+            let mut kept: (Contexts, Vec<u16>, Vec<i32>) =
+                (self.ctx, std::mem::take(&mut self.luma.counts), std::mem::take(&mut self.luma.levels));
             for tx in (max.saturating_sub(f.effort.tx_depth[1])..=max).rev() {
                 b.tx = tx;
                 self.trial.ctx = self.ctx;
@@ -322,7 +308,9 @@ impl<P: Pixel> Searcher<P> {
             b.uv_tx = tx.min(uv_max);
             // (the rate has the flag for a residual already)
             let mode = c.rate;
-            if lambda.rate(rate + mode).saturating_add(dist) > self.best.cost && lambda.rate(mode) + zero > self.best.cost {
+            if lambda.rate(rate + mode).saturating_add(dist) > self.best.cost
+                && lambda.rate(mode) + zero > self.best.cost
+            {
                 return;
             }
             for plane in 1..3 {
