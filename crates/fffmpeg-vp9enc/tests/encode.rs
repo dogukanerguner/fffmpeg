@@ -130,10 +130,15 @@ fn quality_and_order() {
     let q = psnr(&c.source, &out);
     let bytes: usize = c.packets.iter().map(|p| p.data.len()).sum();
     assert!(q > 34.0, "PSNR {q:.2}, {bytes} bytes");
-    // a finer quantizer: more of both
-    let fine = encode(YUV, (176, 144), 40, &[("crf", "15"), ("b", "0"), ("threads", "2")]);
-    assert!(psnr(&fine.source, &decode(&fine)) > q + 1.0);
-    assert!(fine.packets.iter().map(|p| p.data.len()).sum::<usize>() > bytes);
+    // every finer quantizer: more of both
+    let mut last = (q, bytes);
+    for crf in ["20", "10", "4"] {
+        let fine = encode(YUV, (176, 144), 40, &[("crf", crf), ("b", "0"), ("threads", "2")]);
+        let now = (psnr(&fine.source, &decode(&fine)), fine.packets.iter().map(|p| p.data.len()).sum::<usize>());
+        println!("crf {crf}: {now:.2?} after {last:.2?}");
+        assert!(now.0 > last.0 && now.1 > last.1);
+        last = now;
+    }
 }
 
 #[test]

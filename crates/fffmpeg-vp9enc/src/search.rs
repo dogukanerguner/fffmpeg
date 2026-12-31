@@ -55,13 +55,13 @@ impl Effort {
             close: [30, 25, 12, 8, 5][speed.min(4)],
             tx_depth: [[2, 2], [1, 1], [1, 1], [1, 0], [0, 0]][speed.min(4)],
             intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
-            halves: [2, 1, 1, 0][speed.min(3)],
+            halves: [2, 1, 0][speed.min(2)],
             smallest: (speed >= 6) as usize,
             quarters: speed < 5,
             eighths: speed < 5,
             range: [0, 1][(speed > 0) as usize],
             drop: [[60, 120], [20, 60], [10, 40]][speed.min(2)],
-            enough: 16,
+            enough: [16, 16, 32, 32, 64][speed.min(4)],
         }
     }
 }

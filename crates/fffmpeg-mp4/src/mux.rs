@@ -1883,7 +1883,7 @@ impl Mp4Muxer {
                     Vp9 | Vp8 => w.full(b"vpcC", 1, 0, |w| {
                         let v = t.vp9;
                         w.u8(v.profile);
-                        w.u8(p.level.map_or(10, |l| l.clamp(0, 255) as u8));
+                        w.u8(p.level.filter(|l| *l > 0).map_or_else(|| vp9_level(p), |l| l.min(255) as u8));
                         w.u8((v.bit_depth << 4)
                             | (v.chroma << 1)
                             | (v.full_range || p.color.range == ColorRange::Full) as u8);
@@ -2712,6 +2712,31 @@ fn iso_speaker(bit: u32) -> u8 {
         17 => 17, // TBR
         _ => 126,
     }
+}
+
+/// The level a VP9 decoder needs for a size and rate (annex A of its specification), ten times its number. What the
+/// bitrate asks for is not known in advance.
+fn vp9_level(p: &CodecParameters) -> u8 {
+    const LEVELS: [(u8, u64, u64); 14] = [
+        (10, 829_440, 36_864),
+        (11, 2_764_800, 73_728),
+        (20, 4_608_000, 122_880),
+        (21, 9_216_000, 245_760),
+        (30, 20_736_000, 552_960),
+        (31, 36_864_000, 983_040),
+        (40, 83_558_400, 2_228_224),
+        (41, 160_432_128, 2_228_224),
+        (50, 311_951_360, 8_912_896),
+        (51, 588_251_136, 8_912_896),
+        (52, 1_176_502_272, 8_912_896),
+        (60, 1_176_502_272, 35_651_584),
+        (61, 2_353_004_544, 35_651_584),
+        (62, 4_706_009_088, 35_651_584),
+    ];
+    let size = (p.width.next_multiple_of(8) * p.height.next_multiple_of(8)) as u64;
+    let rate = if p.frame_rate.num > 0 && p.frame_rate.den > 0 { p.frame_rate.as_f64() } else { 0.0 };
+    let rate = (size as f64 * rate) as u64;
+    LEVELS.iter().find(|l| rate <= l.1 && size <= l.2).map_or(62, |l| l.0)
 }
 
 fn matrix_code(m: ColorMatrix) -> u8 {
