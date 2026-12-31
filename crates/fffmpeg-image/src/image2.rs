@@ -172,6 +172,8 @@ pub(crate) fn params_from_head(id: CodecId, head: &[u8]) -> CodecParameters {
         p.pix_fmt = fmt;
         if id == CodecId::Mjpeg {
             p.color = ColorInfo::full_range();
+        } else if id == CodecId::Png {
+            p.color = png::probe_color(head);
         }
     }
     p

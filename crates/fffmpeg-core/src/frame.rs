@@ -238,12 +238,7 @@ impl VideoFrame {
         if src.metadata.is_some() || self.metadata.is_some() {
             self.metadata = src.metadata.clone();
         }
-        if self.format.is_yuv() == src.format.is_yuv() {
-            self.color = src.color;
-        } else {
-            self.color.primaries = src.color.primaries;
-            self.color.transfer = src.color.transfer;
-        }
+        self.color = src.color;
     }
 
     /// Serialise as tightly packed planes (the rawvideo / yuv4mpeg layout).

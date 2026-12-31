@@ -526,7 +526,7 @@ impl Scaler {
         } else if s_gray {
             sc.range = ColorRange::Full;
         }
-        if d_rgb {
+        if d_rgb || d_gray {
             dc = ColorInfo::UNSPECIFIED;
         }
         // chroma grids the filters work on

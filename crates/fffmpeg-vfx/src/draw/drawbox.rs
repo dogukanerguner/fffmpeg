@@ -9,6 +9,7 @@
 use crate::color::Rgba;
 use crate::common::{self, VideoFilter};
 use fffmpeg_core::expr::Expr;
+use fffmpeg_core::pixconv::rgb8_layout;
 use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -190,9 +191,46 @@ impl DrawBox {
     }
 }
 
+/// RGB is drawn on as it is, in the exact colour.
+const PACKED: &[PixelFormat] = &[
+    PixelFormat::Rgb24,
+    PixelFormat::Bgr24,
+    PixelFormat::Rgba,
+    PixelFormat::Bgra,
+    PixelFormat::Argb,
+    PixelFormat::Abgr,
+    PixelFormat::Rgb0,
+    PixelFormat::Bgr0,
+];
+
+impl DrawBox {
+    fn draw_rgb(&self, plane: &mut Plane, g: &Geom, rgb: [usize; 3], a: Option<usize>, bpp: usize) {
+        let c = self.color;
+        let full = [(g.x0, g.x1)];
+        let luts = [c.r, c.g, c.b].map(|v| blend_lut(v, c.a));
+        rows_in(plane, g.y0, g.y1, g.work, |y, row| {
+            let spans = if g.row_full[y] { &full[..] } else { &g.spans[..] };
+            for px in spans.iter().flat_map(|&(x0, x1)| x0..x1) {
+                let px = &mut row[px * bpp..][..bpp];
+                for (at, (lut, v)) in rgb.into_iter().zip(luts.iter().zip([c.r, c.g, c.b])) {
+                    px[at] = match (self.invert, self.replace && a.is_some()) {
+                        (true, _) => 255 - px[at],
+                        (_, true) => v,
+                        _ => lut[px[at] as usize],
+                    };
+                }
+                if let (Some(at), true) = (a, self.replace && !self.invert) {
+                    px[at] = c.a;
+                }
+            }
+        });
+    }
+}
+
 impl VideoFilter for DrawBox {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8]))
+        // (gray and planar RGB go through one of these, as in ffmpeg)
+        Some(common::fmts(&[common::YUV8, common::YUVA8, PACKED]))
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
@@ -250,6 +288,11 @@ impl VideoFilter for DrawBox {
             self.geom = Some(self.build_geom(fw, fh));
         }
         let g = self.geom.as_ref().unwrap();
+        if let Some((r, gr, b, a, bpp)) = rgb8_layout(frame.format) {
+            self.draw_rgb(&mut frame.planes[0], g, [r, gr, b], a, bpp);
+            out.push(frame);
+            return Ok(());
+        }
         let d = frame.format.desc();
         let (hs, vs) = (d.log2_cw as usize, d.log2_ch as usize);
         let has_alpha = d.alpha && frame.planes.len() > 3;

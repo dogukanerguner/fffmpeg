@@ -268,6 +268,8 @@ impl Joint for Mix {
                 }
             }
         }
+        // (as in ffmpeg: a new picture, which says nothing of its primaries and transfer)
+        (o.color.primaries, o.color.transfer) = (2, 2);
         out.push((0, o));
         Ok(())
     }

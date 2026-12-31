@@ -478,6 +478,8 @@ pub struct GraphOutput {
     pub accept: Option<Vec<PixelFormat>>,
     /// YUV pictures leave this output in full range (`-pix_fmt yuvj420p`).
     pub full_range: bool,
+    /// YUV pictures leave it in limited range: the encoder has nothing else.
+    pub limited_range: bool,
     pub eof: bool,
     /// Set by the consumer when it wants no more frames.
     pub closed: bool,
@@ -951,6 +953,7 @@ impl Graph {
                 info: None,
                 accept: None,
                 full_range: false,
+                limited_range: false,
                 eof: false,
                 closed: false,
             });
@@ -972,6 +975,7 @@ impl Graph {
                 info: None,
                 accept: None,
                 full_range: false,
+                limited_range: false,
                 eof: false,
                 closed: false,
             });
@@ -1065,7 +1069,7 @@ impl Graph {
         }
         for (new, old) in g.outputs.iter_mut().zip(&self.outputs) {
             new.accept = old.accept.clone();
-            (new.full_range, new.closed) = (old.full_range, old.closed);
+            (new.full_range, new.limited_range, new.closed) = (old.full_range, old.limited_range, old.closed);
         }
         Ok(g)
     }
@@ -1105,6 +1109,7 @@ impl Graph {
             && self.outputs.len() == 1
             && self.outputs[0].accept.is_none()
             && !self.outputs[0].full_range
+            && !(self.outputs[0].limited_range && self.inputs[0].info.as_ref().is_some_and(|i| i.color.is_full()))
             && self.nodes.iter().all(|n| n.name == "null")
     }
 
@@ -1258,6 +1263,8 @@ impl Graph {
                     }
                     if self.outputs[o].full_range && info.pix_fmt.is_yuv() {
                         info.color.range = ColorRange::Full;
+                    } else if self.outputs[o].limited_range && info.color.is_full() {
+                        info.color.range = ColorRange::Limited;
                     }
                 }
                 self.outputs[o].info = Some(info);
@@ -1520,25 +1527,29 @@ impl Graph {
             return false;
         }
         let info = |v: &[Option<LinkInfo>], p: usize| v.get(p).cloned().flatten();
-        // They come in one matrix as well, that of the first YUV input: an RGB logo on a BT.709 video
-        // is made BT.709.
-        if let Some(m) = pads.iter().find_map(|p| info(&node.fed, *p).filter(|l| l.pix_fmt.is_yuv())) {
+        // They come in one matrix as well, that of the first input that has one: an RGB logo on a
+        // BT.709 video is made BT.709. (RGB made of YUV remembers its matrix and range.)
+        let known = |l: &LinkInfo| {
+            l.pix_fmt.is_yuv() || (l.color.matrix, l.color.range) != (ColorMatrix::Unspecified, ColorRange::Unspecified)
+        };
+        let lead = pads.iter().find_map(|p| info(&node.fed, *p).filter(known));
+        if let Some(l) = &lead {
             for &p in &pads {
-                self.nodes[i].in_matrix[p] = Some(m.color.matrix);
+                self.nodes[i].in_matrix[p] = Some(l.color.matrix);
             }
         }
         let node = &self.nodes[i];
         let yuv = |p: usize| info(&node.fed, p).filter(|l| l.pix_fmt.is_yuv());
         if !pads.iter().any(|p| yuv(*p).is_some_and(|l| l.color.is_full())) {
-            // what is not marked joins what is: all of it is limited range then
-            let range = |p: usize| yuv(p).map(|l| l.color.range);
-            if pads.iter().any(|p| range(*p) == Some(ColorRange::Limited)) {
-                let open: Vec<usize> =
-                    pads.iter().copied().filter(|p| range(*p) == Some(ColorRange::Unspecified)).collect();
-                for p in open {
-                    self.nodes[i].in_range[p] = Some(ColorRange::Limited);
+            // what is not marked joins what is, and RGB made of full range joins the others
+            let ranges: Vec<_> = pads.iter().filter_map(|p| info(&node.fed, *p)).map(|l| l.color.range).collect();
+            let full = lead.is_some_and(|l| l.color.is_full());
+            if ranges.iter().any(|r| *r != ColorRange::Unspecified) {
+                let to = if full { ColorRange::Full } else { ColorRange::Limited };
+                for &p in &pads {
+                    self.nodes[i].in_range[p] = Some(to);
                     if let Some(l) = &mut self.nodes[i].in_info[p] {
-                        l.color.range = ColorRange::Limited;
+                        l.color.range = to;
                     }
                 }
             }
@@ -1737,7 +1748,7 @@ impl Graph {
     fn adapt_with(&self, converters: &mut Vec<(Target, pixconv::Converter)>, t: Target, frame: Frame) -> Result<Frame> {
         let Some(exp) = self.expected(t) else { return Ok(frame) };
         match frame {
-            Frame::Video(v) => {
+            Frame::Video(mut v) => {
                 if self.loose && (v.width, v.height) != (exp.width, exp.height) {
                     return Ok(Frame::Video(v));
                 }
@@ -1747,24 +1758,27 @@ impl Graph {
                         exp.width, exp.height, v.width, v.height
                     )));
                 }
-                let mark =
-                    matches!(t, Target::Node(n, pad) if self.nodes[n].in_range[pad] == Some(ColorRange::Limited));
+                let mark = match t {
+                    Target::Node(n, pad) => self.nodes[n].in_range[pad],
+                    _ => None,
+                };
                 let range = match t {
                     Target::Output(o) if self.outputs[o].full_range => Some(ColorRange::Full),
+                    Target::Output(o) if self.outputs[o].limited_range => Some(ColorRange::Limited),
                     Target::Node(n, pad) => self.nodes[n].in_range[pad],
                     _ => None,
                 }
-                .filter(|r| {
-                    let full = *r == ColorRange::Full;
-                    exp.pix_fmt.is_yuv() && if v.format.is_yuv() { v.color.is_full() != full } else { full }
-                });
-                let matrix = match t {
+                .filter(|r| exp.pix_fmt.is_yuv() && v.color.is_full() != (*r == ColorRange::Full));
+                let joint = match t {
                     Target::Node(n, pad) => self.nodes[n].in_matrix[pad],
                     _ => None,
+                };
+                if let (Some(m), false) = (joint, v.format.is_yuv()) {
+                    // (RGB goes back in the matrix of the first input that has one)
+                    v.color.matrix = m;
                 }
-                .filter(|m| {
-                    let has = if v.format.is_yuv() { v.color.matrix } else { ColorMatrix::Unspecified };
-                    exp.pix_fmt.is_yuv() && !exp.pix_fmt.is_gray() && m.coefficients() != has.coefficients()
+                let matrix = joint.filter(|m| {
+                    exp.pix_fmt.is_yuv() && !exp.pix_fmt.is_gray() && m.coefficients() != v.color.matrix.coefficients()
                 });
                 let mut v = if range.is_some() || matrix.is_some() {
                     // (what is not marked counts as BT.601, and is not marked afterwards either)
@@ -1795,8 +1809,8 @@ impl Graph {
                 } else {
                     v
                 };
-                if mark && v.format.is_yuv() && v.color.range == ColorRange::Unspecified {
-                    v.color.range = ColorRange::Limited;
+                if let Some(r) = mark {
+                    v.color.range = r;
                 }
                 Ok(Frame::Video(v))
             }

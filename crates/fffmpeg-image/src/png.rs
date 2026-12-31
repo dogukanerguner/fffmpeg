@@ -4,8 +4,8 @@ use crate::util::{check_dims, stamp, ImageDecoder, ImageEncoder};
 use crate::zlib::{adler32, adler32_combine, crc32, crc32_update, inflate_band, inflate_zlib, zlib_header, Deflater};
 use fffmpeg_core::pixconv;
 use fffmpeg_core::{
-    CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational,
-    Result, VideoFrame,
+    CodecId, CodecParameters, ColorInfo, Decoder, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat,
+    Rational, Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -156,11 +156,91 @@ pub(crate) struct Parsed<'a> {
     pub trns: Option<&'a [u8]>,
     pub idat: Vec<&'a [u8]>,
     pub sar: Rational,
+    marks: Marks,
     pub fctl: Option<Fctl>,
     /// An `acTL` chunk was seen before the image data.
     pub animated: bool,
     /// FFFmpeg band layout (`ffBD` chunk): rows per independently coded band.
     pub band_rows: Option<usize>,
+}
+
+/// What the chunks of a file say about its colour.
+#[derive(Default)]
+struct Marks {
+    cicp: Option<(u8, u8)>,
+    srgb: bool,
+    primaries: Option<u8>,
+    transfer: Option<u8>,
+}
+
+/// The chromaticities (`cHRM`: white, red, green, blue, in 1/100000) of the colour primaries that
+/// have a code in ISO/IEC 23091-2.
+const CHROMATICITIES: [(u8, [u32; 8]); 11] = [
+    (1, [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]),
+    (4, [31000, 31600, 67000, 33000, 21000, 71000, 14000, 8000]),
+    (5, [31270, 32900, 64000, 33000, 29000, 60000, 15000, 6000]),
+    (6, [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000]),
+    (7, [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000]),
+    (8, [31000, 31600, 68100, 31900, 24300, 69200, 14500, 4900]),
+    (9, [31270, 32900, 70800, 29200, 17000, 79700, 13100, 4600]),
+    (10, [33333, 33333, 73500, 26500, 27400, 71800, 16700, 900]),
+    (11, [31400, 35100, 68000, 32000, 26500, 69000, 15000, 6000]),
+    (12, [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000]),
+    (22, [31270, 32900, 63000, 34000, 29500, 60500, 15500, 7700]),
+];
+
+/// The exponent (`gAMA`, in 1/100000) that ffmpeg writes for a transfer characteristic.
+fn gamma_of(transfer: u8) -> Option<u32> {
+    match transfer {
+        1 | 4 | 6 | 7 | 12..=15 => Some(45455),
+        5 => Some(35714),
+        8 => Some(100_000),
+        17 => Some(38462),
+        _ => None,
+    }
+}
+
+fn numbers(body: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    body.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b))
+}
+
+/// The primaries nearest to a `cHRM` chunk, if they are as good as equal.
+fn primaries_of(body: &[u8]) -> Option<u8> {
+    let far = |known: &[u32; 8]| known.iter().zip(numbers(body)).map(|(a, b)| a.abs_diff(b) as u64).sum::<u64>();
+    CHROMATICITIES.iter().find(|(_, known)| body.len() == 32 && far(known) < 100).map(|c| c.0)
+}
+
+fn transfer_of(body: &[u8]) -> Option<u8> {
+    let g = numbers(body).next()?;
+    [4, 5, 8, 17].into_iter().find(|t| gamma_of(*t).is_some_and(|k| k.abs_diff(g) < 100))
+}
+
+impl Marks {
+    /// Primaries and transfer: of `cICP`, else of `sRGB`, else of `cHRM` and `gAMA`.
+    fn color(&self) -> ColorInfo {
+        let known = |c: u8| if c == 0 { 2 } else { c };
+        let (primaries, transfer) = match (self.cicp, self.srgb) {
+            (Some((p, t)), _) => (known(p), known(t)),
+            (None, true) => (1, 13),
+            (None, false) => (self.primaries.unwrap_or(2), self.transfer.unwrap_or(2)),
+        };
+        ColorInfo { primaries, transfer, ..ColorInfo::UNSPECIFIED }
+    }
+}
+
+/// The chunks that tell the colour of a picture, those of ffmpeg.
+fn put_color(out: &mut Vec<u8>, c: &ColorInfo) {
+    if (c.primaries, c.transfer) == (1, 13) {
+        put_chunk(out, b"sRGB", &[1]);
+    } else if !matches!(c.transfer, 0 | 2) {
+        put_chunk(out, b"cICP", &[c.primaries, c.transfer, 0, 1]);
+    }
+    if let Some((_, xy)) = CHROMATICITIES.iter().find(|(p, _)| *p == c.primaries) {
+        put_chunk(out, b"cHRM", &xy.map(u32::to_be_bytes).concat());
+    }
+    if let Some(g) = gamma_of(c.transfer) {
+        put_chunk(out, b"gAMA", &g.to_be_bytes());
+    }
 }
 
 /// Walk the chunk list. With `header_only` parsing stops at the first `IDAT`.
@@ -176,6 +256,7 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
         trns: None,
         idat: Vec::new(),
         sar: Rational::new(1, 1),
+        marks: Marks::default(),
         fctl: None,
         animated: false,
         band_rows: None,
@@ -236,6 +317,10 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
                     }
                 }
             }
+            b"cICP" if body.len() >= 2 => out.marks.cicp = Some((body[0], body[1])),
+            b"sRGB" => out.marks.srgb = true,
+            b"cHRM" => out.marks.primaries = primaries_of(body),
+            b"gAMA" => out.marks.transfer = transfer_of(body),
             BAND_CHUNK => {
                 if body.len() == 5 && body[0] == 1 && out.idat.is_empty() {
                     out.band_rows = Some(u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize);
@@ -264,6 +349,11 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
         }
     }
     Ok(out)
+}
+
+/// Colour primaries and transfer that the first bytes of a file tell.
+pub(crate) fn probe_color(data: &[u8]) -> ColorInfo {
+    parse(data, true).map_or(ColorInfo::UNSPECIFIED, |p| p.marks.color())
 }
 
 /// Dimensions and decoded pixel format from the first bytes of a file.
@@ -560,6 +650,7 @@ pub(crate) fn decode_parsed(p: &Parsed) -> Result<VideoFrame> {
     if !h.interlace && !unfiltered && h.depth == 8 && h.color != 3 && p.trns.is_none() {
         let mut frame = VideoFrame::new(fmt, h.width, h.height);
         frame.sar = p.sar;
+        frame.color = p.marks.color();
         let plane = &mut frame.planes[0];
         if plane.stride >= rb && plane.data.len() >= plane.stride * (h.height - 1) + rb {
             let rows = (valid / (rb + 1)).min(h.height);
@@ -579,6 +670,7 @@ pub(crate) fn decode_parsed(p: &Parsed) -> Result<VideoFrame> {
     };
     let mut frame = VideoFrame::new(fmt, h.width, h.height);
     frame.sar = p.sar;
+    frame.color = p.marks.color();
     let w = h.width;
     let dstride = frame.planes[0].stride;
     let src_rows = raw.chunks_exact(stride).map(|r| &r[off..off + rb]);
@@ -1157,6 +1249,7 @@ pub(crate) fn encode_with(frame: &VideoFrame, o: &EncOptions, extra: &[u8]) -> R
         phys[4..8].copy_from_slice(&den.to_be_bytes());
         put_chunk(&mut out, b"pHYs", &phys);
     }
+    put_color(&mut out, &frame.color);
     if color == 3 {
         let pal = frame.planes.get(1).map(|p| &p.data[..]).unwrap_or(&[]);
         if pal.len() < 1024 {
@@ -1832,5 +1925,30 @@ mod tests {
         let mut g = f.clone();
         g.sar = Rational::new(4, 3);
         assert_eq!(decode(&encode(&g, &EncOptions::default()).unwrap()).unwrap().sar, Rational::new(4, 3));
+    }
+
+    /// The chunks that say the primaries and the transfer: ours read back, and those of others.
+    #[test]
+    fn colour_chunks() {
+        let mut f = VideoFrame::new(PixelFormat::Rgb24, 4, 4);
+        let chunk = |png: &[u8], ty: &[u8; 4]| png.windows(4).any(|w| w == ty);
+        for (primaries, transfer, cicp, srgb) in [
+            (2, 2, false, false),
+            (1, 1, true, false),
+            (9, 16, true, false),
+            (1, 13, false, true),
+            (9, 2, false, false),
+        ] {
+            (f.color.primaries, f.color.transfer) = (primaries, transfer);
+            let png = encode(&f, &EncOptions::default()).unwrap();
+            let back = decode(&png).unwrap().color;
+            assert_eq!((back.primaries, back.transfer), (primaries, transfer));
+            assert_eq!((chunk(&png, b"cICP"), chunk(&png, b"sRGB")), (cicp, srgb), "{primaries} {transfer}");
+            assert_eq!(probe_color(&png), back);
+        }
+        assert_eq!(transfer_of(&45450u32.to_be_bytes()), Some(4));
+        assert_eq!(transfer_of(&50000u32.to_be_bytes()), None);
+        assert_eq!(primaries_of(&[0; 32]), None);
+        assert_eq!(primaries_of(&[]), None);
     }
 }
