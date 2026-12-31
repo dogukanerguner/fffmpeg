@@ -790,6 +790,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fffmpeg-prores"
+version = "1.2.0"
+dependencies = [
+ "fffmpeg-core",
+ "rayon",
+]
+
+[[package]]
 name = "fffmpeg-raw"
 version = "1.2.0"
 dependencies = [
