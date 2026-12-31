@@ -1349,6 +1349,24 @@ fn build_plan(
                     })?;
                     Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: id, sub_from: None })
                 }
+                // `-c:v smart`: a copy in which the pictures at the cut points are coded anew
+                (MediaType::Video, Some("smart")) => {
+                    if !matches!(source, Source::Stream { .. }) || src_codec != Some(CodecId::H264) {
+                        let c = ctx(&format!("vost#{oi}:{}", ident.index));
+                        let what = match src_codec {
+                            Some(id) => format!("this stream is {}", id.name()),
+                            None => String::from("this one comes out of a filter graph"),
+                        };
+                        say(
+                            format!(
+                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points                                  anew; {what}. Use an encoder or -c:v copy."
+                            ),
+                            false,
+                        );
+                        return Err(Error::arg(""));
+                    }
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: CodecId::H264, sub_from: None })
+                }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
                     let enc = reg.encoder_by_name(name).filter(|e| e.media_type() == media).ok_or_else(|| {
                         let c = ctx(&format!("{}ost#{oi}:{}", media.letter(), ident.index));
@@ -2300,6 +2318,8 @@ struct CopyRoute {
     skip_hides: bool,
     /// Take ADTS headers off: the container has no use for them.
     bare_aac: bool,
+    /// `-c:v smart`: the packets go through a cut that codes the pictures at its ends anew.
+    smart: Option<Box<crate::smart::SmartCut>>,
 }
 
 enum Route {
@@ -2341,6 +2361,9 @@ impl CopyRoute {
     fn send(&mut self, pkt: Packet, ts: i64) -> Result<bool> {
         if ts - self.ss_us > self.out_stop.load(Ordering::Relaxed) {
             return Ok(false);
+        }
+        if self.smart.is_some() {
+            return self.send_smart(Some(pkt), ts, true);
         }
         if !self.started {
             if self.need_key && !pkt.key {
@@ -2402,6 +2425,39 @@ impl CopyRoute {
         p.stream_index = self.out_index;
         self.count += 1;
         Ok(outbox(&self.tx).packet(p, ts))
+    }
+}
+
+impl CopyRoute {
+    /// `-c:v smart`: the cut decides what is kept, and what it writes goes on as copied
+    /// packets do. `None` ends the stream. Returns false when the route is finished.
+    fn send_smart(&mut self, pkt: Option<Packet>, ts: i64, stored_dts: bool) -> Result<bool> {
+        let Some(cut) = self.smart.as_mut() else { return Ok(false) };
+        let more = match pkt {
+            Some(p) => cut.push(p, stored_dts)?,
+            None => {
+                cut.finish()?;
+                false
+            }
+        };
+        let out = cut.take_output();
+        if !more {
+            log_info!("{}", cut.summary());
+            self.smart = None;
+        }
+        let mut alive = true;
+        for mut p in out {
+            if self.ss_us != 0 {
+                let d = rescale(self.ss_us, Rational::MICROS, p.time_base);
+                p.pts = p.pts.map(|t| t - d);
+                p.dts = p.dts.map(|t| t - d);
+            }
+            p.stream_index = self.out_index;
+            self.count += 1;
+            let at = p.dts_or_pts().map_or(ts, |t| rescale(t, p.time_base, Rational::MICROS));
+            alive &= outbox(&self.tx).packet(p, at);
+        }
+        Ok(more && alive)
     }
 }
 
@@ -2595,7 +2651,8 @@ fn run_demuxer(
                 let past_decode = !none && from_us[si].is_some_and(|from| ts >= limit + from + 2 * length);
                 routes[si].retain(|r| match r {
                     Route::Decode(_) => !past_decode,
-                    Route::Copy(_) => !past_copy,
+                    // (a smart cut ends itself: it is cut by presentation times)
+                    Route::Copy(c) => !past_copy || c.smart.is_some(),
                 });
                 if routes[si].is_empty() {
                     done[si] = true;
@@ -2631,10 +2688,15 @@ fn run_demuxer(
                     if !landed[si] {
                         true
                     } else {
+                        let stored = p.dts.is_some();
                         if p.dts.is_none() && c.sub.is_none() {
                             p.dts = guessed_dts;
                         }
-                        c.send(p, dts_us)?
+                        if c.smart.is_some() {
+                            c.send_smart(Some(p), dts_us, stored)?
+                        } else {
+                            c.send(p, dts_us)?
+                        }
                     }
                 }
             };
@@ -2646,6 +2708,14 @@ fn run_demuxer(
         }
         if list.is_empty() {
             done[si] = true;
+        }
+    }
+    // What a smart cut still holds: the last group of pictures, and pictures under way.
+    for r in routes.iter_mut().flatten() {
+        if let Route::Copy(c) = r {
+            if c.smart.is_some() && !shared.stop.load(Ordering::Relaxed) {
+                c.send_smart(None, i64::MAX, true)?;
+            }
         }
     }
     Ok(())
@@ -6108,6 +6178,22 @@ fn run_plan(
                         // (The delay field of an MP3 file is filled all the same.)
                         params.initial_padding = 0;
                     }
+                    let smart = if st.media == MediaType::Video && o.fo.get_for("c", st.ident) == Some("smart") {
+                        let label = format!("[vost#{}:{si}/smart]", o.index);
+                        if max_frames.is_some() {
+                            return Err(Error::arg(format!(
+                                "{label} -frames does not go with -c:v smart; give the end of the part with -t or -to."
+                            )));
+                        }
+                        let inp = &inputs[file];
+                        let window = crate::smart::Window::new(inp.seeking, inp.cut_us, inp.end_us, o.ss_us, o.end_us);
+                        let options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
+                        let cut = crate::smart::SmartCut::new(&src.params, src.time_base, options, window, label)?;
+                        params.extradata = cut.extradata().to_vec();
+                        Some(Box::new(cut))
+                    } else {
+                        None
+                    };
                     let mut out_st = Stream::new(si, params, src.time_base);
                     out_st.metadata = md;
                     out_st.disposition = disp;
@@ -6148,6 +6234,7 @@ fn run_plan(
                         bare_aac: src.params.codec_id == CodecId::Aac
                             && !src.params.extradata.is_empty()
                             && !matches!(o.format.name, "adts" | "mpegts" | "hls" | "segment" | "tee"),
+                        smart,
                     })));
                 }
                 Source::File(n) => {

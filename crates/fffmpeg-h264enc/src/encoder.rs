@@ -595,7 +595,7 @@ impl H264Encoder {
             weighted: Vec::new(),
             retired: Vec::new(),
             frame_num: 0,
-            idr_pic_id: 0,
+            idr_pic_id: p.first_idr_pic_id,
             last_idr_display: 0,
             refresh: (0, 0),
             buffering: 0,

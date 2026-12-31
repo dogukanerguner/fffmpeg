@@ -54,7 +54,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
     };
     w.put(8, (set0 << 7) | (set1 << 6));
     w.put(8, p.level_idc as u32);
-    w.ue(0);
+    w.ue(p.sps_id);
     if p.profile.idc() >= 100 {
         w.ue(if p.full() { 3 } else { p.mb_ch as u32 / 8 }); // chroma_format_idc
         if p.full() {
@@ -158,8 +158,9 @@ pub fn sps(p: &Params) -> Vec<u8> {
     w.ue(0); // max_bits_per_mb_denom
     w.ue(13); // log2_max_mv_length_horizontal
     w.ue(11); // log2_max_mv_length_vertical
-    w.ue(reorder_frames(p));
-    w.ue(dpb_frames(p));
+    let reorder = reorder_frames(p).max(p.signal_reorder);
+    w.ue(reorder);
+    w.ue(dpb_frames(p).max(p.signal_dpb).max(reorder));
     w.trailing();
     w.into_bytes()
 }
@@ -167,8 +168,8 @@ pub fn sps(p: &Params) -> Vec<u8> {
 /// Picture parameter set RBSP.
 pub fn pps(p: &Params) -> Vec<u8> {
     let mut w = BitWriter::new();
-    w.ue(0);
-    w.ue(0);
+    w.ue(p.pps_id);
+    w.ue(p.sps_id);
     w.put(1, p.cabac as u32);
     w.put(1, 0); // bottom_field_pic_order_in_frame_present_flag
     w.ue(0); // num_slice_groups_minus1
@@ -275,7 +276,7 @@ pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
         SLICE_B => 6,
         _ => 7,
     });
-    w.ue(0); // pic_parameter_set_id
+    w.ue(p.pps_id); // pic_parameter_set_id
     w.put(p.log2_max_frame_num(), h.frame_num & ((1 << p.log2_max_frame_num()) - 1));
     if h.idr {
         w.ue(h.idr_pic_id);

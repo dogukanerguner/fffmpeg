@@ -40,6 +40,7 @@ mod mb;
 mod mbaff;
 mod mvpred;
 mod pic;
+pub mod probe;
 pub mod ps;
 mod recon;
 #[cfg(test)]

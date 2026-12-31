@@ -256,6 +256,18 @@ pub struct Params {
     pub verify: bool,
     /// Write the reconstructed pictures (display order) to this file.
     pub dump_recon: Option<String>,
+    /// `seq_parameter_set_id` and `pic_parameter_set_id` of the sets written (`sps-id`, `pps-id`):
+    /// other than zero where the stream is put between pictures of another encoder, whose
+    /// sets stay valid beside these.
+    pub sps_id: u32,
+    pub pps_id: u32,
+    /// `idr_pic_id` of the first IDR picture (`idr-pic-id`).
+    pub first_idr_pic_id: u32,
+    /// Lower bounds for `max_num_reorder_frames` and `max_dec_frame_buffering` as they are
+    /// signalled (`reorder-frames`, `dpb-frames`): a decoder that goes on with a stream that
+    /// reorders more keeps one output delay.
+    pub signal_reorder: u32,
+    pub signal_dpb: u32,
 }
 
 impl Params {
@@ -755,6 +767,11 @@ impl Params {
             full_range: false,
             verify: false,
             dump_recon: None,
+            sps_id: 0,
+            pps_id: 0,
+            first_idr_pic_id: 0,
+            signal_reorder: 0,
+            signal_dpb: 0,
         };
         if let Some(a) = tune_aq {
             p.aq_strength = if pi == 0 { 0.0 } else { a };
@@ -901,6 +918,14 @@ impl Params {
         }
         p.verify = flag(o, &["verify"])?.unwrap_or(false);
         p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
+        p.sps_id = num::<u32>(o, &["sps-id"])?.unwrap_or(0);
+        p.pps_id = num::<u32>(o, &["pps-id"])?.unwrap_or(0);
+        if p.sps_id > 31 || p.pps_id > 255 {
+            return Err(Error::arg("libfffh264: sps-id is at most 31, pps-id at most 255"));
+        }
+        p.first_idr_pic_id = num::<u32>(o, &["idr-pic-id"])?.unwrap_or(0) & 0xffff;
+        p.signal_reorder = num::<u32>(o, &["reorder-frames"])?.unwrap_or(0).min(16);
+        p.signal_dpb = num::<u32>(o, &["dpb-frames"])?.unwrap_or(0).min(16);
 
         // ---- entropy coder and profile
         let coder = match opt(o, &["coder"]).map(|s| s.to_ascii_lowercase()).as_deref() {

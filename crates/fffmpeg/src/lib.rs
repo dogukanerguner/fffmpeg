@@ -25,6 +25,11 @@ pub mod pipeline;
 pub mod probe;
 mod sampfmt;
 pub mod segmux;
+#[cfg(all(feature = "h264", feature = "h264enc"))]
+pub mod smart;
+#[cfg(not(all(feature = "h264", feature = "h264enc")))]
+#[path = "smart_stub.rs"]
+pub mod smart;
 #[cfg(feature = "vfx")]
 pub mod subs;
 pub mod target;

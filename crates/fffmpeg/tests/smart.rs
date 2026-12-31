@@ -1,0 +1,291 @@
+//! `-c:v smart` through the CLI: a frame-accurate cut of an H.264 stream that copies the
+//! pictures it can and codes the ones at its ends anew.
+//!
+//! The system `ffmpeg` / `ffprobe` make the sources and judge the results: a cut must decode
+//! there with `-xerror -err_detect explode` and not a word on stderr, hold exactly the pictures
+//! between the two points, and the pictures that were copied must decode to the very samples
+//! they decode to in the source.
+//!
+//! Everything skips (passes, with a note) when the build has no H.264 encoder of its own or
+//! the system has no ffmpeg / ffprobe with libx264.
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const FFFMPEG: &str = env!("CARGO_BIN_EXE_fffmpeg");
+
+fn stdout_of(bin: &str, args: &[&str]) -> Option<String> {
+    let o = Command::new(bin).args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn ready() -> bool {
+    let has = |bin: &str, name: &str| {
+        stdout_of(bin, &["-hide_banner", "-encoders"])
+            .is_some_and(|t| t.lines().any(|l| l.split_whitespace().any(|w| w == name)))
+    };
+    if !has(FFFMPEG, "libfffh264") {
+        eprintln!("this build has no libfffh264 encoder: skipping");
+        return false;
+    }
+    if !has("ffmpeg", "libx264") || stdout_of("ffprobe", &["-version"]).is_none() {
+        eprintln!("no system ffmpeg with libx264 / ffprobe: skipping");
+        return false;
+    }
+    true
+}
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!("fffmpeg-smart-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+    fn path(&self, f: &str) -> String {
+        self.0.join(f).to_string_lossy().into_owned()
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(bin: &str, args: &[&str]) -> Output {
+    Command::new(bin).args(args).output().unwrap_or_else(|e| panic!("failed to run {bin}: {e}"))
+}
+
+fn ok(bin: &str, args: &[&str]) -> Output {
+    let o = run(bin, args);
+    assert!(o.status.success(), "{bin} {args:?} failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    o
+}
+
+fn ffmpeg(args: &[&str]) -> Output {
+    let mut a = vec!["-hide_banner", "-v", "error", "-y", "-nostdin"];
+    a.extend_from_slice(args);
+    ok("ffmpeg", &a)
+}
+
+/// 120 pictures of 25 per second, 192x108, with a tone if `audio`; `video` are libx264's options.
+fn source(d: &Dir, name: &str, video: &[&str], audio: bool) -> String {
+    let path = d.path(name);
+    let mut a = vec!["-f", "lavfi", "-i", "testsrc2=s=192x108:r=25:d=4.8"];
+    if audio {
+        a.extend_from_slice(&["-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:d=4.8"]);
+    }
+    a.extend_from_slice(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"]);
+    a.extend_from_slice(video);
+    if audio {
+        a.extend_from_slice(&["-c:a", "aac", "-b:a", "64k"]);
+    }
+    a.push(&path);
+    ffmpeg(&a);
+    path
+}
+
+/// Presentation time and MD5 of every picture, in presentation order, as ffmpeg decodes
+/// the file; ffmpeg must have nothing to say about it.
+fn pictures(file: &str) -> Vec<(f64, String)> {
+    let o = run(
+        "ffmpeg",
+        &[
+            "-v",
+            "warning",
+            "-nostdin",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-i",
+            file,
+            "-map",
+            "0:v:0",
+            "-f",
+            "framemd5",
+            "-",
+        ],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && err.trim().is_empty(), "ffmpeg on {file}: {err}");
+    let text = String::from_utf8_lossy(&o.stdout);
+    let tb = text
+        .lines()
+        .find_map(|l| l.strip_prefix("#tb 0: "))
+        .map(|t| {
+            let (n, d) = t.trim().split_once('/').unwrap();
+            n.parse::<f64>().unwrap() / d.parse::<f64>().unwrap()
+        })
+        .unwrap();
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            (f[2].parse::<f64>().unwrap() * tb, f[5].to_string())
+        })
+        .collect()
+}
+
+/// The same with our own decoder.
+fn own_pictures(file: &str) -> Vec<String> {
+    let o = ok(FFFMPEG, &["-v", "error", "-i", file, "-map", "0:v:0", "-f", "framemd5", "-"]);
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+/// Cut `[ss, to)` out of `src` and check the result. Returns how many pictures are the source's
+/// own (bit for bit) and how many were coded anew.
+fn cut(d: &Dir, src: &str, ss: f64, to: f64, out: &str) -> (usize, usize) {
+    let out = d.path(out);
+    let (ss_s, to_s) = (format!("{ss:.6}"), format!("{to:.6}"));
+    let o = ok(
+        FFFMPEG,
+        &["-hide_banner", "-y", "-ss", &ss_s, "-to", &to_s, "-i", src, "-c:v", "smart", "-c:a", "copy", &out],
+    );
+    let log = String::from_utf8_lossy(&o.stderr).into_owned();
+    let all = pictures(src);
+    let got = pictures(&out);
+    // what an accurate cut keeps: from the first picture at or behind the start, for the length
+    let first = all.iter().position(|p| p.0 + 1e-7 >= ss).expect("a picture behind the start");
+    let from = all[first].0;
+    let want: Vec<&(f64, String)> = all[first..].iter().filter(|p| p.0 - from + 1e-7 < to - ss).collect();
+    assert_eq!(got.len(), want.len(), "{src} {ss}..{to}: number of pictures\n{log}");
+    let mut same = 0;
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g.0 - (w.0 - ss)).abs() < 6e-4, "{src} {ss}..{to}: a picture at {} should be at {}", g.0, w.0 - ss);
+        same += (g.1 == w.1) as usize;
+    }
+    assert_eq!(
+        own_pictures(&out),
+        got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(),
+        "{src} {ss}..{to}: our decoder"
+    );
+    // what it says it did is what happened
+    let line = log.lines().find(|l| l.contains("smart cut:")).unwrap_or_else(|| panic!("no summary:\n{log}"));
+    let said: Vec<usize> = line
+        .split("smart cut:")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|w| w.trim_start_matches('(').parse::<usize>().ok())
+        .collect();
+    assert_eq!(said[0], same, "{src} {ss}..{to}: pictures copied\n{line}");
+    assert_eq!(said[0] + said[2], got.len(), "{src} {ss}..{to}: {line}");
+    (same, got.len() - same)
+}
+
+#[test]
+fn cut_copies_whole_groups_and_codes_the_ends() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("groups");
+    // a keyframe every 24 pictures: at 0, 0.96, 1.92, 2.88, 3.84 s
+    for (name, opts) in [
+        ("plain.mp4", &["-bf", "0", "-g", "24", "-sc_threshold", "0"][..]),
+        ("b.mp4", &["-bf", "3", "-g", "24", "-sc_threshold", "0"][..]),
+        ("cavlc.mp4", &["-profile:v", "baseline", "-g", "24", "-sc_threshold", "0"][..]),
+    ] {
+        let src = source(&d, name, opts, false);
+        // from a keyframe to a keyframe: nothing is coded anew
+        assert_eq!(cut(&d, &src, 0.96, 2.88, "a.mp4"), (48, 0), "{name}");
+        // one picture behind a keyframe: the 23 pictures up to the next one are coded anew
+        let (same, new) = cut(&d, &src, 1.0, 2.88, "b.mp4");
+        assert_eq!((same, new), (24, 23), "{name}");
+        // one picture in front of a keyframe: one picture is coded anew
+        assert_eq!(cut(&d, &src, 0.92, 2.88, "c.mp4"), (48, 1), "{name}");
+        // the end inside a group: without B pictures the packets in front of it are copied
+        let (same, new) = cut(&d, &src, 0.96, 3.4, "d.mp4");
+        assert_eq!(same + new, 61, "{name}");
+        if name != "b.mp4" {
+            assert_eq!(new, 0, "{name}");
+        } else {
+            assert!(new <= 3, "{name}: {new} pictures coded anew at the end");
+        }
+        // no IDR picture inside: everything is coded anew
+        let (same, new) = cut(&d, &src, 1.2, 1.8, "e.mp4");
+        assert_eq!((same, new), (0, 15), "{name}");
+        // into Matroska
+        let (same, new) = cut(&d, &src, 0.5, 4.0, "f.mkv");
+        assert_eq!(same + new, 88, "{name}");
+        assert!((73..=77).contains(&same), "{name}: {same} pictures copied");
+    }
+}
+
+#[test]
+fn open_groups_are_coded_anew() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("open");
+    let src =
+        source(&d, "open.mp4", &["-bf", "3", "-g", "24", "-sc_threshold", "0", "-x264-params", "open-gop=1"], false);
+    // the keyframes behind the first are no IDR pictures: no copy starts at them
+    let (same, new) = cut(&d, &src, 1.0, 3.0, "a.mp4");
+    assert_eq!((same, new), (0, 50));
+}
+
+#[test]
+fn audio_stays_where_it_is() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("audio");
+    let src = source(&d, "av.mp4", &["-bf", "2", "-g", "24", "-sc_threshold", "0"], true);
+    let out = d.path("cut.mp4");
+    cut(&d, &src, 1.3, 4.1, "cut.mp4");
+    // ffmpeg's accurate cut of the same part: the audio packets are the same ones at the same times
+    let reference = d.path("ref.mp4");
+    ffmpeg(&[
+        "-ss",
+        "1.3",
+        "-to",
+        "4.1",
+        "-i",
+        &src,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "copy",
+        &reference,
+    ]);
+    let audio = |f: &str| {
+        let o = ok(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=pts,size:stream=start_time",
+                "-of",
+                "csv=p=0",
+                f,
+            ],
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert_eq!(audio(&out), audio(&reference));
+}
+
+#[test]
+fn other_streams_and_options_are_refused() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("refuse");
+    let src = d.path("m.mkv");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=1", "-c:v", "mpeg4", &src]);
+    let out = d.path("o.mkv");
+    let o = run(FFFMPEG, &["-hide_banner", "-y", "-ss", "0.3", "-i", &src, "-c:v", "smart", &out]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("-c:v smart"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run(FFFMPEG, &["-hide_banner", "-y", "-i", &src, "-vf", "hflip", "-c:v", "smart", &out]);
+    assert!(!o.status.success());
+}
