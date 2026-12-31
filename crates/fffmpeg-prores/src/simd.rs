@@ -52,6 +52,143 @@ pub fn transpose(m: &mut [[i16; 8]; 8]) {
     }
 }
 
+/// [`crate::idct::block`]
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn inverse(coeffs: &[i16; 64], d: &crate::idct::Depth, out: &mut [u8], stride: usize) {
+    use std::arch::aarch64::*;
+    assert!(stride < 1 << 24 && out.len() >= stride * 7 + 16);
+
+    /// The lower and the upper four of eight sums.
+    type Sums = (int32x4_t, int32x4_t);
+
+    #[inline(always)]
+    unsafe fn transposed(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        let a: [int32x4_t; 8] = std::array::from_fn(|i| {
+            let (x, y) = (r[i / 2 * 2], r[i / 2 * 2 + 1]);
+            vreinterpretq_s32_s16(if i % 2 == 0 { vtrn1q_s16(x, y) } else { vtrn2q_s16(x, y) })
+        });
+        let b: [int64x2_t; 8] = std::array::from_fn(|i| {
+            let (x, y) = (a[i / 4 * 4 + i % 2], a[i / 4 * 4 + i % 2 + 2]);
+            vreinterpretq_s64_s32(if i % 4 < 2 { vtrn1q_s32(x, y) } else { vtrn2q_s32(x, y) })
+        });
+        std::array::from_fn(|i| {
+            let (x, y) = (b[i % 4], b[i % 4 + 4]);
+            vreinterpretq_s16_s64(if i < 4 { vtrn1q_s64(x, y) } else { vtrn2q_s64(x, y) })
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn add(a: Sums, b: Sums) -> Sums {
+        (vaddq_s32(a.0, b.0), vaddq_s32(a.1, b.1))
+    }
+    #[inline(always)]
+    unsafe fn sub(a: Sums, b: Sums) -> Sums {
+        (vsubq_s32(a.0, b.0), vsubq_s32(a.1, b.1))
+    }
+
+    /// One pass with the constants of ten bits, which fit in 16.
+    #[inline(always)]
+    unsafe fn narrow(a: [int16x8_t; 8], c: int16x8_t, round: int32x4_t) -> [Sums; 8] {
+        macro_rules! times {
+            ($to:expr, $v:expr, $mul:ident, $mul_high:ident, $k:literal) => {
+                ($mul::<$k>($to.0, vget_low_s16($v), c), $mul_high::<$k>($to.1, $v, c))
+            };
+        }
+        macro_rules! plus {
+            ($to:expr, $v:expr, $k:literal) => {
+                times!($to, $v, vmlal_laneq_s16, vmlal_high_laneq_s16, $k)
+            };
+        }
+        macro_rules! minus {
+            ($to:expr, $v:expr, $k:literal) => {
+                times!($to, $v, vmlsl_laneq_s16, vmlsl_high_laneq_s16, $k)
+            };
+        }
+        let (base, zero) = ((round, round), (vdupq_n_s32(0), vdupq_n_s32(0)));
+        let base = plus!(base, a[0], 4);
+        let (p, q) = (plus!(base, a[4], 4), minus!(base, a[4], 4));
+        let r = plus!(plus!(zero, a[2], 2), a[6], 6);
+        let s = minus!(plus!(zero, a[2], 6), a[6], 2);
+        let even = [add(p, r), add(q, s), sub(q, s), sub(p, r)];
+        let odd = [
+            plus!(plus!(plus!(plus!(zero, a[1], 1), a[3], 3), a[5], 5), a[7], 7),
+            minus!(minus!(minus!(plus!(zero, a[1], 3), a[3], 7), a[5], 1), a[7], 5),
+            plus!(plus!(minus!(plus!(zero, a[1], 5), a[3], 1), a[5], 7), a[7], 3),
+            minus!(plus!(minus!(plus!(zero, a[1], 7), a[3], 5), a[5], 3), a[7], 1),
+        ];
+        std::array::from_fn(|i| if i < 4 { add(even[i], odd[i]) } else { sub(even[7 - i], odd[7 - i]) })
+    }
+
+    /// The same with those of twelve bits, which do not.
+    #[inline(always)]
+    unsafe fn wide(a: [int16x8_t; 8], c: [int32x4_t; 2], round: int32x4_t) -> [Sums; 8] {
+        let a: [Sums; 8] = a.map(|v| (vmovl_s16(vget_low_s16(v)), vmovl_high_s16(v)));
+        macro_rules! plus {
+            ($to:expr, $v:expr, $h:literal, $k:literal) => {
+                (vmlaq_laneq_s32::<$k>($to.0, $v.0, c[$h]), vmlaq_laneq_s32::<$k>($to.1, $v.1, c[$h]))
+            };
+        }
+        macro_rules! minus {
+            ($to:expr, $v:expr, $h:literal, $k:literal) => {
+                (vmlsq_laneq_s32::<$k>($to.0, $v.0, c[$h]), vmlsq_laneq_s32::<$k>($to.1, $v.1, c[$h]))
+            };
+        }
+        let (base, zero) = ((round, round), (vdupq_n_s32(0), vdupq_n_s32(0)));
+        let base = plus!(base, a[0], 1, 0);
+        let (p, q) = (plus!(base, a[4], 1, 0), minus!(base, a[4], 1, 0));
+        let r = plus!(plus!(zero, a[2], 0, 2), a[6], 1, 2);
+        let s = minus!(plus!(zero, a[2], 1, 2), a[6], 0, 2);
+        let even = [add(p, r), add(q, s), sub(q, s), sub(p, r)];
+        let odd = [
+            plus!(plus!(plus!(plus!(zero, a[1], 0, 1), a[3], 0, 3), a[5], 1, 1), a[7], 1, 3),
+            minus!(minus!(minus!(plus!(zero, a[1], 0, 3), a[3], 1, 3), a[5], 0, 1), a[7], 1, 1),
+            plus!(plus!(minus!(plus!(zero, a[1], 1, 1), a[3], 0, 1), a[5], 1, 3), a[7], 0, 3),
+            minus!(plus!(minus!(plus!(zero, a[1], 1, 3), a[3], 1, 1), a[5], 0, 3), a[7], 0, 1),
+        ];
+        std::array::from_fn(|i| if i < 4 { add(even[i], odd[i]) } else { sub(even[7 - i], odd[7 - i]) })
+    }
+
+    // SAFETY: NEON belongs to every AArch64 processor. The loads are of whole rows of the
+    // arrays, the stores inside `out` as checked above.
+    unsafe {
+        let a: [int16x8_t; 8] = std::array::from_fn(|k| vld1q_s16(coeffs[k * 8..][..8].as_ptr()));
+        let round = vdupq_n_s32(d.round);
+        let rows: [int16x8_t; 8] = if d.first == 15 {
+            let c = vld1q_s16(d.c.map(|c| c as i16).as_ptr());
+            let t = narrow(a, c, vdupq_n_s32(0));
+            let t = t.map(|v| vrshrn_high_n_s32::<15>(vrshrn_n_s32::<15>(v.0), v.1));
+            let t = narrow(transposed(t), c, round);
+            t.map(|v| {
+                let v = vuzp2q_s16(vreinterpretq_s16_s32(v.0), vreinterpretq_s16_s32(v.1));
+                vshrq_n_s16::<2>(v)
+            })
+        } else {
+            let c = [vld1q_s32(d.c[..4].as_ptr()), vld1q_s32(d.c[4..].as_ptr())];
+            let t = wide(a, c, vdupq_n_s32(1 << 15));
+            // rows with nothing but the first coefficient are rounded exactly
+            let more = (2..8).fold(a[1], |m, k| vorrq_s16(m, a[k]));
+            let alone = vceqzq_s16(more);
+            let first = vrshrq_n_s16::<1>(a[0]);
+            let t = t.map(|v| {
+                let v = vuzp2q_s16(vreinterpretq_s16_s32(v.0), vreinterpretq_s16_s32(v.1));
+                vbslq_s16(alone, first, v)
+            });
+            let t = wide(transposed(t), c, round);
+            t.map(|v| {
+                let v = vuzp2q_s16(vreinterpretq_s16_s32(v.0), vreinterpretq_s16_s32(v.1));
+                vshrq_n_s16::<1>(v)
+            })
+        };
+        let middle = vdupq_n_s16(d.middle as i16);
+        let (least, most) = (vdupq_n_s16(crate::idct::LEAST as i16), vdupq_n_s16(d.most as i16));
+        for (y, v) in rows.into_iter().enumerate() {
+            let v = vminq_s16(vmaxq_s16(vqaddq_s16(v, middle), least), most);
+            vst1q_u8(out.as_mut_ptr().add(y * stride), vreinterpretq_u8_s16(v));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

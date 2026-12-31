@@ -2,7 +2,7 @@
 use crate::bits::BitReader;
 use crate::header::{FrameHeader, Matrix, SCANS};
 use crate::idct::{self, Depth};
-use crate::vlc::{unfold, Book, DC, FIRST_DC, LEVEL, RUN};
+use crate::vlc::{pair_after, unfold, Book, Together, DC, FIRST_DC, FIRST_PAIR, LEVEL, RUN};
 
 /// Blocks of the largest slice.
 const BLOCKS: usize = 32;
@@ -34,6 +34,7 @@ pub struct Tables {
     alpha_bits: u8,
     depth: &'static Depth,
     bits: u32,
+    table: &'static Together,
 }
 
 impl Tables {
@@ -48,6 +49,7 @@ impl Tables {
             alpha_bits: h.alpha_bits,
             depth: if bits == 12 { &idct::BITS_12 } else { &idct::BITS_10 },
             bits,
+            table: Together::get(),
         }
     }
 }
@@ -62,54 +64,80 @@ pub struct Target<'a> {
     pub height: usize,
 }
 
+/// Coefficients whose short codewords are read before the bits are loaded again.
+const AT_A_TIME: usize = 5;
+
 #[inline(always)]
-fn symbol(r: &mut BitReader, word: &mut u64, book: &Book) -> i32 {
+fn symbol(word: &mut u64, book: &Book) -> (i32, usize) {
     // (more than 31 zeros are in damaged streams only)
     let level = &book.levels[(*word | 1 << 32).leading_zeros() as usize];
     let v = (*word >> (64 - level.len)) as i32;
     *word <<= level.len;
-    r.skip(level.len as usize);
-    v.wrapping_add(level.add)
+    (v.wrapping_add(level.add), level.len as usize)
 }
 
 /// Read the coefficients of `1 << log2` blocks and multiply them with their weights. The
 /// buffer is zero before. False: the data is damaged.
-fn coefficients(data: &[u8], log2: u32, scan: &[u8; 64], weights: &[i32; 64], out: &mut [i16]) -> bool {
+///
+/// `places` has for each coefficient, in the order they are coded, its weight and in the
+/// lowest eight bits its place in the block.
+#[inline(always)]
+fn coefficients(data: &[u8], log2: u32, table: &Together, places: &[i32; 64], out: &mut [i16; 64 * BLOCKS]) -> bool {
     let blocks = 1usize << log2;
-    let out = &mut out[..blocks << 6];
+    let limit = blocks << 6;
     let mut r = BitReader::new(data);
     if !r.more() {
         return false;
     }
-    let scaled = |v: i32, w: i32| v.wrapping_mul(w) as i16;
     let mut one = |book| {
-        let mut word = r.peek();
-        unfold(symbol(&mut r, &mut word, book))
+        let (v, len) = symbol(&mut r.peek(), book);
+        r.skip(len);
+        unfold(v)
     };
+    let scaled = |v: i32, w: i32| v.wrapping_mul(w) as i16;
+    let weight = places[0] >> 8;
     let mut dc = one(&FIRST_DC);
-    out[0] = scaled(dc, weights[0]);
+    out[0] = scaled(dc, weight);
     let mut before = 3i32;
     for b in 1..blocks {
         let v = one(&DC[before.unsigned_abs().min(3) as usize]);
         before = if before < 0 { -v } else { v };
         dc = dc.wrapping_add(before);
-        out[b << 6] = scaled(dc, weights[0]);
+        out[b << 6 & (64 * BLOCKS - 1)] = scaled(dc, weight);
     }
-    let (mut run, mut level) = (4, 1);
+    let mut pair = FIRST_PAIR;
     let mut at = blocks - 1;
     while r.more() {
         let mut word = r.peek();
-        run = symbol(&mut r, &mut word, &RUN[run.min(15) as usize]);
-        level = symbol(&mut r, &mut word, &LEVEL[level.min(15) as usize]);
-        r.skip(1);
-        let sign = (word as i64 >> 63) as i32;
-        at += run as usize + 1;
-        if at >= blocks << 6 {
-            return false;
+        for _ in 0..AT_A_TIME {
+            let s = table.step(pair, word);
+            let level;
+            if s.len() != 0 {
+                word <<= s.len();
+                r.skip(s.len());
+                at += s.forward();
+                level = s.level();
+                pair = s.next();
+            } else {
+                word = r.peek();
+                let (run, a) = symbol(&mut word, &RUN[pair >> 3 & 7]);
+                let (size, b) = symbol(&mut word, &LEVEL[pair & 7]);
+                r.skip(a + b + 1);
+                let sign = (word as i64 >> 63) as i32;
+                at = at.wrapping_add(run as usize).wrapping_add(1);
+                level = (size.wrapping_add(1) ^ sign) - sign;
+                pair = pair_after(run, size);
+                word = r.peek();
+            }
+            if at >= limit {
+                return false;
+            }
+            let place = places[at >> log2 & 63];
+            out[((at & (blocks - 1)) << 6 | (place & 63) as usize) & (64 * BLOCKS - 1)] = scaled(level, place >> 8);
+            if !r.more() {
+                break;
+            }
         }
-        let n = at >> log2;
-        let v = ((level + 1) ^ sign) - sign;
-        out[(at & (blocks - 1)) << 6 | usize::from(scan[n] & 63)] = scaled(v, weights[n]);
     }
     true
 }
@@ -144,10 +172,10 @@ impl Tables {
             let halved = i > 0 && !self.full_chroma;
             let log2 = log2 + if halved { 1 } else { 2 };
             let weights = if i == 0 { &self.luma } else { &self.chroma };
-            let weights = weights.map(|w| w * quant);
-            let coeffs = &mut work.coeffs.0[..64 << log2];
-            coeffs.fill(0);
-            fine &= coefficients(data, log2, &self.scan, &weights, coeffs);
+            let places = std::array::from_fn(|n| (weights[n] * quant) << 8 | i32::from(self.scan[n]));
+            work.coeffs.0[..64 << log2].fill(0);
+            fine &= coefficients(data, log2, self.table, &places, &mut work.coeffs.0);
+            let coeffs = &work.coeffs.0[..64 << log2];
             let to = &mut planes[i];
             let across = if halved { 8 } else { 16 };
             for (b, block) in coeffs.as_chunks::<64>().0.iter().enumerate() {

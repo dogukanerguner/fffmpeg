@@ -99,6 +99,16 @@ fn pass(a: &[[i16; 8]; 8], c: &[i32; 8], round: i32) -> [Lanes; 8] {
 /// eight rows of eight little-endian samples, `stride` bytes apart.
 #[inline(always)]
 pub fn block(coeffs: &[i16; 64], d: &Depth, out: &mut [u8], stride: usize) {
+    #[cfg(target_arch = "aarch64")]
+    simd::inverse(coeffs, d, out, stride);
+    #[cfg(not(target_arch = "aarch64"))]
+    portable(coeffs, d, out, stride);
+}
+
+/// [`block`] without instructions of a certain processor.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline(always)]
+fn portable(coeffs: &[i16; 64], d: &Depth, out: &mut [u8], stride: usize) {
     let a: [[i16; 8]; 8] = std::array::from_fn(|k| std::array::from_fn(|i| coeffs[k * 8 + i]));
     let t = pass(&a, &d.c, 1 << (d.first - 1));
     let mut t: [[i16; 8]; 8] = std::array::from_fn(|k| t[k].map(|v| (v >> d.first) as i16));
@@ -118,6 +128,64 @@ pub fn block(coeffs: &[i16; 64], d: &Depth, out: &mut [u8], stride: usize) {
         for (to, v) in to.chunks_exact_mut(2).zip(row) {
             let v = ((v >> d.second) + d.middle).clamp(LEAST, d.most) as u16;
             to.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks with few and with many coefficients.
+    fn blocks() -> impl Iterator<Item = [i16; 64]> {
+        let mut x = 1u32;
+        let mut random = move || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 8) as i32
+        };
+        (0..20_000).map(move |i| {
+            let (some, most) = (random() % 64 + 1, [20, 300, 3000, 32767][i % 4]);
+            std::array::from_fn(|_| if random() % 64 < some { (random() % (2 * most + 1) - most) as i16 } else { 0 })
+        })
+    }
+
+    #[test]
+    fn all_versions_are_the_same() {
+        for b in blocks() {
+            for d in [&BITS_10, &BITS_12] {
+                let (mut x, mut y) = ([0; 8 * 20], [0; 8 * 20]);
+                block(&b, d, &mut x, 20);
+                portable(&b, d, &mut y, 20);
+                assert_eq!(x, y);
+            }
+        }
+    }
+
+    /// Against the formula of 7.4 in floating point.
+    #[test]
+    fn close_to_the_specification() {
+        let cos = |x: usize, u: usize| {
+            let c = ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
+            if u == 0 {
+                c / 2f64.sqrt()
+            } else {
+                c
+            }
+        };
+        for (d, bits, limit) in [(&BITS_10, 10, 0.70), (&BITS_12, 12, 1.25)] {
+            for b in blocks().step_by(4).take(500) {
+                let mut out = [0; 128];
+                block(&b, d, &mut out, 16);
+                for (i, v) in out.chunks_exact(2).enumerate() {
+                    let (y, x) = (i / 8, i % 8);
+                    let f: f64 =
+                        (0..64).map(|k| f64::from(b[k]) / 8.0 * cos(x, k / 8) * cos(y, k % 8)).sum::<f64>() / 4.0;
+                    let exact = f64::from(1 << bits) * (f + 256.0) / 512.0;
+                    let exact = exact.clamp(f64::from(LEAST), f64::from(d.most));
+                    let got = f64::from(u16::from_le_bytes([v[0], v[1]]));
+                    assert!((got - exact).abs() < limit, "{got} for {exact}");
+                }
+            }
         }
     }
 }

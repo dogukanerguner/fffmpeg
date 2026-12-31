@@ -2,13 +2,13 @@
 use crate::header::{strip, FrameHeader, Picture};
 use crate::slice::{Tables, Target, Work};
 use fffmpeg_core::{
-    fourcc, CodecId, CodecParameters, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
+    fourcc, CodecParameters, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
     PixelFormat, Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
-/// Decoder factory registered for [`CodecId::ProRes`].
+/// Decoder factory registered for [`fffmpeg_core::CodecId::ProRes`].
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(ProResDecoder::new(params, opts)?))
 }
