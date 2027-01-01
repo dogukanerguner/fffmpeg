@@ -69,13 +69,12 @@ impl Default for State {
 }
 
 /// A frame that was accepted.
-#[derive(Default)]
 struct Accepted {
     /// `None`: it is not shown.
     output: Option<Output>,
     /// Comes later if its tiles are still being read. If it is bad, the frame and all that followed do
     /// not count.
-    verdict: Option<Arc<Verdict>>,
+    verdict: Arc<Verdict>,
 }
 
 /// Decodes frames to pictures.
@@ -139,7 +138,8 @@ impl FrameDecoder {
         g
     }
 
-    /// Decodes one frame (not a superframe). `None`: it is not shown.
+    /// Decodes one frame (not a superframe), for tools. `None`: it is not shown. Says nothing of tiles that
+    /// end too early.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Output>> {
         self.frame(data, true).map(|a| a.output)
     }
@@ -162,7 +162,7 @@ impl FrameDecoder {
             Header::Existing(i) => {
                 let pic = self.state.slots[i as usize].clone().ok_or_else(|| bad("missing picture to show"))?;
                 let output = Some(Output { pic, key: false, intra: false, color: self.state.color });
-                return Ok(Accepted { output, verdict: None });
+                return Ok(Accepted { output, verdict: Verdict::fine() });
             }
             Header::Frame(h, at) => (*h, at),
         };
@@ -300,9 +300,8 @@ impl FrameDecoder {
         }
         if let Some(old) = old {
             verdict.known().inspect_err(|_| self.state = old)?;
-            return Ok(Accepted { output, verdict: None });
         }
-        Ok(Accepted { output, verdict: Some(verdict) })
+        Ok(Accepted { output, verdict })
     }
 
     fn start_pool(&mut self) {
@@ -384,11 +383,35 @@ pub fn planes(pic: &Arc<Picture>) -> Vec<Plane> {
 /// A frame for the pipeline, and its pictures (the second has the alpha).
 type Shown = (VideoFrame, Vec<Arc<Picture>>);
 
+/// What comes of a frame, besides a picture.
+enum Said {
+    Accepted(Arc<Verdict>),
+    Refused(Error),
+}
+
 /// What comes of a packet.
 #[derive(Default)]
 struct Work {
     shown: Vec<Shown>,
-    verdicts: Vec<Arc<Verdict>>,
+    frames: Vec<Said>,
+}
+
+impl Work {
+    fn verdicts(&self) -> impl Iterator<Item = &Arc<Verdict>> {
+        self.frames.iter().filter_map(|f| match f {
+            Said::Accepted(v) => Some(v),
+            Said::Refused(_) => None,
+        })
+    }
+
+    /// The errors, once all verdicts are there: one of each frame that was refused or has a tile that ends
+    /// too early.
+    fn errors(self) -> impl Iterator<Item = Error> {
+        self.frames.into_iter().filter_map(|f| match f {
+            Said::Accepted(v) => v.overrun(),
+            Said::Refused(e) => Some(e),
+        })
+    }
 }
 
 /// A packet whose frames are being read.
@@ -397,10 +420,8 @@ struct Pending {
     /// What it started from.
     before: State,
     alpha_before: Option<State>,
-    verdicts: Vec<Arc<Verdict>>,
     /// What comes of it if all frames up to its last are good.
-    shown: Vec<Shown>,
-    error: Option<Error>,
+    work: Work,
 }
 
 /// VP9 for the pipeline.
@@ -438,20 +459,20 @@ impl Vp9Decoder {
     }
 
     /// Decodes the frames of a packet; what it says of them is for `to`.
-    fn packet(&mut self, packet: &Packet, wait: bool, to: &mut Work) -> Result<()> {
-        let mut result = Ok(());
+    fn packet(&mut self, packet: &Packet, wait: bool) -> Work {
+        let mut to = Work::default();
         let mut last = None;
         for part in split_superframe(&packet.data) {
             match self.frames.frame(part, wait) {
                 Ok(a) => {
-                    to.verdicts.extend(a.verdict);
+                    to.frames.push(Said::Accepted(a.verdict));
                     match a.output {
                         Some(o) if self.alpha.is_some() => last = Some(o),
-                        Some(o) => to.shown.push(self.output(o, None, packet)?),
+                        Some(o) => self.show(o, None, packet, &mut to),
                         None => {}
                     }
                 }
-                Err(e) => result = result.and(Err(e)),
+                Err(e) => to.frames.push(Said::Refused(e)),
             }
         }
         if let Some(frames) = &mut self.alpha {
@@ -459,34 +480,46 @@ impl Vp9Decoder {
             for part in packet.alpha.iter().flat_map(|a| split_superframe(a)) {
                 match frames.frame(part, wait) {
                     Ok(a) => {
-                        to.verdicts.extend(a.verdict);
+                        to.frames.push(Said::Accepted(a.verdict));
                         alpha = a.output.or(alpha);
                     }
-                    Err(e) => result = result.and(Err(e)),
+                    Err(e) => to.frames.push(Said::Refused(e)),
                 }
             }
             if let Some(o) = last {
-                to.shown.push(self.output(o, alpha, packet)?);
+                self.show(o, alpha, packet, &mut to);
             }
         }
-        result
+        to
+    }
+
+    fn show(&self, o: Output, alpha: Option<Output>, packet: &Packet, to: &mut Work) {
+        match self.output(o, alpha, packet) {
+            Ok(s) => to.shown.push(s),
+            Err(e) => to.frames.push(Said::Refused(e)),
+        }
+    }
+
+    fn done(&mut self, mut work: Work) {
+        self.out.extend(work.shown.drain(..));
+        self.errors.extend(work.errors());
     }
 
     /// Passes on what is certain. `wait`: until the first packet is.
     fn settle(&mut self, mut wait: bool) {
         while let Some(p) = self.pending.front() {
             if wait {
-                p.verdicts.iter().for_each(|v| v.settled());
+                p.work.verdicts().for_each(|v| v.settled());
                 wait = false;
             }
-            match p.verdicts.iter().map(|v| v.good()).find(|g| *g != Some(true)) {
+            let doubt = p.work.verdicts().map(|v| v.good()).find(|g| *g != Some(true));
+            match doubt {
                 Some(None) => return,
                 Some(_) => return self.again(),
                 None => {}
             }
             if let Some(p) = self.pending.pop_front() {
-                self.out.extend(p.shown);
-                self.errors.extend(p.error);
+                self.done(p.work);
             }
         }
     }
@@ -505,11 +538,9 @@ impl Vp9Decoder {
                     a.state = s;
                 }
             }
-            drop((p.shown, p.verdicts));
-            let mut work = Work::default();
-            let result = self.packet(&p.packet, true, &mut work);
-            self.out.extend(work.shown);
-            self.errors.extend(result.err());
+            drop(p.work);
+            let work = self.packet(&p.packet, true);
+            self.done(work);
         }
     }
 
@@ -552,17 +583,15 @@ impl Vp9Decoder {
 impl Decoder for Vp9Decoder {
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         self.eof = false;
-        let mut work = Work::default();
         if self.frames.threads == 1 {
-            let result = self.packet(packet, true, &mut work);
-            self.out.extend(work.shown);
-            return result;
+            let work = self.packet(packet, true);
+            self.done(work);
+        } else {
+            let (before, alpha_before) = (self.frames.state.clone(), self.alpha.as_ref().map(|a| a.state.clone()));
+            let work = self.packet(packet, false);
+            self.pending.push_back(Pending { packet: packet.clone(), before, alpha_before, work });
+            self.settle(false);
         }
-        let (before, alpha_before) = (self.frames.state.clone(), self.alpha.as_ref().map(|a| a.state.clone()));
-        let error = self.packet(packet, false, &mut work).err();
-        let Work { shown, verdicts } = work;
-        self.pending.push_back(Pending { packet: packet.clone(), before, alpha_before, verdicts, shown, error });
-        self.settle(false);
         // (maybe that of an earlier packet)
         self.errors.pop_front().map_or(Ok(()), Err)
     }
@@ -570,7 +599,7 @@ impl Decoder for Vp9Decoder {
     fn receive_frame(&mut self) -> Result<Frame> {
         self.settle(false);
         // a frame in the making is worth waiting for only at the end, or when enough others are
-        let lead = self.out.len() + self.pending.iter().map(|p| p.shown.len()).sum::<usize>();
+        let lead = self.out.len() + self.pending.iter().map(|p| p.work.shown.len()).sum::<usize>();
         let wait = self.eof || lead > self.frames.threads || self.frames.threads == 1;
         while wait && self.out.is_empty() && self.errors.is_empty() && !self.pending.is_empty() {
             self.settle(true);

@@ -33,17 +33,14 @@ fn main() {
             }
             Ok(_) => {}
             Err(Error::Again | Error::Eof) => break,
-            Err(e) => {
-                println!("error {e}");
-                break;
-            }
+            Err(e) => eprintln!("error {e}"),
         }
     };
     loop {
         match demux.read_packet() {
             Ok(p) => {
                 if let Err(e) = dec.send_packet(&p) {
-                    println!("error {e}");
+                    eprintln!("error {e}");
                 }
                 drain(&mut dec);
             }

@@ -202,6 +202,11 @@ impl<'a> Tile<'a> {
         self.d = p.d;
         Ok(())
     }
+
+    /// Whether more was read than the tile has, which then were zeros.
+    pub fn overrun(&self) -> bool {
+        self.d.missing() > 0
+    }
 }
 
 /// Bits of the extra value of the largest tokens, by their probabilities.

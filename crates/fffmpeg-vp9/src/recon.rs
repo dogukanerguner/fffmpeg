@@ -48,9 +48,18 @@ pub struct Verdict {
     /// The probabilities the frame ends with, if it changes them.
     said: Mutex<Option<Result<Option<Arc<Probs>>>>>,
     changed: Condvar,
+    /// A tile ended too early.
+    short: AtomicBool,
 }
 
 impl Verdict {
+    /// That of a frame that has nothing to read.
+    pub fn fine() -> Arc<Verdict> {
+        let v = Arc::<Verdict>::default();
+        v.say(Ok(None));
+        v
+    }
+
     /// The first word counts.
     fn say(&self, v: Result<Option<Arc<Probs>>>) {
         lock(&self.said).get_or_insert(v);
@@ -60,6 +69,12 @@ impl Verdict {
     /// Whether the frame is good; `None`: not known yet.
     pub fn good(&self) -> Option<bool> {
         lock(&self.said).as_ref().map(|v| v.is_ok())
+    }
+
+    /// The error of a frame that is good, but has a tile that ends too early: what was missing was read as
+    /// zeros, so there is a picture, which later ones are predicted from. Known with the verdict.
+    pub fn overrun(&self) -> Option<Error> {
+        self.short.load(Ordering::SeqCst).then(|| Error::invalid("vp9: a tile ends too early"))
     }
 
     /// Waits for the verdict.
@@ -202,6 +217,13 @@ impl Job {
     fn row_read(&self, part: usize, row: usize) {
         self.parts.read[part].store(row / 8 + 1, Ordering::SeqCst);
         self.known(least(&self.parts.read) * 8);
+    }
+
+    /// Some tiles are read to their ends.
+    fn tiles_read(&self, tiles: &[Tile]) {
+        if tiles.iter().any(|t| t.overrun()) {
+            self.verdict.short.store(true, Ordering::SeqCst);
+        }
     }
 
     /// A part is read to its end, with these values; if it is the last, the frame is good.
@@ -363,6 +385,7 @@ fn picture<P: PlanesOf>(job: &Job, part: usize, scratch: &mut Scratch<P>, lists:
                 }
                 job.row_read(part, row);
             }
+            job.tiles_read(tiles);
         }
         job.part_read(counts);
     }
@@ -410,6 +433,9 @@ fn picture<P: PlanesOf>(job: &Job, part: usize, scratch: &mut Scratch<P>, lists:
             }
             if !job.ahead {
                 job.row_read(part, row);
+                if row + 8 >= tiles[0].rows.1 {
+                    job.tiles_read(tiles);
+                }
                 if row + 8 >= rows {
                     job.part_read(counts);
                 }
