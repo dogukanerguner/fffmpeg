@@ -1,6 +1,6 @@
 //! The kernels of [`super`] for x86-64 with SSE4.1 and AVX2: those of [`lanes`], and the plain code
 //! compiled again for what the processor has.
-use super::{lanes, scalar, Edge, Edges, Px};
+use super::{lanes, scalar, Band, Edge, Edges, Px};
 use lanes::Lanes;
 use std::arch::x86_64::*;
 
@@ -868,40 +868,17 @@ unsafe fn coefficients(level: &[i16], c: &mut [i16], scale: i32, shift: i32) {
 #[inline(always)]
 unsafe fn sao_by<P: Px>(rec: *const P, sr: usize, org: *const P, so: usize, w: usize, h: usize, step: isize) -> Edge {
     let wide = if P::EIGHT { w & !31 } else { 0 };
-    let mut e = Edge::default();
+    debug_assert!(wide / 32 * h < 256);
     unsafe {
-        if wide > 0 {
+        let mut e = if wide > 0 {
             let (rec, org) = (rec.cast::<u8>(), org.cast::<u8>());
-            let (zero, half) = (_mm256_setzero_si256(), _mm256_set1_epi8(-128));
-            let (mut plus, mut less, mut count) = ([zero; 4], [zero; 4], [zero; 4]);
-            for y in 0..h {
-                // (at most 64 samples of a row: counts of bytes go over after each)
-                let mut n = [zero; 4];
-                for x in (0..wide).step_by(32) {
-                    let p = rec.add(y * sr + x);
-                    let load = |p: *const u8| _mm256_loadu_si256(p.cast());
-                    let (v, o) = (load(p), load(org.add(y * so + x)));
-                    let (a, b) = (load(p.offset(-step)), load(p.offset(step)));
-                    let (v1, a, b) = (_mm256_xor_si256(v, half), _mm256_xor_si256(a, half), _mm256_xor_si256(b, half));
-                    // -1, 0 or 1 each: below both is -2
-                    let side = |a| _mm256_sub_epi8(_mm256_cmpgt_epi8(a, v1), _mm256_cmpgt_epi8(v1, a));
-                    let k = _mm256_add_epi8(side(a), side(b));
-                    for (i, want) in [-2, -1, 1, 2].into_iter().enumerate() {
-                        let m = _mm256_cmpeq_epi8(k, _mm256_set1_epi8(want));
-                        plus[i] = _mm256_add_epi64(plus[i], _mm256_sad_epu8(_mm256_and_si256(o, m), zero));
-                        less[i] = _mm256_add_epi64(less[i], _mm256_sad_epu8(_mm256_and_si256(v, m), zero));
-                        n[i] = _mm256_sub_epi8(n[i], m);
-                    }
-                }
-                for i in 0..4 {
-                    count[i] = _mm256_add_epi64(count[i], _mm256_sad_epu8(n[i], zero));
-                }
+            match edges_by::<true>(rec, sr, org, so, wide, h, step) {
+                Some(e) => e,
+                None => edges_by::<false>(rec, sr, org, so, wide, h, step).unwrap_or_default(),
             }
-            for i in 0..4 {
-                e.sum[i] = sum64(_mm256_sub_epi64(plus[i], less[i])) as i32;
-                e.count[i] = sum64(count[i]) as u32;
-            }
-        }
+        } else {
+            Edge::default()
+        };
         if wide < w {
             let r = lanes::sao_edge::<Two, P>(rec.add(wide), sr, org.add(wide), so, w - wide, h, step);
             for i in 0..4 {
@@ -909,8 +886,107 @@ unsafe fn sao_by<P: Px>(rec: *const P, sr: usize, org: *const P, so: usize, w: u
                 e.count[i] += r.count[i];
             }
         }
+        e
     }
-    e
+}
+
+/// [`sao_by`] for multiples of 32, of which there are fewer than 256. `NEAR`: for differences of both pictures
+/// that fit in a byte, as they nearly always do; none if there is another.
+#[inline(always)]
+unsafe fn edges_by<const NEAR: bool>(
+    rec: *const u8,
+    sr: usize,
+    org: *const u8,
+    so: usize,
+    w: usize,
+    h: usize,
+    step: isize,
+) -> Option<Edge> {
+    unsafe {
+        let (zero, half) = (_mm256_setzero_si256(), _mm256_set1_epi8(-128));
+        let (mut plus, mut less, mut count, mut far) = ([zero; 4], [zero; 4], [zero; 4], zero);
+        for y in 0..h {
+            for x in (0..w).step_by(32) {
+                let p = rec.add(y * sr + x);
+                let (v, o) = (_mm256_loadu_si256(p.cast()), _mm256_loadu_si256(org.add(y * so + x).cast()));
+                let (a, b) = (_mm256_loadu_si256(p.offset(-step).cast()), _mm256_loadu_si256(p.offset(step).cast()));
+                let (v1, a, b) = (_mm256_xor_si256(v, half), _mm256_xor_si256(a, half), _mm256_xor_si256(b, half));
+                // -1, 0 or 1 each: below both is -2
+                let a = _mm256_sub_epi8(_mm256_cmpgt_epi8(a, v1), _mm256_cmpgt_epi8(v1, a));
+                let b = _mm256_sub_epi8(_mm256_cmpgt_epi8(b, v1), _mm256_cmpgt_epi8(v1, b));
+                let k = _mm256_add_epi8(a, b);
+                // the difference, and 128
+                let d = _mm256_xor_si256(_mm256_sub_epi8(o, v), half);
+                if NEAR {
+                    far = _mm256_or_si256(far, _mm256_or_si256(_mm256_subs_epu8(o, v), _mm256_subs_epu8(v, o)));
+                }
+                for (i, want) in [-2, -1, 1, 2].into_iter().enumerate() {
+                    let m = _mm256_cmpeq_epi8(k, _mm256_set1_epi8(want));
+                    let p = if NEAR { d } else { o };
+                    plus[i] = _mm256_add_epi64(plus[i], _mm256_sad_epu8(_mm256_and_si256(p, m), zero));
+                    if !NEAR {
+                        less[i] = _mm256_add_epi64(less[i], _mm256_sad_epu8(_mm256_and_si256(v, m), zero));
+                    }
+                    count[i] = _mm256_sub_epi8(count[i], m);
+                }
+            }
+        }
+        if _mm256_movemask_epi8(far) != 0 {
+            return None;
+        }
+        let mut e = Edge::default();
+        for i in 0..4 {
+            e.count[i] = sum64(_mm256_sad_epu8(count[i], zero)) as u32;
+            let less = if NEAR { 128 * e.count[i] as i32 } else { sum64(less[i]) as i32 };
+            e.sum[i] = sum64(plus[i]) as i32 - less;
+        }
+        Some(e)
+    }
+}
+
+/// [`super::sao_band`] for bytes and widths of multiples of 32. Blocks have few bands, which are added up one
+/// after the other.
+#[target_feature(enable = "avx2")]
+pub unsafe fn sao_band(rec: *const u8, sr: usize, org: *const u8, so: usize, w: usize, h: usize) -> Band {
+    const ROWS: usize = 8;
+    let mut out = Band { sum: [0; 32], count: [0; 32] };
+    let none = _mm256_setzero_si256();
+    // SAFETY: by the caller.
+    unsafe {
+        for y in (0..h).step_by(ROWS) {
+            let rows = ROWS.min(h - y);
+            for x in (0..w).step_by(32) {
+                let mut band = [none; ROWS];
+                let (mut low, mut high) = (_mm256_set1_epi8(31), none);
+                for (r, band) in band.iter_mut().enumerate().take(rows) {
+                    let v = _mm256_loadu_si256(rec.add((y + r) * sr + x).cast());
+                    *band = _mm256_and_si256(_mm256_srli_epi16::<3>(v), _mm256_set1_epi8(31));
+                    (low, high) = (_mm256_min_epu8(low, *band), _mm256_max_epu8(high, *band));
+                }
+                let mut ends = [[0u8; 32]; 2];
+                _mm256_storeu_si256(ends[0].as_mut_ptr().cast(), low);
+                _mm256_storeu_si256(ends[1].as_mut_ptr().cast(), high);
+                let low = ends[0].iter().fold(31, |a, b| a.min(*b));
+                let high = ends[1].iter().fold(0, |a, b| a.max(*b));
+                for i in low..=high {
+                    let this = _mm256_set1_epi8(i as i8);
+                    let (mut count, mut more, mut less) = (none, none, none);
+                    for (r, band) in band.iter().enumerate().take(rows) {
+                        let m = _mm256_cmpeq_epi8(*band, this);
+                        let v = _mm256_loadu_si256(rec.add((y + r) * sr + x).cast());
+                        let o = _mm256_loadu_si256(org.add((y + r) * so + x).cast());
+                        // (at most 8 in a byte)
+                        count = _mm256_sub_epi8(count, m);
+                        more = _mm256_add_epi64(more, _mm256_sad_epu8(_mm256_and_si256(o, m), none));
+                        less = _mm256_add_epi64(less, _mm256_sad_epu8(_mm256_and_si256(v, m), none));
+                    }
+                    out.sum[i as usize] += sum64(_mm256_sub_epi64(more, less)) as i32;
+                    out.count[i as usize] += sum64(_mm256_sad_epu8(count, none)) as u32;
+                }
+            }
+        }
+    }
+    out
 }
 
 // (some of the functions are safe)

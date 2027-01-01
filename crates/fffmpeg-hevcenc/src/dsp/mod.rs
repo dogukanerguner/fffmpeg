@@ -577,5 +577,20 @@ pub unsafe fn sao_band<P: Px>(
     depth: u32,
 ) -> Band {
     // SAFETY: by the caller.
-    unsafe { scalar::sao_band(rec, sr, org, so, w, h, depth) }
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if P::EIGHT && w >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let mut b = x86::sao_band(rec.cast(), sr, org.cast(), so, w & !31, h);
+            if w % 32 != 0 {
+                let x = w & !31;
+                let more = scalar::sao_band(rec.add(x), sr, org.add(x), so, w - x, h, depth);
+                for i in 0..32 {
+                    b.sum[i] += more.sum[i];
+                    b.count[i] += more.count[i];
+                }
+            }
+            return b;
+        }
+        scalar::sao_band(rec, sr, org, so, w, h, depth)
+    }
 }

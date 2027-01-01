@@ -203,20 +203,30 @@ static TURNED: [[Option<Turned>; 4]; KINDS] = {
 impl Turned {
     /// How likely it is.
     fn ask(&self, f: &[f32; AFTER]) -> f32 {
-        // (the order of the additions is part of the result)
-        let mut cells = [0f32; 12];
-        for (w, f) in self.weights.iter().zip(f) {
-            for (v, w) in cells.iter_mut().zip(w) {
-                *v += w * f;
-            }
-        }
-        let mut sum = self.bias;
-        for ((v, first), w) in cells.iter().zip(&self.weights[AFTER]).zip(&self.weights[AFTER + 1]) {
-            let v = first + v;
-            sum += w * if v > 0.0 { v } else { 0.05 * v };
-        }
+        let sum = add_up(self, f);
         1.0 / (1.0 + crate::fmath::exp2(-sum as f64 * std::f64::consts::LOG2_E) as f32)
     }
+}
+
+fn add_up(n: &Turned, f: &[f32; AFTER]) -> f32 {
+    crate::dsp::wider!(add_up_any(n: &Turned, f: &[f32; AFTER]) -> f32)
+}
+
+#[inline(always)]
+fn add_up_any(n: &Turned, f: &[f32; AFTER]) -> f32 {
+    // (the order of the additions is part of the result)
+    let mut cells = [0f32; 12];
+    for (w, f) in n.weights.iter().zip(f) {
+        for (v, w) in cells.iter_mut().zip(w) {
+            *v += w * f;
+        }
+    }
+    let mut sum = n.bias;
+    for ((v, first), w) in cells.iter().zip(&n.weights[AFTER]).zip(&n.weights[AFTER + 1]) {
+        let v = first + v;
+        sum += w * if v > 0.0 { v } else { 0.05 * v };
+    }
+    sum
 }
 
 /// How likely it is that a try of a unit of this size changes something.

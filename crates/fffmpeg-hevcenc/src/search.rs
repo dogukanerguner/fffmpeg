@@ -445,25 +445,19 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
             // SAFETY: inside the picture.
             let rows: [&[P]; 16] = std::array::from_fn(|i| unsafe { s.src.planes[0].row(x, y + i, 16) });
-            // differences of neighbours by 4x4
-            let mut busy = [0i32; 16];
-            for (i, rows) in rows.chunks_exact(4).enumerate() {
-                for (j, busy) in busy[i * 4..i * 4 + 4].iter_mut().enumerate() {
-                    for r in 0..4 {
-                        let row = &rows[r][j * 4..j * 4 + 4];
-                        let down = &rows[if r < 3 { r + 1 } else { 2 }][j * 4..j * 4 + 4];
-                        for k in 0..4 {
-                            let right = row[if k < 3 { k + 1 } else { 2 }].get();
-                            *busy += (row[k].get() - right).abs() + (row[k].get() - down[k].get()).abs();
-                        }
-                    }
+            let busy = busy(&rows.map(|r| r.first_chunk().expect("16")));
+            // the calmest four of them
+            let mut low = [i32::MAX; 4];
+            for v in busy {
+                let mut v = v;
+                for l in &mut low {
+                    (*l, v) = ((*l).min(v), (*l).max(v));
                 }
             }
-            busy.sort_unstable();
             let all = busy.iter().sum::<i32>() as f32;
             // (noise of less than a step says nothing)
             let few = 256.0 * (1 << (s.t.depth - 8)) as f32;
-            let calm = busy[..4].iter().sum::<i32>() as f32 * 4.0;
+            let calm = low.iter().sum::<i32>() as f32 * 4.0;
             if all > few {
                 *out = ((calm / all - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0);
             }
@@ -895,6 +889,38 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
     }
+}
+
+/// The differences of neighbours inside each of the blocks of 4x4 of one of 16x16.
+fn busy<P: Px>(rows: &[&[P; 16]; 16]) -> [i32; 16] {
+    dsp::wider!(busy_any::<P>(rows: &[&[P; 16]; 16]) -> [i32; 16])
+}
+
+#[inline(always)]
+fn busy_any<P: Px>(rows: &[&[P; 16]; 16]) -> [i32; 16] {
+    let mut v = [[0i16; 16]; 16];
+    for (v, r) in v.iter_mut().zip(rows) {
+        for (v, r) in v.iter_mut().zip(*r) {
+            *v = r.get() as i16;
+        }
+    }
+    let mut busy = [0i32; 16];
+    for (i, busy) in busy.chunks_exact_mut(4).enumerate() {
+        // (four differences of two neighbours with 12 bits fit)
+        let mut sum = [0i16; 16];
+        for r in 0..4 {
+            let (row, down) = (&v[i * 4 + r], &v[i * 4 + if r < 3 { r + 1 } else { 2 }]);
+            for k in 0..16 {
+                // (the last has its neighbour on the left)
+                let right = row[if k % 4 < 3 { k + 1 } else { k - 1 }];
+                sum[k] += (row[k] - right).abs() + (row[k] - down[k]).abs();
+            }
+        }
+        for (busy, s) in busy.iter_mut().zip(sum.as_chunks::<4>().0) {
+            *busy = s.iter().map(|s| *s as u16 as i32).sum();
+        }
+    }
+    busy
 }
 
 /// Which chroma planes have levels, of the flags of a node.
