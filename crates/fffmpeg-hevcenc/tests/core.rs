@@ -1,10 +1,12 @@
 //! What decoders make of the streams is what the encoder predicts from, bit for bit.
 use fffmpeg_core::{CodecId, CodecParameters, Frame, Options, Packet, PixelFormat, VideoFrame};
+use fffmpeg_hevcenc::config::{Params, Rate};
 use fffmpeg_hevcenc::dsp::Px;
 use fffmpeg_hevcenc::engine::{Config, Engine, Fixed};
 use fffmpeg_hevcenc::frame::{Picture, Tune};
 use fffmpeg_hevcenc::headers::{Stream, Vui};
-use fffmpeg_hevcenc::plan::View;
+use fffmpeg_hevcenc::plan::{Planner, View};
+use fffmpeg_hevcenc::planner::Look;
 use fffmpeg_hevcenc::search::Effort;
 use std::sync::Arc;
 
@@ -39,6 +41,8 @@ struct Case {
     kind: usize,
     threads: usize,
     effort: Effort,
+    /// Quantisers from the look-ahead, for groups of tree blocks halved so often.
+    groups: Option<u32>,
 }
 
 type Coded<P> = (Vec<(i64, bool, Vec<u8>)>, Vec<(i64, Arc<Picture<P>>)>);
@@ -66,8 +70,8 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         sign_hiding: true,
         transform_skip: c.effort.plain,
         weighted: false,
-        adaptive_qp: false,
-        qp_depth: 0,
+        adaptive_qp: c.groups.is_some(),
+        qp_depth: c.groups.unwrap_or(0),
         chroma_qp: [0; 2],
         deblock: true,
         deblock_offsets: (0, 0),
@@ -85,7 +89,14 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         keep_output: true,
         threads: c.threads,
     };
-    let mut e = Engine::<P>::new(cfg, Box::new(Fixed::new(c.qp, 4, 7)));
+    let planner: Box<dyn Planner<P>> = match c.groups {
+        Some(_) => Box::new(Look::new(
+            Params { depth: c.depth, rate: Rate::Crf(c.qp), group: 4, weights: false, ..Params::new(w, h) },
+            None,
+        )),
+        None => Box::new(Fixed::new(c.qp, 4, 7)),
+    };
+    let mut e = Engine::<P>::new(cfg, planner);
     for n in 0..c.frames {
         let (cw, ch) = (w / 2, h / 2);
         let y = samples::<P>(w, h, n, c.depth, 0, c.kind);
@@ -150,7 +161,8 @@ fn check<P: Px>(c: &Case) -> Coded<P> {
     coded
 }
 
-const CASE: Case = Case { size: (144, 80), frames: 9, depth: 8, qp: 27.0, kind: 2, threads: 1, effort: Effort::MEDIUM };
+const CASE: Case =
+    Case { size: (144, 80), frames: 9, depth: 8, qp: 27.0, kind: 2, threads: 1, effort: Effort::MEDIUM, groups: None };
 
 #[test]
 fn all_quantisers() {
@@ -185,5 +197,15 @@ fn threads_change_nothing() {
 fn presets() {
     for preset in 0..10 {
         check::<u8>(&Case { effort: fffmpeg_hevcenc::options::effort(preset), frames: 6, ..CASE });
+    }
+}
+
+#[test]
+fn groups_of_quantisers() {
+    for preset in [0, 2, 5] {
+        for groups in 0..=3 {
+            let effort = fffmpeg_hevcenc::options::effort(preset);
+            check::<u8>(&Case { groups: Some(groups), effort, frames: 6, ..CASE });
+        }
     }
 }
