@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: dogukanerguner.FFFmpeg
-PackageVersion: 1.3.0
+PackageVersion: 1.4.0
 PackageLocale: en-US
 Publisher: FFFmpeg project
 PublisherUrl: https://github.com/dogukanerguner/fffmpeg
@@ -8,7 +8,7 @@ PublisherSupportUrl: https://github.com/dogukanerguner/fffmpeg/issues
 PackageName: FFFmpeg
 PackageUrl: https://github.com/dogukanerguner/fffmpeg
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/dogukanerguner/fffmpeg/blob/v1.3.0/LICENSE-MIT
+LicenseUrl: https://github.com/dogukanerguner/fffmpeg/blob/v1.4.0/LICENSE-MIT
 ShortDescription: Media toolkit written in Rust with an ffmpeg-compatible command line
 Description: |-
   fffmpeg converts, filters and streams audio and video; fffprobe inspects media files.
@@ -20,6 +20,6 @@ Tags:
 - media
 - transcoding
 - video
-ReleaseNotesUrl: https://github.com/dogukanerguner/fffmpeg/releases/tag/v1.3.0
+ReleaseNotesUrl: https://github.com/dogukanerguner/fffmpeg/releases/tag/v1.4.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
