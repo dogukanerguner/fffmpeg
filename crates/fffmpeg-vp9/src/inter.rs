@@ -107,6 +107,8 @@ pub unsafe fn convolve<P: Pixel>(
                 match w {
                     4 => copy::<P, 4>(src, stride, dst, dst_stride, h, average),
                     8 => copy::<P, 8>(src, stride, dst, dst_stride, h, average),
+                    32 => copy::<P, 32>(src, stride, dst, dst_stride, h, average),
+                    64 => copy::<P, 64>(src, stride, dst, dst_stride, h, average),
                     _ if w % 16 == 0 => {
                         for i in (0..w).step_by(16) {
                             copy::<P, 16>(src.add(i), stride, dst.add(i), dst_stride, h, average);

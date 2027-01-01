@@ -676,3 +676,373 @@ fn rolled<T: Copy>(h: usize, load: impl Fn(usize) -> T, put: impl Fn(usize, [T; 
         j += 1;
     }
 }
+
+/// Eight numbers along an edge, for the loop filter of deep samples.
+#[derive(Clone, Copy)]
+pub struct Across(int16x8_t);
+
+// SAFETY of all blocks here: NEON is always there on this architecture.
+impl Across {
+    #[inline(always)]
+    pub fn all(v: i16) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vdupq_n_s16(v) })
+    }
+    #[inline(always)]
+    pub fn from(v: [i16; 8]) -> Self {
+        // SAFETY: eight numbers.
+        Across(unsafe { vld1q_s16(v.as_ptr()) })
+    }
+    #[inline(always)]
+    pub fn array(self) -> [i16; 8] {
+        let mut v = [0; 8];
+        // SAFETY: eight numbers.
+        unsafe { vst1q_s16(v.as_mut_ptr(), self.0) };
+        v
+    }
+    #[inline(always)]
+    pub fn add(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vaddq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn sub(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vsubq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn diff(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vabdq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn max(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vmaxq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn min(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vminq_s16(self.0, o.0) })
+    }
+    /// All bits where this is not more.
+    #[inline(always)]
+    pub fn up_to(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vreinterpretq_s16_u16(vcleq_s16(self.0, o.0)) })
+    }
+    #[inline(always)]
+    pub fn and(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vandq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn and_not(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vbicq_s16(self.0, o.0) })
+    }
+    #[inline(always)]
+    pub fn none(self) -> bool {
+        // SAFETY: as above.
+        unsafe { vmaxvq_u32(vreinterpretq_u32_s16(self.0)) == 0 }
+    }
+    /// Divided by a power of two, rounded down.
+    #[inline(always)]
+    pub fn down<const BITS: i32>(self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vshrq_n_s16::<BITS>(self.0) })
+    }
+    /// The same for numbers without a sign.
+    #[inline(always)]
+    pub fn down_unsigned<const BITS: i32>(self) -> Self {
+        // SAFETY: as above.
+        Across(unsafe { vreinterpretq_s16_u16(vshrq_n_u16::<BITS>(vreinterpretq_u16_s16(self.0))) })
+    }
+    /// Rows to columns.
+    #[inline(always)]
+    pub fn turned(r: [Self; 8]) -> [Self; 8] {
+        let mut v = [Short(r[0].0); 8];
+        for i in 1..8 {
+            v[i] = Short(r[i].0);
+        }
+        Short::turn(&mut v);
+        let mut out = r;
+        for i in 0..8 {
+            out[i] = Across(v[i].0);
+        }
+        out
+    }
+}
+
+/// The filter between samples for deep ones, from eight samples `step` apart.
+///
+/// # Safety
+/// The samples are there, and those written are the caller's alone. `w` is 4, 8 or a multiple of 16.
+pub unsafe fn deep<const AVERAGE: bool>(
+    src: *const u16,
+    stride: usize,
+    step: usize,
+    dst: *mut u16,
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+    f: &[i16; 8],
+    max: i32,
+) {
+    // SAFETY (all of it): by the caller.
+    unsafe {
+        let f = vld1q_s16(f.as_ptr());
+        let (f0, f1) = (vget_low_s16(f), vget_high_s16(f));
+        let max = vdupq_n_u16(max as u16);
+        macro_rules! sum {
+            ($mull:ident, $mlal:ident, $s:expr) => {{
+                let s = $s;
+                let v = $mull::<0>(s(0), f0);
+                let v = $mlal::<1>(v, s(1), f0);
+                let v = $mlal::<2>(v, s(2), f0);
+                let v = $mlal::<3>(v, s(3), f0);
+                let v = $mlal::<0>(v, s(4), f1);
+                let v = $mlal::<1>(v, s(5), f1);
+                let v = $mlal::<2>(v, s(6), f1);
+                $mlal::<3>(v, s(7), f1)
+            }};
+        }
+        if w < 8 {
+            for j in 0..h {
+                let (from, to) = (src.add(j * stride), dst.add(j * dst_stride));
+                let v = sum!(vmull_lane_s16, vmlal_lane_s16, |t: usize| vld1_s16(from.add(t * step).cast()));
+                let mut r = vmin_u16(vqrshrun_n_s32::<7>(v), vget_low_u16(max));
+                if AVERAGE {
+                    r = vrhadd_u16(r, vld1_u16(to));
+                }
+                vst1_u16(to, r);
+            }
+            return;
+        }
+        for i in (0..w).step_by(8) {
+            for j in 0..h {
+                let (from, to) = (src.add(j * stride + i), dst.add(j * dst_stride + i));
+                let (s0, s1) = (vld1q_s16(from.cast()), vld1q_s16(from.add(step).cast()));
+                let (s2, s3) = (vld1q_s16(from.add(2 * step).cast()), vld1q_s16(from.add(3 * step).cast()));
+                let (s4, s5) = (vld1q_s16(from.add(4 * step).cast()), vld1q_s16(from.add(5 * step).cast()));
+                let (s6, s7) = (vld1q_s16(from.add(6 * step).cast()), vld1q_s16(from.add(7 * step).cast()));
+                let s = [s0, s1, s2, s3, s4, s5, s6, s7];
+                let low = sum!(vmull_lane_s16, vmlal_lane_s16, |t: usize| vget_low_s16(s[t]));
+                let high = sum!(vmull_high_lane_s16, vmlal_high_lane_s16, |t: usize| s[t]);
+                let mut r = vminq_u16(vqrshrun_high_n_s32::<7>(vqrshrun_n_s32::<7>(low), high), max);
+                if AVERAGE {
+                    r = vrhaddq_u16(r, vld1q_u16(to));
+                }
+                vst1q_u16(to, r);
+            }
+        }
+    }
+}
+
+/// Four numbers of 32 bits whose products have 64, for deep samples.
+#[derive(Clone, Copy)]
+pub struct Long(int32x4_t);
+
+// SAFETY of all blocks here that do not say more: NEON is always there on this architecture.
+impl Lane for Long {
+    type W = (int64x2_t, int64x2_t);
+    const N: usize = 4;
+    #[inline(always)]
+    fn zero() -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vdupq_n_s32(0) })
+    }
+    #[inline(always)]
+    fn load(from: &[i32]) -> Self {
+        assert!(from.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        Long(unsafe { vld1q_s32(from.as_ptr()) })
+    }
+    #[inline(always)]
+    fn store(self, to: &mut [i32]) {
+        assert!(to.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        unsafe { vst1q_s32(to.as_mut_ptr(), self.0) }
+    }
+    #[inline(always)]
+    fn load_short(from: &[i16]) -> Self {
+        assert!(from.len() >= 4);
+        // SAFETY: four numbers, as just checked.
+        Long(unsafe { vmovl_s16(vld1_s16(from.as_ptr())) })
+    }
+    #[inline(always)]
+    fn shift(self, left: i32) -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vrshlq_s32(self.0, vdupq_n_s32(left)) })
+    }
+    #[inline(always)]
+    fn turn(v: &mut [Self]) {
+        let [a, b, c, d]: &mut [Self; 4] = v.try_into().unwrap();
+        // SAFETY: as above.
+        unsafe {
+            let (e, f) = (vtrn1q_s32(a.0, b.0), vtrn2q_s32(a.0, b.0));
+            let (g, h) = (vtrn1q_s32(c.0, d.0), vtrn2q_s32(c.0, d.0));
+            let l = vreinterpretq_s64_s32;
+            a.0 = vreinterpretq_s32_s64(vtrn1q_s64(l(e), l(g)));
+            b.0 = vreinterpretq_s32_s64(vtrn1q_s64(l(f), l(h)));
+            c.0 = vreinterpretq_s32_s64(vtrn2q_s64(l(e), l(g)));
+            d.0 = vreinterpretq_s32_s64(vtrn2q_s64(l(f), l(h)));
+        }
+    }
+    #[inline(always)]
+    unsafe fn add_to<P: Pixel>(self, to: *mut P, shift: u32, max: i32) {
+        let v = self.shift(-(shift as i32));
+        // SAFETY: by the caller; deep samples have 16 bits.
+        unsafe {
+            if P::DEEP {
+                let to = to.cast::<u16>();
+                let there = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(to)));
+                let sum = vqmovun_s32(vaddq_s32(there, v.0));
+                vst1_u16(to, vmin_u16(sum, vdup_n_u16(max as u16)));
+            } else {
+                let mut lane = [0i32; 4];
+                v.store(&mut lane);
+                for (i, r) in lane.into_iter().enumerate() {
+                    *to.add(i) = P::clip((*to.add(i)).int().wrapping_add(r), max);
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vaddq_s32(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vsubq_s32(self.0, o.0) })
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vnegq_s32(self.0) })
+    }
+    #[inline(always)]
+    fn mul(self, c: i32) -> Self::W {
+        // SAFETY: as above.
+        unsafe { (vmull_n_s32(vget_low_s32(self.0), c), vmull_high_n_s32(self.0, c)) }
+    }
+    #[inline(always)]
+    fn dot(a: Self, c: i32, b: Self, s: i32) -> Self::W {
+        let (l, h) = a.mul(c);
+        // SAFETY: as above.
+        unsafe { (vmlal_n_s32(l, vget_low_s32(b.0), s), vmlal_high_n_s32(h, b.0, s)) }
+    }
+    #[inline(always)]
+    fn wadd(a: Self::W, b: Self::W) -> Self::W {
+        // SAFETY: as above.
+        unsafe { (vaddq_s64(a.0, b.0), vaddq_s64(a.1, b.1)) }
+    }
+    #[inline(always)]
+    fn wsub(a: Self::W, b: Self::W) -> Self::W {
+        // SAFETY: as above.
+        unsafe { (vsubq_s64(a.0, b.0), vsubq_s64(a.1, b.1)) }
+    }
+    #[inline(always)]
+    fn wneg(a: Self::W) -> Self::W {
+        // SAFETY: as above.
+        unsafe { (vnegq_s64(a.0), vnegq_s64(a.1)) }
+    }
+    #[inline(always)]
+    fn round(a: Self::W) -> Self {
+        // SAFETY: as above.
+        Long(unsafe { vrshrn_high_n_s64::<14>(vrshrn_n_s64::<14>(a.0), a.1) })
+    }
+}
+
+/// Eight of [`Long`].
+#[derive(Clone, Copy)]
+pub struct Longs(Long, Long);
+
+impl Lane for Longs {
+    type W = (<Long as Lane>::W, <Long as Lane>::W);
+    const N: usize = 8;
+    #[inline(always)]
+    fn zero() -> Self {
+        Longs(Long::zero(), Long::zero())
+    }
+    #[inline(always)]
+    fn load(from: &[i32]) -> Self {
+        Longs(Long::load(from), Long::load(&from[4..]))
+    }
+    #[inline(always)]
+    fn store(self, to: &mut [i32]) {
+        self.0.store(to);
+        self.1.store(&mut to[4..]);
+    }
+    #[inline(always)]
+    fn load_short(from: &[i16]) -> Self {
+        Longs(Long::load_short(from), Long::load_short(&from[4..]))
+    }
+    #[inline(always)]
+    fn shift(self, left: i32) -> Self {
+        Longs(self.0.shift(left), self.1.shift(left))
+    }
+    #[inline(always)]
+    fn turn(v: &mut [Self]) {
+        let r: &mut [Self; 8] = v.try_into().unwrap();
+        // the four quarters, of which two change places
+        let mut a = [r[0].0, r[1].0, r[2].0, r[3].0];
+        let mut b = [r[0].1, r[1].1, r[2].1, r[3].1];
+        let mut c = [r[4].0, r[5].0, r[6].0, r[7].0];
+        let mut d = [r[4].1, r[5].1, r[6].1, r[7].1];
+        Long::turn(&mut a);
+        Long::turn(&mut b);
+        Long::turn(&mut c);
+        Long::turn(&mut d);
+        for i in 0..4 {
+            r[i] = Longs(a[i], c[i]);
+            r[i + 4] = Longs(b[i], d[i]);
+        }
+    }
+    #[inline(always)]
+    unsafe fn add_to<P: Pixel>(self, to: *mut P, shift: u32, max: i32) {
+        // SAFETY: by the caller.
+        unsafe {
+            self.0.add_to(to, shift, max);
+            self.1.add_to(to.add(4), shift, max);
+        }
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Longs(self.0.add(o.0), self.1.add(o.1))
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Longs(self.0.sub(o.0), self.1.sub(o.1))
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Longs(self.0.neg(), self.1.neg())
+    }
+    #[inline(always)]
+    fn mul(self, c: i32) -> Self::W {
+        (self.0.mul(c), self.1.mul(c))
+    }
+    #[inline(always)]
+    fn dot(a: Self, c: i32, b: Self, s: i32) -> Self::W {
+        (Long::dot(a.0, c, b.0, s), Long::dot(a.1, c, b.1, s))
+    }
+    #[inline(always)]
+    fn wadd(a: Self::W, b: Self::W) -> Self::W {
+        (Long::wadd(a.0, b.0), Long::wadd(a.1, b.1))
+    }
+    #[inline(always)]
+    fn wsub(a: Self::W, b: Self::W) -> Self::W {
+        (Long::wsub(a.0, b.0), Long::wsub(a.1, b.1))
+    }
+    #[inline(always)]
+    fn wneg(a: Self::W) -> Self::W {
+        (Long::wneg(a.0), Long::wneg(a.1))
+    }
+    #[inline(always)]
+    fn round(a: Self::W) -> Self {
+        Longs(Long::round(a.0), Long::round(a.1))
+    }
+}

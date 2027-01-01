@@ -262,58 +262,90 @@ fn find(b: &Block, edge: usize, block_edge: bool, tx_edge: bool, last: bool) -> 
     Some(if last && base == 2 { 1 } else { base })
 }
 
-type V = [i16; 8];
+#[cfg(target_arch = "aarch64")]
+use crate::neon::Across as V;
 
-#[inline(always)]
-fn diff(a: &V, b: &V) -> V {
-    let mut d = [0; 8];
-    for k in 0..8 {
-        d[k] = (a[k] - b[k]).abs();
-    }
-    d
-}
-#[inline(always)]
-fn most(a: V, b: V) -> V {
-    let mut d = [0; 8];
-    for k in 0..8 {
-        d[k] = a[k].max(b[k]);
-    }
-    d
-}
-/// All bits where `a` is not more than `b`.
-#[inline(always)]
-fn up_to(a: &V, b: i16) -> V {
-    let mut d = [0; 8];
-    for k in 0..8 {
-        d[k] = if a[k] <= b { -1 } else { 0 };
-    }
-    d
-}
-#[inline(always)]
-fn both(a: V, b: V) -> V {
-    let mut d = [0; 8];
-    for k in 0..8 {
-        d[k] = a[k] & b[k];
-    }
-    d
-}
-#[inline(always)]
-fn none(a: &V) -> bool {
-    a.iter().fold(0, |x, y| x | y) == 0
-}
+/// Eight numbers along an edge.
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+struct V([i16; 8]);
 
-/// Rows to columns.
-#[inline(always)]
-fn turned(mut r: [V; 8]) -> [V; 8] {
-    for _ in 0..3 {
-        let o = r;
-        for i in 0..4 {
-            let (a, b) = (&o[i], &o[i + 4]);
-            r[2 * i] = [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]];
-            r[2 * i + 1] = [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]];
+#[cfg(not(target_arch = "aarch64"))]
+impl V {
+    #[inline(always)]
+    fn by(a: V, b: V, f: impl Fn(i16, i16) -> i16) -> V {
+        let mut d = [0; 8];
+        for k in 0..8 {
+            d[k] = f(a.0[k], b.0[k]);
         }
+        V(d)
     }
-    r
+    fn all(v: i16) -> V {
+        V([v; 8])
+    }
+    fn from(v: [i16; 8]) -> V {
+        V(v)
+    }
+    fn array(self) -> [i16; 8] {
+        self.0
+    }
+    #[inline(always)]
+    fn add(self, o: V) -> V {
+        V::by(self, o, i16::wrapping_add)
+    }
+    #[inline(always)]
+    fn sub(self, o: V) -> V {
+        V::by(self, o, i16::wrapping_sub)
+    }
+    #[inline(always)]
+    fn diff(self, o: V) -> V {
+        V::by(self, o, |a, b| (a - b).abs())
+    }
+    #[inline(always)]
+    fn max(self, o: V) -> V {
+        V::by(self, o, i16::max)
+    }
+    #[inline(always)]
+    fn min(self, o: V) -> V {
+        V::by(self, o, i16::min)
+    }
+    /// All bits where this is not more.
+    #[inline(always)]
+    fn up_to(self, o: V) -> V {
+        V::by(self, o, |a, b| -((a <= b) as i16))
+    }
+    #[inline(always)]
+    fn and(self, o: V) -> V {
+        V::by(self, o, |a, b| a & b)
+    }
+    #[inline(always)]
+    fn and_not(self, o: V) -> V {
+        V::by(self, o, |a, b| a & !b)
+    }
+    fn none(self) -> bool {
+        self.0 == [0; 8]
+    }
+    /// Divided by a power of two, rounded down.
+    #[inline(always)]
+    fn down<const BITS: i32>(self) -> V {
+        V::by(self, self, |a, _| a >> BITS)
+    }
+    /// The same for numbers without a sign.
+    #[inline(always)]
+    fn down_unsigned<const BITS: i32>(self) -> V {
+        V::by(self, self, |a, _| (a as u16 >> BITS) as i16)
+    }
+    /// Rows to columns.
+    #[inline(always)]
+    fn turned(r: [V; 8]) -> [V; 8] {
+        let mut o = [V([0; 8]); 8];
+        for i in 0..8 {
+            for j in 0..8 {
+                o[i].0[j] = r[j].0[i];
+            }
+        }
+        o
+    }
 }
 
 #[inline(always)]
@@ -324,11 +356,12 @@ unsafe fn load<P: Pixel>(at: *const P) -> V {
     for k in 0..8 {
         v[k] = s[k].int() as i16;
     }
-    v
+    V::from(v)
 }
 
 #[inline(always)]
-unsafe fn store<P: Pixel>(at: *mut P, v: &V) {
+unsafe fn store<P: Pixel>(at: *mut P, v: V) {
+    let v = v.array();
     let mut s = [P::default(); 8];
     for k in 0..8 {
         s[k] = P::new(v[k] as i32);
@@ -348,11 +381,9 @@ pub unsafe fn filter<P: Pixel, const VERTICAL: bool>(
     [limit, blimit, thresh]: [i16; 3],
     depth: u8,
 ) {
-    // s[8 + i] is the sample i steps over the edge
-    let mut s = [[0i16; 8]; 16];
-    // `n` times eight samples across, from s[first] on
-    let read = |s: &mut [V; 16], first: usize| {
-        let eight: &mut [V; 8] = (&mut s[first..first + 8]).try_into().unwrap();
+    // eight samples across from the `first` on, seen from the eighth before the edge
+    let read = |first: usize| -> [V; 8] {
+        let mut eight = [V::all(0); 8];
         for (i, v) in eight.iter_mut().enumerate() {
             // SAFETY: by the caller.
             *v = unsafe {
@@ -364,129 +395,109 @@ pub unsafe fn filter<P: Pixel, const VERTICAL: bool>(
             };
         }
         if VERTICAL {
-            *eight = turned(*eight);
+            V::turned(eight)
+        } else {
+            eight
         }
     };
-    read(&mut s, 4);
+    let near = read(4);
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = near;
     let up = depth as u32 - 8;
-    let (l, bl, th) = (limit << up, blimit << up, thresh << up);
-    let (p10, q10) = (diff(&s[6], &s[7]), diff(&s[9], &s[8]));
-    let near = most(
-        most(most(diff(&s[4], &s[5]), diff(&s[5], &s[6])), most(p10, q10)),
-        most(diff(&s[10], &s[9]), diff(&s[11], &s[10])),
-    );
-    let (pq0, pq1) = (diff(&s[7], &s[8]), diff(&s[6], &s[9]));
-    let mut over = [0i16; 8];
-    for k in 0..8 {
-        over[k] = pq0[k] * 2 + (pq1[k] >> 1);
-    }
-    let mask = both(up_to(&near, l), up_to(&over, bl));
-    if none(&mask) {
+    let of = |v: i16| V::all(v << up);
+    let steps = p1.diff(p0).max(q1.diff(q0));
+    let most = p3.diff(p2).max(p2.diff(p1)).max(steps).max(q2.diff(q1)).max(q3.diff(q2));
+    let over = p0.diff(q0);
+    let over = over.add(over).add(p1.diff(q1).down::<1>());
+    let mask = most.up_to(of(limit)).and(over.up_to(of(blimit)));
+    if mask.none() {
         return;
     }
-    let calm = up_to(&most(p10, q10), th);
-    let one = 1 << up;
-    let mut flat = [0i16; 8];
-    let mut flat2 = [0i16; 8];
+    let calm = steps.up_to(of(thresh));
+    let one = of(1);
+    let mut flat = V::all(0);
     if size > 0 {
-        let far = most(most(diff(&s[5], &s[7]), diff(&s[10], &s[8])), most(diff(&s[4], &s[7]), diff(&s[11], &s[8])));
-        flat = both(up_to(&most(far, most(p10, q10)), one), mask);
-        if size > 1 && !none(&flat) {
+        let most = p2.diff(p0).max(q2.diff(q0)).max(p3.diff(p0)).max(q3.diff(q0)).max(steps);
+        flat = most.up_to(one).and(mask);
+    }
+    let blend = |old: V, new: V, m: V| old.and_not(m).add(new.and(m));
+    // narrow (8.8.5.2)
+    let mut out = near;
+    {
+        let middle = of(128);
+        let (low, high) = (V::all(-(128i16 << up)), V::all((128i16 << up) - 1));
+        let clamp = |v: V| v.max(low).min(high);
+        let (ps1, ps0, qs0, qs1) = (p1.sub(middle), p0.sub(middle), q0.sub(middle), q1.sub(middle));
+        let d = qs0.sub(ps0);
+        let f = clamp(ps1.sub(qs1)).and_not(calm);
+        let f = clamp(f.add(d).add(d).add(d)).and(mask).and_not(flat);
+        let f1 = f.add(V::all(4)).min(high).down::<3>();
+        let f2 = f.add(V::all(3)).min(high).down::<3>();
+        let f3 = f1.add(V::all(1)).down::<1>().and(calm);
+        out[4] = clamp(qs0.sub(f1)).add(middle);
+        out[3] = clamp(ps0.add(f2)).add(middle);
+        out[5] = clamp(qs1.sub(f3)).add(middle);
+        out[2] = clamp(ps1.add(f3)).add(middle);
+    }
+    // SAFETY (all of it): by the caller.
+    unsafe {
+        let write = |first: usize, v: [V; 8]| {
             if VERTICAL {
-                let middle: [V; 8] = s[4..12].try_into().unwrap();
-                read(&mut s, 0);
-                read(&mut s, 8);
-                s[4..12].copy_from_slice(&middle);
+                for (i, r) in V::turned(v).into_iter().enumerate() {
+                    store(at.add(i * stride).offset(first as isize - 8), r);
+                }
             } else {
-                for i in [0, 1, 2, 3, 12, 13, 14, 15] {
-                    // SAFETY: by the caller.
-                    s[i] = unsafe { load(at.offset((i as isize - 8) * stride as isize)) };
+                for (i, r) in v.into_iter().enumerate() {
+                    store(at.offset((first + i) as isize * stride as isize - 8 * stride as isize), r);
                 }
             }
-            let far = most(
-                most(most(diff(&s[0], &s[7]), diff(&s[15], &s[8])), most(diff(&s[1], &s[7]), diff(&s[14], &s[8]))),
-                most(most(diff(&s[2], &s[7]), diff(&s[13], &s[8])), most(diff(&s[3], &s[7]), diff(&s[12], &s[8]))),
-            );
-            flat2 = both(up_to(&far, one), flat);
-        }
-    }
-    let mut out = s;
-    let mut touched = 2;
-    // narrow (8.8.5.2)
-    {
-        let mid = 128i16 << up;
-        let (low, high) = (-mid, mid - 1);
-        for k in 0..8 {
-            let (ps1, ps0, qs0, qs1) = (s[6][k] - mid, s[7][k] - mid, s[8][k] - mid, s[9][k] - mid);
-            let f = (ps1 - qs1).clamp(low, high) & !calm[k];
-            let f = (f + 3 * (qs0 - ps0)).clamp(low, high) & mask[k] & !flat[k];
-            let f1 = (f + 4).min(high) >> 3;
-            let f2 = (f + 3).min(high) >> 3;
-            let f3 = ((f1 + 1) >> 1) & calm[k];
-            out[8][k] = (qs0 - f1).clamp(low, high) + mid;
-            out[7][k] = (ps0 + f2).clamp(low, high) + mid;
-            out[9][k] = (qs1 - f3).clamp(low, high) + mid;
-            out[6][k] = (ps1 + f3).clamp(low, high) + mid;
-        }
-    }
-    let blend = |to: &mut V, from: &V, m: &V| {
-        for k in 0..8 {
-            to[k] = to[k] & !m[k] | from[k] & m[k];
-        }
-    };
-    if !none(&flat) {
-        touched = 4;
-        wide::<3>(&s, &mut |i, v| blend(&mut out[i], v, &flat));
-        if !none(&flat2) {
-            touched = 8;
-            wide::<7>(&s, &mut |i, v| blend(&mut out[i], v, &flat2));
-        }
-    }
-    // SAFETY: by the caller.
-    unsafe {
-        if !VERTICAL {
-            for i in 8 - touched..8 + touched {
-                store(at.offset((i as isize - 8) * stride as isize), &out[i]);
+        };
+        if !flat.none() {
+            let eight = wide::<8>(&near);
+            for i in 1..7 {
+                out[i] = blend(out[i], eight[i], flat);
             }
-        } else if touched < 8 {
-            let r = turned(out[4..12].try_into().unwrap());
-            for (i, r) in r.iter().enumerate() {
-                store(at.add(i * stride).sub(4), r);
-            }
-        } else {
-            let (a, b) = (turned(out[..8].try_into().unwrap()), turned(out[8..].try_into().unwrap()));
-            for i in 0..8 {
-                store(at.add(i * stride).sub(8), &a[i]);
-                store(at.add(i * stride), &b[i]);
+            if size > 1 {
+                let (a, b) = (read(0), read(8));
+                let most = a[0].diff(p0).max(b[7].diff(q0)).max(a[1].diff(p0)).max(b[6].diff(q0));
+                let most = most.max(a[2].diff(p0)).max(b[5].diff(q0)).max(a[3].diff(p0)).max(b[4].diff(q0));
+                let flat2 = most.up_to(one).and(flat);
+                if !flat2.none() {
+                    let mut s = [V::all(0); 16];
+                    s[..8].copy_from_slice(&a);
+                    s[8..].copy_from_slice(&b);
+                    let sixteen = wide::<16>(&s);
+                    s[4..12].copy_from_slice(&out);
+                    for i in 1..15 {
+                        s[i] = blend(s[i], sixteen[i], flat2);
+                    }
+                    write(0, *s.first_chunk().unwrap());
+                    write(8, *s.last_chunk().unwrap());
+                    return;
+                }
             }
         }
+        write(4, out);
     }
 }
 
-/// 8.8.5.3 with `T` samples of each side changed.
+/// 8.8.5.3 for `N` samples across an edge, of which the first and the last stay.
 #[inline(always)]
-fn wide<const T: usize>(s: &[[i16; 8]; 16], put: &mut impl FnMut(usize, &[i16; 8])) {
-    let log2 = if T == 3 { 3 } else { 4 };
-    let round = 1u16 << (log2 - 1);
-    let t = T as isize;
-    let at = |i: isize| &s[(8 + i.clamp(-t - 1, t)) as usize];
-    // the sum for i = -t: the sample itself and those from -t to t around it
-    let mut sum = [round; 8];
-    for j in -t..=t {
-        for k in 0..8 {
-            sum[k] = sum[k].wrapping_add(at(j - t)[k] as u16);
-        }
+fn wide<const N: usize>(s: &[V; N]) -> [V; N] {
+    let t = N / 2 - 1;
+    // sample `i + 1 - N`
+    let at = |i: usize| s[(i + 1).saturating_sub(N).min(N - 1)];
+    // the sum for the second sample, with half of what it is divided by (without a sign)
+    let mut sum = V::all(N as i16 / 2);
+    for j in N - t..=N + t {
+        sum = sum.add(at(j));
     }
-    for i in -t..t {
-        let mut v = [0i16; 8];
-        for k in 0..8 {
-            v[k] = (sum[k].wrapping_add(at(i)[k] as u16) >> log2) as i16;
-        }
-        put((8 + i) as usize, &v);
-        for k in 0..8 {
-            sum[k] = sum[k].wrapping_add(at(i + 1 + t)[k] as u16).wrapping_sub(at(i - t)[k] as u16);
-        }
+    let mut out = *s;
+    for i in 1..N - 1 {
+        let v = sum.add(s[i]);
+        out[i] = if N == 8 { v.down_unsigned::<3>() } else { v.down_unsigned::<4>() };
+        sum = sum.add(at(N + i + t)).sub(at(N + i - 1 - t));
     }
+    out
 }
 
 #[cfg(test)]

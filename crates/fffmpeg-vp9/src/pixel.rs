@@ -199,6 +199,50 @@ impl Pixel for u8 {
 }
 
 impl Pixel for u16 {
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn across(
+        src: *const u16,
+        stride: usize,
+        dst: *mut u16,
+        dst_stride: usize,
+        w: usize,
+        h: usize,
+        f: &[i16; 8],
+        average: bool,
+        max: i32,
+    ) {
+        // SAFETY: by the caller.
+        unsafe {
+            if average {
+                crate::neon::deep::<true>(src, stride, 1, dst, dst_stride, w, h, f, max)
+            } else {
+                crate::neon::deep::<false>(src, stride, 1, dst, dst_stride, w, h, f, max)
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn down(
+        src: *const u16,
+        stride: usize,
+        dst: *mut u16,
+        dst_stride: usize,
+        w: usize,
+        h: usize,
+        f: &[i16; 8],
+        average: bool,
+        max: i32,
+    ) {
+        // SAFETY: by the caller.
+        unsafe {
+            if average {
+                crate::neon::deep::<true>(src, stride, stride, dst, dst_stride, w, h, f, max)
+            } else {
+                crate::neon::deep::<false>(src, stride, stride, dst, dst_stride, w, h, f, max)
+            }
+        }
+    }
     #[inline(always)]
     fn distance(a: u16, b: u16) -> u16 {
         a.abs_diff(b) as u16
