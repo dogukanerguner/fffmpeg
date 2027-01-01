@@ -68,6 +68,8 @@ pub struct Block {
     /// What it is worth in bits to keep a step of what a coefficient says (not of the first one): texture
     /// that is there, where errors alone would rather have none.
     pub keep: f32,
+    /// Several ways to choose the levels are followed.
+    pub paths: bool,
 }
 
 impl Block {
@@ -120,7 +122,7 @@ fn dsp_count(levels: &[i16]) -> u32 {
 }
 
 /// State while the levels of a block of 4x4 are chosen: what the next one costs depends on it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Run {
     /// How many levels there were.
     count: u32,
@@ -168,6 +170,19 @@ impl Run {
         self.count += 1;
     }
 }
+
+/// One way to choose the levels of a block of 4x4, as far as it has come.
+#[derive(Clone, Copy)]
+struct Path {
+    run: Run,
+    cost: f32,
+    mask: u16,
+    levels: [u16; 16],
+    costs: [[f32; 2]; 16],
+}
+
+/// How many ways are followed at the same time.
+const PATHS: usize = 4;
 
 /// What [`choose`] remembers of a block, by its blocks of 4x4.
 pub struct Work {
@@ -265,6 +280,62 @@ fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         let g2 = &prices.greater2[set + 4 * uv];
         let mut run = Run { count: 0, state: 1, past_first: false, rice: 0 };
         let mut left = mask;
+        if b.paths && mask & mask.wrapping_sub(1) != 0 {
+            // what is chosen changes what the levels after it cost: of the ways that leave different states
+            // behind the cheapest ones are followed
+            let start = Path { run, cost: 0.0, mask, levels: [0; 16], costs: [[0.0; 2]; 16] };
+            let (mut paths, mut count) = ([start; PATHS], 1);
+            while left != 0 {
+                let k = 15 - left.leading_zeros() as usize;
+                left &= !(1 << k);
+                let p = at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
+                let sig = &prices.significant[context(k)];
+                let most = levels[p].unsigned_abs() as u32;
+                let u = c[p].unsigned_abs() as f32 * to_steps;
+                let keep = if at + k == 0 { 0.0 } else { b.keep };
+                let (from, many) = (paths, count);
+                count = 0;
+                for path in &from[..many] {
+                    for l in (most.saturating_sub(2)..=most).rev() {
+                        let mut new = *path;
+                        if l == 0 {
+                            new.mask &= !(1 << k);
+                        } else {
+                            let gain = (l as f32 - 2.0 * u) * l as f32 * weight - keep * u.min(l as f32);
+                            let cost = gain + path.run.price(l, g1, g2) + sig[1] + 1.0;
+                            new.costs[k] = [cost, sig[1]];
+                            new.levels[k] = l as u16;
+                            new.cost += cost - sig[0];
+                            new.run.take(l);
+                        }
+                        // (one for each state)
+                        let place = match paths[..count].iter().position(|q| q.run == new.run) {
+                            Some(i) => i,
+                            None if count < PATHS => {
+                                count += 1;
+                                paths[count - 1] = Path { cost: f32::MAX, ..new };
+                                count - 1
+                            }
+                            None => (0..PATHS).fold(0, |w, i| if paths[i].cost > paths[w].cost { i } else { w }),
+                        };
+                        if new.cost < paths[place].cost {
+                            paths[place] = new;
+                        }
+                    }
+                }
+            }
+            let best = paths[1..count].iter().fold(&paths[0], |a, b| if b.cost < a.cost { b } else { a });
+            let mut all = mask;
+            while all != 0 {
+                let k = all.trailing_zeros() as usize;
+                all &= all - 1;
+                let p = at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
+                let l = best.levels[k] as i16;
+                levels[p] = if c[p] < 0 { -l } else { l };
+            }
+            (run, mask, costs[i]) = (best.run, best.mask, best.costs);
+            sum += best.cost;
+        }
         while left != 0 {
             let k = 15 - left.leading_zeros() as usize;
             left &= !(1 << k);
