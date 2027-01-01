@@ -154,17 +154,23 @@ fn quality_and_order() {
 
 #[test]
 fn any_size() {
-    for size in [(1, 1), (2, 2), (8, 8), (9, 7), (16, 130), (65, 64), (66, 18)] {
+    for size in [(2, 2), (8, 8), (10, 6), (16, 130), (66, 64), (70, 18)] {
         for preset in ["0", "5"] {
             let c = encode(YUV, size, 5, &[("preset", preset), ("crf", "20")]);
             check_order(&c);
             let out = decode(&c);
             assert_eq!(out.len(), 5, "{size:?}");
-            let (w, h) = (out[0].width, out[0].height);
-            // (the conformance window counts in chroma samples)
-            assert!(w.abs_diff(size.0) <= 1 && h.abs_diff(size.1) <= 1, "{size:?}: {w}x{h}");
+            assert_eq!((out[0].width, out[0].height), size);
         }
     }
+}
+
+/// 4:2:0 has no odd sizes; x265 refuses them as well.
+#[test]
+fn odd_sizes() {
+    let open = |w, h| fffmpeg_hevcenc::make_encoder(&config(YUV, w, h, &[])).err();
+    assert!(matches!(open(65, 64), Some(Error::InvalidData(_))));
+    assert!(matches!(open(1, 1), Some(Error::InvalidArgument(_))));
 }
 
 #[test]

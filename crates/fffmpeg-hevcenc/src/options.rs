@@ -63,7 +63,17 @@ fn opt<'a>(o: &'a Options, name: &str) -> Option<&'a str> {
 fn num(o: &Options, name: &str) -> Result<Option<f64>> {
     let Some(v) = opt(o, name) else { return Ok(None) };
     let n = v.parse::<f64>().ok().filter(|n| n.is_finite());
-    n.map(Some).ok_or_else(|| bad(format!("invalid value '{v}' for option '{name}'")))
+    let n = n.ok_or_else(|| bad(format!("invalid value '{v}' for option '{name}'")))?;
+    let least = match name {
+        "crf" | "qp" | "refs" | "g" | "bf" | "keyint_min" | "qmin" | "qmax" => -1.0,
+        "threads" => 0.0,
+        _ => f64::MIN,
+    };
+    if n < least {
+        // (the command line gives this an exit status of its own)
+        return Err(bad(format!("value {v} for option '{name}' is out of range [{least} - {}]", i32::MAX)));
+    }
+    Ok(Some(n))
 }
 fn size(o: &Options, name: &str) -> Result<Option<f64>> {
     let Some(v) = opt(o, name) else { return Ok(None) };
@@ -103,6 +113,24 @@ const NO_EFFECT: &str = " allow-non-conformance analysis-load analysis-load-reus
     slow-firstpass splitrd-skip ssim ssim-rd strict-cbr subme svt temporal-layers total-frames tskip-fast uhd-bd \
     vbv-end vbv-end-fr-adj vbv-live-multi-pass video-signal-type-preset vui-hrd-info vui-timing-info weightb wpp \
     zonefile zones ";
+
+/// What x265 takes for parameters that have no effect here.
+const RANGES: [(&str, f64, f64, &str); 14] = [
+    ("rd", 1.0, 6.0, "RD Level is out of range"),
+    ("subme", 0.0, 7.0, "subme must be less than or equal to X265_MAX_SUBPEL_LEVEL (7)"),
+    ("me", 0.0, 5.0, "Search method is not supported value (0:DIA 1:HEX 2:UMH 3:HM 4:SEA 5:FULL)"),
+    ("hash", 0.0, 3.0, "Invalid hash option. Decoded Picture Hash SEI 0: disabled, 1: MD5, 2: CRC, 3: Checksum"),
+    ("frame-threads", 0.0, 15.0, "frameNumThreads (--frame-threads) must be [0 .. X265_MAX_FRAME_THREADS)"),
+    ("b-adapt", 0.0, 2.0, "Valid adaptive b scheduling values 0 - none, 1 - fast, 2 - full"),
+    ("lookahead-slices", 0.0, 16.0, "Lookahead slices must between 0 and 16"),
+    ("limit-refs", 0.0, 3.0, "limitReferences must be 0, 1, 2 or 3"),
+    ("limit-tu", 0.0, 4.0, "Invalid limit-tu option, limit-TU must be between 0 and 4"),
+    ("nr-intra", 0.0, 2000.0, "Valid noise reduction range 0 - 2000"),
+    ("nr-inter", 0.0, 2000.0, "Valid noise reduction range 0 - 2000"),
+    ("rskip", 0.0, 2.0, "Invalid Recursion skip mode. Valid modes 0,1,2"),
+    ("chromaloc", 0.0, 5.0, "Chroma Sample Location Type Top Field must be 0-5"),
+    ("merange", 0.0, 32767.0, "Search Range must be less than 32768"),
+];
 
 /// Parses `key=value:key=value`, where a backslash takes the meaning from what follows it. ffmpeg does so
 /// while it reads its command line.
@@ -364,6 +392,14 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     if width == 0 || height == 0 {
         return Err(bad("picture size is not set".into()));
     }
+    if width % 2 != 0 || height % 2 != 0 {
+        // (ffmpeg looks at the size first)
+        if width < 16 || height < 16 {
+            return Err(bad(format!("Image size is too small ({width}x{height}).")));
+        }
+        let side = if width % 2 != 0 { "width" } else { "height" };
+        return Err(refused(format!("Picture {side} must be an integer multiple of the specified chroma subsampling")));
+    }
     if width > 8192 || height > 8192 {
         return Err(Error::unsupported(format!("libfffh265: {width}x{height} is larger than 8192x8192")));
     }
@@ -488,7 +524,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     if let Some(v) = num(o, "bf")?.filter(|v| *v >= 0.0) {
         g.bframes = v as i64;
     }
-    if let Some(v) = num(o, "refs")?.filter(|v| *v > 0.0) {
+    if let Some(v) = num(o, "refs")?.filter(|v| *v >= 0.0) {
         g.refs = v as i64;
     }
     for (name, to) in [("qmin", &mut p.qmin), ("qmax", &mut p.qmax), ("qcomp", &mut p.qcomp)] {
@@ -517,7 +553,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         stats: opt(o, "x265-stats").or(opt(o, "stats")).unwrap_or("x265_2pass.log").to_string(),
         threads: match opt(o, "threads") {
             None | Some("auto") => cfg.threads,
-            Some(v) => v.parse().map_err(|_| bad(format!("invalid value '{v}' for option 'threads'")))?,
+            Some(_) => num(o, "threads")?.unwrap_or(0.0) as usize,
         },
         params: p,
         stream: s,
@@ -537,6 +573,24 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     // ---- x265's own
     for (key, value) in &more {
         parameter(key, value, &mut asked, &mut g);
+    }
+    // (the last of each counts)
+    for (name, least, most, what) in RANGES {
+        let value = more.iter().rev().find(|(k, _)| k == name).and_then(|(_, v)| v.parse::<f64>().ok());
+        if value.is_some_and(|v| !(least..=most).contains(&v)) {
+            return Err(refused(what.into()));
+        }
+    }
+    for (key, value) in &more {
+        match key.as_str() {
+            "sar" if value.parse::<u32>().is_ok_and(|v| v > 16 && v != 255) => {
+                return Err(refused("Sample Aspect Ratio must be 0-16 or 255".into()));
+            }
+            "fps" if value.parse::<f64>().is_err() && !value.contains('/') => {
+                return Err(refused("Frame rate numerator and denominator must be specified".into()));
+            }
+            _ => {}
+        }
     }
     settle(asked, g)
 }
@@ -806,9 +860,10 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     must((0..=16).contains(&g.bframes), "max consecutive bframe count must be between 0 and 16")?;
     must(g.refs >= 1, "maxNumReferences must be 1 or greater.")?;
     must(g.refs <= 16, "maxNumReferences must be 16 or smaller.")?;
+    must((0.0..=69.0).contains(&p.qmax), "qpmax exceeds supported range (0 to 69)")?;
     must(g.lookahead < 256, "Lookahead depth must be less than 256")?;
     must(
-        g.lookahead <= 0 || g.lookahead > g.bframes,
+        g.lookahead < 0 || g.bframes == 0 || p.keyint <= 1 || g.lookahead > g.bframes,
         "Lookahead depth must be greater than the max consecutive bframe count",
     )?;
     must(g.aq_mode <= 4, "Aq-Mode is out of range")?;

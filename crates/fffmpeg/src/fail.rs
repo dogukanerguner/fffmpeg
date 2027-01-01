@@ -93,7 +93,10 @@ pub fn describe(e: &Error) -> (String, u8) {
             (String::from("Result too large"), 222)
         }
         // the same of an encoder's
-        Error::InvalidArgument(m) if m.contains("libfffvp9: value ") && m.contains(" is out of range [") => {
+        Error::InvalidArgument(m)
+            if ["libfffvp9: value ", "libfffh265: value "].iter().any(|w| m.contains(w))
+                && m.contains(" is out of range [") =>
+        {
             (String::from("Result too large"), 222)
         }
         Error::InvalidArgument(m) if m.contains("asf: packet_size") => (String::from("Result too large"), 222),
