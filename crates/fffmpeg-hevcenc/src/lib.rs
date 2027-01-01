@@ -5,5 +5,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity)]
 #![allow(clippy::precedence, clippy::missing_safety_doc, clippy::manual_clamp, clippy::manual_is_multiple_of)]
+pub mod bits;
+pub mod cabac;
+pub mod code;
 pub mod dsp;
+pub mod engine;
+pub mod filter;
+pub mod fmath;
+pub mod frame;
+pub mod headers;
+pub mod motion;
+pub mod mvpred;
+pub mod pic;
 pub mod plan;
+pub mod quant;
+pub mod search;
+pub mod syntax;

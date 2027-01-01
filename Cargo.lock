@@ -727,6 +727,7 @@ name = "fffmpeg-hevcenc"
 version = "1.5.0"
 dependencies = [
  "fffmpeg-core",
+ "fffmpeg-h264",
  "fffmpeg-hevc",
 ]
 
