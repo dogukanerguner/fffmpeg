@@ -29,26 +29,29 @@ impl Prices {
         }
     }
 
-    /// Bits of the last position by axis and coordinate / 4x4 block positions.
-    fn positions(&self, log2: u32, chroma: bool) -> [[f32; 32]; 2] {
+    /// Bits of the prefix of a last position by axis.
+    fn prefixes(&self, log2: u32, chroma: bool) -> [[f32; 10]; 2] {
         let (first, shift) = last_contexts(log2, chroma);
-        let mut out = [[0f32; 32]; 2];
+        let mut out = [[0f32; 10]; 2];
         for (t, out) in self.last.iter().zip(&mut out) {
             let mut ones = 0.0;
-            let mut by_prefix = [0f32; 10];
             // (the longest needs no zero at its end)
             for p in 0..2 * log2 - 1 {
                 let c = &t[first + (p >> shift) as usize];
-                by_prefix[p as usize] = ones + c[0];
+                out[p as usize] = ones + c[0];
                 ones += c[1];
             }
-            by_prefix[2 * log2 as usize - 1] = ones;
-            for (v, o) in out.iter_mut().enumerate().take(1 << log2) {
-                let (prefix, _, bits) = last_code(v as u32);
-                *o = by_prefix[prefix as usize] + bits as f32;
-            }
+            out[2 * log2 as usize - 1] = ones;
         }
         out
+    }
+
+    /// What 16 zeros cost in a block of 4x4 of a larger one, by the contexts from `base` on.
+    #[inline(always)]
+    fn zeros(&self, base: usize, near: usize) -> f32 {
+        const COUNT: [[f32; 3]; 4] = [[10.0, 5.0, 1.0], [8.0, 4.0, 4.0], [8.0, 4.0, 4.0], [0.0, 0.0, 16.0]];
+        let (s, n) = (&self.significant[base..base + 3], &COUNT[near]);
+        s[0][0] * n[0] + s[1][0] * n[1] + s[2][0] * n[2]
     }
 }
 
@@ -92,7 +95,18 @@ pub fn plain(c: &[i16], levels: &mut [i16], b: &Block, round: i32, lambda: f32) 
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);
     let n = dsp::quantise(c, levels, dsp::QUANT_SCALE[b.qp as usize % 6], round << (shift - 9), shift);
     if n > 1 && b.hide {
-        hide_signs(c, levels, b, lambda, None);
+        let side = 1usize << b.log2;
+        let blocks = &SCANS.blocks[b.scan][b.log2 as usize - 2];
+        let mut masks = [0; 64];
+        let mut last = 0;
+        for i in 0..side * side / 16 {
+            let at = blocks[i].1 as usize * 4 * side + blocks[i].0 as usize * 4;
+            masks[i] = mask_of(levels, at, side, &SCANS.inside[b.scan]);
+            if masks[i] != 0 {
+                last = i;
+            }
+        }
+        hide_signs(c, levels, b, lambda, None, &masks, last);
         return dsp_count(levels);
     }
     n
@@ -158,8 +172,9 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     let n = 1usize << b.log2;
     let (c, levels) = (&c[..n * n], &mut levels[..n * n]);
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);
-    // the nearest levels, which are the largest to be looked at
-    let count = dsp::quantise(c, levels, dsp::QUANT_SCALE[b.qp as usize % 6], 1 << (shift - 1), shift);
+    // the nearest levels, which are the largest to be looked at (not quite: those that are only just
+    // nearer than the next smaller one never win)
+    let count = dsp::quantise(c, levels, dsp::QUANT_SCALE[b.qp as usize % 6], (1 << shift) / 64 * 29, shift);
     if count == 0 {
         return (0, 0.0);
     }
@@ -168,47 +183,46 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     let blocks = &SCANS.blocks[b.scan][b.log2 as usize - 2];
     let inside = &SCANS.inside[b.scan];
     let uv = b.chroma as usize;
-    let mut last = n * n / 16 - 1;
     let corner = |i: usize| blocks[i].1 as usize * 4 * n + blocks[i].0 as usize * 4;
-    let empty = |levels: &[i16], at: usize| (0..4).all(|r| levels[at + r * n..at + r * n + 4] == [0; 4]);
-    while empty(levels, corner(last)) {
+    let mut last = n * n / 16 - 1;
+    while empty(levels, corner(last), n) {
         last -= 1;
     }
-    let positions = prices.positions(b.log2, b.chroma);
-    // what the blocks of 4x4 cost, against nothing but zeros that cost nothing
+    // what the blocks of 4x4 cost, against nothing but zeros that cost nothing; and their flags
     let mut block_cost = [0f32; 64];
-    // the last position so far that is best, and the cost of everything below it
+    let mut flags = [0f32; 64];
+    // of each level: its cost with all that belongs to it, and that of its significance
+    let mut costs = [[[0f32; 2]; 16]; 64];
+    let mut masks = [0u16; 64];
+    let mut nears = [0u8; 64];
     let mut coded = [0u8; 9];
     let mut state = 1usize;
-    // of each level: its cost with all that belongs to it
-    let mut costs = [[0f32; 16]; 64];
-    let mut flags = [0f32; 64];
-    let mut first_significant = [[0f32; 16]; 64];
     for i in (0..=last).rev() {
         let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);
         let at = corner(i);
         let near = (coded[by] >> (bx + 1) & 1 | (coded[by + 1] >> bx & 1) << 1) as usize;
+        nears[i] = near as u8;
         let sub = &prices.sub_block[(near != 0) as usize + 2 * uv];
-        if empty(levels, at) {
-            if i > 0 {
-                flags[i] = sub[0];
-                block_cost[i] = sub[0];
-            } else {
-                // (its zeros are sent)
-                let base = significance(b.log2, b.chroma, b.scan, 0) - SIG_COEFF;
-                let table = &SCANS.significant[b.scan][if b.log2 == 2 { 4 } else { near }];
-                let mut sum = 0.0;
-                for k in 0..16 {
-                    let at = if k == 0 && b.log2 > 2 { 27 * uv } else { base + table[k] as usize };
-                    costs[0][k] = prices.significant[at][0];
-                    sum += costs[0][k];
-                }
-                block_cost[0] = sum;
-            }
+        let mut mask = mask_of(levels, at, n, inside);
+        if mask == 0 && i > 0 {
+            (flags[i], block_cost[i]) = (sub[0], sub[0]);
             continue;
         }
-        let table = &SCANS.significant[b.scan][if b.log2 == 2 { 4 } else { near }];
         let base = significance(b.log2, b.chroma, b.scan, i) - SIG_COEFF;
+        let table = &SCANS.significant[b.scan][if b.log2 == 2 { 4 } else { near }];
+        let small = b.log2 == 2;
+        let context = |k: usize| if k == 0 && !small && i == 0 { 27 * uv } else { base + table[k] as usize };
+        let mut sum = if small {
+            (0..16).map(|k| prices.significant[context(k)][0]).sum::<f32>()
+        } else {
+            let all = prices.zeros(base, near);
+            // (the first of all has a context of its own)
+            if i == 0 {
+                all + prices.significant[27 * uv][0] - prices.significant[base + table[0] as usize][0]
+            } else {
+                all
+            }
+        };
         let mut set = if i == 0 || b.chroma { 0 } else { 2 };
         if state == 0 {
             set += 1;
@@ -216,18 +230,13 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         let g1: &[[f32; 2]; 4] = prices.greater1[set * 4 + 16 * uv..].first_chunk().expect("four");
         let g2 = &prices.greater2[set + 4 * uv];
         let mut run = Run { count: 0, state: 1, past_first: false, rice: 0 };
-        let mut sum = 0.0;
-        let mut only_dc = true;
-        for k in (0..16).rev() {
+        let mut left = mask;
+        while left != 0 {
+            let k = 15 - left.leading_zeros() as usize;
+            left &= !(1 << k);
             let p = at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
-            let ctx = if k == 0 && b.log2 > 2 && i == 0 { 27 * uv } else { base + table[k] as usize };
-            let sig = &prices.significant[ctx];
+            let sig = &prices.significant[context(k)];
             let most = levels[p].unsigned_abs() as u32;
-            if most == 0 {
-                costs[i][k] = sig[0];
-                sum += sig[0];
-                continue;
-            }
             let u = c[p].unsigned_abs() as f32 * to_steps;
             // against a level of 0: (u - l)^2 - u^2
             let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight;
@@ -242,88 +251,144 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
             best += sig[1] + 1.0;
             if most <= 2 && sig[0] <= best {
                 levels[p] = 0;
-                costs[i][k] = sig[0];
-                sum += sig[0];
+                mask &= !(1 << k);
                 continue;
             }
-            only_dc &= k == 0;
             run.take(l);
             levels[p] = if c[p] < 0 { -(l as i16) } else { l as i16 };
-            costs[i][k] = best;
-            first_significant[i][k] = sig[1];
-            sum += best;
+            costs[i][k] = [best, sig[1]];
+            sum += best - sig[0];
         }
         if i > 0 {
-            if only_dc && run.count > 0 {
+            if mask == 1 {
                 // (its significance follows from that of the block)
-                sum -= first_significant[i][0];
-                costs[i][0] -= first_significant[i][0];
+                sum -= costs[i][0][1];
+                costs[i][0] = [costs[i][0][0] - costs[i][0][1], 0.0];
             }
-            if run.count == 0 || sum + sub[1] > sub[0] {
-                for r in 0..4 {
-                    levels[at + r * n..at + r * n + 4].fill(0);
+            if mask == 0 || sum + sub[1] > sub[0] {
+                if mask != 0 {
+                    for r in 0..4 {
+                        levels[at + r * n..at + r * n + 4].fill(0);
+                    }
                 }
-                costs[i] = [0.0; 16];
-                flags[i] = sub[0];
-                block_cost[i] = sub[0];
+                (flags[i], block_cost[i]) = (sub[0], sub[0]);
                 // (the flags of greater levels begin as they would have)
                 continue;
             }
             flags[i] = sub[1];
             sum += sub[1];
         }
-        state = run.state;
+        if mask != 0 {
+            state = run.state;
+            coded[by] |= 1 << bx;
+        }
+        masks[i] = mask;
         block_cost[i] = sum;
-        coded[by] |= 1 << bx;
     }
     // where to end: all behind a last level is free, and so is its significance
+    let prefixes = prices.prefixes(b.log2, b.chroma);
+    let position = |axis: usize, v: usize| {
+        let (prefix, _, bits) = last_code(v as u32);
+        prefixes[axis][prefix as usize] + bits as f32
+    };
     let mut total: f32 = block_cost[..=last].iter().sum();
     let (mut best, mut end) = (0.0, None);
     'search: for i in (0..=last).rev() {
         total -= flags[i];
-        if coded[blocks[i].1 as usize] >> blocks[i].0 & 1 == 0 {
+        if masks[i] == 0 {
             if i == 0 {
                 break;
             }
             continue;
         }
+        let near = nears[i] as usize;
+        let base = significance(b.log2, b.chroma, b.scan, i) - SIG_COEFF;
+        let table = &SCANS.significant[b.scan][if b.log2 == 2 { 4 } else { near }];
         for k in (0..16).rev() {
+            if masks[i] >> k & 1 == 0 {
+                let ctx = if k == 0 && b.log2 > 2 && i == 0 { 27 * uv } else { base + table[k] as usize };
+                total -= prices.significant[ctx][0];
+                continue;
+            }
             let q = inside[k] as usize;
             let level = levels[corner(i) + (q >> 2) * n + (q & 3)];
-            if level != 0 {
-                let (x, y) = (blocks[i].0 as usize * 4 + (q & 3), blocks[i].1 as usize * 4 + (q >> 2));
-                let (x, y) = if b.scan == 2 { (y, x) } else { (x, y) };
-                let here = total - first_significant[i][k] + positions[0][x] + positions[1][y];
-                if here < best || end.is_none() {
-                    (best, end) = (here, Some((i, k)));
-                }
-                if level.unsigned_abs() > 1 {
-                    break 'search;
-                }
+            let (x, y) = (blocks[i].0 as usize * 4 + (q & 3), blocks[i].1 as usize * 4 + (q >> 2));
+            let (x, y) = if b.scan == 2 { (y, x) } else { (x, y) };
+            let here = total - costs[i][k][1] + position(0, x) + position(1, y);
+            if here < best || end.is_none() {
+                (best, end) = (here, Some((i, k)));
             }
-            total -= costs[i][k];
+            if level.unsigned_abs() > 1 {
+                break 'search;
+            }
+            total -= costs[i][k][0];
         }
     }
     let Some((end, k)) = end else {
         levels.fill(0);
         return (0, 0.0);
     };
-    for i in end..=last {
-        for q in if i == end { k + 1 } else { 0 }..16 {
-            let q = inside[q] as usize;
+    let mut count = 0;
+    for i in 0..=last {
+        let keep = match i.cmp(&end) {
+            std::cmp::Ordering::Less => u16::MAX,
+            std::cmp::Ordering::Equal => u16::MAX >> (15 - k),
+            _ => 0,
+        };
+        let mut gone = masks[i] & !keep;
+        masks[i] &= keep;
+        count += masks[i].count_ones();
+        while gone != 0 {
+            let q = inside[gone.trailing_zeros() as usize] as usize;
+            gone &= gone - 1;
             levels[corner(i) + (q >> 2) * n + (q & 3)] = 0;
         }
     }
-    if b.hide {
-        best += hide_signs(c, levels, b, lambda, Some(prices));
+    if b.hide && count > 1 {
+        best += hide_signs(c, levels, b, lambda, Some(prices), &masks, end);
+        // (a level may have come or gone; all that matters is whether there is one)
     }
-    (dsp_count(levels), best)
+    (count, best)
+}
+
+/// Has a block of 4x4 no levels?
+#[inline(always)]
+fn empty(levels: &[i16], at: usize, n: usize) -> bool {
+    let row = |r: usize| -> u64 {
+        let v: &[i16; 4] = levels[at + r * n..].first_chunk().expect("four");
+        v[0] as u16 as u64 | (v[1] as u16 as u64) << 16 | (v[2] as u16 as u64) << 32 | (v[3] as u16 as u64) << 48
+    };
+    row(0) | row(1) | row(2) | row(3) == 0
+}
+
+/// A bit for every level of a block of 4x4 that is not 0, in the order of the scan.
+#[inline(always)]
+fn mask_of(levels: &[i16], at: usize, n: usize, inside: &[u8; 16]) -> u16 {
+    if empty(levels, at, n) {
+        return 0;
+    }
+    let mut some = 0u16;
+    for r in 0..4 {
+        let v: &[i16; 4] = levels[at + r * n..].first_chunk().expect("four");
+        for (i, v) in v.iter().enumerate() {
+            some |= ((*v != 0) as u16) << (r * 4 + i);
+        }
+    }
+    inside.iter().enumerate().fold(0, |m, (k, p)| m | (some >> p & 1) << k)
 }
 
 /// Makes the sum of the levels of each block of 4x4 tell the sign of its first one, where that is hidden
 /// (7.4.9.11): one level of it is changed where that costs least. Returns what it costs, less the bits of the
 /// signs.
-fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Option<&Prices>) -> f32 {
+fn hide_signs(
+    c: &[i16],
+    levels: &mut [i16],
+    b: &Block,
+    lambda: f32,
+    prices: Option<&Prices>,
+    masks: &[u16; 64],
+    last: usize,
+) -> f32 {
     let n = 1usize << b.log2;
     let blocks = &SCANS.blocks[b.scan][b.log2 as usize - 2];
     let inside = &SCANS.inside[b.scan];
@@ -336,19 +401,13 @@ fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Opt
     });
     let mut behind = false;
     let mut total = 0.0;
-    for i in (0..n * n / 16).rev() {
-        let at = blocks[i].1 as usize * 4 * n + blocks[i].0 as usize * 4;
-        let place = |k: usize| at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
-        let mut mask = 0u32;
-        let mut sum = 0u32;
-        for k in 0..16 {
-            let l = levels[place(k)];
-            mask |= ((l != 0) as u32) << k;
-            sum += l.unsigned_abs() as u32;
-        }
+    for i in (0..=last).rev() {
+        let mask = masks[i] as u32;
         if mask == 0 {
             continue;
         }
+        let at = blocks[i].1 as usize * 4 * n + blocks[i].0 as usize * 4;
+        let place = |k: usize| at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
         let (low, high) = (mask.trailing_zeros(), 31 - mask.leading_zeros());
         let top = if behind { 15 } else { high };
         behind = true;
@@ -356,6 +415,7 @@ fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Opt
             continue;
         }
         total -= 1.0;
+        let sum: u32 = (0..16).filter(|k| mask >> k & 1 != 0).map(|k| levels[place(k)].unsigned_abs() as u32).sum();
         if (levels[place(low as usize)] < 0) as u32 == sum & 1 {
             continue;
         }
