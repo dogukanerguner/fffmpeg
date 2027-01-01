@@ -139,7 +139,7 @@ unsafe fn same(v: __m128i) -> __m128i {
 }
 /// The sum of both lanes.
 #[inline(always)]
-unsafe fn halves(v: __m256i) -> __m128i {
+unsafe fn both_lanes(v: __m256i) -> __m128i {
     unsafe { _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)) }
 }
 
@@ -154,7 +154,7 @@ lanes!(Two(__m256i), 16, |p: *const u8| _mm256_cvtepu8_epi16(_mm_loadu_si128(p.c
     |v, p: *mut i16, gap| {
         _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(v));
         _mm_storeu_si128(p.add(gap).cast(), _mm256_extracti128_si256::<1>(v));
-    }, halves:
+    }, both_lanes:
     _mm256_loadu_si256 _mm256_set1_epi16 _mm256_set1_epi32 _mm256_add_epi16 _mm256_sub_epi16 _mm256_and_si256
     _mm256_abs_epi16 _mm256_max_epi16 _mm256_cmpgt_epi16 _mm256_cmpeq_epi16 _mm256_movemask_epi8
     _mm256_unpacklo_epi16 _mm256_unpackhi_epi16
@@ -700,6 +700,102 @@ unsafe fn middle<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, d: *mut 
                     put_words::<N>(_mm256_avg_epu16(p, q), d.add(y * sd + x).cast(), sd);
                 }
             });
+        }
+    }
+}
+
+/// What the eight rows or columns `p`, `p + step`.. give with the filter for half samples, before it is scaled:
+/// bytes 0 to 7 and 16 to 23 first, then the others.
+#[inline(always)]
+unsafe fn between8(p: *const u8, step: usize) -> [__m256i; 2] {
+    unsafe {
+        let pair = |i: usize, a: i8, b: i8| {
+            let f = _mm256_set1_epi16(a as u8 as i16 | (b as i16) << 8);
+            let (p, q) = (_mm256_loadu_si256(p.add(i * step).cast()), _mm256_loadu_si256(p.add((i + 1) * step).cast()));
+            let l = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(p, q), f);
+            (l, _mm256_maddubs_epi16(_mm256_unpackhi_epi8(p, q), f))
+        };
+        let (a, b, c, d) = (pair(0, -1, 4), pair(2, -11, 40), pair(4, 40, -11), pair(6, 4, -1));
+        [
+            _mm256_add_epi16(_mm256_add_epi16(a.0, b.0), _mm256_add_epi16(c.0, d.0)),
+            _mm256_add_epi16(_mm256_add_epi16(a.1, b.1), _mm256_add_epi16(c.1, d.1)),
+        ]
+    }
+}
+
+/// The same for eight columns of bytes.
+#[inline(always)]
+unsafe fn before(p: *const u8, stride: usize) -> __m128i {
+    unsafe {
+        let pair = |i: usize, a: i8, b: i8| {
+            let f = _mm_set1_epi16(a as u8 as i16 | (b as i16) << 8);
+            let row = |i: usize| _mm_loadl_epi64(p.add(i * stride).cast());
+            _mm_maddubs_epi16(_mm_unpacklo_epi8(row(i), row(i + 1)), f)
+        };
+        let (a, b) = (_mm_add_epi16(pair(0, -1, 4), pair(2, -11, 40)), _mm_add_epi16(pair(4, 40, -11), pair(6, 4, -1)));
+        _mm_add_epi16(a, b)
+    }
+}
+
+/// Sixteen samples from sums of 16 bits, the first of which are three before them.
+#[inline(always)]
+unsafe fn across8(p: *const i16) -> __m256i {
+    unsafe {
+        let pair = |i: usize, a: i16, b: i16| {
+            let f = _mm256_set1_epi32(a as u16 as i32 | (b as i32) << 16);
+            let (p, q) = (_mm256_loadu_si256(p.add(i).cast()), _mm256_loadu_si256(p.add(i + 1).cast()));
+            let l = _mm256_madd_epi16(_mm256_unpacklo_epi16(p, q), f);
+            (l, _mm256_madd_epi16(_mm256_unpackhi_epi16(p, q), f))
+        };
+        let (a, b, c, d) = (pair(0, -1, 4), pair(2, -11, 40), pair(4, 40, -11), pair(6, 4, -1));
+        // (the two roundings of 6 bits, the first of which only cuts, are one of 12)
+        let round = _mm256_set1_epi32(2048);
+        let sum = |a, b, c, d| {
+            let s = _mm256_add_epi32(_mm256_add_epi32(a, b), _mm256_add_epi32(c, d));
+            _mm256_srai_epi32::<12>(_mm256_add_epi32(s, round))
+        };
+        _mm256_packs_epi32(sum(a.0, b.0, c.0, d.0), sum(a.1, b.1, c.1, d.1))
+    }
+}
+
+/// [`super::halves`] for bytes and widths of multiples of 16.
+#[target_feature(enable = "avx2")]
+pub unsafe fn halves(src: *const u8, stride: usize, w: usize, h: usize, d: [*mut u8; 3], sd: usize) {
+    // the sums over rows: from three columns before the block to those behind it
+    let mut sums = [0i16; 16 + 64 + 64];
+    let round = _mm256_set1_epi16(32);
+    // SAFETY: by the caller: 3 rows and columns before the block, 4 rows behind it, and 19 columns.
+    unsafe {
+        let scaled = |v: [__m256i; 2]| {
+            let v = v.map(|v| _mm256_srai_epi16::<6>(_mm256_add_epi16(v, round)));
+            _mm256_packus_epi16(v[0], v[1])
+        };
+        let put = |v: __m256i, p: *mut u8, x: usize| match w - x {
+            16 => _mm_storeu_si128(p.add(x).cast(), _mm256_castsi256_si128(v)),
+            _ => _mm256_storeu_si256(p.add(x).cast(), v),
+        };
+        for y in 0..h {
+            let (p, to) = (src.add(y * stride), d.map(|d| d.add(y * sd)));
+            let above = p.sub(3 * stride);
+            let keep = |at: *mut i16, v: [__m256i; 2]| {
+                _mm256_storeu_si256(at.cast(), _mm256_permute2x128_si256::<0x20>(v[0], v[1]));
+                _mm256_storeu_si256(at.add(16).cast(), _mm256_permute2x128_si256::<0x31>(v[0], v[1]));
+            };
+            // (the three before the block are the last of eight)
+            let sums = sums.as_mut_ptr();
+            _mm_storeu_si128(sums.add(13).cast(), before(above.sub(3), stride));
+            for x in (0..w).step_by(32) {
+                let v = between8(above.add(x), stride);
+                keep(sums.add(16 + x), v);
+                put(scaled(v), to[1], x);
+                put(scaled(between8(p.add(x).sub(3), 1)), to[0], x);
+            }
+            _mm_storeu_si128(sums.add(16 + w).cast(), before(above.add(w), stride));
+            for x in (0..w).step_by(32) {
+                let at = sums.add(13 + x);
+                let (a, b) = (across8(at), across8(at.add(16)));
+                put(_mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi16(a, b)), to[2], x);
+            }
         }
     }
 }

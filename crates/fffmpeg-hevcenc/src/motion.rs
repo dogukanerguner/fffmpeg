@@ -18,6 +18,8 @@ pub struct Scratch<P> {
     taken: [[u8; 2]; 4],
     /// A block of luma, and what the second of two predictions should be.
     block: Box<[P]>,
+    /// The list whole units are predicted from, if it is one.
+    only: [Option<usize>; 4],
     target: Box<[P]>,
 }
 
@@ -28,6 +30,7 @@ impl<P: Px> Scratch<P> {
             blocks: Box::new([dsp::NO_BLOCK; 2]),
             found: Default::default(),
             taken: [[0; 2]; 4],
+            only: [None; 4],
             block: some(),
             target: some(),
         }
@@ -88,12 +91,16 @@ impl<P: Px> Searcher<'_, P> {
         let mut best: [Option<Found>; 2] = [None; 2];
         let mut predicted = [[[Mv::default(); 2]; 16]; 2];
         let whole = pb.w == pb.cs && pb.h == pb.cs;
+        // (and where one list is enough for that, the other is left out)
+        let only = if s.effort.same_lists { self.motion.only[depth] } else { None };
         // vectors in whole samples first
         let mut rough = [[None; 16]; 2];
         for l in 0..1 + s.lists.b as usize {
             for r in 0..s.lists.count[l] {
                 // (parts take the references of the whole)
-                if !whole && s.effort.same_refs && self.motion.taken[depth][l] as usize != r {
+                if !whole
+                    && (s.effort.same_refs && self.motion.taken[depth][l] as usize != r || only.is_some_and(|o| o != l))
+                {
                     continue;
                 }
                 predicted[l][r] = s.lists.predict(&s.info.motion, pb, l, r);
@@ -190,7 +197,8 @@ impl<P: Px> Searcher<'_, P> {
         let one = match best {
             [Some(a), Some(b)] if b.cost < a.cost => ([None, Some(b)], b.cost),
             [Some(a), _] => ([Some(a), None], a.cost),
-            _ => unreachable!("list 0 has a reference"),
+            [_, Some(b)] => ([None, Some(b)], b.cost),
+            _ => unreachable!("a list has a reference"),
         };
         let mut winner = (pu_of(one.0), one.1);
         if let ([Some(a), Some(b)], false) = (best, small) {
@@ -198,6 +206,13 @@ impl<P: Px> Searcher<'_, P> {
             if cost < winner.1 {
                 winner = (pu_of(pair.map(Some)), cost);
             }
+        }
+        if whole {
+            self.motion.only[depth] = match winner.0.motion.refs {
+                [a, b] if a >= 0 && b >= 0 => None,
+                [a, _] if a >= 0 => Some(0),
+                _ => Some(1),
+            };
         }
         (winner.0, winner.1 + flag)
     }
@@ -319,9 +334,19 @@ impl<P: Px> Searcher<'_, P> {
         let (mut x, mut y) = (from.x as i32, from.y as i32);
         let exact = s.effort.exact;
         let mut best = cost(x, y, exact);
+        let mut bent = None;
         for step in [2, 1] {
-            let (cx, cy) = (x, y);
-            let around = [(-step, 0), (step, 0), (0, -step), (0, step)].map(|(dx, dy)| cost(cx + dx, cy + dy, exact));
+            let (cx, cy, middle) = (x, y, best);
+            let around = match bent {
+                // (the halves say on which side the quarters are better)
+                Some((dx, dy)) if s.effort.bent => {
+                    let (a, b) = (cost(cx + dx, cy, exact), cost(cx, cy + dy, exact));
+                    let pair = |c: f64, d: i32| if d < 0 { [c, f64::MAX] } else { [f64::MAX, c] };
+                    let ([l, r], [u, d]) = (pair(a, dx), pair(b, dy));
+                    [l, r, u, d]
+                }
+                _ => [(-step, 0), (step, 0), (0, -step), (0, step)].map(|(dx, dy)| cost(cx + dx, cy + dy, exact)),
+            };
             // the corner between the better ones
             let dx = if around[0] < around[1] { -step } else { step };
             let dy = if around[2] < around[3] { -step } else { step };
@@ -338,6 +363,9 @@ impl<P: Px> Searcher<'_, P> {
                 if c < best {
                     (best, x, y) = (c, px, py);
                 }
+            }
+            if best == middle {
+                bent = Some((dx.signum(), dy.signum()));
             }
         }
         (Mv::new(x, y), best)

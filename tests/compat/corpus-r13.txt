@@ -63,3 +63,6 @@ ffmpeg -y -v error -i $IN/src.mp4 -an -t 1 -c:v mpeg2video -b:v 1M -passlogfile 
 
 @r13-asf-packing [asf] stdout
 for w in 3151 3152 3153 3154 3173 3174 6328 6347; do ffmpeg -y -v error -f lavfi -i testsrc2=s=${w}x2:d=1,crop=${w}:1,setsar=1 -pix_fmt gray -c:v rawvideo -fflags +bitexact -flags +bitexact o.asf; cksum < o.asf; done
+
+@r13-gradients-around [lavfi] stdout
+for t in linear circular; do for p in rgba yuv420p10le; do ffmpeg -v error -f lavfi -i gradients=s=160x90:c0=red:c1=blue:c2=green:n=3:x0=40:y0=35:x1=150:y1=80:t=$t:speed=0.2 -frames:v 6 -pix_fmt $p -f md5 -; done; done

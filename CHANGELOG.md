@@ -4,6 +4,7 @@
 
 - **H.265 encoder** `libfffh265` in Rust, written from the specification, for now only in builds with the Cargo feature `hevcenc`: `-c:v libx265` with its presets, `-crf`, `-qp`, `-b:v`, `-maxrate`, two passes and most of `-x265-params`;
   `yuv420p` and `yuv420p10le`. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265-not-in-the-default-build).
+- `gradients` with three colours or more: `circular` and `spiral` go through all of them once around the point and back to the first, as in ffmpeg. They went to the last and back.
 
 ## 1.5.0 — 2027-01-01
 

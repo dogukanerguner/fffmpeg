@@ -111,8 +111,14 @@ fn coarse(cur: &Tiny, other: &Tiny) -> Vec<Mv> {
             };
             let left = out.last().copied().unwrap_or([0; 2]);
             let mut best = (cost([0; 2]), [0; 2]);
-            for dy in -REACH..=REACH {
-                for dx in -REACH..=REACH {
+            let c = cost(left);
+            if c < best.0 {
+                best = (c, left);
+            }
+            // (at a quarter of the size most noise is gone: what differs by less has been found)
+            let reach = if best.0 < (B * B) as u32 { -1 } else { REACH };
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
                     let v = [left[0] + dx, left[1] + dy];
                     // (every other place further out; what is missed is found in full size)
                     if (dx | dy) & 1 != 0 && dx.abs().max(dy.abs()) > 3 {
@@ -132,7 +138,16 @@ fn coarse(cur: &Tiny, other: &Tiny) -> Vec<Mv> {
 }
 
 /// Where the block at `x`, `y` comes from, in quarter samples, and its mean squared difference.
-fn search<P: Px>(cur: &Plane<P>, other: &Plane<P>, (x, y): (usize, usize), starts: &[Mv], depth: u32) -> (Mv, f32) {
+/// The block itself goes to `block`.
+fn search<P: Px>(
+    cur: &Plane<P>,
+    other: &Plane<P>,
+    (x, y): (usize, usize),
+    starts: &[Mv],
+    depth: u32,
+    block: &mut [P; N * N],
+) -> (Mv, f32) {
+    let up = 1u32 << (depth - 8);
     let (w, h) = (N.min(cur.w - x), N.min(cur.h - y));
     let inside = |v: Mv| {
         let (rx, ry) = (x as i32 + v[0], y as i32 + v[1]);
@@ -153,9 +168,10 @@ fn search<P: Px>(cur: &Plane<P>, other: &Plane<P>, (x, y): (usize, usize), start
             best = (c, *v);
         }
     }
+    const AROUND: [Mv; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]];
     for step in [2, 1, 1, 1] {
         let from = best.1;
-        for d in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1]] {
+        for d in AROUND {
             let v = [from[0] + d[0] * step, from[1] + d[1] * step];
             let c = whole(v);
             if c < best.0 {
@@ -166,29 +182,31 @@ fn search<P: Px>(cur: &Plane<P>, other: &Plane<P>, (x, y): (usize, usize), start
             break;
         }
     }
+    if best.0 == u32::MAX {
+        return ([0; 2], f32::MAX);
+    }
     let mut best = (best.0, best.1.map(|v| v * 4));
-    let mut block = [P::default(); N * N];
-    if w == N && h == N {
+    let mut trial = [P::default(); N * N];
+    fetch(other, (x, y), best.1, 2, (w, h), block, depth);
+    // (differences that are next to nothing get no smaller in between)
+    if w == N && h == N && best.0 > (N * N) as u32 * up / 2 {
         for step in [2, 1] {
             let from = best.1;
-            for d in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1]] {
+            for d in AROUND {
                 let v = [from[0] + d[0] * step, from[1] + d[1] * step];
-                if !fetch(other, (x, y), v, 2, (N, N), &mut block, depth) {
+                if !fetch(other, (x, y), v, 2, (N, N), &mut trial, depth) {
                     continue;
                 }
-                let c = unsafe { dsp::sad(src, cur.stride, block.as_ptr(), N, N, N) };
+                let c = unsafe { dsp::sad(src, cur.stride, trial.as_ptr(), N, N, N) };
                 if c < best.0 {
                     best = (c, v);
+                    std::mem::swap(block, &mut trial);
                 }
             }
         }
     }
-    if best.0 == u32::MAX {
-        return ([0; 2], f32::MAX);
-    }
-    fetch(other, (x, y), best.1, 2, (w, h), &mut block, depth);
     let sse = unsafe { dsp::sse(src, cur.stride, block.as_ptr(), N, w, h) };
-    (best.1, sse as f32 / (w * h) as f32 / (1u32 << (2 * (depth - 8))) as f32)
+    (best.1, sse as f32 / (w * h) as f32 / (up * up) as f32)
 }
 
 /// A block of a plane from a place in parts of samples: `bits` of the vector are behind the point. False if
@@ -242,7 +260,7 @@ pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, str
             for (i, (distance, o)) in others.iter().enumerate() {
                 let c = coarse[i].get(y / 32 * (tiny.w / 8) + (x / 32).min((tiny.w / 8).max(1) - 1)).copied();
                 let starts = [[0; 2], c.unwrap_or_default(), left[i].map(|v| v >> 2)];
-                let (v, error) = search(luma, &o.planes[0], (x, y), &starts, depth);
+                let (v, error) = search(luma, &o.planes[0], (x, y), &starts, depth, &mut blocks[i]);
                 left[i] = v;
                 found.push((*distance, v, error));
             }
@@ -261,9 +279,10 @@ pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, str
                     // (a path that fits much worse than another is a wrong one)
                     let fits = ((least + 4.0) / (error + 4.0)).min(150.0 / error.max(1.0)).min(1.0);
                     let weight = strength * if c == 0 { 0.4 } else { 0.55 } * near * fits;
-                    let bits = [2 + sx, 2 + sy];
-                    debug_assert!(bits[0] == bits[1] || c == 0);
-                    if fetch(&others[i].1.planes[c], (x, y), *v, bits[0], (w, h), &mut blocks[i], depth) {
+                    // (chroma has vectors in eighths)
+                    let eighths = [v[0] << (1 - sx), v[1] << (1 - sy)];
+                    let from = &others[i].1.planes[c];
+                    if c == 0 || fetch(from, (x, y), eighths, 3, (w, h), &mut blocks[i], depth) {
                         weights[i] = weight;
                     }
                 }

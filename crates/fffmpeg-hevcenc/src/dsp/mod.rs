@@ -257,6 +257,27 @@ pub unsafe fn mc<P: Px>(
     }
 }
 
+/// Luma half a sample to the right, below, and both: what [`mc`] gives for those three, at once. `w`, `h`: at
+/// most 64.
+#[inline]
+pub unsafe fn halves<P: Px>(src: *const P, stride: usize, w: usize, h: usize, depth: u32, d: [*mut P; 3], sd: usize) {
+    debug_assert!(w <= 64 && h <= 64);
+    // SAFETY: by the caller.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        if P::EIGHT && w % 16 == 0 {
+            return neon::halves(src.cast(), stride, w, h, d.map(|d| d.cast()), sd);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if P::EIGHT && w % 16 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+            return x86::halves(src.cast(), stride, w, h, d.map(|d| d.cast()), sd);
+        }
+        for (part, d) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(d) {
+            mc(src, stride, part, false, w, h, depth, d, sd);
+        }
+    }
+}
+
 /// [`mc`], as the second of two predictions, whose mean is written.
 #[inline]
 pub unsafe fn mc_with<P: Px>(
@@ -458,6 +479,47 @@ pub const fn quant_shift(qp: i32, log2: u32, depth: u32) -> u32 {
 pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) -> u32 {
     assert!(c.len() == level.len() && c.len() % 16 == 0 && (0..=32767).contains(&scale) && shift < 31);
     best::quantise(c, level, scale, add, shift)
+}
+
+/// The levels of a block of 4x4 at `at` in rows of `stride`, row by row, and a bit for each that is not 0.
+#[inline(always)]
+pub fn four_by_four(levels: &[i16], at: usize, stride: usize) -> ([i16; 16], u32) {
+    let l = &levels[at..at + 3 * stride + 4];
+    let rows: [&[i16; 4]; 4] = [0, 1, 2, 3].map(|r| l[r * stride..].first_chunk().expect("four"));
+    let mut v = [0i16; 16];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86-64, and the rows have four words each.
+    unsafe {
+        use std::arch::x86_64::*;
+        let two = |a: &[i16; 4], b: &[i16; 4]| {
+            _mm_unpacklo_epi64(_mm_loadl_epi64(a.as_ptr().cast()), _mm_loadl_epi64(b.as_ptr().cast()))
+        };
+        let (a, b) = (two(rows[0], rows[1]), two(rows[2], rows[3]));
+        _mm_storeu_si128(v.as_mut_ptr().cast(), a);
+        _mm_storeu_si128(v.as_mut_ptr().add(8).cast(), b);
+        let none = _mm_cmpeq_epi8(_mm_packs_epi16(a, b), _mm_setzero_si128());
+        (v, !_mm_movemask_epi8(none) as u32 & 0xffff)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of arm64, and the rows have four words each.
+    unsafe {
+        use std::arch::aarch64::*;
+        const BITS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let two = |a: &[i16; 4], b: &[i16; 4]| vcombine_s16(vld1_s16(a.as_ptr()), vld1_s16(b.as_ptr()));
+        let (a, b) = (two(rows[0], rows[1]), two(rows[2], rows[3]));
+        vst1q_s16(v.as_mut_ptr(), a);
+        vst1q_s16(v.as_mut_ptr().add(8), b);
+        let bits = vld1q_u16(BITS.as_ptr());
+        let some = |v| vaddvq_u16(vandq_u16(vtstq_s16(v, v), bits)) as u32;
+        (v, some(a) | some(b) << 8)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        for (v, r) in v.chunks_mut(4).zip(rows) {
+            v.copy_from_slice(r);
+        }
+        (v, v.iter().enumerate().fold(0, |m, (i, v)| m | ((*v != 0) as u32) << i))
+    }
 }
 
 /// The coefficients a decoder makes of levels (a multiple of 16), for blocks of `1 << log2` without a

@@ -80,11 +80,14 @@ impl<P: Px> Workshop<P> {
 pub struct Tune {
     /// lambda = `lambda[kind] * 2^((qp - 12) / 3)`, for intra pictures, anchors and the layers above.
     pub lambda: [f64; 5],
+    /// How much texture counts: in the choice of units, and of levels; and of both by kind, as above.
+    pub psy: [f32; 2],
+    pub psy_by: [f32; 5],
 }
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: [0.57, 0.57, 0.57, 0.57, 0.57] }
+        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5] }
     }
 }
 
@@ -149,14 +152,15 @@ pub struct Job<P: Px> {
 }
 
 impl<P: Px> Job<P> {
-    /// `refs`: the pictures of the lists in `slice`.
+    /// `refs`: the pictures of the lists in `slice`. The last picture of `room` is where the new one is made;
+    /// what it holds does not matter.
     pub fn new(
         stream: Arc<Stream>,
         slice: Slice,
         plan: Plan,
         seen: Arc<Planes<P>>,
         refs: [Vec<Arc<Picture<P>>>; 2],
-        shop: Workshop<P>,
+        (shop, mut out): (Workshop<P>, Picture<P>),
         effort: Effort,
         tune: Tune,
     ) -> Job<P> {
@@ -179,11 +183,11 @@ impl<P: Px> Job<P> {
             refs: [slice.refs[0].len(), slice.refs[1].len()],
             max_merge: slice.max_merge,
             mvd_l1_zero: slice.mvd_l1_zero,
-            chroma: stream.format != 0,
+            format: stream.format,
             depth: stream.depth,
             sao: if stream.sao { slice.sao } else { [false; 2] },
         };
-        let mut out = Picture::new(&stream);
+        out.finished = AtomicUsize::new(0);
         out.display = plan.display;
         out.refs = [0, 1].map(|l| std::array::from_fn(|i| slice.refs[l].get(i).copied().unwrap_or(0)));
         (out.poc, out.intra) = (slice.poc, !tools.inter);
@@ -257,8 +261,16 @@ impl<P: Px> Job<P> {
         self.shop.offsets.h
     }
 
+    fn kind(&self) -> usize {
+        if self.tools.inter {
+            1 + (self.plan.layer as usize).min(3)
+        } else {
+            0
+        }
+    }
+
     fn lambda(&self) -> f64 {
-        let kind = if !self.tools.inter { 0 } else { 1 + (self.plan.layer as usize).min(3) };
+        let kind = self.kind();
         let qp = self.plan.qp as f64;
         self.tune.lambda[kind] * crate::fmath::exp2((qp - 12.0) / 3.0) * 4f64.powi(self.stream.depth as i32 - 8)
     }
@@ -316,6 +328,7 @@ impl<P: Px> Job<P> {
             offsets: &plan.offsets,
             lambda: self.lambda(),
             effort: self.effort,
+            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
         }
     }
 
@@ -456,12 +469,18 @@ impl<P: Px> Job<P> {
             let (sx, sy) = stream.sub(c);
             let (w, h) = (stream.width.div_ceil(1 << sx), stream.height.div_ceil(1 << sy));
             let (from, to) = (row * ctb >> sy, ((row + 1) * ctb >> sy).min(p.h));
-            let (seen, h) = (&self.seen.planes[c], to.min(h).saturating_sub(from));
-            // (the kernel wants blocks of up to 64, and even sizes)
+            let rows = to.min(h).saturating_sub(from);
             for x in (0..w).step_by(64) {
                 let n = (w - x).min(64);
-                // SAFETY: the rows are finished, and nobody else has them yet.
-                tail.sse[c] += unsafe { errors(p.at(x, from), p.stride, seen.at(x, from), seen.stride, n, h) };
+                // SAFETY: the row is finished, and nobody else has it yet.
+                unsafe {
+                    let (a, b) = (p.at(x, from), self.seen.planes[c].at(x, from));
+                    tail.sse[c] += match (n | rows) % 2 {
+                        0 => dsp::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
+                        // (kernels take even sizes)
+                        _ => dsp::scalar::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
+                    };
+                }
             }
             // SAFETY: as above.
             unsafe { p.extend(from, to) };
@@ -490,34 +509,21 @@ impl<P: Px> Task for Job<P> {
     }
 }
 
-/// [`dsp::sse`] for any size.
-unsafe fn errors<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u64 {
-    let (w2, h2) = (w & !1, h & !1);
-    // SAFETY: by the caller.
-    unsafe {
-        let one = |x: usize, y: usize| ((*a.add(y * sa + x)).get() - (*b.add(y * sb + x)).get()).pow(2) as u64;
-        let mut sum = if w2 > 0 && h2 > 0 { dsp::sse(a, sa, b, sb, w2, h2) } else { 0 };
-        sum += (w2..w).map(|x| (0..h).map(|y| one(x, y)).sum::<u64>()).sum::<u64>();
-        sum + (h2..h).map(|y| (0..w2).map(|x| one(x, y)).sum::<u64>()).sum::<u64>()
-    }
-}
-
 /// The samples between those of a plane with its border, for the search: what the rows `from..to` add to what
 /// has been there. (Filters need some rows more.)
 fn halves<P: Px>(p: &Plane<P>, out: &[Plane<P>], (from, to): (usize, usize), depth: u32) {
     const MORE: i32 = BORDER as i32 - 8;
     let y0 = if from == 0 { -MORE } else { from as i32 - 8 };
     let y1 = if to == p.h { p.h as i32 + MORE } else { to as i32 - 8 };
-    for (part, out) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(out) {
-        let w = p.w as i32 + MORE;
-        for y in (y0..y1).step_by(64) {
-            for x in (-MORE..w).step_by(64) {
-                let (w, h) = ((w - x).min(64) as usize, (y1 - y).min(64) as usize);
-                // SAFETY: inside the border of both.
-                unsafe {
-                    dsp::mc(p.beyond(x, y), p.stride, part, false, w, h, depth, out.beyond(x, y) as *mut P, p.stride)
-                };
-            }
+    let w = p.w as i32 + MORE;
+    for y in (y0..y1).step_by(64) {
+        for x in (-MORE..w).step_by(64) {
+            let (w, h) = ((w - x).min(64) as usize, (y1 - y).min(64) as usize);
+            // (the border has room for whole stripes)
+            let w = w.next_multiple_of(16).min((p.w as i32 + BORDER as i32 - 8 - x) as usize);
+            let to = [0, 1, 2].map(|i| out[i].beyond(x, y) as *mut P);
+            // SAFETY: inside the border of both.
+            unsafe { dsp::halves(p.beyond(x, y), p.stride, w, h, depth, to, p.stride) };
         }
     }
 }

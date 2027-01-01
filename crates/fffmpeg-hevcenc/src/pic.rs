@@ -105,7 +105,7 @@ impl<P: Px> Planes<P> {
     pub fn new(w: usize, h: usize, count: usize, sub: (u32, u32), border: usize) -> Planes<P> {
         let of = |c: usize| match c {
             0 => Plane::new(w, h, border),
-            _ => Plane::new(w >> sub.0, h >> sub.1, border / 2),
+            _ => Plane::new(w >> sub.0, h >> sub.1, border >> sub.0.min(sub.1)),
         };
         Planes { planes: (0..count).map(of).collect() }
     }

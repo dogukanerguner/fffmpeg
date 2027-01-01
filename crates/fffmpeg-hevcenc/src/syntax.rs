@@ -26,7 +26,8 @@ pub struct Tools {
     pub refs: [usize; 2],
     pub max_merge: usize,
     pub mvd_l1_zero: bool,
-    pub chroma: bool,
+    /// `chroma_format_idc`
+    pub format: u8,
     pub depth: u32,
     /// Offset adaption of luma, of chroma.
     pub sao: [bool; 2],
@@ -38,6 +39,8 @@ pub struct Tools {
 pub struct Scans {
     /// The positions (y * 4 + x) in a block of 4x4.
     pub inside: [[u8; 16]; 3],
+    /// Bits by position to bits in the order of the scan, for the lower and the upper eight.
+    order: [[[u16; 256]; 2]; 3],
     /// The blocks of 4x4 of a transform block by its log2 - 2: (x, y).
     pub blocks: [[[(u8, u8); 64]; 4]; 3],
     /// Which context the significance of a level has: for blocks in larger ones by which neighbours
@@ -48,7 +51,12 @@ pub struct Scans {
 const fn scans() -> Scans {
     /// `ctxIdxMap`
     const SMALL: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
-    let mut s = Scans { inside: [[0; 16]; 3], blocks: [[[(0, 0); 64]; 4]; 3], significant: [[[0; 16]; 5]; 3] };
+    let mut s = Scans {
+        inside: [[0; 16]; 3],
+        order: [[[0; 256]; 2]; 3],
+        blocks: [[[(0, 0); 64]; 4]; 3],
+        significant: [[[0; 16]; 5]; 3],
+    };
     let mut kind = 0;
     while kind < 3 {
         let mut log2 = 0;
@@ -83,11 +91,26 @@ const fn scans() -> Scans {
             s.significant[kind][2][k] = if x == 0 { 2 } else { (x == 1) as u8 };
             s.significant[kind][3][k] = 2;
             s.significant[kind][4][k] = SMALL[(y * 4 + x) as usize];
+            let mut bits = 0;
+            while bits < 256 {
+                let p = s.inside[kind][k] as usize;
+                s.order[kind][p / 8][bits] |= ((bits >> (p % 8) & 1) as u16) << k;
+                bits += 1;
+            }
             k += 1;
         }
         kind += 1;
     }
     s
+}
+
+impl Scans {
+    /// A bit by position in a block of 4x4 to one by number in the scan.
+    #[inline(always)]
+    pub fn ordered(&self, scan: usize, bits: u32) -> u32 {
+        let t = &self.order[scan];
+        (t[0][bits as usize & 255] | t[1][bits as usize >> 8 & 255]) as u32
+    }
 }
 
 pub static SCANS: Scans = scans();
@@ -103,6 +126,12 @@ pub fn scan_of(mode: u8, log2: u32, chroma: bool) -> usize {
         22..=30 => 1,
         _ => 0,
     }
+}
+
+/// [`scan_of`] for chroma, whose mode is the one predicted with.
+#[inline(always)]
+pub fn scan_of_chroma(mode: u8, log2: u32, format: u8) -> usize {
+    scan_of(mode, log2, format != 3)
 }
 
 /// First context of the significance of levels in a block of 4x4, which comes as number `i` in its
@@ -192,16 +221,12 @@ pub fn residual<C: Coder>(
     }
     let blocks = &SCANS.blocks[scan][log2 as usize - 2];
     let inside = &SCANS.inside[scan];
-    // the levels of the block in the order of the scan, and a bit for each that is not 0
+    // the levels of the block, and in the order of the scan a bit for each that is not 0
     let gather = |i: usize| {
         let (x, y) = blocks[i];
         let at = y as usize * 4 * n + x as usize * 4;
-        let rows: [&[i16; 4]; 4] = std::array::from_fn(|r| levels[at + r * n..].first_chunk().expect("four"));
-        if rows.iter().all(|r| **r == [0; 4]) {
-            return ([0i16; 16], 0u32);
-        }
-        let v: [i16; 16] = std::array::from_fn(|k| rows[inside[k] as usize >> 2][inside[k] as usize & 3]);
-        (v, v.iter().enumerate().fold(0u32, |m, (k, v)| m | ((*v != 0) as u32) << k))
+        let (v, some) = crate::dsp::four_by_four(levels, at, n);
+        (v, SCANS.ordered(scan, some))
     };
     let mut last = n * n / 16 - 1;
     let mut here = gather(last);
@@ -278,7 +303,7 @@ pub fn residual<C: Coder>(
         while left != 0 {
             let p = 31 - left.leading_zeros();
             left &= !(1 << p);
-            let level = v[p as usize];
+            let level = v[inside[p as usize] as usize];
             signs = signs << 1 | (level < 0) as u32;
             let a = level.unsigned_abs() as u32;
             flagged[k] = a;
@@ -478,7 +503,8 @@ pub fn intra_modes<C: Coder>(c: &mut C, t: &Tools, cu: &Cu) {
             s => c.bypass(5, s as u32 - 3),
         }
     }
-    if t.chroma {
+    // (4:4:4 has one for each part: here they are all sent in the same way)
+    for _ in 0..[0, 1, 1, sent.len()][t.format as usize] {
         chroma_mode(c, cu.chroma_sent);
     }
 }
@@ -496,6 +522,28 @@ pub struct Walk<'a> {
     pub levels: &'a [i16],
 }
 
+/// The context of the flags of chroma at this depth.
+#[inline(always)]
+pub fn cbf_chroma(depth: u32) -> usize {
+    if depth < 4 {
+        CBF_CHROMA + depth as usize
+    } else {
+        CBF_CHROMA_DEEP
+    }
+}
+
+/// Chroma of a block of luma that is not split: log2 of the side of its blocks, and how many there are of
+/// each plane. None for the small ones whose chroma is that of their parent.
+#[inline(always)]
+pub fn chroma_blocks(format: u8, log2: u32) -> Option<(u32, usize)> {
+    match format {
+        1 if log2 > 2 => Some((log2 - 1, 1)),
+        2 if log2 > 2 => Some((log2 - 1, 2)),
+        3 => Some((log2, 1)),
+        _ => None,
+    }
+}
+
 /// The flags of a node before its contents: whether it is split, and where chroma has levels.
 pub fn node_flags<C: Coder>(c: &mut C, t: &Tools, cu: &Cu, node: &Node, log2: u32, depth: u32, parent: u8) {
     let quarters = cu.intra && cu.part == Part::Quarters;
@@ -503,10 +551,14 @@ pub fn node_flags<C: Coder>(c: &mut C, t: &Tools, cu: &Cu, node: &Node, log2: u3
     if log2 <= t.log2_max_tb && log2 > 2 && depth < max_depth && !(quarters && depth == 0) {
         c.bin(SPLIT_TRANSFORM + 5 - log2 as usize, node.split);
     }
-    if log2 > 2 && t.chroma {
+    if log2 > 2 && t.format != 0 || t.format == 3 {
+        let ctx = cbf_chroma(depth);
         for p in [2, 4] {
-            if parent & p != 0 {
-                c.bin(CBF_CHROMA + depth as usize, node.cbf & p != 0);
+            if (parent | parent >> 2) & p != 0 {
+                c.bin(ctx, node.cbf & p != 0);
+                if t.format == 2 && (!node.split || log2 == 3) {
+                    c.bin(ctx, node.cbf >> 2 & p != 0);
+                }
             }
         }
     }
@@ -544,8 +596,8 @@ fn transform_tree<C: Coder>(
         return;
     }
     // (small blocks have the chroma of their parent, all four together)
-    let chroma = if log2 == 2 { parent } else { &node };
-    let any_chroma = chroma.cbf & 6 != 0;
+    let chroma = if log2 == 2 && t.format != 3 { parent } else { &node };
+    let any_chroma = chroma.cbf & 0x1e != 0;
     if cu.intra || depth != 0 || any_chroma {
         c.bin(CBF_LUMA + (depth == 0) as usize, node.cbf & 1 != 0);
     }
@@ -560,12 +612,13 @@ fn transform_tree<C: Coder>(
         let scan = if cu.intra { scan_of(cu.luma[part], log2, false) } else { 0 };
         residual(c, &walk.levels[node.at[0] as usize..], log2, false, scan, plain(&node, 1), t.sign_hiding);
     }
-    if log2 == 2 && index != 3 {
+    if t.format == 0 || log2 == 2 && t.format != 3 && index != 3 {
         return;
     }
-    let log2 = log2.max(3) - 1;
-    let scan = if cu.intra { scan_of(cu.chroma, log2, true) } else { 0 };
-    for p in 1..3 {
+    let whole = if t.format == 3 { log2 } else { log2.max(3) };
+    let (log2, _) = chroma_blocks(t.format, whole).expect("a block with chroma");
+    let scan = if cu.intra { scan_of_chroma(cu.chroma[part], log2, t.format) } else { 0 };
+    for p in [1, 3, 2, 4] {
         if chroma.cbf >> p & 1 != 0 {
             let levels = &walk.levels[chroma.at[p] as usize..];
             residual(c, levels, log2, true, scan, plain(chroma, 1 << p), t.sign_hiding);
@@ -618,7 +671,7 @@ pub fn coding_unit<C: Coder>(c: &mut C, t: &Tools, cu: &Cu, walk: &mut Walk, ski
             return;
         }
     }
-    let root = Node { cbf: 6 * t.chroma as u8, ..Node::default() };
+    let root = Node { cbf: if t.format != 0 { 6 } else { 0 }, ..Node::default() };
     transform_tree(c, t, cu, walk, cu.log2 as u32, 0, 0, &root, qp);
 }
 
@@ -684,7 +737,7 @@ fn sao<C: Coder>(c: &mut C, t: &Tools, grid: &Grid<[Sao; 3]>, x: usize, y: usize
             return;
         }
     }
-    for (i, s) in s.iter().enumerate().take(if t.chroma { 3 } else { 1 }) {
+    for (i, s) in s.iter().enumerate().take(if t.format != 0 { 3 } else { 1 }) {
         if t.sao[(i > 0) as usize] {
             sao_plane(c, s, i, t.depth);
         }

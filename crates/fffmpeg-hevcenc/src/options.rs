@@ -29,13 +29,21 @@ pub struct Asked {
     /// Transfer for decoders that only know what the VUI says otherwise.
     pub preferred_transfer: Option<u8>,
     /// How much texture is preferred to smoothness, in decisions and in quantisation, if it was said.
-    /// (Nothing uses it yet.)
+    /// On the scale of x265, whose default for the first is 2; see [`Asked::texture`].
     pub psy: [Option<f32>; 2],
     /// Bit 0: write statistics, bit 1: read them.
     pub pass: u8,
     pub stats: String,
     /// 0: as many as there are processors.
     pub threads: usize,
+}
+
+impl Asked {
+    /// How much texture counts, for [`crate::frame::Tune`]. (Measured so that as much is left as x265 leaves at
+    /// the same size, where little costs bits; 1 of the second is ours by default, as `slower` of x265 has it.)
+    pub fn texture(&self) -> [f32; 2] {
+        [0.4 * self.psy[0].unwrap_or(2.0), 2.5 * self.psy[1].unwrap_or(1.0).min(10.0)]
+    }
 }
 
 /// An argument ffmpeg itself refuses.
@@ -350,13 +358,24 @@ struct Given {
 }
 
 /// The format and depth of samples, and whether there is an encoder for them.
-fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
+pub(crate) fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
     Ok(match f {
         None | Some(PixelFormat::Yuv420p) => (1, 8, (1, 1)),
         Some(PixelFormat::Yuv420p10le) => (1, 10, (1, 1)),
+        Some(PixelFormat::Yuv420p12le) => (1, 12, (1, 1)),
+        Some(PixelFormat::Yuv422p) => (2, 8, (1, 0)),
+        Some(PixelFormat::Yuv422p10le) => (2, 10, (1, 0)),
+        Some(PixelFormat::Yuv422p12le) => (2, 12, (1, 0)),
+        Some(PixelFormat::Yuv444p) => (3, 8, (0, 0)),
+        Some(PixelFormat::Yuv444p10le) => (3, 10, (0, 0)),
+        Some(PixelFormat::Yuv444p12le) => (3, 12, (0, 0)),
+        Some(PixelFormat::Gray8) => (0, 8, (0, 0)),
+        Some(PixelFormat::Gray10le) => (0, 10, (0, 0)),
+        Some(PixelFormat::Gray12le) => (0, 12, (0, 0)),
         Some(f) => {
             return Err(Error::unsupported(format!(
-                "libfffh265: pixel format {f} is not supported (only yuv420p and yuv420p10le); add -pix_fmt yuv420p"
+                "libfffh265: pixel format {f} is not supported (only planar YUV and gray of 8, 10 or 12 bits); \
+                 add -pix_fmt yuv420p"
             )))
         }
     })
@@ -412,18 +431,19 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     if width == 0 || height == 0 {
         return Err(bad("picture size is not set".into()));
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    let (format, depth, shift) = samples(cfg.params.pix_fmt)?;
+    let uneven = [width % (1 << shift.0) != 0, height % (1 << shift.1) != 0];
+    if uneven != [false, false] {
         // (ffmpeg looks at the size first)
         if width < 16 || height < 16 {
             return Err(bad(format!("Image size is too small ({width}x{height}).")));
         }
-        let side = if width % 2 != 0 { "width" } else { "height" };
+        let side = if uneven[0] { "width" } else { "height" };
         return Err(refused(format!("Picture {side} must be an integer multiple of the specified chroma subsampling")));
     }
     if width > 8192 || height > 8192 {
         return Err(Error::unsupported(format!("libfffh265: {width}x{height} is larger than 8192x8192")));
     }
-    let (format, depth, _) = samples(cfg.params.pix_fmt)?;
     let o = &cfg.options;
     let more = pairs(opt(o, "x265-params").unwrap_or(""))?;
 
@@ -449,7 +469,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     };
     let mut p = Params { fps: fps.as_f64(), depth, ..Params::preset(width, height, level) };
     let effort = effort(level);
-    let mut psy = None;
+    let mut psy = [None; 2];
     let mut g = Given {
         crf: None,
         qp: None,
@@ -506,19 +526,19 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     match tune {
         None | Some("film") if tune.is_none() => {}
         Some("psnr") => {
-            (psy, p.aq) = (Some(0.0), false);
+            (psy, p.aq) = ([Some(0.0); 2], false);
         }
-        Some("ssim") => psy = Some(0.0),
+        Some("ssim") => psy = [Some(0.0); 2],
         Some("grain") => {
             // (every picture as good as the next: grain that comes and goes is seen)
-            (psy, s.sao) = (Some(4.0), false);
+            (psy, s.sao) = ([Some(4.0); 2], false);
             (g.ip, g.pb, p.tree) = (1.1, 1.0, false);
             (p.aq, p.steady) = (false, [0.0; 3]);
         }
         Some("fastdecode" | "fast-decode") => (s.deblock, s.sao, p.weights) = (false, false, false),
         Some("zerolatency" | "zero-latency") => zero_latency = true,
         Some("animation") => {
-            (psy, p.aq_strength, s.deblock_offsets) = (Some(0.4), 0.4, (1, 1));
+            (psy, p.aq_strength, s.deblock_offsets) = ([Some(0.4); 2], 0.4, (1, 1));
             g.bframes = g.bframes.max(6);
         }
         _ => return Err(unknown()),
@@ -579,7 +599,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         params: p,
         stream: s,
         effort,
-        psy: [psy, None],
+        psy,
     };
     if let Some(v) = opt(o, "profile") {
         profile(v, &mut asked.params, format, depth)?;
@@ -746,13 +766,8 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "crqpoffs" => v.set(&mut s.chroma_qp[1], |n| n as i8),
         "weightp" => (p.weights, s.weighted) = (truth(), truth()),
         "psy-rd" if on == Some(false) => a.psy[0] = Some(0.0),
-        "psy-rd" | "psy-rdoq" => {
-            // (checked, and no more: the search knows no such thing yet)
-            v.set(&mut a.psy[(key == "psy-rdoq") as usize], |n| Some(n as f32));
-            if value.parse::<f64>().is_ok_and(|n| n > 0.0) {
-                warn_once(format!("[libfffh265] x265 parameter '{key}' has no effect with this encoder."));
-            }
-        }
+        "psy-rd" => v.set(&mut a.psy[0], |n| Some(n as f32)),
+        "psy-rdoq" => v.set(&mut a.psy[1], |n| Some(n as f32)),
         "ctu" => v.set(&mut g.ctu, |n| n as u32),
         "min-cu-size" => v.set(&mut g.min_cu, |n| n as u32),
         "max-tu-size" => v.set(&mut g.max_tu, |n| n as u32),
