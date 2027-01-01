@@ -1233,8 +1233,16 @@ impl Render for Gradients {
                 (x, 0.0) if x < 0.0 => std::f32::consts::PI,
                 _ => y.atan2(x),
             };
-            (0.5 + f64::from(angle - twist).sin().asin() / std::f64::consts::PI) as f32
+            let angle = f64::from(angle - twist);
+            if nc == 2 {
+                return (0.5 + angle.sin().asin() / std::f64::consts::PI) as f32;
+            }
+            // More colours follow each other once around, and the first comes after the last: as far as the
+            // colours from one to the next, of which there is one more than on a line.
+            let turns = (0.75 - angle / (2.0 * std::f64::consts::PI)).rem_euclid(1.0);
+            (turns * nc as f64 / (nc - 1) as f64) as f32
         };
+        let round = nc > 2 && matches!(kind, GradType::Circular | GradType::Spiral);
         f.planes[0].data.par_chunks_mut(stride).take(h).enumerate().for_each(|(y, row)| {
             let py = y as f32 - y0;
             for (x, px) in row[..w * 4].chunks_exact_mut(4).enumerate() {
@@ -1247,11 +1255,11 @@ impl Render for Gradients {
                     GradType::Spiral => around(pxx, py, x as f32 / turn),
                     GradType::Square => pxx.abs().max(py.abs()) / widest,
                 }
-                .clamp(0.0, 1.0);
+                .clamp(0.0, if round { 2.0 } else { 1.0 });
                 let pos = t * (nc - 1) as f32;
-                let i = (pos as usize).min(nc - 2);
-                let fr = pos - i as f32;
-                let (a, b) = (&colors[i], &colors[i + 1]);
+                let i = (pos as usize).min(nc - if round { 1 } else { 2 });
+                let fr = (pos - i as f32).min(1.0);
+                let (a, b) = (&colors[i], &colors[(i + 1) % nc]);
                 for k in 0..4 {
                     px[k] = (a[k] + (b[k] - a[k]) * fr).round_ties_even() as u8;
                 }
@@ -1595,5 +1603,23 @@ mod tests {
             let (_, f) = pull_all("gradients", &format!("s=32x32:type={t}:seed=1:d=0.04"), 1);
             assert_eq!(f.len(), 1);
         }
+    }
+
+    /// What ffmpeg 8.1 draws: more than two colours follow each other once around the first point, and the
+    /// first comes again after the last.
+    #[test]
+    fn gradients_around_a_point() {
+        let at = |kind: &str, colors: &str, x: usize, y: usize| {
+            let args = format!("s=201x201:{colors}:x0=100:y0=100:x1=200:y1=100:t={kind}:speed=0.00001:d=0.04");
+            let f = &pull_all("gradients", &args, 1).1[0].planes[0];
+            f.data[y * f.stride + 4 * x]
+        };
+        let three = "n=3:c0=black:c1=0x808080:c2=white";
+        // above, right, below and left of the point
+        let around = |c: &str| [(100, 10), (190, 100), (100, 190), (10, 100)].map(|(x, y)| at("circular", c, x, y));
+        assert_eq!(around("n=2:c0=black:c1=white"), [0, 128, 255, 127]);
+        assert_eq!(around(three), [0, 191, 192, 96]);
+        assert_eq!(around("n=4:c0=black:c1=0x555555:c2=0xaaaaaa:c3=white"), [0, 255, 170, 85]);
+        assert_eq!([0, 64, 128, 200].map(|x| at("spiral", three, x, 60)), [73, 64, 2, 23]);
     }
 }
