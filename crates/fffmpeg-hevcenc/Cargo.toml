@@ -10,3 +10,4 @@ repository.workspace = true
 fffmpeg-core.workspace = true
 # prediction, interpolation and inverse transforms, which both have to do alike
 fffmpeg-hevc = { path = "../fffmpeg-hevc", version = "1.5.0" }
+rayon.workspace = true

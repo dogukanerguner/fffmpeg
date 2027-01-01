@@ -1,0 +1,130 @@
+//! How to encode.
+
+/// What holds the size of the stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rate {
+    Crf(f32),
+    Qp(i32),
+    /// Bits per second.
+    Average(f64),
+}
+
+/// A buffer of a decoder that fills at `rate` bits per second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Buffer {
+    pub size: f64,
+    pub rate: f64,
+    /// How full it is at the beginning, 0 to 1.
+    pub start: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub width: usize,
+    pub height: usize,
+    /// Pictures per second.
+    pub fps: f64,
+    pub depth: u32,
+    /// 0 ultrafast to 9 placebo; 5 is medium.
+    pub preset: usize,
+
+    pub rate: Rate,
+    pub buffer: Option<Buffer>,
+    /// Limits of the quantiser.
+    pub qmin: f32,
+    pub qmax: f32,
+    /// 1: constant quantiser, 0: constant size.
+    pub qcomp: f32,
+    /// QP of intra pictures against that of anchors, and of the layers of the pyramid.
+    pub intra_qp: f32,
+    pub layer_qp: [f32; 4],
+    /// Moves CRF so that it means what it does with x265.
+    pub crf_offset: f32,
+
+    /// Adaptive quantisation by what a block looks like.
+    pub aq: bool,
+    pub aq_strength: f32,
+    /// What is predicted from is quantised finer.
+    pub tree: bool,
+    pub tree_strength: f32,
+    /// What a picture of a layer itself is worth there.
+    pub worth: [f32; 5],
+
+    /// Pictures the look-ahead holds.
+    pub lookahead: usize,
+    /// It looks at every other block only.
+    pub sparse: bool,
+    pub keyint: usize,
+    pub min_keyint: usize,
+    /// 0: none.
+    pub scenecut: f32,
+    /// Pictures before a key picture may refer to it and to those of the group before.
+    pub open_gop: bool,
+    /// Pictures in a group at the most: B pictures in a row, and an anchor. 1 to 16.
+    pub group: usize,
+    /// Groups are shorter where that is better.
+    pub adapt: bool,
+    /// Weight of the cost of a B picture, and how much more a longer group may cost.
+    pub mid_cost: f32,
+    pub join_cost: f32,
+    /// Anchors are B pictures with both references in the past.
+    pub past_b: bool,
+    /// References of anchors, and of B pictures by list.
+    pub refs: usize,
+    pub b_refs: [usize; 2],
+    /// Pictures a decoder holds, the one it decodes included.
+    pub pictures: usize,
+    /// Explicit weights for fades.
+    pub weights: bool,
+}
+
+impl Params {
+    /// The defaults for pictures of this size.
+    pub fn new(width: usize, height: usize) -> Params {
+        Params {
+            width,
+            height,
+            fps: 25.0,
+            depth: 8,
+            preset: 5,
+            rate: Rate::Crf(28.0),
+            buffer: None,
+            qmin: 0.0,
+            qmax: 51.0,
+            qcomp: 0.6,
+            intra_qp: -2.9,
+            layer_qp: [1.5, 2.5, 3.5, 4.5],
+            crf_offset: 0.0,
+            aq: true,
+            aq_strength: 1.0,
+            tree: true,
+            tree_strength: 1.0,
+            worth: [1.0; 5],
+            lookahead: 32,
+            sparse: false,
+            keyint: 250,
+            min_keyint: 25,
+            scenecut: 40.0,
+            open_gop: true,
+            group: 8,
+            adapt: true,
+            mid_cost: 0.6,
+            join_cost: 1.0,
+            past_b: true,
+            refs: 3,
+            b_refs: [2, 2],
+            pictures: 6,
+            weights: true,
+        }
+    }
+
+    /// Rate control needs to know what comes.
+    pub fn wants_ahead(&self) -> bool {
+        matches!(self.rate, Rate::Average(_)) || self.buffer.is_some()
+    }
+
+    /// Pictures that are coded before another one and shown after it, at the most.
+    pub fn reorder(&self) -> usize {
+        (usize::BITS - (self.group.max(1) - 1).leading_zeros()) as usize
+    }
+}
