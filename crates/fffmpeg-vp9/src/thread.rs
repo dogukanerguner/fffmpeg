@@ -1,23 +1,25 @@
-//! Worker threads that each turn a parsed frame into a picture.
+//! Worker threads that each turn the bytes of a frame into a picture.
 //!
-//! Frames are parsed one after the other, as each needs the probabilities the one before ends
-//! with; the rest of the work runs side by side. A job may predict from pictures other jobs still
-//! work on: it waits for the rows it needs. Jobs start in decoding order, depend on earlier ones
-//! only, and announce the end of their picture whatever happens, so all waits end.
-use crate::recon::{Job, Worker};
+//! Most frames need of earlier ones only rows that are far enough above: of the pictures they predict
+//! from, and of the blocks whose motion or segments they start from. A job waits for those rows. Jobs
+//! start in decoding order, depend on earlier ones only, and announce the end of their frame whatever
+//! happens, so all waits end.
+//!
+//! Columns of tiles of a frame are done side by side. A frame that needs the probabilities the one
+//! before ends with can start once all of that is read; such frames are read before they are predicted.
+use crate::recon::{lock, Job, Worker};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 #[derive(Default)]
 struct State {
-    jobs: VecDeque<Job>,
-    /// Jobs that have not ended.
+    /// Parts of jobs.
+    work: VecDeque<(Arc<Job>, usize)>,
+    /// Parts that have not ended.
     open: usize,
     shutdown: bool,
-    /// Lists of finished jobs, to fill again.
-    used: Vec<Vec<crate::parse::TileData>>,
 }
 
 #[derive(Default)]
@@ -32,18 +34,14 @@ pub struct Pool {
     threads: Vec<JoinHandle<()>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn work(common: &Common) {
     let mut worker = Worker::default();
     loop {
-        let mut job = {
+        let (job, part) = {
             let mut s = lock(&common.state);
             loop {
                 // (also during shutdown: others may wait for this one)
-                if let Some(j) = s.jobs.pop_front() {
+                if let Some(j) = s.work.pop_front() {
                     break j;
                 }
                 if s.shutdown {
@@ -52,15 +50,13 @@ fn work(common: &Common) {
                 s = common.work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if catch_unwind(AssertUnwindSafe(|| worker.run(&job))).is_err() {
+        if catch_unwind(AssertUnwindSafe(|| worker.run(&job, part))).is_err() {
             worker = Worker::default();
         }
-        let tiles = std::mem::take(&mut job.tiles);
         // let go of the pictures before the job counts as done
         drop(job);
         let mut s = lock(&common.state);
         s.open -= 1;
-        s.used.push(tiles);
         drop(s);
         common.done.notify_all();
     }
@@ -82,18 +78,21 @@ impl Pool {
         self.threads.len()
     }
 
-    /// Queues a job, once there are fewer than threads. Gives lists to fill again.
-    pub fn submit(&self, job: Job) -> Option<Vec<crate::parse::TileData>> {
+    /// Queues a job, once not every thread has something to do.
+    pub fn submit(&self, job: Job) {
+        let parts = job.parts.len();
+        let job = Arc::new(job);
         let mut s = lock(&self.common.state);
         while s.open >= self.threads.len() {
             s = self.common.done.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        s.open += 1;
-        s.jobs.push_back(job);
-        let used = s.used.pop();
+        s.open += parts;
+        s.work.extend((0..parts).map(|i| (job.clone(), i)));
         drop(s);
-        self.common.work.notify_one();
-        used
+        match parts {
+            1 => self.common.work.notify_one(),
+            _ => self.common.work.notify_all(),
+        }
     }
 
     /// Waits until all jobs have ended.

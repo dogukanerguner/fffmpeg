@@ -17,9 +17,9 @@ const PATCH: usize = 64 + 8;
 /// `w` by `h` samples from (`x`, `y`) on, with those outside the plane repeated from its edge.
 ///
 /// # Safety
-/// The samples inside the plane are not written meanwhile.
-unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to: &mut [P], stride: usize) {
-    for (j, row) in to.chunks_mut(stride).take(h).enumerate() {
+/// The samples inside the plane are not written meanwhile. `to` has room for `h` rows, `stride` apart.
+unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to: *mut P, stride: usize) {
+    for j in 0..h {
         let sy = (y + j as i32).clamp(0, s.last.1) as usize;
         // SAFETY: the row and the columns taken from it are inside, and by the caller.
         unsafe {
@@ -27,12 +27,13 @@ unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to:
             let before = (-x).clamp(0, w as i32) as usize;
             let after = ((x + w as i32) - (s.last.0 + 1)).clamp(0, (w - before) as i32) as usize;
             let inside = w - before - after;
-            row[..before].fill(*from);
+            let row = to.add(j * stride);
+            (0..before).for_each(|i| row.add(i).write(*from));
             if inside > 0 {
-                let part = std::slice::from_raw_parts(from.add((x + before as i32) as usize), inside);
-                row[before..before + inside].copy_from_slice(part);
+                std::ptr::copy_nonoverlapping(from.add((x + before as i32) as usize), row.add(before), inside);
             }
-            row[before + inside..w].fill(*from.add(s.last.0 as usize));
+            let last = *from.add(s.last.0 as usize);
+            (before + inside..w).for_each(|i| row.add(i).write(last));
         }
     }
 }
@@ -64,11 +65,8 @@ pub unsafe fn predict<P: Pixel>(
     let mut buffer = std::mem::MaybeUninit::<[P; PATCH * PATCH]>::uninit();
     let (src, stride) = if outside {
         let to: *mut P = buffer.as_mut_ptr().cast();
-        // SAFETY: rows of the buffer, for which any bits are samples; and by the caller.
-        unsafe {
-            to.write_bytes(0, PATCH * (h + 7));
-            patch(s, x - 3, y - 3, w + 7, h + 7, std::slice::from_raw_parts_mut(to, PATCH * (h + 7)), PATCH);
-        }
+        // SAFETY: the buffer has room for the largest block, and by the caller.
+        unsafe { patch(s, x - 3, y - 3, w + 7, h + 7, to, PATCH) };
         // SAFETY: inside the buffer.
         (unsafe { to.add(3 * PATCH + 3) } as *const P, PATCH)
     } else {
@@ -219,7 +217,7 @@ pub unsafe fn predict_scaled<P: Pixel>(
     let ph = (((h as i32 - 1) * step_y + fy) >> 4) as usize + 8;
     let mut area = vec![P::default(); pw * ph];
     // SAFETY: by the caller.
-    unsafe { patch(s, (x >> 4) - 3, (y >> 4) - 3, pw, ph, &mut area, pw) };
+    unsafe { patch(s, (x >> 4) - 3, (y >> 4) - 3, pw, ph, area.as_mut_ptr(), pw) };
     let mut mid = vec![P::default(); w * ph];
     for (from, to) in area.chunks(pw).zip(mid.chunks_mut(w)) {
         for (c, t) in to.iter_mut().enumerate() {

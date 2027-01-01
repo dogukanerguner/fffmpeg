@@ -1,7 +1,7 @@
 //! Pictures: planes of samples, and how far they are decoded.
 use crate::header::Format;
 use crate::shared::Shared;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// The progress of a finished picture.
@@ -42,25 +42,40 @@ impl Picture {
     }
 }
 
-/// How many rows of luma are final, for those who predict from the picture meanwhile.
-#[derive(Default)]
+/// How many rows are final: of luma for those who predict from a picture meanwhile, or of blocks.
 pub struct Progress {
     rows: AtomicUsize,
-    waiting: AtomicBool,
+    /// The fewest rows somebody waits for; `DONE`: nobody waits.
+    wanted: AtomicUsize,
     lock: Mutex<()>,
     changed: Condvar,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Progress {
+            rows: AtomicUsize::new(0),
+            wanted: AtomicUsize::new(DONE),
+            lock: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
 }
 
 impl Progress {
     pub fn restart(&mut self) {
         *self.rows.get_mut() = 0;
-        *self.waiting.get_mut() = false;
+        *self.wanted.get_mut() = DONE;
     }
 
     pub fn publish(&self, rows: usize) {
-        self.rows.store(rows, Ordering::SeqCst);
-        if self.waiting.swap(false, Ordering::SeqCst) {
-            drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.rows.fetch_max(rows, Ordering::SeqCst);
+        let wanted = self.wanted.load(Ordering::SeqCst);
+        if wanted != DONE && wanted <= rows {
+            // (those who want more say so again)
+            let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.wanted.store(DONE, Ordering::SeqCst);
+            drop(guard);
             self.changed.notify_all();
         }
     }
@@ -91,7 +106,7 @@ impl Progress {
         }
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            self.waiting.store(true, Ordering::SeqCst);
+            self.wanted.fetch_min(rows.min(DONE - 1), Ordering::SeqCst);
             let there = self.rows.load(Ordering::SeqCst);
             if there >= rows {
                 return there;

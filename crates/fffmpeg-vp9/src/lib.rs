@@ -5,8 +5,9 @@
 //! transforms, compound prediction, reference pictures of other sizes, tiles, segmentation, and
 //! superframes with hidden frames.
 //!
-//! A frame is parsed whole ([`parse`]) before it is predicted and filtered ([`recon`]); while the
-//! next one is parsed, worker threads do the latter for several pictures at a time ([`thread`]).
+//! The blocks of a row of superblocks are read ([`parse`]), then predicted and filtered ([`recon`]).
+//! Worker threads do that for several columns of tiles and several pictures at a time ([`thread`]); a
+//! picture whose successor needs to know how often which value was coded is read whole first.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity)]
 #![allow(clippy::precedence, clippy::manual_clamp)]

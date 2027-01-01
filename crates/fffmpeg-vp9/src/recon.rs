@@ -1,17 +1,21 @@
-//! From parsed blocks to samples: prediction, residual and loop filter, a row of superblocks at a
-//! time.
+//! From the bytes of a frame to samples: what the tiles say, prediction, residual and loop filter, a row
+//! of superblocks at a time.
 use crate::block::*;
 use crate::header::FrameHeader;
 use crate::inter::{predict, predict_scaled, Source};
 use crate::intra::{self, Edges};
 use crate::loopfilter::{superblock, Limits, Target};
 use crate::mvpred::is_sub8x8;
-use crate::parse::{Coef, Extent, TileData};
+use crate::parse::{filter_levels, quantizers, Above, Coef, Extent, FrameContext, Segments, Tile, TileData};
 use crate::picture::{Picture, Samples, DONE};
 use crate::pixel::Pixel;
+use crate::probs::{Counts, Modes, Probs};
 use crate::shared::Shared;
 use crate::txfm;
-use std::sync::Arc;
+use fffmpeg_core::{Error, Result};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// A picture that is predicted from.
 #[derive(Clone)]
@@ -34,14 +38,220 @@ impl Reference {
     }
 }
 
-/// What it takes to turn a parsed frame into a picture.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the tiles of a frame could be read, which shows only on the way.
+#[derive(Default)]
+pub struct Verdict {
+    /// The probabilities the frame ends with, if it changes them.
+    said: Mutex<Option<Result<Option<Arc<Probs>>>>>,
+    changed: Condvar,
+}
+
+impl Verdict {
+    /// The first word counts.
+    fn say(&self, v: Result<Option<Arc<Probs>>>) {
+        lock(&self.said).get_or_insert(v);
+        self.changed.notify_all();
+    }
+
+    /// Whether the frame is good; `None`: not known yet.
+    pub fn good(&self) -> Option<bool> {
+        lock(&self.said).as_ref().map(|v| v.is_ok())
+    }
+
+    /// Waits for the verdict.
+    pub fn settled(&self) {
+        drop(self.changed.wait_while(lock(&self.said), |s| s.is_none()).unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Waits for the verdict, and takes the error if it is that.
+    pub fn known(&self) -> Result<()> {
+        self.settled();
+        match self.good() {
+            Some(false) => self.wait().map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Waits for the verdict; what is with it, or the error, which is given once.
+    pub fn wait(&self) -> Result<Option<Arc<Probs>>> {
+        let s = lock(&self.said);
+        let mut s = self.changed.wait_while(s, |s| s.is_none()).unwrap_or_else(|e| e.into_inner());
+        match s.as_mut() {
+            Some(Ok(p)) => Ok(p.clone()),
+            Some(Err(e)) => Err(std::mem::replace(e, Error::invalid("vp9: damaged frame"))),
+            None => Ok(None),
+        }
+    }
+}
+
+/// How the probabilities change by what a frame has (8.4).
+pub struct Adaptation {
+    /// Those the frame started from, before its compressed header.
+    pub from: Probs,
+    pub coef_factor: u32,
+}
+
+/// How far the parts of a frame are. A part is some neighbouring columns of tiles; nothing in a tile
+/// depends on those beside it but the loop filter.
+pub struct Parts {
+    /// Rows of superblocks by part: read, and predicted.
+    read: Vec<AtomicUsize>,
+    predicted: Vec<AtomicUsize>,
+    /// The next row of superblocks to filter, and whether somebody is at it.
+    filter: AtomicUsize,
+    filtering: AtomicBool,
+    /// Parts that are still worked on.
+    open: AtomicUsize,
+    /// The values in the parts that are read, and how many these are.
+    counts: Mutex<(usize, Option<Box<Counts>>)>,
+    damaged: AtomicBool,
+}
+
+impl Parts {
+    pub fn new(n: usize) -> Parts {
+        let zeros = || (0..n).map(|_| AtomicUsize::new(0)).collect();
+        Parts {
+            read: zeros(),
+            predicted: zeros(),
+            filter: AtomicUsize::new(0),
+            filtering: AtomicBool::new(false),
+            open: AtomicUsize::new(n),
+            counts: Mutex::default(),
+            damaged: AtomicBool::new(false),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.read.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty()
+    }
+}
+
+/// The rows that all parts are through with.
+fn least(parts: &[AtomicUsize]) -> usize {
+    parts.iter().map(|p| p.load(Ordering::SeqCst)).min().unwrap_or(0)
+}
+
+/// What it takes to turn the bytes of a frame into a picture.
 pub struct Job {
     pub header: Arc<FrameHeader>,
+    pub modes: Modes,
+    pub probs: Probs,
+    pub data: Vec<u8>,
+    /// Where in `data` the tiles are, row by row.
+    pub tiles: Vec<Range<usize>>,
+    pub above: Above,
     pub grid: Arc<Grid>,
-    /// Tile by tile, row by row.
-    pub tiles: Vec<TileData>,
+    /// The frame before, if its motion counts.
+    pub prev: Option<Arc<Grid>>,
+    pub prev_segments: Option<Arc<Segments>>,
+    pub segments: Option<Arc<Segments>>,
     pub pic: Arc<Picture>,
     pub refs: [Option<Reference>; 3],
+    /// Present if later frames start from the probabilities this one ends with.
+    pub adaptation: Option<Adaptation>,
+    /// Read everything before the prediction, so that the next frame can start.
+    pub ahead: bool,
+    pub parts: Parts,
+    pub verdict: Arc<Verdict>,
+}
+
+impl Job {
+    fn context(&self) -> FrameContext<'_> {
+        let h = &*self.header;
+        FrameContext {
+            h,
+            modes: self.modes,
+            probs: &self.probs,
+            grid: &self.grid,
+            prev: self.prev.as_deref(),
+            prev_segments: self.prev_segments.as_deref(),
+            segments: self.segments.as_deref(),
+            above: &self.above,
+            usable: [true, self.refs[0].is_some(), self.refs[1].is_some(), self.refs[2].is_some()],
+            quant: quantizers(h),
+            levels: filter_levels(h),
+            counted: self.adaptation.is_some(),
+        }
+    }
+
+    /// The tiles of a part, row by row.
+    fn tiles(&self, part: usize) -> Result<Vec<Tile<'_>>> {
+        let (rows, cols) = (1 << self.header.tile_rows_log2, 1 << self.header.tile_cols_log2);
+        let n = self.parts.len();
+        let all = (0..rows).flat_map(|r| (part * cols / n..(part + 1) * cols / n).map(move |c| (r, c)));
+        all.map(|(r, c)| Tile::new(&self.header, &self.data[self.tiles[r * cols + c].clone()], r, c)).collect()
+    }
+
+    /// The blocks up to a row are known.
+    fn known(&self, rows: usize) {
+        self.grid.parsed.publish(rows);
+        if let Some(s) = &self.segments {
+            s.parsed.publish(rows);
+        }
+    }
+
+    /// A part has read the superblocks at block row `row`.
+    fn row_read(&self, part: usize, row: usize) {
+        self.parts.read[part].store(row / 8 + 1, Ordering::SeqCst);
+        self.known(least(&self.parts.read) * 8);
+    }
+
+    /// A part is read to its end, with these values; if it is the last, the frame is good.
+    fn part_read(&self, counts: &Counts) {
+        let mut all = lock(&self.parts.counts);
+        all.0 += 1;
+        if self.adaptation.is_some() {
+            all.1.get_or_insert_default().add(counts);
+        }
+        if all.0 < self.parts.len() {
+            return;
+        }
+        let h = &*self.header;
+        let probs = self.adaptation.as_ref().zip(all.1.take()).map(|(a, counts)| {
+            let mut p = a.from.clone();
+            p.adapt_coefs(&counts, a.coef_factor);
+            if h.intra() {
+                (p.tx, p.skip) = (self.probs.tx, self.probs.skip);
+            } else {
+                p.adapt_others(&counts, h.filter == 4, self.modes.tx_mode == 4, h.high_precision);
+            }
+            Arc::new(p)
+        });
+        self.verdict.say(Ok(probs));
+    }
+
+    /// Filters the rows of superblocks that all parts have predicted, unless another thread is at it, which then
+    /// does these as well.
+    fn filter<P: Pixel>(&self, planes: &[Target<P>; 3], limits: &Limits) {
+        let h = &*self.header;
+        let p = &self.parts;
+        let rows = h.mi_rows().div_ceil(8);
+        let ready = || p.filter.load(Ordering::SeqCst) < least(&p.predicted);
+        while ready() && !p.filtering.swap(true, Ordering::SeqCst) {
+            while ready() {
+                let i = p.filter.load(Ordering::SeqCst);
+                if h.lf.level > 0 {
+                    for col in (0..h.mi_cols()).step_by(8) {
+                        // SAFETY: the picture is this job's, nobody predicts up to this row any more (those who
+                        // are at the next have kept a copy of the last line), and what changes is not announced yet.
+                        unsafe { superblock(h, &self.grid, limits, planes, |b| b.level, i * 8, col) };
+                    }
+                }
+                // (the filter of the next row changes up to 8 samples, 16 with half the chroma rows)
+                self.pic.progress.publish(if i + 1 < rows { (i + 1) * 64 - 16 } else { DONE });
+                p.filter.store(i + 1, Ordering::SeqCst);
+            }
+            p.filtering.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The planes of a picture with samples of type `P`.
@@ -65,59 +275,100 @@ impl PlanesOf for u16 {
     }
 }
 
+/// What a thread reads.
+#[derive(Default)]
+struct Lists {
+    /// Tile by tile, or a row of superblocks of one tile.
+    tiles: Vec<TileData>,
+    counts: Counts,
+}
+
 /// Buffers of a thread that decodes pictures.
 #[derive(Default)]
 pub struct Worker {
+    lists: Lists,
     eight: Option<Box<Scratch<u8>>>,
     high: Option<Box<Scratch<u16>>>,
 }
 
 pub struct Scratch<P> {
-    /// The last row of samples of the superblocks above, before the loop filter, and the one
-    /// being collected.
+    /// The last row of samples of the superblocks above, before the loop filter.
     above: [Vec<P>; 3],
-    next: [Vec<P>; 3],
     coefs: Box<[i32; 1024]>,
     edges: Edges<P>,
 }
 
 impl<P: Pixel> Default for Scratch<P> {
     fn default() -> Self {
-        Scratch {
-            above: Default::default(),
-            next: Default::default(),
-            coefs: Box::new([0; 1024]),
-            edges: Edges::default(),
+        Scratch { above: Default::default(), coefs: Box::new([0; 1024]), edges: Edges::default() }
+    }
+}
+
+/// Announces the end of a frame, after its last part, whatever happens.
+struct Finish<'a>(&'a Job);
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.damaged(Error::invalid("vp9: damaged frame"));
+        }
+        if self.0.parts.open.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.known(DONE);
+            self.0.pic.progress.publish(DONE);
         }
     }
 }
 
-/// Announces the end of a picture whatever happens.
-struct Finish<'a>(&'a Picture);
-impl Drop for Finish<'_> {
-    fn drop(&mut self) {
-        self.0.progress.publish(DONE);
+impl Job {
+    fn damaged(&self, e: Error) {
+        self.verdict.say(Err(e));
+        self.parts.damaged.store(true, Ordering::Relaxed);
     }
 }
 
 impl Worker {
-    pub fn run(&mut self, job: &Job) {
-        let _finish = Finish(&job.pic);
-        match job.header.format.bit_depth {
-            8 => picture::<u8>(job, self.eight.get_or_insert_default()),
-            _ => picture::<u16>(job, self.high.get_or_insert_default()),
+    /// Does a part of a job.
+    pub fn run(&mut self, job: &Job, part: usize) {
+        let _finish = Finish(job);
+        let result = match job.header.format.bit_depth {
+            8 => picture::<u8>(job, part, self.eight.get_or_insert_default(), &mut self.lists),
+            _ => picture::<u16>(job, part, self.high.get_or_insert_default(), &mut self.lists),
+        };
+        if let Err(e) = result {
+            job.damaged(e);
         }
     }
 }
 
-fn picture<P: PlanesOf>(job: &Job, scratch: &mut Scratch<P>) {
+fn picture<P: PlanesOf>(job: &Job, part: usize, scratch: &mut Scratch<P>, lists: &mut Lists) -> Result<()> {
     let h = &*job.header;
-    let Some(planes) = P::planes(&job.pic.samples) else { return };
-    for (p, s) in job.pic.strides.iter().enumerate() {
-        for v in [&mut scratch.above[p], &mut scratch.next[p]] {
-            v.clear();
-            v.resize(*s, P::default());
+    let Some(planes) = P::planes(&job.pic.samples) else { return Ok(()) };
+    let mut tiles = job.tiles(part)?;
+    let across = tiles.len() >> h.tile_rows_log2;
+    let f = job.context();
+    let Lists { tiles: lists, counts } = lists;
+    if f.counted {
+        *counts = Counts::default();
+    }
+    lists.resize_with(lists.len().max(if job.ahead { tiles.len() } else { 1 }), TileData::default);
+    if job.ahead {
+        lists.iter_mut().for_each(|l| l.clear());
+        for (tiles, lists) in tiles.chunks_mut(across).zip(lists.chunks_mut(across)) {
+            for row in (tiles[0].rows.0..tiles[0].rows.1).step_by(8) {
+                if job.parts.damaged.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                for (t, list) in tiles.iter_mut().zip(lists.iter_mut()) {
+                    // SAFETY: nobody else reads the tiles of this part, and the order is that of the rows.
+                    unsafe { t.row(&f, row, list, counts)? };
+                }
+                job.row_read(part, row);
+            }
         }
+        job.part_read(counts);
+    }
+    for (p, s) in job.pic.strides.iter().enumerate() {
+        // (every row of superblocks but the first has written it before it is read)
+        scratch.above[p].resize(*s, P::default());
     }
     let subs = [(0, 0), (h.format.sub_x, h.format.sub_y), (h.format.sub_x, h.format.sub_y)];
     let targets: [Target<P>; 3] =
@@ -137,26 +388,38 @@ fn picture<P: PlanesOf>(job: &Job, scratch: &mut Scratch<P>) {
     let limits = Limits::new(h.lf.sharpness);
     let mut r = Recon { h, grid: &job.grid, planes: targets, refs, s: scratch, max: (1 << h.format.bit_depth) - 1 };
     let rows = h.mi_rows();
-    for tiles in job.tiles.chunks(1 << h.tile_cols_log2) {
+    for (tile_row, tiles) in tiles.chunks_mut(across).enumerate() {
+        let cols = (tiles[0].cols.0, tiles[across - 1].cols.1);
         for (i, row) in (tiles[0].rows.0..tiles[0].rows.1).step_by(8).enumerate() {
-            for t in tiles {
-                // SAFETY: the picture is this job's, and what others read is announced below.
-                unsafe { r.tile_row(t, i) };
+            if job.parts.damaged.load(Ordering::Relaxed) {
+                return Ok(());
             }
-            let end = row + 8;
-            r.keep_line(end.min(rows));
-            if h.lf.level > 0 {
-                for col in (0..h.mi_cols()).step_by(8) {
-                    // SAFETY: as above; the rows that change are not announced yet.
-                    unsafe { superblock(h, &job.grid, &limits, &r.planes, |b| b.level, row, col) };
+            for (c, t) in tiles.iter_mut().enumerate() {
+                if job.ahead {
+                    // SAFETY: the columns of the picture are this part's, and what others read is announced
+                    // after that.
+                    unsafe { r.tile_row(&lists[tile_row * across + c], i) };
+                    continue;
+                }
+                let list = &mut lists[0];
+                list.clear();
+                // SAFETY: nobody else reads the tiles of this part, and the order is that of the rows.
+                unsafe { t.row(&f, row, list, counts)? };
+                // SAFETY: as above.
+                unsafe { r.tile_row(list, 0) };
+            }
+            if !job.ahead {
+                job.row_read(part, row);
+                if row + 8 >= rows {
+                    job.part_read(counts);
                 }
             }
-            if end < rows {
-                // (the filter of the next row changes up to 8 samples, 16 with half the chroma rows)
-                job.pic.progress.publish(end * 8 - 16);
-            }
+            r.keep_line((row + 8).min(rows), cols);
+            job.parts.predicted[part].store(row / 8 + 1, Ordering::SeqCst);
+            job.filter(&r.planes, &limits);
         }
     }
+    Ok(())
 }
 
 struct Recon<'a, P> {
@@ -169,14 +432,15 @@ struct Recon<'a, P> {
 }
 
 impl<P: PlanesOf> Recon<'_, P> {
-    /// Keeps the last row of samples above block row `end` as it is before the loop filter.
-    fn keep_line(&mut self, end: usize) {
+    /// Keeps the last row of samples above block row `end` as it is before the loop filter, from
+    /// one column of blocks to another.
+    fn keep_line(&mut self, end: usize, cols: (usize, usize)) {
         for (p, t) in self.planes.iter().enumerate() {
             let y = (end * 8 >> t.sub.1) - 1;
-            // SAFETY: a row of the picture, which is this job's.
-            let row = unsafe { std::slice::from_raw_parts(t.data.add(y * t.stride), t.stride) };
-            self.s.next[p].copy_from_slice(row);
-            std::mem::swap(&mut self.s.above[p], &mut self.s.next[p]);
+            let (from, to) = (cols.0 * 8 >> t.sub.0, cols.1 * 8 >> t.sub.0);
+            // SAFETY: part of a row of the picture, whose columns are the caller's.
+            let row = unsafe { std::slice::from_raw_parts(t.data.add(y * t.stride + from), to - from) };
+            self.s.above[p][from..to].copy_from_slice(row);
         }
     }
 
@@ -186,8 +450,8 @@ impl<P: PlanesOf> Recon<'_, P> {
         let mut counts = t.counts[start.counts..].iter();
         let mut coefs = &t.coefs[start.coefs..];
         for at in &t.blocks[start.blocks..end] {
-            let (row, col) = (*at as usize / self.grid.cols, *at as usize % self.grid.cols);
-            // SAFETY: the grid is complete.
+            let (row, col) = (at.0 as usize, at.1 as usize);
+            // SAFETY: the blocks of this row are known.
             let b = unsafe { self.grid.at(row, col) };
             for plane in 0..3 {
                 let e = Extent::of(self.h, b, plane, row, col);
@@ -283,19 +547,21 @@ impl<P: PlanesOf> Recon<'_, P> {
         let edges = &mut self.s.edges;
         if above {
             // the row above, unfiltered
-            let line: &[P] = if py % (64 >> t.sub.1) == 0 {
-                &self.s.above[plane]
-            } else {
-                // SAFETY: a row of this picture, written before.
-                unsafe { std::slice::from_raw_parts(t.data.add((py - 1) * t.stride), t.stride) }
-            };
             let width = self.h.mi_cols() * 8 >> t.sub.0;
             let wanted = if right && INTRA_RIGHT(e.tx) { 2 * n } else { n };
             let there = wanted.min(width - px);
-            edges.above[1..=there].copy_from_slice(&line[px..px + there]);
-            let last = if wanted == n && there == n { edges.above[n] } else { line[px + there - 1] };
+            let before = left as usize;
+            // (with the one to the left, if that counts)
+            let line = if py % (64 >> t.sub.1) == 0 {
+                &self.s.above[plane][px - before..px + there]
+            } else {
+                // SAFETY: part of a row of this picture, in columns of the caller, written before.
+                unsafe { std::slice::from_raw_parts(t.data.add((py - 1) * t.stride + px - before), before + there) }
+            };
+            edges.above[1..=there].copy_from_slice(&line[before..]);
+            let last = if wanted == n && there == n { edges.above[n] } else { line[before + there - 1] };
             edges.above[1 + there..=2 * n].fill(last);
-            edges.above[0] = if left { line[px - 1] } else { P::new(base + 1) };
+            edges.above[0] = if left { line[0] } else { P::new(base + 1) };
         } else {
             edges.above[..=2 * n].fill(P::new(base - 1));
         }

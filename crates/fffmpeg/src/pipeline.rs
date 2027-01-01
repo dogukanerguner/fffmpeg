@@ -3146,6 +3146,9 @@ fn run_decoder(
                 }
                 Err(Error::Again) | Err(Error::Eof) => break,
                 Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
+                    if job.strict {
+                        return Err(Error::invalid(format!("[{}] error while decoding: {e}", job.label)));
+                    }
                     errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
                     report_damage(&job.label, &e, errors);
@@ -3194,6 +3197,9 @@ fn run_decoder(
                     }
                 }
                 Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
+                    if job.strict {
+                        return Err(Error::invalid(format!("[{}] error while decoding: {e}", job.label)));
+                    }
                     errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
                     report_damage(&job.label, &e, errors);

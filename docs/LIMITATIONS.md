@@ -81,8 +81,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **VP9 encoder** (`libfffvp9`, also as `libvpx-vp9`): no buffer model (`-maxrate`, `-minrate` and `-bufsize` only warn), no 4:2:2 or 4:4:4 (they are converted, with a warning), no 12 bits,
   no pictures of changing size, no noise filter for the hidden pictures, and nothing of its own for screen content. Of motion graphics at high CRF it keeps less structure in dark, flat areas than libvpx. On
   x86-64 neither it nor the decoder has vector code beyond what the compiler makes, and their speed there has not been measured.
-* **VP9 decoder**: between 0.97 and 1.16 times ffmpeg's processor time with one thread on an Apple M5 (four clips of 720p and 1080p; 10 bits: about the same).
-  With all cores it takes up to twice ffmpeg's elapsed time where the bit rate is high, because one thread reads the coefficients. A damaged picture is an error; nothing is concealed.
+* **VP9 decoder**: 0.97 to 1.08 times ffmpeg's processor time with one thread on an Apple M5 (three 1080p clips of libvpx-vp9, one at two bit rates). With all cores it takes 0.61 to 0.95 times ffmpeg's
+  elapsed time and up to 1.3 times its processor time; where the bit rate is low and only 2 to 8 threads are allowed it can take about a tenth longer than ffmpeg. A picture that cannot be read is an error, and nothing is
+  concealed. Damaged data that can still be read gives wrong pictures without an error, also where ffmpeg notices that a tile ends too early and refuses the picture (`-xerror` does not stop there either).
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
   is written); ffmpeg fails with "muxer does not support non seekable output".
 * **Log lines**: error messages, exit statuses, the `-progress` block and the final status line follow

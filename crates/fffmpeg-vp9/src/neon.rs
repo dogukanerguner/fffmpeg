@@ -347,6 +347,11 @@ pub unsafe fn edge<const VERTICAL: bool, const TWO: bool>(at: *mut u8, stride: u
         if none(mask) {
             return;
         }
+        // (flat areas: nothing but the longest filter can change equal samples)
+        let equal = none(vandq_u8(vorrq_u8(near, over), mask));
+        if equal && size < 2 {
+            return;
+        }
         let one = vdupq_n_u8(1);
         let mut flat = vdupq_n_u8(0);
         if size > 0 {
@@ -417,6 +422,9 @@ pub unsafe fn edge<const VERTICAL: bool, const TWO: bool>(at: *mut u8, stride: u
                 vmaxq_u8(far(a[2], p0, b[5], q0), far(a[3], p0, b[4], q0)),
             );
             let flat2 = vandq_u8(vcleq_u8(most, one), flat);
+            if equal && none(vandq_u8(most, flat2)) {
+                return;
+            }
             if !none(flat2) {
                 let s = std::array::from_fn(|i| if i < 8 { a[i] } else { b[i - 8] });
                 let mut all: [uint8x16_t; 16] = s;

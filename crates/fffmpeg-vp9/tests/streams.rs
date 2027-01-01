@@ -79,7 +79,7 @@ fn equal_to_ffmpeg() {
     }
 }
 
-/// Damaged packets may be refused or give wrong pictures, nothing else.
+/// Damaged packets may be refused or give wrong pictures, and threads make no difference to either.
 #[test]
 fn damaged_streams() {
     let mut seed = 1u32;
@@ -103,10 +103,38 @@ fn damaged_streams() {
                     _ => {}
                 }
             }
-            errors += decode(&params, &bad, if round % 3 == 0 { "4" } else { "1" }).1;
+            let one = decode(&params, &bad, "1");
+            let threads = ["2", "4", "10"][round % 3];
+            let many = decode(&params, &bad, threads);
+            let sums = |v: &[VideoFrame]| v.iter().map(|f| hex(&f.to_packed_bytes())).collect::<Vec<_>>();
+            assert_eq!(one.1, many.1, "errors of {name}, round {round}, {threads} threads");
+            assert!(sums(&one.0) == sums(&many.0), "{name}, round {round}, {threads} threads");
+            errors += one.1;
         }
     }
     assert!(errors > 100);
+}
+
+/// A frame comes out as soon as it is done: with one thread at once, with several without another packet.
+#[test]
+fn no_delay() {
+    for (name, threads) in [("tiles", "1"), ("tiles", "4"), ("size-34x34", "1"), ("size-34x34", "10")] {
+        let (params, packets) = stream(name);
+        let mut o = Options::new();
+        o.set("threads", threads);
+        let mut d = fffmpeg_vp9::make_decoder(&params, &o).unwrap();
+        for p in &packets {
+            d.send_packet(p).unwrap();
+            let start = std::time::Instant::now();
+            loop {
+                match d.receive_frame() {
+                    Ok(Frame::Video(f)) => break assert_eq!(f.pts, p.pts, "{name}"),
+                    Err(Error::Again) if threads != "1" && start.elapsed().as_secs() < 20 => std::thread::yield_now(),
+                    _ => panic!("{name}: no frame with {threads} threads"),
+                }
+            }
+        }
+    }
 }
 
 /// The public test vectors of libvpx (`vp90-2-*.webm`, `vp91-2-*.webm` with the `.md5` files next to them) in

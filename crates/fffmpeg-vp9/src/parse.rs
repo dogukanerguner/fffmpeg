@@ -3,6 +3,7 @@ use crate::block::*;
 use crate::boolcoder::BoolDecoder;
 use crate::header::{tile_offset, FrameHeader, SEG_ALT_L, SEG_REF, SEG_SKIP};
 use crate::mvpred::{is_sub8x8, mode_type, At, MvSearch};
+use crate::picture::Progress;
 use crate::probs::*;
 use crate::scan::{Entry, SCANS};
 use crate::shared::Shared;
@@ -30,8 +31,8 @@ pub struct Start {
 pub struct TileData {
     pub cols: (usize, usize),
     pub rows: (usize, usize),
-    /// Positions, `row * cols + col`.
-    pub blocks: Vec<u32>,
+    /// Positions: row and column.
+    pub blocks: Vec<(u16, u16)>,
     /// For every transform block inside the frame of blocks that are not skipped: its coefficients.
     pub counts: Vec<u16>,
     pub coefs: Vec<Coef>,
@@ -39,7 +40,7 @@ pub struct TileData {
 }
 
 impl TileData {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.blocks.clear();
         self.counts.clear();
         self.coefs.clear();
@@ -61,6 +62,19 @@ impl Above {
     }
 }
 
+/// The segment of every block of a frame.
+pub struct Segments {
+    pub map: Shared<u8>,
+    /// The rows of blocks that are known.
+    pub parsed: Progress,
+}
+
+impl Segments {
+    pub fn new(blocks: usize) -> Segments {
+        Segments { map: Shared::new(blocks), parsed: Progress::default() }
+    }
+}
+
 /// What all tiles of a frame share.
 pub struct FrameContext<'a> {
     pub h: &'a FrameHeader,
@@ -69,9 +83,9 @@ pub struct FrameContext<'a> {
     pub grid: &'a Grid,
     /// The motion of the frame before, if it counts.
     pub prev: Option<&'a Grid>,
-    /// The segments the frame starts from, and those it says.
-    pub prev_segments: Option<&'a [u8]>,
-    pub segments: &'a Shared<u8>,
+    /// The segments the frame starts from (`None`: all 0), and where those it says go.
+    pub prev_segments: Option<&'a Segments>,
+    pub segments: Option<&'a Segments>,
     pub above: &'a Above,
     /// Which references can be predicted from.
     pub usable: [bool; 4],
@@ -79,6 +93,8 @@ pub struct FrameContext<'a> {
     pub quant: [[[i32; 2]; 2]; 8],
     /// Filter levels by segment, reference, kind of mode (8.8.1).
     pub levels: [[[u8; 2]; 4]; 8],
+    /// Whether it matters how often coefficients have which value.
+    pub counted: bool,
 }
 
 /// 8.6.1
@@ -129,9 +145,9 @@ struct Left {
     seg_pred: [u8; 8],
 }
 
-pub struct TileParser<'a, 'b> {
+struct TileParser<'a, 'b, 'd> {
     f: &'b FrameContext<'a>,
-    d: BoolDecoder<'b>,
+    d: BoolDecoder<'d>,
     search: MvSearch<'b>,
     left: Left,
     out: &'b mut TileData,
@@ -139,61 +155,60 @@ pub struct TileParser<'a, 'b> {
     cache: [u8; 1024],
 }
 
-/// Reads a tile. `counts` goes up by what is in it.
-pub fn parse_tile(
-    f: &FrameContext,
-    data: &[u8],
-    tile_row: usize,
-    tile_col: usize,
-    out: &mut TileData,
-    counts: &mut Counts,
-) -> Result<()> {
-    let h = f.h;
-    out.clear();
-    out.rows = (
-        tile_offset(tile_row, h.mi_rows(), h.tile_rows_log2),
-        tile_offset(tile_row + 1, h.mi_rows(), h.tile_rows_log2),
-    );
-    out.cols = (
-        tile_offset(tile_col, h.mi_cols(), h.tile_cols_log2),
-        tile_offset(tile_col + 1, h.mi_cols(), h.tile_cols_log2),
-    );
-    let (rows, cols) = (out.rows, out.cols);
-    let d = BoolDecoder::new(data)?;
-    let search =
-        MvSearch { grid: f.grid, prev: f.prev, sign_bias: h.sign_bias, high_precision: h.high_precision, cols };
-    let mut p = TileParser { f, d, search, left: Left::default(), out, counts, cache: [0; 1024] };
-    // SAFETY: the columns of a tile are written by its parser only, and tiles above each other are
-    // parsed one after the other.
-    unsafe {
-        // (tiles go on with the contexts of those above them)
-        if tile_row == 0 {
-            let end = if cols.1 == h.mi_cols() { f.above.partition.len() } else { cols.1 };
-            let n = end - cols.0;
-            for (i, a) in f.above.nonzero.iter().enumerate() {
-                let sub = if i > 0 { h.format.sub_x } else { 0 };
-                a.ptr().add(2 * cols.0 >> sub).write_bytes(0, 2 * n >> sub);
-            }
-            f.above.partition.ptr().add(cols.0).write_bytes(0, n);
-            f.above.seg_pred.ptr().add(cols.0).write_bytes(0, n);
-        }
-        for row in (rows.0..rows.1).step_by(8) {
-            p.left = Left::default();
-            let start = Start { blocks: p.out.blocks.len(), counts: p.out.counts.len(), coefs: p.out.coefs.len() };
-            p.out.starts.push(start);
-            for col in (cols.0..cols.1).step_by(8) {
-                p.partition(row, col, 3)?;
-            }
-        }
+/// A tile that is read a row of superblocks at a time.
+pub struct Tile<'a> {
+    d: BoolDecoder<'a>,
+    pub rows: (usize, usize),
+    pub cols: (usize, usize),
+}
+
+impl<'a> Tile<'a> {
+    pub fn new(h: &FrameHeader, data: &'a [u8], tile_row: usize, tile_col: usize) -> Result<Tile<'a>> {
+        let row = |i| tile_offset(i, h.mi_rows(), h.tile_rows_log2);
+        let col = |i| tile_offset(i, h.mi_cols(), h.tile_cols_log2);
+        Ok(Tile {
+            d: BoolDecoder::new(data)?,
+            rows: (row(tile_row), row(tile_row + 1)),
+            cols: (col(tile_col), col(tile_col + 1)),
+        })
     }
-    Ok(())
+
+    /// Reads the superblocks at block row `row` and appends them to `out`. `counts` goes up by what is
+    /// in them. Waits for what the row needs of earlier frames.
+    ///
+    /// # Safety
+    /// Nobody else reads or writes the tile's columns of what the frame writes, and the rows before
+    /// were read, those of the tiles above included.
+    pub unsafe fn row(&mut self, f: &FrameContext, row: usize, out: &mut TileData, counts: &mut Counts) -> Result<()> {
+        let h = f.h;
+        let end = (row + 8).min(self.rows.1);
+        if let Some(p) = f.prev {
+            p.parsed.wait(end);
+        }
+        if let Some(s) = f.prev_segments.filter(|_| h.seg.enabled) {
+            s.parsed.wait(end);
+        }
+        (out.rows, out.cols) = (self.rows, self.cols);
+        out.starts.push(Start { blocks: out.blocks.len(), counts: out.counts.len(), coefs: out.coefs.len() });
+        let cols = self.cols;
+        let search =
+            MvSearch { grid: f.grid, prev: f.prev, sign_bias: h.sign_bias, high_precision: h.high_precision, cols };
+        let d = self.d.clone();
+        let mut p = TileParser { f, d, search, left: Left::default(), out, counts, cache: [0; 1024] };
+        for col in (cols.0..cols.1).step_by(8) {
+            // SAFETY: by the caller.
+            unsafe { p.partition(row, col, 3)? };
+        }
+        self.d = p.d;
+        Ok(())
+    }
 }
 
 /// Bits of the extra value of the largest tokens, by their probabilities.
 static CAT: [&[u8]; 5] = [&[159], &[165, 145], &[173, 148, 140], &[176, 155, 140, 135], &[180, 157, 141, 134, 130]];
 static CAT6: [u8; 18] = [255, 255, 255, 255, 254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
-impl<'a> TileParser<'a, '_> {
+impl TileParser<'_, '_, '_> {
     /// 6.4.3. All `unsafe` functions here: the position is inside the tile, whose columns nobody else writes.
     unsafe fn partition(&mut self, row: usize, col: usize, log2: usize) -> Result<()> {
         let (rows, cols) = (self.f.grid.rows, self.f.grid.cols);
@@ -236,8 +251,8 @@ impl<'a> TileParser<'a, '_> {
                 }
             }
             if log2 == 0 || p != PARTITION_SPLIT {
-                self.f.above.partition.ptr().add(col).write_bytes(15 >> W4_LOG2[size as usize], n);
-                self.left.partition[row & 7..][..n].fill(15 >> H4_LOG2[size as usize]);
+                fill(self.f.above.partition.ptr().add(col), n, 15 >> W4_LOG2[size as usize]);
+                fill_in(&mut self.left.partition[row & 7..][..n], 15 >> H4_LOG2[size as usize]);
             }
         }
         Ok(())
@@ -274,7 +289,10 @@ impl<'a> TileParser<'a, '_> {
             if b.skip {
                 self.clear_nonzero(&b, row, col);
             } else {
-                let any = self.residual(&b, row, col);
+                let any = match self.f.counted {
+                    true => self.residual::<true>(&b, row, col),
+                    false => self.residual::<false>(&b, row, col),
+                };
                 if b.is_inter() && !is_sub8x8(size) && !any {
                     b.skip = true;
                     // (nothing follows for it in the lists either)
@@ -284,7 +302,7 @@ impl<'a> TileParser<'a, '_> {
             }
             g.put(row, col, &b);
         }
-        self.out.blocks.push((row * g.cols + col) as u32);
+        self.out.blocks.push((row as u16, col as u16));
         Ok(())
     }
 
@@ -318,10 +336,11 @@ impl<'a> TileParser<'a, '_> {
 
     unsafe fn put_segment(&mut self, b: &Block, row: usize, col: usize) {
         let g = self.f.grid;
+        let Some(to) = self.f.segments else { return };
         for y in row..(row + H8[b.size as usize] as usize).min(g.rows) {
             let n = (W8[b.size as usize] as usize).min(g.cols - col);
             // SAFETY: inside the frame, and by the caller.
-            unsafe { self.f.segments.ptr().add(y * g.cols + col).write_bytes(b.segment, n) };
+            unsafe { to.map.ptr().add(y * g.cols + col).write_bytes(b.segment, n) };
         }
     }
 
@@ -364,7 +383,8 @@ impl<'a> TileParser<'a, '_> {
         let (w, h) = (W8[b.size as usize] as usize, H8[b.size as usize] as usize);
         let predicted = match self.f.prev_segments {
             Some(p) => (row..(row + h).min(g.rows))
-                .flat_map(|y| &p[y * g.cols + col..y * g.cols + (col + w).min(g.cols)])
+                // SAFETY: inside the map, and these rows were waited for.
+                .flat_map(|y| unsafe { p.map.slice(y * g.cols + col, w.min(g.cols - col)) })
                 .fold(7, |a, v| a.min(*v)),
             None => 0,
         };
@@ -621,13 +641,13 @@ impl<'a> TileParser<'a, '_> {
         for plane in 0..3 {
             let e = Extent::new(self.f, b, plane, row, col);
             // SAFETY: the array covers whole superblocks, and by the caller.
-            unsafe { self.f.above.nonzero[plane].ptr().add(e.x4).write_bytes(0, e.w4) };
-            self.left.nonzero[plane][e.y4 & 15 >> e.sub_y..][..e.h4].fill(0);
+            unsafe { fill(self.f.above.nonzero[plane].ptr().add(e.x4), e.w4, 0) };
+            fill_in(&mut self.left.nonzero[plane][e.y4 & 15 >> e.sub_y..][..e.h4], 0);
         }
     }
 
     /// 6.4.21 without the prediction; whether there is any coefficient.
-    unsafe fn residual(&mut self, b: &Block, row: usize, col: usize) -> bool {
+    unsafe fn residual<const COUNT: bool>(&mut self, b: &Block, row: usize, col: usize) -> bool {
         let mut any = false;
         let inter = b.is_inter();
         let lossless = self.f.h.lossless();
@@ -640,7 +660,7 @@ impl<'a> TileParser<'a, '_> {
                 unsafe { std::slice::from_raw_parts_mut(self.f.above.nonzero[plane].ptr().add(e.x4), e.w4.max(step)) };
             let mut left = [0u8; 16];
             let y0 = e.y4 & 15 >> e.sub_y;
-            left[..e.h4].copy_from_slice(&self.left.nonzero[plane][y0..][..e.h4]);
+            copy_few(&self.left.nonzero[plane][y0..][..e.h4], &mut left);
             let quant = self.f.quant[b.segment as usize][(plane > 0) as usize];
             for y in (0..e.inside.1).step_by(step) {
                 for x in (0..e.inside.0).step_by(step) {
@@ -656,7 +676,7 @@ impl<'a> TileParser<'a, '_> {
                         MODE_TO_TX[b.mode as usize]
                     };
                     let ctx = any_set(above, x, tx) + any_set(&left, y, tx);
-                    let nonzero = self.tokens(tx, tx_type as usize, plane > 0, inter, ctx, quant);
+                    let nonzero = self.tokens::<COUNT>(tx, tx_type as usize, plane > 0, inter, ctx, quant);
                     any |= nonzero;
                     set_all(above, x, tx, nonzero);
                     set_all(&mut left, y, tx, nonzero);
@@ -669,14 +689,22 @@ impl<'a> TileParser<'a, '_> {
             if e.inside.1 < e.h4 {
                 left[e.inside.1..e.h4].fill(0);
             }
-            self.left.nonzero[plane][y0..][..e.h4].copy_from_slice(&left[..e.h4]);
+            copy_few(&left[..e.h4], &mut self.left.nonzero[plane][y0..]);
         }
         any
     }
 
     /// 6.4.24
     #[inline]
-    fn tokens(&mut self, tx: usize, tx_type: usize, uv: bool, inter: bool, ctx: usize, quant: [i32; 2]) -> bool {
+    fn tokens<const COUNT: bool>(
+        &mut self,
+        tx: usize,
+        tx_type: usize,
+        uv: bool,
+        inter: bool,
+        ctx: usize,
+        quant: [i32; 2],
+    ) -> bool {
         let probs = self.f.probs.coef[tx][uv as usize][inter as usize].as_flattened();
         let token_counts = self.counts.token[tx][uv as usize][inter as usize].as_flattened_mut();
         let more_counts = self.counts.more_coefs[tx][uv as usize][inter as usize].as_flattened_mut();
@@ -698,12 +726,16 @@ impl<'a> TileParser<'a, '_> {
         };
         'all: loop {
             let more = d.read(probs[at][0]);
-            more_counts[at][more as usize] += 1;
+            if COUNT {
+                more_counts[at][more as usize] += 1;
+            }
             if !more {
                 break;
             }
             while !d.read(probs[at][1]) {
-                token_counts[at][0] += 1;
+                if COUNT {
+                    token_counts[at][0] += 1;
+                }
                 cache[scan[c].pos as usize & 1023] = 0;
                 q = quant[1];
                 c += 1;
@@ -712,7 +744,9 @@ impl<'a> TileParser<'a, '_> {
             }
             let p = probs[at][2];
             let large = d.read(p);
-            token_counts[at][1 + large as usize] += 1;
+            if COUNT {
+                token_counts[at][1 + large as usize] += 1;
+            }
             let (v, energy) = if large { large_value(&mut d, &PARETO[p as usize], depth) } else { (1, 1) };
             let pos = scan[c].pos;
             cache[pos as usize & 1023] = energy;
@@ -787,6 +821,48 @@ fn set_all(v: &mut [u8], at: usize, tx: usize, to: bool) {
 #[inline]
 fn extra(d: &mut BoolDecoder, probs: &[u8]) -> i32 {
     probs.iter().fold(0, |v, p| v << 1 | d.read(*p) as i32)
+}
+
+/// Sets a few bytes, 1, 2, 4, 8 or 16 as a rule.
+///
+/// # Safety
+/// They are the caller's alone.
+#[inline(always)]
+unsafe fn fill(at: *mut u8, n: usize, v: u8) {
+    // SAFETY: by the caller.
+    unsafe {
+        match n {
+            1 => at.write(v),
+            2 => at.cast::<[u8; 2]>().write([v; 2]),
+            4 => at.cast::<[u8; 4]>().write([v; 4]),
+            8 => at.cast::<[u8; 8]>().write([v; 8]),
+            16 => at.cast::<[u8; 16]>().write([v; 16]),
+            _ => at.write_bytes(v, n),
+        }
+    }
+}
+
+/// Copies 1, 2, 4, 8 or 16 bytes to the start of a slice.
+#[inline(always)]
+fn copy_few(from: &[u8], to: &mut [u8]) {
+    fn n<const N: usize>(from: &[u8], to: &mut [u8]) {
+        if let (Some(f), Some(t)) = (from.first_chunk::<N>(), to.first_chunk_mut::<N>()) {
+            *t = *f;
+        }
+    }
+    match from.len() {
+        1 => n::<1>(from, to),
+        2 => n::<2>(from, to),
+        4 => n::<4>(from, to),
+        8 => n::<8>(from, to),
+        _ => n::<16>(from, to),
+    }
+}
+
+#[inline(always)]
+fn fill_in(to: &mut [u8], v: u8) {
+    // SAFETY: the slice is borrowed.
+    unsafe { fill(to.as_mut_ptr(), to.len(), v) }
 }
 
 /// Sets the quarters a part of a small block covers.
