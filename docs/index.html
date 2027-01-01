@@ -233,7 +233,7 @@ footer p+p{margin-top:.8rem}
         <button role="tab" aria-selected="false" data-c="irm https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.ps1 | iex">Windows</button>
       </div>
       <div class="cmd"><code id="cmd">curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh</code><button class="copy" id="copy">Copy</button></div>
-      <p class="fine">Version 1.3.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
+      <p class="fine">Version 1.4.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
     </div>
   </div>
 </header>
@@ -349,6 +349,7 @@ footer p+p{margin-top:.8rem}
       <li>Speed in 258 of 269 measured jobs.</li>
       <li>H.264, H.265, MPEG-2 and MPEG-4 decoders give the same pictures, sooner.</li>
       <li><code>libfffh264</code> from <code>veryfast</code> on: fewer bits and 0.55 to 0.86 times libx264's time.</li>
+      <li>VP9 encoding for WebM: 13 to 37 % fewer bits than libvpx-vp9 at equal PSNR on six clips.</li>
       <li>ProRes encoding, 1080p: files 0 to 8 % smaller, 0.9 to 6.3 dB more PSNR, 0.3 to 0.6 times the processor time.</li>
       <li>Remuxing at 2.5 to 3.9 times the speed.</li>
     </ul></div>
@@ -356,9 +357,11 @@ footer p+p{margin-top:.8rem}
       <li>H.265 decoding on some x86-64 processors.</li>
       <li>Xvid-style MPEG-4 decoding on x86-64.</li>
       <li><code>superfast</code> H.264 encoding on x86-64.</li>
+      <li>WebM with transparency, in size and quality.</li>
       <li>Jobs where both tools drive the same encoder.</li>
     </ul></div>
     <div class="col b rv"><h3>Behind</h3><ul>
+      <li>VP9 decoding: 1.4 to 2.3 times the processor time on three 1080p clips.</li>
       <li>Nearly lossless ProRes 4444: up to 0.6 dB less PSNR.</li>
       <li><code>ultrafast</code> H.264 on x86-64 takes 1.4 to 1.6 times as long as libx264, for about a third fewer bits.</li>
       <li>AAC encoding of castanets and drums.</li>
@@ -367,7 +370,6 @@ footer p+p{margin-top:.8rem}
     </ul></div>
     <div class="col m rv"><h3>Missing</h3><ul>
       <li>A software H.265 encoder.</li>
-      <li>VP9 in software, and with it WebM export with transparency.</li>
       <li>An MPEG-4 part 2 encoder.</li>
       <li>WMV and WMA decoding.</li>
       <li>About 1.5 % of 4609 checked command lines differ from ffmpeg.</li>
@@ -386,7 +388,7 @@ footer p+p{margin-top:.8rem}
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md"><b>Known limitations</b><span>Everything known not to work or to differ from ffmpeg.</span><i>LIMITATIONS.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/TESTING.md"><b>Testing</b><span>The test suite and the corpus of 4609 command lines compared with ffmpeg.</span><i>TESTING.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/CHANGELOG.md"><b>Changelog</b><span>What changed in each version.</span><i>CHANGELOG.md</i></a>
-    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.3.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.4.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
   </div>
 </section>
 
