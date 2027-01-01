@@ -137,6 +137,11 @@ pub struct Done {
 /// The two sides. A frame engine calls `push` for every picture, and then `next` as long as there is
 /// something; before each `next` it has told (`done`) at least all pictures up to the one `needs` names.
 pub trait Planner<P>: Send {
+    /// Sets of reference pictures that plans will often have (see [`crate::headers::relative`]).
+    fn sets(&self) -> Vec<Vec<(i32, bool)>> {
+        Vec::new()
+    }
+
     fn push(&mut self, picture: View<P>, key: bool);
     /// No more pictures will come.
     fn finish(&mut self);

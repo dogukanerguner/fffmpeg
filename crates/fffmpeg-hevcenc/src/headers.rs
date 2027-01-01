@@ -54,6 +54,8 @@ pub struct Stream {
     /// Half of `beta_offset` and of `tc_offset`.
     pub deblock_offsets: (i8, i8),
     pub vui: Vui,
+    /// Sets of reference pictures that slices will often have, see [`relative`]; at most 64.
+    pub sets: Vec<Vec<(i32, bool)>>,
 }
 
 pub const LOG2_POC: u32 = 8;
@@ -233,7 +235,13 @@ impl Stream {
         w.flag(self.amp);
         w.flag(self.sao);
         w.flag(false);
-        w.ue(0);
+        w.ue(self.sets.len() as u32);
+        for (i, s) in self.sets.iter().enumerate() {
+            if i > 0 {
+                w.flag(false);
+            }
+            write_set(&mut w, s);
+        }
         w.flag(false);
         w.flag(self.temporal_mvp);
         w.flag(self.strong_smoothing);
@@ -398,6 +406,29 @@ pub enum SliceType {
 }
 
 /// The header of the one slice of a picture.
+/// The pictures that are kept besides the one with number `poc`, and whether it uses them: how far away they
+/// are, those before it first, the nearest first.
+pub fn relative(poc: i32, kept: &[(i32, bool)]) -> Vec<(i32, bool)> {
+    let mut set: Vec<_> = kept.iter().map(|k| (k.0 - poc, k.1)).collect();
+    set.sort_by_key(|k| (k.0 > 0, k.0.abs()));
+    set
+}
+
+/// `st_ref_pic_set()` without the flag for a prediction from another one.
+fn write_set(w: &mut BitWriter, set: &[(i32, bool)]) {
+    let (before, after) = set.split_at(set.partition_point(|k| k.0 < 0));
+    w.ue(before.len() as u32);
+    w.ue(after.len() as u32);
+    for side in [before, after] {
+        let mut last = 0;
+        for (d, used) in side {
+            w.ue(d.abs_diff(last) - 1);
+            w.flag(*used);
+            last = *d;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Slice {
     /// Type of the NAL unit.
@@ -450,7 +481,7 @@ impl Slice {
         });
         if !matches!(self.nal, nal::IDR_N_LP | nal::IDR_W_RADL) {
             w.put(LOG2_POC, self.poc as u32 & ((1 << LOG2_POC) - 1));
-            self.reference_set(&mut w);
+            self.reference_set(&mut w, s);
             if s.temporal_mvp {
                 w.flag(self.temporal_mvp);
             }
@@ -471,21 +502,18 @@ impl Slice {
         w.bytes()
     }
 
-    /// `st_ref_pic_set()`, written out.
-    fn reference_set(&self, w: &mut BitWriter) {
-        w.flag(false);
-        let mut before: Vec<_> = self.kept.iter().filter(|k| k.0 < self.poc).collect();
-        let mut after: Vec<_> = self.kept.iter().filter(|k| k.0 > self.poc).collect();
-        before.sort_by_key(|k| -k.0);
-        after.sort_by_key(|k| k.0);
-        w.ue(before.len() as u32);
-        w.ue(after.len() as u32);
-        for side in [before, after] {
-            let mut last = self.poc;
-            for (poc, used) in side {
-                w.ue(poc.abs_diff(last) - 1);
-                w.flag(*used);
-                last = *poc;
+    /// The pictures that are kept, by the number of a set of the sequence or written out.
+    fn reference_set(&self, w: &mut BitWriter, s: &Stream) {
+        let set = relative(self.poc, &self.kept);
+        let known = s.sets.iter().position(|k| *k == set);
+        w.flag(known.is_some());
+        match known {
+            Some(i) => w.put(s.sets.len().next_power_of_two().ilog2(), i as u32),
+            None => {
+                if !s.sets.is_empty() {
+                    w.flag(false);
+                }
+                write_set(w, &set);
             }
         }
     }

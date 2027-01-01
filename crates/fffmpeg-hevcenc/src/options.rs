@@ -369,9 +369,9 @@ pub fn effort(preset: usize) -> Effort {
     Effort {
         max_merge: [2, 2, 2, 3, 3, 5, 5, 5, 5, 5][n],
         merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][n],
-        tries: [1, 1, 1, 2, 2, 3, 4, 5, 6, 8][n],
+        tries: [1, 1, 1, 1, 1, 1, 2, 3, 5, 8][n],
         halves: [7, 7, 7, 6, 5, 3, 3, 3, 3, 3][n],
-        quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][n],
+        quarters: [7, 7, 7, 7, 7, 7, 7, 4, 4, 4][n],
         intra: match n {
             0..=2 => [1, 1, 1, 1],
             3..=6 => m.intra,
@@ -471,7 +471,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         log2_ctb: 6,
         depth_inter: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
         depth_intra: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
-        amp: true,
+        amp: effort.quarters < 7,
         sao: level > 0,
         temporal_mvp: true,
         strong_smoothing: true,
@@ -482,6 +482,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         qp_depth: 0,
         chroma_qp: [0; 2],
         deblock: true,
+        sets: Vec::new(),
         deblock_offsets: (0, 0),
         vui: vui(cfg, fps),
     };

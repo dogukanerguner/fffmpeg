@@ -18,7 +18,9 @@ pub const SPLIT: usize = 3;
 pub const SPLIT_INTRA: usize = 4;
 /// A unit as it is, if it may be split instead.
 pub const WHOLE: usize = 5;
-pub const KINDS: usize = 6;
+/// Anything but merging without a residual.
+pub const CODED: usize = 6;
+pub const KINDS: usize = 7;
 
 /// Everything is tried, and what came of it goes to the standard error output.
 pub const TRACE: bool = cfg!(feature = "trace");

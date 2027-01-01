@@ -80,7 +80,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         log2_ctb: num("ctb", 6.0) as u32,
         depth_inter: num("ti", 1.0) as u32,
         depth_intra: num("tu", 1.0) as u32,
-        amp: num("amp", 1.0) > 0.0,
+        amp: effort.quarters < 7,
         sao: num("sao", 1.0) > 0.0,
         temporal_mvp: num("tmvp", 1.0) > 0.0,
         strong_smoothing: true,
@@ -92,6 +92,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         chroma_qp: [num("cqp", 0.0) as i8; 2],
         deblock: num("deblock", 1.0) > 0.0,
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
+        sets: Vec::new(),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
     };
     let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 16.0) as i64, num("g", 250.0) as i64);
