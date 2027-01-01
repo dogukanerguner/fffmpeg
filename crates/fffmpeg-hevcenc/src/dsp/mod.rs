@@ -9,18 +9,24 @@
 //! written are the caller's alone. Output may be the same block as an input, not one that overlaps it.
 //!
 //! [`scalar`] says what is computed; the versions for processors do the same, bit for bit.
+#[cfg(any(test, target_arch = "x86_64"))]
+mod lanes;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 pub mod scalar;
 #[cfg(test)]
 mod tests;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 use fffmpeg_hevc::kernels::{interpolate, inverse, reach, Shape, Target};
 pub use fffmpeg_hevc::kernels::{Block, Coeffs, Edges, Pixel, Residual, Transform, Weighting, NO_BLOCK, ROW};
 #[cfg(target_arch = "aarch64")]
 use neon as best;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 use scalar as best;
+#[cfg(target_arch = "x86_64")]
+use x86 as best;
 
 /// A sample of 8 bits, or of up to 12 in 16.
 pub trait Px: Pixel {

@@ -451,7 +451,7 @@ pub fn dst(r: &[i16], stride: usize, out: &mut [i16], depth: u32) {
 #[inline(always)]
 pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) -> u32 {
     let mut count = 0;
-    for (c, l) in c.chunks_exact(16).zip(level.chunks_exact_mut(16)) {
+    for (c, l) in c.as_chunks::<16>().0.iter().zip(level.as_chunks_mut::<16>().0) {
         let mut some = 0i32;
         for i in 0..16 {
             let v = ((c[i] as i32).abs() * scale + add) >> shift;
@@ -466,7 +466,7 @@ pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) 
 
 #[inline(always)]
 pub fn dequantise(level: &[i16], c: &mut [i16], scale: i32, shift: i32) {
-    for (l, c) in level.chunks_exact(16).zip(c.chunks_exact_mut(16)) {
+    for (l, c) in level.as_chunks::<16>().0.iter().zip(c.as_chunks_mut::<16>().0) {
         for i in 0..16 {
             let v = l[i] as i32 * scale;
             let v = if shift > 0 { (v + (1 << (shift - 1))) >> shift } else { v << -shift };

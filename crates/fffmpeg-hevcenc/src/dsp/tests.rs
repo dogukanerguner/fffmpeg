@@ -360,3 +360,71 @@ fn motion_compensation() {
     run::<u8>(8);
     run::<u16>(10);
 }
+
+/// The code of [`lanes`] with lanes that need no particular processor.
+#[test]
+fn lanes_as_scalar() {
+    use lanes::plain::Plain;
+    type One = Plain<1>;
+    type Two = Plain<2>;
+    fn run<P: Px>(depth: u32) {
+        pairs::<P>(depth, |a, b, w, h, _| {
+            let (p, q) = (a[AT..].as_ptr(), b[AT..].as_ptr());
+            // SAFETY: the blocks are inside the buffers.
+            unsafe {
+                let satd = scalar::satd(p, S, q, S, w, h);
+                assert_eq!(lanes::satd::<One, One, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                assert_eq!(lanes::satd::<One, Two, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                for step in [1, S, S + 1, S - 1].map(|s| s as isize) {
+                    let e = scalar::sao_edge(p, S, q, S, w, h, step);
+                    assert_eq!(lanes::sao_edge::<One, P>(p, S, q, S, w, h, step), e);
+                    assert_eq!(lanes::sao_edge::<Two, P>(p, S, q, S, w, h, step), e);
+                }
+                if w % 8 == 0 && h % 8 == 0 {
+                    let (t, d) = (scalar::texture(p, S, w, h), scalar::psy(p, S, q, S, w, h));
+                    assert_eq!(lanes::texture::<One, P>(p, S, w, h), t);
+                    assert_eq!(lanes::psy::<One, P>(p, S, q, S, w, h), d);
+                    if w % 16 == 0 {
+                        assert_eq!(lanes::texture::<Two, P>(p, S, w, h), t);
+                        assert_eq!(lanes::psy::<Two, P>(p, S, q, S, w, h), d);
+                    }
+                }
+            }
+        });
+    }
+    run::<u8>(8);
+    run::<u16>(10);
+    run::<u16>(12);
+    let mut r = Random(3);
+    let mut by_lanes = 0;
+    for round in 0..400 {
+        let depth = [8, 10, 12][round % 3];
+        let max = (1 << depth) - 1;
+        let range = [max, 30, 6][round / 3 % 3];
+        let res: Vec<i16> = (0..40 * 32).map(|_| (r.next() as i32 % (2 * range + 1) - range) as i16).collect();
+        let (mut a, mut b) = ([0; 1024], [0; 1024]);
+        let (p, o) = (res.as_ptr(), a.as_mut_ptr());
+        for log2 in 2..6u32 {
+            scalar::dct(&res, 40, &mut b, log2, depth);
+            // SAFETY: 32 rows of 40, and room for 1024.
+            let done = unsafe {
+                match log2 {
+                    2 => {
+                        let m = [[64; 4], [83, 36, -36, -83], [64, -64, -64, 64], [36, -83, 83, -36]];
+                        lanes::small::<One>(p, 40, o, &m, depth);
+                        true
+                    }
+                    3 => lanes::dct::<One, 8>(p, 40, o, log2, depth),
+                    4 if round % 2 == 0 => lanes::dct::<One, 16>(p, 40, o, log2, depth),
+                    4 => lanes::dct::<Two, 16>(p, 40, o, log2, depth),
+                    _ if round % 2 == 0 => lanes::dct::<One, 32>(p, 40, o, log2, depth),
+                    _ => lanes::dct::<Two, 32>(p, 40, o, log2, depth),
+                }
+            };
+            by_lanes += done as u32;
+            let n = 1usize << (2 * log2);
+            assert!(!done || a[..n] == b[..n], "{log2}, {depth} bits, {range}");
+        }
+    }
+    assert!(by_lanes > 600);
+}

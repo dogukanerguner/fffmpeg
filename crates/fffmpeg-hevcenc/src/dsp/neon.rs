@@ -246,38 +246,19 @@ unsafe fn sse_bytes(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, 
 
 #[inline(always)]
 unsafe fn sse_words(a: *const u16, sa: usize, b: *const u16, sb: usize, w: usize, h: usize) -> u64 {
-    let mut sum = 0;
-    stripes(w, |x, n| unsafe {
-        let (a, b) = (a.add(x), b.add(x));
-        if n == 2 {
-            sum += scalar::sse(a, sa, b, sb, 2, h);
-            return;
+    // SAFETY: by the caller.
+    unsafe {
+        // (compilers do well with the plain loop where there is more than one register)
+        if w != 4 {
+            return scalar::sse(a, sa, b, sb, w, h);
         }
-        // (four chains: each one alone would wait for its last addition; 64 rows of four squares of
-        // 12 bits stay within 32)
-        let mut s = [vdupq_n_u32(0); 4];
+        let mut s = vdupq_n_u32(0);
         for y in 0..h {
-            let (p, q) = (a.add(y * sa), b.add(y * sb));
-            let square = |s: &mut [uint32x4_t], i: usize| {
-                let d = vabdq_u16(vld1q_u16(p.add(i)), vld1q_u16(q.add(i)));
-                s[0] = vmlal_u16(s[0], vget_low_u16(d), vget_low_u16(d));
-                s[1] = vmlal_high_u16(s[1], d, d);
-            };
-            match n {
-                16 => {
-                    square(&mut s[..2], 0);
-                    square(&mut s[2..], 8);
-                }
-                8 => square(&mut s[..2], 0),
-                _ => {
-                    let d = vabd_u16(vld1_u16(p), vld1_u16(q));
-                    s[0] = vmlal_u16(s[0], d, d);
-                }
-            }
+            let d = vabd_u16(vld1_u16(a.add(y * sa)), vld1_u16(b.add(y * sb)));
+            s = vmlal_u16(s, d, d);
         }
-        sum += s.iter().map(|s| vaddlvq_u32(*s)).sum::<u64>();
-    });
-    sum
+        vaddlvq_u32(s)
+    }
 }
 
 #[inline]
