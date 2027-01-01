@@ -3,9 +3,10 @@
 ## Unreleased
 
 - **VP9 decoding is faster**: with several threads columns of tiles and pictures are decoded side by side, the coefficients included. Three 1080p streams of libvpx-vp9 take 0.37 to 0.59 times the elapsed time of 1.4.0 with all
-  cores of an Apple M5 and 0.48 to 0.70 times its processor time with one thread. Against ffmpeg that is 0.61 to 0.95 times the elapsed time and, with one thread, 0.97 to 1.08 times the processor time.
+  cores of an Apple M5 and 0.48 to 0.70 times its processor time with one thread. Against ffmpeg that is 0.6 to 1.05 times the elapsed time and, with one thread, 0.97 to 1.08 times the processor time.
   The pictures do not depend on the number of threads, nor do those of damaged files.
 - `-xerror` also stops at errors that a decoder reports with a later packet.
+- A VP9 picture with a tile that ends too early is still shown, but is now a decoding error.
 - Filter **`unpremultiply`** (`inplace=1`), and pictures know whether their colours are multiplied by alpha: `premultiply=inplace=1,tmix,...,unpremultiply=inplace=1` gives ffmpeg's samples in 8, 10 and 12 bits.
   `setparams=alpha_mode=` sets the mark.
 - **libfffh264 on soft gradients that move**: errors of one level no longer add up from picture to picture. Five new gradient clips needed 30 % more bits than libx264 with `medium` by PSNR and now need 15 % fewer

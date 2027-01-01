@@ -9,6 +9,8 @@ pub struct BoolDecoder<'a> {
     value: u64,
     /// How many of them are there.
     bits: i32,
+    /// Once the end was met: what `bits` is when all there were are used.
+    empty: i32,
     range: u32,
 }
 
@@ -17,7 +19,7 @@ impl<'a> BoolDecoder<'a> {
         if data.is_empty() {
             return Err(Error::invalid("vp9: empty partition"));
         }
-        let mut d = BoolDecoder { data, value: 0, bits: 0, range: 255 };
+        let mut d = BoolDecoder { data, value: 0, bits: 0, empty: i32::MIN, range: 255 };
         if d.read(128) {
             return Err(Error::invalid("vp9: marker bit set"));
         }
@@ -46,10 +48,16 @@ impl<'a> BoolDecoder<'a> {
                     self.bits += 8;
                 }
                 None => {
+                    self.empty = (1 << 30) - self.bits;
                     self.bits = 1 << 30;
                 }
             }
         }
+    }
+
+    /// How many bits were used that are not there.
+    pub fn missing(&self) -> i32 {
+        self.empty.saturating_sub(self.bits).max(0)
     }
 
     /// A boolean that is false with probability `p` / 256.

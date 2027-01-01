@@ -76,7 +76,7 @@ impl Edges {
         for r in 0..8.min(grid.rows - row) {
             let mut c = 0;
             while c < 8 && col + c < grid.cols {
-                // SAFETY: inside the grid, which is complete.
+                // SAFETY: inside the grid, in this row of superblocks, whose blocks are known.
                 let b = unsafe { grid.at(row + r, col + c) };
                 let w = W8[b.size as usize] as usize;
                 let level = level(b);
@@ -124,7 +124,7 @@ impl Edges {
         let mut e = Edges::new();
         for (i, r) in (row..(row + 8).min(grid.rows)).step_by(1 << sy).enumerate() {
             for (j, c) in (col..(col + 8).min(grid.cols)).step_by(1 << sx).enumerate() {
-                // SAFETY: inside the grid, which is complete.
+                // SAFETY: inside the grid, in this row of superblocks, whose blocks are known.
                 let b = unsafe { grid.at(r, c) };
                 let level = level(b);
                 if level == 0 {
@@ -150,8 +150,8 @@ impl Edges {
 /// Filters a superblock: first the vertical edges of a plane, then the horizontal ones.
 ///
 /// # Safety
-/// The picture around the superblock (8 samples to the left and above) is the caller's alone, and
-/// the grid is complete.
+/// The superblock and 8 samples to the left and above in each plane are the caller's alone, and the blocks of
+/// this row of superblocks are known and do not change.
 pub unsafe fn superblock<P: Pixel>(
     h: &FrameHeader,
     grid: &Grid,

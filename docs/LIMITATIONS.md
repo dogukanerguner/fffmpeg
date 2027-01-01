@@ -83,7 +83,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   x86-64 neither it nor the decoder has vector code beyond what the compiler makes, and their speed there has not been measured.
 * **VP9 decoder**: 0.97 to 1.08 times ffmpeg's processor time with one thread on an Apple M5 (three 1080p clips of libvpx-vp9, one at two bit rates). With all cores it takes 0.61 to 0.95 times ffmpeg's
   elapsed time and up to 1.3 times its processor time; where the bit rate is low and only 2 to 8 threads are allowed it can take about a tenth longer than ffmpeg. A picture that cannot be read is an error, and nothing is
-  concealed. Damaged data that can still be read gives wrong pictures without an error, also where ffmpeg notices that a tile ends too early and refuses the picture (`-xerror` does not stop there either).
+  concealed. Where a tile ends too early, what is missing is read as zeros: the picture is shown, later ones are predicted from it, and it counts as a decoding error (`-xerror` stops there). ffmpeg drops most such
+  pictures with an error, so that its output has fewer; those whose data last into the last row of superblocks it mostly shows without a word. Other damage that can still be read gives wrong pictures without an error,
+  and not always those of ffmpeg.
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
   is written); ffmpeg fails with "muxer does not support non seekable output".
 * **Log lines**: error messages, exit statuses, the `-progress` block and the final status line follow

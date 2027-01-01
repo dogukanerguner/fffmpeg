@@ -7234,6 +7234,88 @@ mod tests {
         assert_eq!(parse_encoder_time_base("demux", None), Some(None));
     }
 
+    /// Gives a picture for every packet and cannot read the third, which it says at once, with a later packet or
+    /// at the end.
+    struct Reports {
+        /// Packets until it says so.
+        late: usize,
+        sent: usize,
+        flushed: bool,
+        out: VecDeque<Frame>,
+    }
+
+    impl Decoder for Reports {
+        fn send_packet(&mut self, packet: &Packet) -> Result<()> {
+            self.sent += 1;
+            let mut f = fffmpeg_core::VideoFrame::new(PixelFormat::Gray8, 2, 2);
+            (f.pts, f.time_base) = (packet.pts, packet.time_base);
+            self.out.push_back(Frame::Video(f));
+            if self.late == 0 && self.sent == 3 {
+                return Err(Error::invalid("the third"));
+            }
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> Result<Frame> {
+            if let Some(f) = self.out.pop_front() {
+                return Ok(f);
+            }
+            if self.late > 0 && (self.sent >= 3 + self.late || self.flushed) {
+                self.late = 0;
+                self.sent += 3;
+                return Err(Error::invalid("the third"));
+            }
+            Err(if self.flushed { Error::Eof } else { Error::Again })
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    /// `-xerror` ends the run whenever the decoder reports an error; without it, all pictures arrive.
+    #[test]
+    fn errors_that_a_decoder_reports_late() {
+        for late in [0, 1, 2, 100] {
+            for strict in [false, true] {
+                let time_base = Rational::new(1, 25);
+                let stream = Stream::new(0, CodecParameters::new(CodecId::Vp9), time_base);
+                let job = DecJob {
+                    label: "vist#0:0/vp9".into(),
+                    stream,
+                    end_us: None,
+                    trim_start: false,
+                    cut_us: 0,
+                    strict,
+                    max_error_rate: 1.0,
+                    force_rate: None,
+                    no_lengths: false,
+                    audio_end: None,
+                    drop_pictures: false,
+                };
+                let (tx, packets) = batch_channel(16);
+                for i in 0..8 {
+                    let mut p = Packet::new(0, vec![0]);
+                    (p.pts, p.time_base) = (Some(i), time_base);
+                    assert!(tx.send(Batch::One(p)).is_ok());
+                }
+                drop(tx);
+                let (pictures, rx) = batch_channel(16);
+                let dec = Reports { late, sent: 0, flushed: false, out: VecDeque::new() };
+                let shared = Shared::default();
+                let result = run_decoder(Box::new(dec), job, packets, vec![BatchTx::new(pictures)], &shared);
+                let errors = shared.decode_errors.load(Ordering::SeqCst);
+                if strict {
+                    let e = result.expect_err("an error ends the run");
+                    assert_eq!(crate::fail::describe(&e).1, 183, "{late}: {e}");
+                    assert!(e.to_string().contains("the third"), "{late}: {e}");
+                } else {
+                    assert!(result.is_ok() && errors == 1, "{late}: {errors} errors");
+                    assert_eq!(rx.rx.len(), 8, "{late}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn picture_queues_grow() {
         let (mut tx, mut rx) = picture_channel::<usize>(2, 4);
