@@ -131,7 +131,7 @@ impl Params {
             b_refs: [2, 2],
             pictures: 6,
             weights: true,
-            steady: [0.0; 3],
+            steady: [1.0, 0.0, 0.0],
         }
     }
 
