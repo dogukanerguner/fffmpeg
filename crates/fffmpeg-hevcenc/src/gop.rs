@@ -234,9 +234,9 @@ impl Decider {
                 || self.display(0) - self.last_key >= self.p.min_keyint as i64;
             return self.place(1, if idr { Kind::Idr } else { Kind::I });
         }
-        let mut most = self.p.group.min(self.queue.len());
-        let mut last = Kind::P;
-        for k in 0..most {
+        let enough = self.p.group.min(self.queue.len());
+        let (mut most, mut last) = (enough, Kind::P);
+        for k in 0..enough {
             if k > 0 && (self.queue[k].key || self.cut(k)) {
                 most = k;
                 break;

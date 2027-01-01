@@ -91,7 +91,7 @@ pub struct Tune {
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5], noise: [0.62, 0.7] }
+        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 0.7, 0.4, 0.4], noise: [0.62, 0.7] }
     }
 }
 
@@ -385,7 +385,7 @@ impl<P: Px> Job<P> {
                     unsafe { *self.seconds.ptr().add(y) = s.ctx };
                 }
                 // SAFETY: the block is this thread's.
-                unsafe { std::mem::swap(&mut *self.shop.codes.ptr().add(y * cols + x), &mut s.code) };
+                unsafe { self.shop.codes.ptr().add(y * cols + x).swap(&mut s.code) };
             },
         )
     }

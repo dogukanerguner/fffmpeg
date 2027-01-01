@@ -22,6 +22,8 @@ pub mod headers;
 pub mod look;
 pub mod motion;
 pub mod mvpred;
+// (weights that were learned, and no constants)
+#[allow(clippy::approx_constant)]
 mod nets;
 pub mod options;
 mod par;

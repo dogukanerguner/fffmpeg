@@ -158,12 +158,12 @@ impl Small {
         let shift = 1.0 / (1u32 << (2 * (v.depth - 8))) as f32;
         found.par_chunks_mut(bw).enumerate().for_each(|(by, row)| {
             for bx in 0..bw {
-                let mut f = Found::default();
-                f.intra = if copies_left(sparse, bx, by) {
+                let intra = if copies_left(sparse, bx, by) {
                     row[bx - 1].intra
                 } else {
                     intra_cost(&plane, bx as i32 * 8, by as i32 * 8, bx > 0, by > 0)
                 };
+                let mut f = Found { intra, ..Found::default() };
                 let mut vars = [0.0; 3];
                 for c in 0..v.count {
                     let (sum, squares, n) = block_sums(v, c, bx, by);

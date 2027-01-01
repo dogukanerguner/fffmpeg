@@ -568,7 +568,9 @@ impl<'a, P: Px> Searcher<'a, P> {
             // (not that of the last unit: which one that was depends on the threads)
             self.effort = &self.shot.efforts[0];
             if t.inter {
-                coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > self.effort.worth[guess::WHOLE];
+                // (the effort of the last unit may be that of another tree block, which depends on the threads)
+                let effort = &self.shot.efforts[(self.shot.efforts[0].heavy <= 0.0) as usize];
+                coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > effort.worth[guess::WHOLE];
             }
         }
         self.tried[depth as usize] = coded;
