@@ -183,6 +183,6 @@ mod tests {
             ((c << 1) + bit & 0xffff) ^ (c >> 15 & 1) * 0x1021
         });
         assert_eq!(of(Kind::Crc, &digits), format!("{c:04x}"));
-        assert_eq!(of(Kind::Sum, &[1, 1, 1]), format!("{:08x}", 1 + 0 + 3));
+        assert_eq!(of(Kind::Sum, &[1, 1, 1]), format!("{:08x}", 4));
     }
 }

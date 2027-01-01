@@ -385,7 +385,7 @@ impl<P: Px> Job<P> {
                     unsafe { *self.seconds.ptr().add(y) = s.ctx };
                 }
                 // SAFETY: the block is this thread's.
-                unsafe { std::mem::swap(&mut *self.shop.codes.ptr().add(y * cols + x), &mut s.code) };
+                unsafe { self.shop.codes.ptr().add(y * cols + x).swap(&mut s.code) };
             },
         )
     }

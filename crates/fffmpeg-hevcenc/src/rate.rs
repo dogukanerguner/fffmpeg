@@ -410,6 +410,7 @@ impl Watch {
 
     /// What to add to the QP of the next row: it goes by rows that are at least `lag` above it, whatever
     /// else is finished, so that the stream does not depend on the number of threads.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> i32 {
         let y = self.step.len();
         let r = &self.rows;
