@@ -115,6 +115,15 @@ pub struct Effort {
     pub plain: bool,
 }
 
+/// The likelihood at which the odds are `by` times those at `p`. (None is below 0: all is tried.)
+fn harder(p: f32, by: f32) -> f32 {
+    if p <= 0.0 {
+        return p;
+    }
+    let odds = p / (1.0 - p) * by;
+    odds / (1.0 + odds)
+}
+
 impl Effort {
     pub const MEDIUM: Effort = Effort {
         max_merge: 5,
@@ -154,13 +163,9 @@ impl Effort {
 
     /// For units of which much is to be coded: they take most of the time, and lose least by less of it.
     pub fn hurried(self) -> Effort {
-        let odds = |p: f32, by: f32| {
-            let odds = p / (1.0 - p) * by;
-            odds / (1.0 + odds)
-        };
         let by = [1.0, 3.35, 2.25, 1.5, 1.0, 1.7, 1.0, 2.25];
         Effort {
-            worth: std::array::from_fn(|i| odds(self.worth[i], by[i])),
+            worth: std::array::from_fn(|i| harder(self.worth[i], by[i])),
             same_lists: true,
             intra: self.intra.map(|n| n.min(2)),
             ..self
@@ -169,10 +174,7 @@ impl Effort {
 
     /// What is right for a kind of picture (see `worth_by`).
     pub fn of_kind(mut self, kind: usize) -> Effort {
-        for p in &mut self.worth {
-            let odds = *p / (1.0 - *p) * self.worth_by[kind];
-            *p = odds / (1.0 + odds);
-        }
+        self.worth = self.worth.map(|p| harder(p, self.worth_by[kind]));
         self
     }
 }
@@ -545,7 +547,8 @@ impl<'a, P: Px> Searcher<'a, P> {
                 // (errors of chroma count for more where its quantiser is finer)
                 l *= crate::fmath::exp2((of - sent) as f64 / 3.0);
             }
-            (q.lambda[c], q.error[c]) = (l as f32, 1.0 / l);
+            // (without loss, no error is small enough)
+            (q.lambda[c], q.error[c]) = (l as f32, if s.t.lossless { 1e6 } else { 1.0 / l });
         }
         q.absolute = 1.0 / lambda.sqrt();
         q
@@ -744,6 +747,10 @@ impl<'a, P: Px> Searcher<'a, P> {
         flag: [f64; 2],
     ) -> Coded {
         let t = &self.shot.t;
+        if t.lossless {
+            // SAFETY: by the caller.
+            return unsafe { self.exact(c, log2, scan, src, pred, flag) };
+        }
         let n = 1usize << log2;
         let depth = t.depth;
         let keep = if c == 0 { self.shot.psy[1] * self.grain } else { 0.0 };
@@ -795,9 +802,40 @@ impl<'a, P: Px> Searcher<'a, P> {
         best
     }
 
+    /// [`Searcher::block`] without loss: the levels are the differences themselves.
+    unsafe fn exact(
+        &mut self,
+        c: usize,
+        log2: u32,
+        scan: usize,
+        src: (*const P, usize),
+        pred: (*const P, usize),
+        flag: [f64; 2],
+    ) -> Coded {
+        let n = 1usize << log2;
+        // SAFETY: blocks of this size, by the caller.
+        unsafe { dsp::residual(src.0, src.1, pred.0, pred.1, self.levels.as_mut_ptr(), n, n, n) };
+        let levels = &self.levels[..n * n];
+        let count = levels.iter().map(|l| (*l != 0) as u32).sum();
+        if count == 0 {
+            return Coded { some: false, plain: false, cost: flag[0], count };
+        }
+        let mut k = Counter::new(&self.ctx);
+        syntax::residual(&mut k, levels, log2, c > 0, scan, None, false);
+        Coded { some: true, plain: false, cost: flag[1] + bits_of(&k), count }
+    }
+
     /// Adds what levels say to a prediction that is in place.
     unsafe fn rebuild(&mut self, c: usize, log2: u32, special: bool, plain: bool, levels: &[i16], to: (*mut P, usize)) {
         let (size, depth) = (1usize << (2 * log2), self.shot.t.depth);
+        if self.shot.t.lossless {
+            for (y, row) in levels[..size].chunks_exact(1 << log2).enumerate() {
+                // SAFETY: by the caller.
+                let to = unsafe { std::slice::from_raw_parts_mut(to.0.add(y * to.1), 1 << log2) };
+                to.iter_mut().zip(row).for_each(|(to, l)| *to = P::new(to.get() + *l as i32));
+            }
+            return;
+        }
         let reach = reach(&levels[..size], 1 << log2);
         dsp::dequantise(&levels[..size], &mut self.coeffs[..size], self.q.qp[c], log2, depth);
         let kind = match (plain, special) {

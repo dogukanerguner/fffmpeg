@@ -46,8 +46,9 @@ pub(crate) fn note(a: Asked, before: f64, after: f64) {
     }
 }
 
+/// (a cost in which texture counts can be below zero with the finest quantisers)
 fn log(v: f64) -> f32 {
-    crate::fmath::log2(v + 1.0 / 64.0) as f32
+    crate::fmath::log2(v.max(0.0) + 1.0 / 64.0) as f32
 }
 
 impl<P: Px> Searcher<'_, P> {

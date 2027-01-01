@@ -225,6 +225,43 @@ fn messages() {
 }
 
 #[test]
+fn lossless() {
+    for (format, size) in [(YUV, (178, 98)), (DEEP, (96, 80))] {
+        for more in ["lossless=1", "lossless=1:crf=30:vbv-maxrate=100:vbv-bufsize=100:bframes=2:psy-rd=3"] {
+            let c = encode(format, size, 12, &[("x265-params", more), ("preset", "superfast")]);
+            check_order(&c);
+            let d = decode(&c);
+            assert_eq!(d.len(), c.source.len());
+            for (a, b) in c.source.iter().zip(&d) {
+                assert!(a.to_packed_bytes() == b.to_packed_bytes(), "{format} {more}");
+            }
+        }
+    }
+}
+
+/// Hashes, the buffer and fields: each message is there, and no picture changes (but at a bitrate, as messages
+/// take bits).
+#[test]
+fn messages_about_pictures() {
+    let params = "hrd=1:hash=2:interlace=tff:keyint=8:min-keyint=8:scenecut=0";
+    let rate = [("b", "400k"), ("maxrate", "500k"), ("bufsize", "300k"), ("preset", "superfast")];
+    let with = encode(YUV, (128, 96), 20, &[&rate[..], &[("x265-params", params)]].concat());
+    let plain = "keyint=8:min-keyint=8:scenecut=0";
+    let without = encode(YUV, (128, 96), 20, &[&rate[..], &[("x265-params", plain)]].concat());
+    for (a, b) in with.packets.iter().zip(&without.packets) {
+        let (a_, b_) = (units(&a.data), units(&b.data));
+        let count = |kind: u8| a_.iter().filter(|u| **u == kind).count();
+        assert_eq!(count(40), 1);
+        assert_eq!(count(39), b_.iter().filter(|u| **u == 39).count() + 1 + a.key as usize);
+        assert_eq!(a.pts, b.pts);
+    }
+    let [with, without] =
+        ["hash=1:interlace=bff", "hash=0"].map(|p| encode(YUV, (128, 96), 9, &[("crf", "30"), ("x265-params", p)]));
+    assert!(bytes(&with) > bytes(&without));
+    assert!(decode(&with).iter().zip(&decode(&without)).all(|(a, b)| a.to_packed_bytes() == b.to_packed_bytes()));
+}
+
+#[test]
 fn rates() {
     let size = (320, 192);
     let c = encode(YUV, size, 100, &[("b", "300k")]);
@@ -240,6 +277,21 @@ fn rates() {
         assert!(fill < 4e5 + 100.0, "picture {i}: {fill}");
     }
     assert_eq!(decode(&c).len(), 100);
+}
+
+/// A buffer with every size of tree blocks.
+#[test]
+fn buffer_at_every_preset() {
+    let buffer = [("crf", "20"), ("maxrate", "300k"), ("bufsize", "200k")];
+    for more in [("preset", "ultrafast"), ("preset", "superfast"), ("x265-params", "ctu=16"), ("preset", "slow")] {
+        let c = encode(YUV, (256, 200), 30, &[&buffer[..], &[more]].concat());
+        let mut fill = 0.9 * 2e5;
+        for (i, p) in c.packets.iter().enumerate() {
+            fill -= p.data.len() as f64 * 8.0;
+            assert!(fill >= 0.0, "{more:?}, picture {i}: {fill}");
+            fill = (fill + 3e5 / 25.0).min(2e5);
+        }
+    }
 }
 
 #[test]

@@ -99,7 +99,8 @@ impl<P: Px> Searcher<'_, P> {
             for r in 0..s.lists.count[l] {
                 // (parts take the references of the whole)
                 if !whole
-                    && (self.effort.same_refs && self.motion.taken[depth][l] as usize != r || only.is_some_and(|o| o != l))
+                    && (self.effort.same_refs && self.motion.taken[depth][l] as usize != r
+                        || only.is_some_and(|o| o != l))
                 {
                     continue;
                 }
@@ -202,7 +203,9 @@ impl<P: Px> Searcher<'_, P> {
         };
         let mut winner = (pu_of(one.0), one.1);
         let near = |a: &Found, b: &Found| a.cost.max(b.cost) < a.cost.min(b.cost) * self.effort.pair_near;
-        if let ([Some(a), Some(b)], false) = (best, small || !best[1].is_some_and(|b| best[0].is_some_and(|a| near(&a, &b)))) {
+        if let ([Some(a), Some(b)], false) =
+            (best, small || !best[1].is_some_and(|b| best[0].is_some_and(|a| near(&a, &b))))
+        {
             let (pair, cost) = self.bi(pb, [a, b], &predicted, lists(2), winner.1 * self.effort.both_near);
             if cost < winner.1 {
                 winner = (pu_of(pair.map(Some)), cost);
@@ -415,7 +418,14 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Makes a pair of two vectors, and improves it.
-    fn bi(&mut self, pb: &Pb, from: [Found; 2], predicted: &[[[Mv; 2]; 16]; 2], lists: f64, limit: f64) -> ([Found; 2], f64) {
+    fn bi(
+        &mut self,
+        pb: &Pb,
+        from: [Found; 2],
+        predicted: &[[[Mv; 2]; 16]; 2],
+        lists: f64,
+        limit: f64,
+    ) -> ([Found; 2], f64) {
         let s = self.shot;
         let (w, h) = (pb.w as usize, pb.h as usize);
         let (dx, dy) = ((pb.x - pb.cx) as usize, (pb.y - pb.cy) as usize);

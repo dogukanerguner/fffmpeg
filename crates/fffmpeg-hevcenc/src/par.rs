@@ -15,8 +15,8 @@ pub trait Task: Send + Sync {
 
 #[derive(Default)]
 struct FlowShared {
-    /// Oldest first: that is the order in which the threads look for work.
-    tasks: Mutex<Vec<Arc<dyn Task>>>,
+    /// The most urgent first: that is the order in which the threads look for work.
+    tasks: Mutex<Vec<(i64, Arc<dyn Task>)>>,
     sleepers: AtomicUsize,
     lock: Mutex<()>,
     wake: Condvar,
@@ -38,7 +38,7 @@ impl FlowShared {
         while !until() && !self.failed.load(Ordering::Acquire) {
             let next = {
                 let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-                tasks.iter().find(|t| t.open(long)).cloned()
+                tasks.iter().find(|t| t.1.open(long)).map(|t| t.1.clone())
             };
             if let Some(t) = next {
                 if let Err(e) = catch_unwind(AssertUnwindSafe(|| t.work(long, &|| self.nudge()))) {
@@ -67,7 +67,7 @@ impl FlowShared {
 }
 
 /// Threads for tasks that depend on each other and begin at any time (pictures that refer to
-/// pictures which are still being coded). A thread takes what the oldest task has to offer.
+/// pictures which are still being coded). A thread takes what the most urgent task has to offer.
 pub struct Flow {
     shared: Arc<FlowShared>,
     threads: Vec<JoinHandle<()>>,
@@ -91,14 +91,18 @@ impl Flow {
         self.threads.len() + 1
     }
 
-    pub fn add(&self, t: Arc<dyn Task>) {
-        self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+    /// `rank`: the lowest goes first.
+    pub fn add(&self, t: Arc<dyn Task>, rank: i64) {
+        let mut tasks = self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let at = tasks.partition_point(|t| t.0 <= rank);
+        tasks.insert(at, (rank, t));
+        drop(tasks);
         self.shared.wake.notify_all();
     }
 
-    /// Forget the oldest task, which is done.
-    pub fn retire(&self) {
-        self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(0);
+    /// Forget the task of this rank, which is done.
+    pub fn retire(&self, rank: i64) {
+        self.shared.tasks.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.0 != rank);
     }
 
     /// Help until `done`. A panic in a task continues here.

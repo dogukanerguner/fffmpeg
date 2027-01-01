@@ -14,6 +14,62 @@ pub struct Vui {
     pub chroma_loc: Option<u8>,
     /// Duration of a picture as a fraction of a second.
     pub timing: Option<(u32, u32)>,
+    /// Pictures are fields; is the first one the top field?
+    pub fields: Option<bool>,
+    pub hrd: Option<Hrd>,
+}
+
+/// The buffer a stream is made for (annex C): bits a second and bits, each a number and how often it is
+/// doubled, less 6 and 4 times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hrd {
+    rate: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Hrd {
+    /// Lengths of what is sent of it.
+    const INITIAL: u32 = 24;
+    const REMOVAL: u32 = 24;
+    const OUTPUT: u32 = 8;
+
+    /// (What cannot be said exactly is a little more for the rate, and a little less for the size.)
+    pub fn new(rate: f64, size: f64) -> Hrd {
+        let split = |v: f64, least: u32, up: bool| {
+            let v = v.clamp(1.0, 1e12) as u64;
+            let twos = v.trailing_zeros().clamp(least, least + 15);
+            let twos = twos.max((64 - (v >> 31).leading_zeros()).min(least + 15));
+            let n = if up { v.div_ceil(1 << twos) } else { v >> twos };
+            (n.clamp(1, u32::MAX as u64 - 1) as u32, twos - least)
+        };
+        Hrd { rate: split(rate, 6, true), size: split(size, 4, false) }
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate.0 as f64 * (64u64 << self.rate.1) as f64
+    }
+
+    pub fn size(&self) -> f64 {
+        self.size.0 as f64 * (16u64 << self.size.1) as f64
+    }
+
+    /// `hrd_parameters()` for one layer, for a stream of NAL units.
+    fn write(&self, w: &mut BitWriter) {
+        // (for NAL units, not for slices alone; no parts of pictures)
+        w.put(3, 0b100);
+        w.put(4, self.rate.1);
+        w.put(4, self.size.1);
+        for n in [Hrd::INITIAL, Hrd::REMOVAL, Hrd::OUTPUT] {
+            w.put(5, n - 1);
+        }
+        // the rate of pictures is fixed, one tick for each; one buffer
+        w.flag(true);
+        w.ue(0);
+        w.ue(0);
+        w.ue(self.rate.0 - 1);
+        w.ue(self.size.0 - 1);
+        w.flag(false);
+    }
 }
 
 /// All that stays the same in a stream, and which tools there are.
@@ -51,6 +107,8 @@ pub struct Stream {
     /// Quantisers of Cb and Cr relative to what the table makes of that of luma.
     pub chroma_qp: [i8; 2],
     pub deblock: bool,
+    /// See [`crate::syntax::Tools::lossless`].
+    pub lossless: bool,
     /// Half of `beta_offset` and of `tc_offset`.
     pub deblock_offsets: (i8, i8),
     pub vui: Vui,
@@ -143,8 +201,8 @@ impl Stream {
         // (who decodes Main 10 decodes Main)
         let compatible = 1u32 << (31 - idc) | if idc == 1 { 1 << 29 } else { 0 };
         w.put(32, compatible);
-        // progressive, not interlaced, not packed in any way, frames only
-        w.put(4, 0b1001);
+        // progressive or interlaced, not packed in any way, frames only
+        w.put(4, if self.vui.fields.is_some() { 0b0100 } else { 0b1001 });
         if idc == 4 {
             w.flag(self.depth <= 12);
             w.flag(self.depth <= 10);
@@ -302,13 +360,16 @@ impl Stream {
             w.ue(l as u32);
         }
         // neutral chroma, fields, field info, default window
-        w.put(4, 0);
+        w.put(4, if v.fields.is_some() { 0b0110 } else { 0 });
         w.flag(v.timing.is_some());
         if let Some((n, d)) = v.timing {
             w.put(32, n);
             w.put(32, d);
             w.flag(false);
-            w.flag(false);
+            w.flag(v.hrd.is_some());
+            if let Some(h) = &v.hrd {
+                h.write(w);
+            }
         }
         // no restrictions are promised
         w.flag(false);
@@ -339,8 +400,8 @@ impl Stream {
         w.flag(true);
         w.flag(self.weighted);
         w.flag(self.weighted);
-        // no lossless blocks, no tiles, no wavefronts
-        w.put(3, 0);
+        // lossless blocks, no tiles, no wavefronts
+        w.put(3, (self.lossless as u32) << 2);
         w.flag(false);
         let offsets = self.deblock_offsets;
         w.flag(!self.deblock || offsets != (0, 0));
@@ -655,6 +716,38 @@ pub mod sei {
     /// The transfer function for displays that know it, where the VUI names one for those that do not.
     pub fn preferred_transfer(code: u8) -> Vec<u8> {
         message(147, &[code])
+    }
+
+    /// The time from when a buffer begins to fill until its first picture is taken out, and what is missing
+    /// to a full one, in units of 90 kHz.
+    pub fn buffering(delays: [u32; 2]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        // parameter set 0, no other delays, nothing was cut out
+        w.ue(0);
+        w.put(2, 0);
+        w.put(Hrd::REMOVAL, 0);
+        for d in delays {
+            w.put(Hrd::INITIAL, d.min((1 << Hrd::INITIAL) - 1));
+        }
+        w.align();
+        message(0, &w.bytes())
+    }
+
+    /// When a picture is taken out of the buffer, in pictures since the last buffering period, and how much
+    /// later it is shown; and whether it is a top field, if it is one.
+    pub fn timing(field: Option<bool>, hrd: Option<(u32, u32)>) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        if let Some(top) = field {
+            w.put(4, if top { 1 } else { 2 });
+            // interlaced, shown once
+            w.put(3, 0);
+        }
+        if let Some((removal, output)) = hrd {
+            w.put(Hrd::REMOVAL, removal.saturating_sub(1).min((1 << Hrd::REMOVAL) - 1));
+            w.put(Hrd::OUTPUT, output.min((1 << Hrd::OUTPUT) - 1));
+        }
+        w.align();
+        message(1, &w.bytes())
     }
 
     /// Brightest sample and brightest mean of a picture.

@@ -104,10 +104,10 @@ impl Look {
             d.refs[l].iter().enumerate().map(of).collect::<Vec<_>>()
         });
         let of_rows = |p: &Params| {
-            let rows = p.height.div_ceil(64);
+            let rows = p.height.div_ceil(p.ctb);
             let mut costs = vec![0u64; rows];
             for i in 0..s.intra.len() {
-                costs[i / s.bw / 4] += d.est.as_ref().map_or(s.intra[i], |e| e.blocks[i].cost) as u64;
+                costs[i / s.bw / (p.ctb / 16)] += d.est.as_ref().map_or(s.intra[i], |e| e.blocks[i].cost) as u64;
             }
             costs
         };

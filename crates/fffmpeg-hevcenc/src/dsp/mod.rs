@@ -209,6 +209,23 @@ pub unsafe fn mc<P: Px>(
     }
 }
 
+/// Luma half a sample to the right, below, and both: what [`mc`] gives for those three, at once. `w`, `h`: at
+/// most 64.
+#[inline]
+pub unsafe fn halves<P: Px>(src: *const P, stride: usize, w: usize, h: usize, depth: u32, d: [*mut P; 3], sd: usize) {
+    debug_assert!(w <= 64 && h <= 64);
+    // SAFETY: by the caller.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        if P::EIGHT && w % 16 == 0 {
+            return neon::halves(src.cast(), stride, w, h, d.map(|d| d.cast()), sd);
+        }
+        for (part, d) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(d) {
+            mc(src, stride, part, false, w, h, depth, d, sd);
+        }
+    }
+}
+
 /// [`mc`], as the second of two predictions, whose mean is written.
 #[inline]
 pub unsafe fn mc_with<P: Px>(

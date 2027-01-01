@@ -22,6 +22,8 @@ pub struct Buffer {
 pub struct Params {
     pub width: usize,
     pub height: usize,
+    /// The side of tree blocks: a picture that must keep to a size is watched by their rows.
+    pub ctb: usize,
     /// Pictures per second.
     pub fps: f64,
     pub depth: u32,
@@ -98,6 +100,7 @@ impl Params {
         Params {
             width,
             height,
+            ctb: 64,
             fps: 25.0,
             depth: 8,
             preset: 5,

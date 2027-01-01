@@ -74,6 +74,7 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         qp_depth: c.groups.unwrap_or(0),
         chroma_qp: [0; 2],
         deblock: true,
+        lossless: false,
         deblock_offsets: (0, 0),
         sets: Vec::new(),
         vui: Vui::default(),
@@ -86,6 +87,8 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         repeat: true,
         delimiters: false,
         messages: Vec::new(),
+        hash: None,
+        fill: 0.0,
         keep_output: true,
         threads: c.threads,
     };
