@@ -475,7 +475,9 @@ impl<P: Px> Job<P> {
             for y in from..to.min(h) {
                 // SAFETY: the row is finished, and nobody else has it yet.
                 let (a, b) = unsafe { (p.row(0, y, w), self.seen.planes[c].row(0, y, w)) };
-                tail.sse[c] += a.iter().zip(b).map(|(a, b)| (a.get() - b.get()).pow(2) as u64).sum::<u64>();
+                // (64 squares of 12 bits are less than 32)
+                let some = |(a, b): (&[P], &[P])| a.iter().zip(b).map(|(a, b)| (a.get() - b.get()).pow(2) as u32).sum::<u32>();
+                tail.sse[c] += a.chunks(64).zip(b.chunks(64)).map(|v| some(v) as u64).sum::<u64>();
             }
             // SAFETY: as above.
             unsafe { p.extend(from, to) };

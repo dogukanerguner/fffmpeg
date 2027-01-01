@@ -419,6 +419,9 @@ pub fn effort(preset: usize) -> Effort {
             odds / (1.0 + odds)
         }),
         plain: n == 9,
+        heavy: if slow { f64::MAX } else { m.heavy },
+        quarters_near: if slow { 1.5 } else { m.quarters_near },
+        both_near: if slow { 1.3 } else { m.both_near },
         stripes: if n < 4 { 32 } else { 128 },
         corners: n > 2,
         ..m

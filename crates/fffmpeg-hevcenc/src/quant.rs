@@ -206,6 +206,23 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     }
     let to_steps = 1.0 / b.step();
     let weight = b.weight(lambda);
+    // (a few small levels: if all that they could save is less than their signs, they are not worth it)
+    if count <= n as u32 {
+        let (mut least, mut ends) = (0.0, 0.0);
+        for (c, l) in c.chunks_exact(16).zip(levels.chunks_exact(16)) {
+            let mut sum = [0f32; 16];
+            for i in 0..16 {
+                let (u, l) = (c[i].unsigned_abs() as f32 * to_steps, l[i].unsigned_abs() as f32);
+                sum[i] = (l - 2.0 * u) * l * weight - b.keep * u.min(l) + l.min(1.0);
+            }
+            least += sum.iter().sum::<f32>();
+            ends += 0.0;
+        }
+        if least + ends >= 0.0 {
+            levels.fill(0);
+            return (0, 0.0);
+        }
+    }
     let blocks = &SCANS.blocks[b.scan][b.log2 as usize - 2];
     let inside = &SCANS.inside[b.scan];
     let uv = b.chroma as usize;
