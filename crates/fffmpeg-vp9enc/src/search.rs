@@ -50,8 +50,9 @@ pub struct Effort {
 }
 
 impl Effort {
-    /// For the speeds of libvpx, 0 (slowest) to 8 and more.
-    pub fn of(speed: usize) -> Effort {
+    /// For the speeds of libvpx, 0 (slowest) to 8 and more. `ahead`: pictures are coded ahead of others;
+    /// without them the choice of the reference and the exact vector matter more.
+    pub fn of(speed: usize, ahead: bool) -> Effort {
         Effort {
             finalists: [4, 3, 2, 2, 1][speed.min(4)],
             close: [30, 25, 12, 8, 5][speed.min(4)],
@@ -59,9 +60,9 @@ impl Effort {
             intra: [[5, 3], [4, 2], [3, 1], [2, 1], [1, 1]][speed.min(4)],
             halves: [2, 1, 0][speed.min(2)],
             quarters: speed < 5,
-            eighths: speed < 5,
+            eighths: speed < if ahead { 2 } else { 5 },
             range: [0, 1][(speed > 0) as usize],
-            drop: [[60, 120], [20, 60], [25, 60]][speed.min(2)],
+            drop: if ahead { [[60, 120], [30, 70], [25, 60]] } else { [[60, 120], [50, 100], [50, 100]] }[speed.min(2)],
             enough: [16, 16, 32, 32, 64][speed.min(4)],
             still: 1024,
             both: 150,

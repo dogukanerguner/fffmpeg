@@ -27,10 +27,15 @@ fn main() {
     }
     tune.chroma = num("chroma", tune.chroma);
     tune.finer_chroma = num("uvq", tune.finer_chroma as f64) as u8;
-    tune.scale = num("scale", 1.0);
+    for (t, v) in tune.flat_change.iter_mut().zip(get("fchange").unwrap_or_default().split(',')) {
+        *t = v.parse().unwrap_or(*t);
+    }
+    for (t, v) in tune.share.iter_mut().zip(get("share").unwrap_or_default().split(',')) {
+        *t = v.parse().unwrap_or(*t);
+    }
     tune.pairs = num("pairs", 1.0) > 0.0;
     tune.flat_worth = num("fworth", tune.flat_worth);
-    let of = Effort::of(num("speed", 2.0) as usize);
+    let of = Effort::of(num("speed", 2.0) as usize, num("reorder", 1.0) > 0.0);
     let effort = Effort {
         range: num("range", of.range as f64) as u8,
         drop: [num("drop", of.drop[0] as f64) as u64, num("dropall", of.drop[1] as f64) as u64],
@@ -43,7 +48,7 @@ fn main() {
         intra: [num("ki", of.intra[0] as f64) as usize, num("ii", of.intra[1] as f64) as usize],
         halves: num("halves", of.halves as f64) as u8,
         quarters: num("quarters", 1.0) > 0.0,
-        eighths: num("eighths", 1.0) > 0.0,
+        eighths: num("eighths", of.eighths as u8 as f64) > 0.0,
     };
     let cfg = Config {
         width: w,
@@ -93,12 +98,17 @@ fn main() {
             out.write_all(&p.data).unwrap();
         }
     };
+    // the sizes of the packets of a file whose transparency this is
+    let mut beside = get("beside").map(|n| std::fs::read(n).unwrap()).unwrap_or_default().into_iter().skip(32);
     for _ in 0..frames {
         line.clear();
         if input.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        e.push(false, |p| {
+        let head: Vec<u8> = beside.by_ref().take(12).collect();
+        let size = head.first_chunk::<4>().map_or(0, |b| u32::from_le_bytes(*b) as usize);
+        beside.by_ref().take(size).for_each(drop);
+        e.push_beside(false, size, |p| {
             for i in 0..3 {
                 for y in 0..p.planes[i].height {
                     input.read_exact(p.planes[i].row_mut(y)).unwrap();

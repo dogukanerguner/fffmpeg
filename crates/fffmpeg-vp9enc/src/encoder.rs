@@ -156,7 +156,7 @@ impl<P: Pixel> Vp9Encoder<P> {
             let (w, h) = (self.params.width, self.params.height);
             let plane = self.planes.pop_front().ok_or_else(|| Error::invalid("libfffvp9: no transparency"))?;
             let rows = rows(&plane, w, h, std::mem::size_of::<P>())?;
-            alpha.push(packet.key, |pic: &mut Pic<P>| {
+            alpha.push_beside(packet.key, packet.data.len().max(1), |pic: &mut Pic<P>| {
                 rows.enumerate().for_each(|(y, row)| fill(pic.planes[0].row_mut(y), row));
                 for c in &mut pic.planes[1..] {
                     for y in 0..c.height {

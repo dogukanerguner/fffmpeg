@@ -29,6 +29,10 @@ pub struct Rate {
     bits: f64,
     left: usize,
     key: bool,
+    /// Bits at a step of 1 of all pictures in sight: keys, others.
+    ahead: [f64; 2],
+    /// What the pictures in sight cost predicted from others, as a part of what they cost without.
+    pub change: f64,
     /// What all pictures took in a first pass, as bits at a step of 1, and whether they were keys.
     first_pass: Option<Vec<(f64, bool)>>,
     done: usize,
@@ -51,6 +55,8 @@ impl Rate {
             bits: 0.0,
             left: 0,
             key: false,
+            ahead: [0.0; 2],
+            change: 0.0,
             first_pass: None,
             done: 0,
             log: Vec::new(),
@@ -85,6 +91,12 @@ impl Rate {
         };
         let costs: Vec<Cost> = links.iter().map(|l| Rate::cost(look, l)).collect();
         let u = self.unit;
+        self.ahead = [0.0; 2];
+        let (inter, intra) = costs.iter().filter(|c| !c.key).fold((0.0, 0.0), |s, c| (s.0 + c.inter, s.1 + c.intra));
+        self.change = if intra > 0.0 { inter / intra } else { 0.0 };
+        for c in &costs {
+            self.ahead[!c.key as usize] += if c.key { c.intra * u[0] } else { c.inter * u[1] };
+        }
         let (keys, others, have) = if let Some(all) = &self.first_pass {
             // all that is left has to share what is left
             let rest = &all[self.done.min(all.len())..];
@@ -122,6 +134,11 @@ impl Rate {
         self.left = n;
         self.key = key;
         self.base
+    }
+
+    /// Bits of the pictures that were in sight at the last start, if coded with a step.
+    pub fn expected(&self, step: f64) -> f64 {
+        self.ahead[0] * step.powf(-POWER[0]) + self.ahead[1] * step.powf(-POWER[1])
     }
 
     /// A picture was coded.

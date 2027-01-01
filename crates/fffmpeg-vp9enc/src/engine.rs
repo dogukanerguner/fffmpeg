@@ -70,13 +70,17 @@ pub struct Tune {
     pub flat: [f64; 5],
     /// And `worth` without them.
     pub flat_worth: f64,
+    /// The steps differ less if the pictures change by more than this; how fast, and the least power.
+    pub flat_change: [f64; 3],
     /// Whether such pictures may be predicted from the average of two.
     pub pairs: bool,
     /// What an error of the chroma counts against one of the luma, and how much finer its quantizer is
     /// (as a difference of the index).
     pub chroma: f64,
     pub finer_chroma: u8,
-    pub scale: f64,
+    /// For transparency: the part of the bits of the colours from which on it is coded as well as they
+    /// are, the power of the step for less, and the least factor.
+    pub share: [f64; 3],
 }
 
 impl Default for Tune {
@@ -89,10 +93,11 @@ impl Default for Tune {
             local: 0.4,
             flat: [0.33, 0.6, 0.85, 1.0, 1.2],
             flat_worth: 0.2,
+            flat_change: [0.25, 5.0, 0.45],
             pairs: true,
             chroma: 1.5,
             finer_chroma: 0,
-            scale: 1.0,
+            share: [0.25, 0.25, 0.25],
         }
     }
 }
@@ -101,6 +106,8 @@ impl Default for Tune {
 struct Source<P> {
     pic: Arc<Pic<P>>,
     force_key: bool,
+    /// Bytes of the colours that this is the transparency of; 0: it is not.
+    beside: usize,
 }
 
 /// A coded packet, which shows one picture.
@@ -342,12 +349,17 @@ impl<P: Pixel> Engine<P> {
 
     /// The next picture in the order of display, filled by `fill`.
     pub fn push(&mut self, force_key: bool, fill: impl FnOnce(&mut Pic<P>)) {
+        self.push_beside(force_key, 0, fill);
+    }
+
+    /// The same for the transparency of a picture whose colours took so many bytes.
+    pub fn push_beside(&mut self, force_key: bool, beside: usize, fill: impl FnOnce(&mut Pic<P>)) {
         let pic = self.coder.picture(fill);
         // SAFETY: nobody uses the picture yet.
         unsafe { pic.extend() };
         let number = self.first + self.queue.len() as u64;
         self.look.add(number, Arc::new(Small::new(&pic, self.cfg.bit_depth)));
-        self.queue.push_back(Source { pic, force_key });
+        self.queue.push_back(Source { pic, force_key, beside });
         while self.queue.len() > self.cfg.lag.max(1) {
             self.next();
         }
@@ -408,6 +420,7 @@ impl<P: Pixel> Engine<P> {
         let lossless = matches!(self.cfg.rate, RateControl::Lossless);
         let worth = if lossless { HashMap::new() } else { self.look.worth(&all, self.cfg.threads) };
         let base = self.rate.start(&mut self.look, &all, n, key);
+        let base = base * self.share(base, all.len());
         let mut acts = &acts[..];
         while let [act, rest @ ..] = acts {
             match (act, rest) {
@@ -437,6 +450,18 @@ impl<P: Pixel> Engine<P> {
         self.look.keep(|n| n + 1 >= first || slots.contains(&Some(n)));
     }
 
+    /// How much finer transparency is coded: it often takes next to nothing beside the colours, and
+    /// then its errors can be made small for next to nothing too. The factor for the step.
+    fn share(&self, base: f64, pictures: usize) -> f64 {
+        let beside: usize = self.queue.iter().take(pictures).map(|s| s.beside).sum();
+        if beside == 0 || !matches!(self.cfg.rate, RateControl::Quality(_)) {
+            return 1.0;
+        }
+        let t = &self.cfg.tune;
+        let share = self.rate.expected(base) / (beside as f64 * 8.0);
+        (share / t.share[0]).powf(t.share[1]).clamp(t.share[2], 1.0)
+    }
+
     fn packet(&mut self, shown: u64, key: bool) {
         let frames = std::mem::take(&mut self.pending);
         self.out.push_back(Packet { data: superframe(frames), shown, key });
@@ -457,8 +482,15 @@ impl<P: Pixel> Engine<P> {
         for s in steps {
             let worth = worth.get(&s.number).map(|w| &w[..]);
             let mean = worth.map_or(0.0, |w| w.iter().sum::<f32>() as f64 / w.len() as f64);
-            let (levels, power) = if self.cfg.reorder { (&t.levels[..], t.worth) } else { (&t.flat[..], t.flat_worth) };
-            let step = base * t.scale * levels[s.level.min(levels.len() - 1)] * (-power * mean).exp2();
+            let step = if self.cfg.reorder {
+                t.levels[s.level.min(5)] * (-t.worth * mean).exp2()
+            } else {
+                // where much changes from picture to picture good ones are of use for a shorter time
+                let steep =
+                    (1.0 - (self.rate.change - t.flat_change[0]) * t.flat_change[1]).clamp(t.flat_change[2], 1.0);
+                t.flat[s.level.min(4)].powf(steep) * (-t.flat_worth * mean).exp2()
+            };
+            let step = base * step;
             let plan = Plan {
                 key: s.level == 0,
                 show: s.show,
