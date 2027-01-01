@@ -103,6 +103,15 @@ pub struct Effort {
     pub lost: [f64; 2],
     /// Units that cost more bits a sample than this are `hurried`.
     pub heavy: f64,
+    /// Where a unit without a residual costs more bits a sample than this, a residual is tried and motion is
+    /// looked for whatever the odds: the nets have seen too few of these.
+    pub sure: f64,
+    /// Pictures with little to code are searched harder: they take little time, and gain most by it. How much
+    /// the look-ahead finds in a sample, in steps of the quantiser: below the first it is little, and from
+    /// the second on it is not.
+    pub calm: [f64; 2],
+    /// Levels are chosen with an eye on those after them.
+    pub paths: bool,
     /// From this height on the search for motion looks at every other row.
     pub sparse: usize,
     /// Only the best form of a unit is tried with smaller transforms.
@@ -157,6 +166,9 @@ impl Effort {
         worth_by: [1.0; 5],
         lost: [1.0, 99.0],
         heavy: 0.0,
+        sure: 8.0,
+        calm: [0.0; 2],
+        paths: false,
         exact: false,
         sparse: 32,
         around: 1,
@@ -177,6 +189,18 @@ impl Effort {
             intra: self.intra.map(|n| n.min(2)),
             ..self
         }
+    }
+
+    /// What is right for a picture with so much to code (see `calm`).
+    pub fn of_detail(mut self, detail: f64) -> Effort {
+        let [low, high] = self.calm;
+        let t = ((high - detail) / (high - low).max(1e-9)).clamp(0.0, 1.0);
+        if t > 0.0 {
+            let by = crate::fmath::exp2(-1.15 * t) as f32;
+            self.worth = self.worth.map(|p| harder(p, by));
+            self.heavy = self.heavy.max(t);
+        }
+        self
     }
 
     /// What is right for a kind of picture (see `worth_by`).
@@ -636,8 +660,6 @@ impl<'a, P: Px> Searcher<'a, P> {
         if open {
             self.q = self.quant(x, y, log2);
             known = self.known(x, y, log2);
-            // (not that of the last unit: which one that was depends on the threads)
-            self.effort = &self.shot.efforts[0];
             if t.inter {
                 // (the effort of the last unit may be that of another tree block, which depends on the threads)
                 let effort = &self.shot.efforts[(self.shot.efforts[0].heavy <= 0.0) as usize];
@@ -837,6 +859,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             hide: t.sign_hiding,
             keep,
             mean: self.shot.means * self.flat,
+            paths: self.effort.paths,
         };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
@@ -1270,14 +1293,16 @@ impl<P: Px> Searcher<'_, P> {
         }
         let effort = self.effort;
         // (here the unit is merged and has no residual)
-        if count > 0 && !self.worth(guess::CODED, depth) {
+        let sure = self.cost(depth) > effort.sure * (n * n) as f64;
+        if count > 0 && !self.worth(guess::CODED, depth) && !sure {
             return;
         }
         let first = self.asked.clone();
         if count > 0 {
             self.with_residual(list[0].1, 0, depth, !effort.divide_best);
         }
-        if count == 0 || self.worth(guess::MOTION, depth) {
+        let far = self.cost(depth) > effort.sure * (n * n) as f64;
+        if count == 0 || self.worth(guess::MOTION, depth) || far {
             let asked = self.asked.clone();
             let (pu, cost) = self.find_motion(&whole, depth, &merge);
             self.rough = self.rough.min(cost);

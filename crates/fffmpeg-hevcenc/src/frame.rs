@@ -360,7 +360,10 @@ impl<P: Px> Job<P> {
             offsets: &plan.offsets,
             lambda: self.lambda(),
             efforts: {
-                let e = self.effort.of_kind(self.kind());
+                let found: u64 = plan.inter_cost.iter().map(|c| *c as u64).sum();
+                let step = crate::fmath::exp2((plan.qp as f64 - 4.0) / 6.0);
+                let detail = found as f64 / (256 * plan.inter_cost.len()).max(1) as f64 / step;
+                let e = self.effort.of_kind(self.kind()).of_detail(if found > 0 { detail } else { f64::MAX });
                 [e, e.hurried()]
             },
             noise: self.tune.noise,

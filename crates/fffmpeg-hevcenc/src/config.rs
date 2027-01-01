@@ -162,6 +162,8 @@ impl Params {
             b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [3, 3], [3, 3], [3, 3], [4, 3]][n],
             flat_qp: if n < 3 { 1.0 } else { 2.0 },
             steady: [if n > 5 { 1.5 } else { 1.0 }, 0.0, 0.0],
+            // (flat areas have bits enough at these; SSIM gains by more of it, all else loses)
+            aq_strength: if n > 5 { 0.7 } else { 1.0 },
             ..Params::new(width, height)
         }
     }

@@ -394,11 +394,11 @@ pub fn effort(preset: usize) -> Effort {
     // (from `slow` on more of the same search gains next to nothing: other things are tried instead)
     let slow = n > 5;
     Effort {
-        max_merge: [2, 2, 3, 3, 3, 5, 5, 5, 5, 5][n],
-        merges: [2, 2, 2, 2, 2, 2, 3, 3, 4, 5][n],
-        tries: [1, 1, 1, 1, 1, 1, 4, 5, 6, 8][n],
+        max_merge: [3, 3, 3, 3, 3, 5, 5, 5, 5, 5][n],
+        merges: [2, 2, 2, 2, 2, 2, 2, 3, 4, 5][n],
+        tries: [1, 1, 1, 1, 1, 1, 2, 5, 6, 8][n],
         halves: [7, 7, 6, 5, 5, 3, 3, 3, 3, 3][n],
-        quarters: [7, 7, 7, 7, 7, 7, 4, 4, 4, 4][n],
+        quarters: [7, 7, 7, 7, 7, 7, 5, 4, 4, 4][n],
         intra: match n {
             0 | 1 => [1, 1, 1, 1],
             2..=6 => m.intra,
