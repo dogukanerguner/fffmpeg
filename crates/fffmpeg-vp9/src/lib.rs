@@ -7,7 +7,8 @@
 //!
 //! The blocks of a row of superblocks are read ([`parse`]), then predicted and filtered ([`recon`]).
 //! Worker threads do that for several columns of tiles and several pictures at a time ([`thread`]); a
-//! picture whose successor needs to know how often which value was coded is read whole first.
+//! picture whose successor needs to know how often which value was coded is read whole first. Which thread may
+//! touch what, and what orders that, is written down in [`watch`].
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::type_complexity)]
 #![allow(clippy::precedence, clippy::manual_clamp)]
@@ -32,6 +33,7 @@ pub mod tables;
 mod thread;
 pub mod txfm;
 mod txfm_gen;
+pub mod watch;
 
 pub use decoder::{make_decoder, make_library_decoder, FrameDecoder, Output, Vp9Decoder};
 use fffmpeg_core::{CodecDesc, CodecId, Registry};

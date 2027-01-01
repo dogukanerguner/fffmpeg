@@ -58,7 +58,8 @@ pub struct Above {
 impl Above {
     pub fn new(mi_cols: usize) -> Above {
         let n = mi_cols.next_multiple_of(8);
-        Above { nonzero: [0; 3].map(|_| Shared::new(2 * n)), partition: Shared::new(n), seg_pred: Shared::new(n) }
+        let zeros = |n| Shared::watched(n, true);
+        Above { nonzero: [0; 3].map(|_| zeros(2 * n)), partition: zeros(n), seg_pred: zeros(n) }
     }
 }
 
@@ -71,7 +72,7 @@ pub struct Segments {
 
 impl Segments {
     pub fn new(blocks: usize) -> Segments {
-        Segments { map: Shared::new(blocks), parsed: Progress::default() }
+        Segments { map: Shared::watched(blocks, false), parsed: Progress::default() }
     }
 }
 
@@ -256,7 +257,7 @@ impl TileParser<'_, '_, '_> {
                 }
             }
             if log2 == 0 || p != PARTITION_SPLIT {
-                fill(self.f.above.partition.ptr().add(col), n, 15 >> W4_LOG2[size as usize]);
+                fill(self.f.above.partition.own(col, n), n, 15 >> W4_LOG2[size as usize]);
                 fill_in(&mut self.left.partition[row & 7..][..n], 15 >> H4_LOG2[size as usize]);
             }
         }
@@ -345,7 +346,7 @@ impl TileParser<'_, '_, '_> {
         for y in row..(row + H8[b.size as usize] as usize).min(g.rows) {
             let n = (W8[b.size as usize] as usize).min(g.cols - col);
             // SAFETY: inside the frame, and by the caller.
-            unsafe { to.map.ptr().add(y * g.cols + col).write_bytes(b.segment, n) };
+            unsafe { to.map.own(y * g.cols + col, n).write_bytes(b.segment, n) };
         }
     }
 
@@ -404,7 +405,7 @@ impl TileParser<'_, '_, '_> {
             let known = self.d.read(s.pred_probs[ctx]);
             b.segment = if known { predicted } else { self.segment_id() };
             // SAFETY: the array covers whole superblocks, and by the caller.
-            unsafe { self.f.above.seg_pred.ptr().add(col).write_bytes(known as u8, w) };
+            unsafe { self.f.above.seg_pred.own(col, w).write_bytes(known as u8, w) };
             self.left.seg_pred[row & 7..][..h].fill(known as u8);
         } else {
             b.segment = self.segment_id();
@@ -646,7 +647,7 @@ impl TileParser<'_, '_, '_> {
         for plane in 0..3 {
             let e = Extent::new(self.f, b, plane, row, col);
             // SAFETY: the array covers whole superblocks, and by the caller.
-            unsafe { fill(self.f.above.nonzero[plane].ptr().add(e.x4), e.w4, 0) };
+            unsafe { fill(self.f.above.nonzero[plane].own(e.x4, e.w4), e.w4, 0) };
             fill_in(&mut self.left.nonzero[plane][e.y4 & 15 >> e.sub_y..][..e.h4], 0);
         }
     }
@@ -661,8 +662,10 @@ impl TileParser<'_, '_, '_> {
             let tx = e.tx as usize;
             let step = 1 << tx;
             // SAFETY: the array covers whole superblocks, and its columns belong to the caller.
-            let above =
-                unsafe { std::slice::from_raw_parts_mut(self.f.above.nonzero[plane].ptr().add(e.x4), e.w4.max(step)) };
+            let above = unsafe {
+                let n = e.w4.max(step);
+                std::slice::from_raw_parts_mut(self.f.above.nonzero[plane].own(e.x4, n), n)
+            };
             let mut left = [0u8; 16];
             let y0 = e.y4 & 15 >> e.sub_y;
             copy_few(&self.left.nonzero[plane][y0..][..e.h4], &mut left);

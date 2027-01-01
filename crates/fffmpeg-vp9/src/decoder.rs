@@ -8,6 +8,7 @@ use crate::picture::{Picture, Samples, DONE};
 use crate::probs::{CompressedInfo, Probs};
 use crate::recon::{Adaptation, Job, Parts, Reference, Verdict, Worker};
 use crate::thread::Pool;
+use crate::watch;
 use fffmpeg_core::{
     CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
     PixelFormat, Plane, Rational, Result, VideoFrame,
@@ -116,7 +117,7 @@ impl FrameDecoder {
         self.pictures.retain(|p| Arc::strong_count(p) > 1 || fits(p));
         for p in self.pictures.iter_mut().filter(|p| fits(p)) {
             if let Some(free) = Arc::get_mut(p) {
-                free.progress.restart();
+                free.restart();
                 return p.clone();
             }
         }
@@ -129,7 +130,7 @@ impl FrameDecoder {
         self.grids.retain(|g| (g.cols, g.rows) == (cols, rows));
         for g in &mut self.grids {
             if let Some(free) = Arc::get_mut(g) {
-                free.parsed.restart();
+                free.restart();
                 return g.clone();
             }
         }
@@ -292,6 +293,7 @@ impl FrameDecoder {
             ahead,
             parts: Parts::new(parts),
             verdict: verdict.clone(),
+            number: watch::job(),
             header: Arc::new(h),
         };
         match &self.pool {
@@ -352,6 +354,7 @@ pub fn pixel_format(p: &Picture, rgb: bool) -> Result<PixelFormat> {
 /// The planes of a finished picture, lent.
 pub fn planes(pic: &Arc<Picture>) -> Vec<Plane> {
     pic.progress.wait(DONE);
+    pic.watch.iter().for_each(|w| w.finished());
     (0..3)
         .map(|i| {
             let (w, h) = pic.plane_size(i);

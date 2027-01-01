@@ -539,7 +539,12 @@ unsafe fn compose<P: Pixel>(f: &Shared<P>, c: &Candidate, p: Place, plane: usize
                 let (fx, fy) = (&k[x as usize & 15], &k[y as usize & 15]);
                 convolve(from, t.stride, to, stride, w, h, fx, fy, list > 0, max);
             } else {
-                let s = Source { data: t.ptr(), stride: t.stride, last: (t.width as i32 - 1, t.height as i32 - 1) };
+                let s = Source {
+                    data: t.ptr(),
+                    stride: t.stride,
+                    last: (t.width as i32 - 1, t.height as i32 - 1),
+                    watch: None,
+                };
                 predict(&s, (x, y), (w, h), c.filter, to, stride, list > 0, max);
             }
         }

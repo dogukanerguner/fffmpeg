@@ -1,14 +1,38 @@
 //! Prediction from other pictures (section 8.5.2.4).
 use crate::pixel::Pixel;
 use crate::tables::SUBPEL_FILTERS;
+use crate::watch::PlaneWatch;
 
 /// A plane that is predicted from.
 #[derive(Clone, Copy)]
-pub struct Source<P> {
+pub struct Source<'a, P> {
     pub data: *const P,
     pub stride: usize,
     /// The last column and row there is; those beyond repeat it.
     pub last: (i32, i32),
+    /// Whether its samples may be read yet, if that is checked.
+    pub watch: Option<&'a PlaneWatch>,
+}
+
+impl<P> Source<'_, P> {
+    /// To be said before samples are read: `w` by `h` from (`x`, `y`) on, all inside.
+    #[inline(always)]
+    fn reads(&self, x: i32, y: i32, w: usize, h: usize) {
+        if let (true, Some(watch)) = (cfg!(debug_assertions), self.watch) {
+            watch.read(x as usize, y as usize, w, h);
+        }
+    }
+}
+
+/// How many columns [`predict`] writes for a block of `w`. (Whole vectors: what lies behind the picture is the
+/// block's as well.)
+#[inline(always)]
+pub fn width_written(w: usize) -> usize {
+    if w > 8 {
+        w.next_multiple_of(16)
+    } else {
+        w
+    }
 }
 
 /// Rows and columns a block of 64 needs at most, unscaled.
@@ -18,7 +42,7 @@ const PATCH: usize = 64 + 8;
 ///
 /// # Safety
 /// The samples inside the plane are not written meanwhile. `to` has room for `h` rows, `stride` apart.
-unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to: *mut P, stride: usize) {
+unsafe fn patch<P: Pixel>(s: &Source<'_, P>, x: i32, y: i32, w: usize, h: usize, to: *mut P, stride: usize) {
     for j in 0..h {
         let sy = (y + j as i32).clamp(0, s.last.1) as usize;
         // SAFETY: the row and the columns taken from it are inside, and by the caller.
@@ -27,6 +51,9 @@ unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to:
             let before = (-x).clamp(0, w as i32) as usize;
             let after = ((x + w as i32) - (s.last.0 + 1)).clamp(0, (w - before) as i32) as usize;
             let inside = w - before - after;
+            s.reads(0, sy as i32, 1, 1);
+            s.reads((x + before as i32).clamp(0, s.last.0), sy as i32, inside, 1);
+            s.reads(s.last.0, sy as i32, 1, 1);
             let row = to.add(j * stride);
             (0..before).for_each(|i| row.add(i).write(*from));
             if inside > 0 {
@@ -45,7 +72,7 @@ unsafe fn patch<P: Pixel>(s: &Source<P>, x: i32, y: i32, w: usize, h: usize, to:
 /// `dst` points to that many rows and columns, `dst_stride` apart, that are the caller's alone.
 /// The samples of the source are not written meanwhile.
 pub unsafe fn predict<P: Pixel>(
-    s: &Source<P>,
+    s: &Source<'_, P>,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
     filter: u8,
@@ -54,8 +81,7 @@ pub unsafe fn predict<P: Pixel>(
     average: bool,
     max: i32,
 ) {
-    // (whole vectors: what lies behind the picture is the block's as well)
-    let w = if w > 8 { w.next_multiple_of(16) } else { w };
+    let w = width_written(w);
     let (fx, fy) = ((x & 15) as usize, (y & 15) as usize);
     let (x, y) = (x >> 4, y >> 4);
     // what the filters reach
@@ -70,7 +96,8 @@ pub unsafe fn predict<P: Pixel>(
         // SAFETY: inside the buffer.
         (unsafe { to.add(3 * PATCH + 3) } as *const P, PATCH)
     } else {
-        // SAFETY: inside the plane.
+        s.reads(x - left, y - up, w + (left + right) as usize, h + (up + down) as usize);
+        // SAFETY: inside the plane, as is all that the filters reach.
         (unsafe { s.data.add(y as usize * s.stride + x as usize) }, s.stride)
     };
     let f = &SUBPEL_FILTERS[filter as usize & 3];
@@ -201,7 +228,7 @@ pub unsafe fn filter<P: Pixel>(
 /// # Safety
 /// As for [`predict`].
 pub unsafe fn predict_scaled<P: Pixel>(
-    s: &Source<P>,
+    s: &Source<'_, P>,
     (x, y): (i32, i32),
     (step_x, step_y): (i32, i32),
     (w, h): (usize, usize),

@@ -88,6 +88,15 @@ fn equal_to_ffmpeg() {
 /// Damaged packets may be refused or give wrong pictures, and threads make no difference to either.
 #[test]
 fn damaged_streams() {
+    // (a panic in a thread of the decoder, as of the check of `watch`, looks like damage from outside)
+    static PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let old = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        if std::thread::current().name().is_some_and(|n| n.starts_with("vp9-")) {
+            PANICS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        old(i)
+    }));
     let mut seed = 1u32;
     let mut random = |n: usize| {
         seed ^= seed << 13;
@@ -119,6 +128,7 @@ fn damaged_streams() {
         }
     }
     assert!(errors > 100);
+    assert_eq!(PANICS.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 /// A tile that ends too early gives a picture, from zeros, and one error, by any number of threads.

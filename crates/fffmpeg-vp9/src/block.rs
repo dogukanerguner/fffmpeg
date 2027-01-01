@@ -122,10 +122,22 @@ impl Grid {
         Grid {
             cols,
             rows,
-            owner: Shared::new(cols * rows),
+            owner: Shared::watched(cols * rows, false),
             blocks: Shared::new(cols * rows),
             parsed: Progress::default(),
         }
+    }
+
+    /// Back to the start, for another frame.
+    pub fn restart(&mut self) {
+        self.parsed.restart();
+        self.owner.watch.restart();
+    }
+
+    /// The blocks up to a row are known, and not written any more.
+    pub fn known(&self, rows: usize) {
+        self.owner.watch.done(0..rows.saturating_mul(self.cols));
+        self.parsed.publish(rows);
     }
 
     /// # Safety
