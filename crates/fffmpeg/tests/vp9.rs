@@ -134,11 +134,17 @@ fn a_tile_that_ends_too_early() {
         (o.status.code(), pictures, String::from_utf8_lossy(&o.stderr).into_owned())
     };
     const REFUSED: &str = "Error submitting packet to decoder: Invalid data found when processing input";
-    let theirs = decode("ffmpeg", "1", &[]);
-    assert!(theirs.0 == Some(0) && theirs.1.len() == 29 && theirs.2.contains(REFUSED), "{theirs:?}");
-    assert_eq!(decode("ffmpeg", "1", &["-xerror"]).0, Some(183));
     let one = decode(FFFMPEG, "1", &[]).1;
-    assert!(one.len() == 30 && one[..29] == theirs.1, "{one:?}");
+    assert_eq!(one.len(), 30, "{one:?}");
+    // (what older versions say has not been measured)
+    let version = run("ffmpeg", &d, &["-version"]).0;
+    let mut numbers = version.split(' ').nth(2).unwrap_or("").split('.').map(str::parse::<u32>);
+    if matches!((numbers.next(), numbers.next()), (Some(Ok(a)), Some(Ok(b))) if (a, b) >= (8, 1)) {
+        let theirs = decode("ffmpeg", "1", &[]);
+        assert!(theirs.0 == Some(0) && theirs.1.len() == 29 && theirs.2.contains(REFUSED), "{theirs:?}");
+        assert_eq!(decode("ffmpeg", "1", &["-xerror"]).0, Some(183));
+        assert!(one[..29] == theirs.1, "{one:?}");
+    }
     for threads in ["1", "2", "4", "10"] {
         let (code, pictures, said) = decode(FFFMPEG, threads, &[]);
         assert!(code == Some(0) && pictures == one, "{threads} threads: {code:?}");

@@ -1250,7 +1250,9 @@ mod tests {
             exact("premultiply", "inplace=1", PixelFormat::Gbrap);
             exact("premultiply", "inplace=1", PixelFormat::Yuva444p);
             // (deeper formats, and pictures without a mark: tests/compat/corpus-r6.txt)
-            for format in [PixelFormat::Gbrap, PixelFormat::Yuva444p] {
+            let formats = [PixelFormat::Gbrap, PixelFormat::Yuva444p];
+            // (not measured against older versions)
+            for format in formats.into_iter().filter(|_| !ffmpeg_older_than(8, 1)) {
                 let frames = clip(format, 46, 34, 7);
                 let once = run_ok("premultiply", "inplace=1", frames.clone());
                 for args in ["inplace=1", "inplace=1:planes=5"] {
