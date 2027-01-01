@@ -4,6 +4,8 @@
 //! Pictures are pushed in display order into a planner, which hands out [`Plan`]s in coding order. A
 //! picture is named by its number in display order from the start of the stream (`display`); its POC
 //! is that minus the number of the last IDR picture.
+use crate::dsp::Px;
+use crate::pic::Planes;
 use std::sync::Arc;
 
 /// A source picture: what is seen of it. Rows are `stride` samples apart.
@@ -136,13 +138,17 @@ pub struct Done {
 
 /// The two sides. A frame engine calls `push` for every picture, and then `next` as long as there is
 /// something; before each `next` it has told (`done`) at least all pictures up to the one `needs` names.
-pub trait Planner<P>: Send {
+pub trait Planner<P: Px>: Send {
     /// Sets of reference pictures that plans will often have (see [`crate::headers::relative`]).
     fn sets(&self) -> Vec<Vec<(i32, bool)>> {
         Vec::new()
     }
 
     fn push(&mut self, picture: View<P>, key: bool);
+    /// [`Planner::push`] of a picture that is there for longer: `kept` has the samples of `picture`.
+    fn push_kept(&mut self, _kept: &Arc<Planes<P>>, picture: View<P>, key: bool) {
+        self.push(picture, key);
+    }
     /// No more pictures will come.
     fn finish(&mut self);
     /// `next` must know the sizes of all pictures up to this one in coding order. The same for any number

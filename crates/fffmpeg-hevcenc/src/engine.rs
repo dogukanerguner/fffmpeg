@@ -114,9 +114,10 @@ impl<P: Px> Engine<P> {
         let old = free(&mut self.old_sources, |_| true);
         let mut p = old.unwrap_or_else(|| Planes::new(w, h, s.planes(), s.sub(1), steady::ROOM));
         p.load(&view);
-        self.waiting.insert(self.pushed, Arc::new(p));
+        let p = Arc::new(p);
+        self.waiting.insert(self.pushed, p.clone());
         self.pushed += 1;
-        self.planner.push(view, key);
+        self.planner.push_kept(&p, view, key);
         self.run();
     }
 
@@ -195,19 +196,24 @@ impl<P: Px> Engine<P> {
         let (qp, strength, depth) = (job.plan.qp, job.plan.steady, self.stream.depth);
         let filter = move |seen: &Planes<P>, near: &[(i64, Arc<Planes<P>>)]| {
             let near: Vec<_> = near.iter().map(|(d, p)| (*d, &**p)).collect();
-            Arc::new(steady(seen, &near, qp, strength, depth))
+            let (less, noisy) = steady(seen, &near, qp, strength, depth);
+            (Arc::new(less), noisy)
         };
         match &self.flow {
-            _ if near.is_empty() => job.provide(seen),
+            _ if near.is_empty() => job.provide(seen, 0.0),
             // (pictures before this one go on meanwhile, and others can begin)
             Some(_) => {
                 let job = job.clone();
                 rayon::spawn(move || {
                     let less = catch_unwind(AssertUnwindSafe(|| filter(&seen, &near)));
-                    job.provide(less.unwrap_or(seen));
+                    let (less, noisy) = less.unwrap_or((seen, 0.0));
+                    job.provide(less, noisy);
                 });
             }
-            None => job.provide(filter(&seen, &near)),
+            None => {
+                let (less, noisy) = filter(&seen, &near);
+                job.provide(less, noisy);
+            }
         }
         match &self.flow {
             Some(f) => f.add(job.clone(), rank(&job.plan)),

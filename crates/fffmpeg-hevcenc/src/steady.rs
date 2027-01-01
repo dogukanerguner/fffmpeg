@@ -238,9 +238,51 @@ fn fetch<P: Px>(
     true
 }
 
+/// How much noise there is: the mean squared difference of blocks to where they come from, as it is in the
+/// calmer ones of a few of them.
+fn noise<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], coarse: &[Vec<Mv>], tiny: &Tiny, depth: u32) -> f32 {
+    const EVERY: usize = 5;
+    let luma = &cur.planes[0];
+    let Some(i) = (0..others.len()).min_by_key(|i| others[*i].0.abs()) else { return 0.0 };
+    let rows: Vec<usize> = (EVERY / 2 * N..(luma.h + 1).saturating_sub(N)).step_by(EVERY * N).collect();
+    let of = |y: usize| {
+        let mut block = [P::default(); N * N];
+        let xs = (y / N % 3 * N..(luma.w + 1).saturating_sub(N)).step_by(EVERY * N);
+        xs.map(|x| {
+            let c = coarse[i].get(y / 32 * (tiny.w / 8) + (x / 32).min((tiny.w / 8).max(1) - 1)).copied();
+            search(luma, &others[i].1.planes[0], (x, y), &[[0; 2], c.unwrap_or_default()], depth, &mut block).1
+        })
+        .filter(|e| *e < f32::MAX)
+        .collect::<Vec<f32>>()
+    };
+    let mut errors: Vec<f32> = rows.into_par_iter().flat_map_iter(of).collect();
+    if errors.is_empty() {
+        return 0.0;
+    }
+    let n = errors.len();
+    let mut at = |i: usize| *errors.select_nth_unstable_by(i, |a, b| a.total_cmp(b)).1;
+    let (calm, busy) = (at(n / 4), at(n * 3 / 4));
+    // (what moves in ways that are not found differs here and there, noise everywhere)
+    calm * ((calm / busy.max(1e-3) - 0.3) * 8.0).clamp(0.0, 1.0)
+}
+
+/// Squared differences of noise that does not matter, and that is part of what is seen.
+const NOISE: [f32; 2] = [1.5, 4.0];
+
+/// From 0 to 1: none that matters, and so much that it is part of what is seen. It should stay then.
+fn noisy(noise: f32) -> f32 {
+    ((noise - NOISE[0]) / (NOISE[1] - NOISE[0])).clamp(0.0, 1.0)
+}
+
 /// The picture `cur` with less noise. `others`: pictures near it with their distance; `qp`: what it is going
 /// to be coded with; `strength`: about 1.
-pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, strength: f32, depth: u32) -> Planes<P> {
+pub fn steady<P: Px>(
+    cur: &Planes<P>,
+    others: &[(i64, &Planes<P>)],
+    qp: f32,
+    strength: f32,
+    depth: u32,
+) -> (Planes<P>, f32) {
     let luma = &cur.planes[0];
     let count = cur.planes.len();
     let sub = if count > 1 { ((luma.w / cur.planes[1].w).ilog2(), (luma.h / cur.planes[1].h).ilog2()) } else { (0, 0) };
@@ -248,6 +290,8 @@ pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, str
     let tiny = Tiny::new(luma, depth);
     let coarse: Vec<Vec<Mv>> = others.iter().map(|o| coarse(&tiny, &Tiny::new(&o.1.planes[0], depth))).collect();
     let cols = luma.w.div_ceil(N);
+    let noisy = noisy(noise(cur, others, &coarse, &tiny, depth));
+    let strength = strength * (1.0 - noisy);
     // differences above this are structure, not noise
     let sigma = [0.75 * (qp - 10.0).clamp(0.0, 30.0), 7.5];
     let up = (1u32 << (depth - 8)) as f32;
@@ -296,7 +340,7 @@ pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, str
             }
         }
     });
-    out
+    (out, noisy)
 }
 
 #[cfg(test)]
@@ -325,28 +369,41 @@ mod tests {
         let clean = |t: i32| {
             move |x: i32, y: i32| 128 + (50.0 * (((x + 3 * t) as f32 / 9.0).sin() * (y as f32 / 7.0).cos())) as i32
         };
-        let of = |t: i32| picture(144, 80, &|x, y| clean(t)(x, y) + noise(x, y, t));
+        let of = |t: i32| picture(144, 80, &|x, y| clean(t)(x, y) + noise(x, y, t) / 4);
         let (p, others) = (of(5), [3, 4, 6, 7].map(|t| (t as i64 - 5, of(t))));
         let others: Vec<_> = others.iter().map(|(d, p)| (*d, p)).collect();
         let error = |p: &Planes<u8>| -> i32 {
             let of = |(x, y): (i32, i32)| (p.planes[0].row_at(x, y) - clean(5)(x, y)).pow(2);
             (16..64).flat_map(|y| (16..128).map(move |x| (x, y))).map(of).sum()
         };
-        let out = steady(&p, &others, 32.0, 1.0, 8);
+        let (out, noisy) = steady(&p, &others, 32.0, 1.0, 8);
+        assert_eq!(noisy, 0.0);
         assert!(error(&out) * 2 < error(&p), "{} {}", error(&out), error(&p));
         // another scene leaves the picture as it is
         let other = picture(144, 80, &|x, y| (x * 37 + y * 91) % 256);
-        let out = steady(&p, &[(-1, &other)], 22.0, 1.0, 8);
+        let out = steady(&p, &[(-1, &other)], 22.0, 1.0, 8).0;
         let change = (0..80)
             .map(|y| (0..144).map(|x| (out.planes[0].row_at(x, y) - p.planes[0].row_at(x, y)).abs()).sum::<i32>());
         assert!(change.sum::<i32>() < 144 * 80, "changed");
+    }
+
+    /// Noise that is seen is part of the picture.
+    #[test]
+    fn strong_noise_stays() {
+        let of = |t: i32| picture(144, 80, &|x, y| 100 + x / 2 + noise(x, y, t));
+        let (p, before, after) = (of(5), of(4), of(6));
+        let (out, noisy) = steady(&p, &[(-1, &before), (1, &after)], 32.0, 1.0, 8);
+        assert_eq!(noisy, 1.0);
+        for y in 0..80 {
+            assert!((0..144).all(|x| out.planes[0].row_at(x, y) == p.planes[0].row_at(x, y)));
+        }
     }
 
     #[test]
     fn any_size() {
         for (w, h) in [(8, 8), (16, 8), (24, 40), (72, 56)] {
             let p = picture(w, h, &|x, y| x * 5 + y * 3);
-            let out = steady(&p, &[(-1, &p), (1, &p)], 30.0, 1.0, 8);
+            let out = steady(&p, &[(-1, &p), (1, &p)], 30.0, 1.0, 8).0;
             for y in 0..h as i32 {
                 assert!((0..w as i32).all(|x| out.planes[0].row_at(x, y) == p.planes[0].row_at(x, y)));
             }

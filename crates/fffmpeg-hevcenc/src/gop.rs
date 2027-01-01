@@ -5,6 +5,7 @@ use crate::config::{Params, Rate};
 use crate::fmath;
 use crate::look::{self, Est, Small};
 use crate::plan::Kind;
+use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -22,6 +23,8 @@ pub struct Waiting {
     pub next: Option<Arc<Est>>,
     /// Predicted from others, by their display numbers (-1: none).
     ests: Vec<([i64; 2], Arc<Est>)>,
+    /// The same, but nobody has asked for them yet: that they are known must not change anything.
+    spare: Vec<([i64; 2], Arc<Est>)>,
     /// Somebody wants a key picture here.
     pub key: bool,
 }
@@ -116,7 +119,7 @@ impl Decider {
         let small = Arc::new(small);
         let next = self.last.take().map(|(prev, est)| Arc::new(look::predict_next(&small, &prev, est.as_deref())));
         self.last = Some((small.clone(), next.clone()));
-        self.queue.push_back(Waiting { small, next, ests: Vec::new(), key });
+        self.queue.push_back(Waiting { small, next, ests: Vec::new(), spare: Vec::new(), key });
     }
 
     fn display(&self, k: i32) -> i64 {
@@ -158,21 +161,55 @@ impl Decider {
         next.other && next.cost as f64 >= (1.0 - bias) * w.small.intra_sum as f64
     }
 
-    /// Picture `k` predicted from `l` and, if there is one, `r`.
-    fn est(&mut self, k: i32, l: i32, r: Option<i32>) -> Arc<Est> {
+    fn key_of(&self, l: i32, r: Option<i32>) -> [i64; 2] {
+        [self.display(l), r.map_or(-1, |r| self.display(r))]
+    }
+
+    /// [`Decider::est`], if it was asked for before.
+    fn known(&self, k: i32, l: i32, r: Option<i32>) -> Option<&Arc<Est>> {
         let w = &self.queue[k as usize];
-        if r.is_none() && l == k - 1 {
-            if let Some(n) = &w.next {
-                return n.clone();
-            }
-        }
-        let key = [self.display(l), r.map_or(-1, |r| self.display(r))];
-        if let Some((_, e)) = w.ests.iter().find(|(k, _)| *k == key) {
+        let next = w.next.as_ref().filter(|_| r.is_none() && l == k - 1);
+        let key = self.key_of(l, r);
+        next.or_else(|| w.ests.iter().find(|(k, _)| *k == key).map(|(_, e)| e))
+    }
+
+    fn make(&self, k: i32, l: i32, r: Option<i32>) -> Arc<Est> {
+        let w = &self.queue[k as usize];
+        let key = self.key_of(l, r);
+        if let Some((_, e)) = w.spare.iter().find(|(k, _)| *k == key) {
             return e.clone();
         }
         let hint = w.next.as_ref().map(|n| (&**n, [k - l, r.map_or(0, |r| k - r)]));
         let (r0, r1) = (self.small(l), r.map(|r| self.small(r)));
-        let e = Arc::new(look::predict(&w.small, &r0, r1.as_deref(), hint));
+        Arc::new(look::predict(&w.small, &r0, r1.as_deref(), hint))
+    }
+
+    /// Makes several at the same time that will be asked for, or may be.
+    fn prepare(&mut self, wanted: &[(i32, i32, Option<i32>)]) {
+        let new: Vec<_> = wanted.iter().filter(|w| self.known(w.0, w.1, w.2).is_none()).collect();
+        let made = new.into_par_iter().map(|w| (w.0, self.key_of(w.1, w.2), self.make(w.0, w.1, w.2)));
+        for (k, key, e) in made.collect::<Vec<_>>() {
+            self.queue[k as usize].spare.push((key, e));
+        }
+    }
+
+    /// What [`Decider::joined`] asks for.
+    fn asked(l: i32, n: i32, out: &mut Vec<(i32, i32, Option<i32>)>) {
+        if n < 2 {
+            return;
+        }
+        let (mid, end) = (l + n / 2, l + n);
+        Self::asked(l, n / 2, out);
+        Self::asked(mid, n / 2, out);
+        out.extend([(mid, l, None), (end, mid, None), (end, l, None), (mid, l, Some(end))]);
+    }
+
+    /// Picture `k` predicted from `l` and, if there is one, `r`.
+    fn est(&mut self, k: i32, l: i32, r: Option<i32>) -> Arc<Est> {
+        if let Some(e) = self.known(k, l, r) {
+            return e.clone();
+        }
+        let (key, e) = (self.key_of(l, r), self.make(k, l, r));
         self.queue[k as usize].ests.push((key, e.clone()));
         e
     }
@@ -210,6 +247,12 @@ impl Decider {
         }
         let whole = 1 << most.ilog2();
         let mut n = whole;
+        // (most often a group is as long as the one before)
+        let mut asked = Vec::new();
+        Self::asked(-1, 1 << self.run.clamp(1, whole).ilog2(), &mut asked);
+        asked.sort_unstable();
+        asked.dedup();
+        self.prepare(&asked);
         while n > 1 && !self.joined(-1, n as i32) {
             n /= 2;
         }
@@ -276,6 +319,11 @@ impl Decider {
         }
         let trees = self.trees(&places, kind);
         let ahead = self.p.wants_ahead().then(|| self.ahead(&places, kind));
+
+        let first = if kind.intra() { None } else { Some((last, -1, None)) };
+        let wanted: Vec<_> =
+            first.into_iter().chain(places[1..].iter().map(|p| (p.at, p.left, Some(p.right)))).collect();
+        self.prepare(&wanted);
 
         let depth = depth_of(n);
         let mut out = Vec::new();
@@ -393,6 +441,8 @@ impl Decider {
         while anchors[anchors.len() - 1] < end {
             anchors.push((anchors[anchors.len() - 1] + run).min(end));
         }
+        let steps: Vec<_> = anchors.windows(2).map(|w| (w[1] as i32, w[0] as i32, None)).collect();
+        self.prepare(&steps);
         // from the last group to this one
         let mut taken = vec![0f32; n];
         for w in anchors.windows(2).rev() {

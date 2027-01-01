@@ -395,7 +395,7 @@ pub fn effort(preset: usize) -> Effort {
     let slow = n > 5;
     Effort {
         max_merge: [2, 2, 3, 3, 3, 5, 5, 5, 5, 5][n],
-        merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][n],
+        merges: [2, 2, 2, 2, 2, 2, 3, 3, 4, 5][n],
         tries: [1, 1, 1, 1, 1, 1, 4, 5, 6, 8][n],
         halves: [7, 7, 6, 5, 5, 3, 3, 3, 3, 3][n],
         quarters: [7, 7, 7, 7, 7, 7, 4, 4, 4, 4][n],
@@ -419,13 +419,20 @@ pub fn effort(preset: usize) -> Effort {
         },
         same_refs: !slow && m.same_refs,
         finer_refs: if slow { 1.3 } else { m.finer_refs },
-        worth: m.worth.map(|p| {
-            // (the odds have to be better by so much)
-            let odds = p / (1.0 - p) * [16.0, 6.0, 3.5, 2.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
-            odds / (1.0 + odds)
-        }),
+        worth: match n {
+            0 => [0.85, 0.99, 0.85, 0.7, 0.74, 0.1, 0.9, 0.2],
+            1 => [0.85, 0.97, 0.9, 0.6, 0.5, 0.08, 0.8, 0.1],
+            2 => [0.8, 0.95, 0.85, 0.6, 0.4, 0.05, 0.85, 0.1],
+            _ => m.worth.map(|p| {
+                // (the odds have to be better by so much)
+                let odds = p / (1.0 - p) * [16.0, 6.0, 3.5, 2.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
+                odds / (1.0 + odds)
+            }),
+        },
         plain: n == 9,
-        heavy: if slow { f64::MAX } else { m.heavy },
+        // (where little is tried, it is tried everywhere)
+        heavy: if slow || n < 5 { f64::MAX } else { m.heavy },
+        means: if n < 3 { 0.0 } else { m.means },
         quarters_near: if slow { 1.5 } else { m.quarters_near },
         both_near: if slow { 1.3 } else { m.both_near },
         stripes: if n < 4 { 32 } else { 128 },
@@ -1027,6 +1034,7 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     if p.lookahead == 0 {
         p.tree = false;
     }
+    p.behind = (p.lookahead / 4).min(8);
     let asked_for = g.refs as usize > p.refs;
     p.refs = g.refs as usize;
     p.pictures = pictures(s.coded(), g.level, p, asked_for);

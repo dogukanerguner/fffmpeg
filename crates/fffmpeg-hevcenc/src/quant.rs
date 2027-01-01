@@ -68,6 +68,9 @@ pub struct Block {
     /// What it is worth in bits to keep a step of what a coefficient says (not of the first one): texture
     /// that is there, where errors alone would rather have none.
     pub keep: f32,
+    /// How much more than others the errors of the lowest frequencies count, those of means over 8x8 and more:
+    /// in smooth areas they are seen.
+    pub mean: f32,
 }
 
 impl Block {
@@ -274,6 +277,8 @@ fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
             let u = c[p].unsigned_abs() as f32 * to_steps;
             // against a level of 0: (u - l)^2 - u^2
             let keep = if at + k == 0 { 0.0 } else { b.keep };
+            let low = i == 0 && b.mean > 0.0 && (inside[k] as usize >> 2).max(inside[k] as usize & 3) < n / 8;
+            let weight = if low { weight * (1.0 + b.mean) } else { weight };
             let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight - keep * u.min(l as f32);
             let one = |l: u32| gain(l) + run.price(l, g1, g2);
             let (mut best, mut l) = (one(most), most);

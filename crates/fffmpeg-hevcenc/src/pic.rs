@@ -110,6 +110,17 @@ impl<P: Px> Planes<P> {
         Planes { planes: (0..count).map(of).collect() }
     }
 
+    /// What is seen of a picture that was taken by [`Planes::load`], with the size of the picture `like`.
+    pub fn view<'a>(&'a self, like: &View<P>) -> View<'a, P> {
+        let mut v = View { planes: [&[]; 3], stride: [0; 3], ..*like };
+        for (c, p) in self.planes.iter().enumerate() {
+            // SAFETY: the coded size, which is inside; nobody writes to it while it is borrowed.
+            v.planes[c] = unsafe { std::slice::from_raw_parts(p.at(0, 0), (p.h - 1) * p.stride + p.w) };
+            v.stride[c] = p.stride;
+        }
+        v
+    }
+
     /// Takes a picture; the last column and row are repeated up to the coded size.
     pub fn load(&mut self, v: &View<P>) {
         for (c, p) in self.planes.iter().enumerate() {

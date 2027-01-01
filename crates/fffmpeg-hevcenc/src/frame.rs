@@ -13,7 +13,7 @@ use crate::plan::Plan;
 use crate::rate::Watch;
 use crate::search::{Above, Effort, Searcher, Shot, Source};
 use crate::syntax::{settle_qp, tree_block, Sao, Tools};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A finished picture, which others may be predicted from.
@@ -29,6 +29,9 @@ pub struct Picture<P> {
     pub intra: bool,
     /// POCs of its references.
     pub refs: [[i32; MAX_REFS]; 2],
+    /// How much it is noise all over, from 0 to 1, as bits of a float: as the filter of anchors found, or as the
+    /// picture it is predicted from.
+    noisy: AtomicU32,
 }
 
 impl<P: Px> Picture<P> {
@@ -43,6 +46,7 @@ impl<P: Px> Picture<P> {
             poc: 0,
             intra: true,
             refs: [[0; MAX_REFS]; 2],
+            noisy: AtomicU32::new(0),
         }
     }
 }
@@ -200,6 +204,7 @@ impl<P: Px> Job<P> {
             out.halves = (0..3).map(|_| Plane::new(w, h, BORDER)).collect();
         }
         out.finished = AtomicUsize::new(0);
+        out.noisy = AtomicU32::new(0);
         out.display = plan.display;
         out.refs = [0, 1].map(|l| std::array::from_fn(|i| slice.refs[l].get(i).copied().unwrap_or(0)));
         (out.poc, out.intra) = (slice.poc, !tools.inter);
@@ -251,8 +256,10 @@ impl<P: Px> Job<P> {
         }
     }
 
-    /// Gives the picture to be coded: what came in, or that with less noise. Nothing begins before.
-    pub fn provide(&self, src: Arc<Planes<P>>) {
+    /// Gives the picture to be coded: what came in, or that with less noise, and how much it is noise, if that
+    /// is known. Nothing begins before.
+    pub fn provide(&self, src: Arc<Planes<P>>, noisy: f32) {
+        self.out.noisy.store(noisy.to_bits(), Ordering::Release);
         let _ = self.src.set(src);
     }
 
@@ -286,6 +293,18 @@ impl<P: Px> Job<P> {
         let kind = self.kind();
         let qp = self.plan.qp as f64;
         self.tune.lambda[kind] * crate::fmath::exp2((qp - 12.0) / 3.0) * 4f64.powi(self.stream.depth as i32 - 8)
+    }
+
+    /// How much of the picture is noise. (Once a row may begin, its references know that of theirs.)
+    fn noisy(&self) -> f32 {
+        let of = |p: &Picture<P>| f32::from_bits(p.noisy.load(Ordering::Acquire));
+        match self.refs[0].first() {
+            Some(r) if self.plan.steady == 0.0 => {
+                self.out.noisy.store(of(r).to_bits(), Ordering::Release);
+                of(r)
+            }
+            _ => of(&self.out),
+        }
     }
 
     fn shot(&self) -> Shot<'_, P> {
@@ -345,6 +364,8 @@ impl<P: Px> Job<P> {
                 [e, e.hurried()]
             },
             noise: self.tune.noise,
+            noisy: self.noisy(),
+            means: if self.kind() < 2 && self.tune.psy[0] > 0.0 { self.effort.means } else { 0.0 },
             psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
         }
     }
