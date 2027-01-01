@@ -292,6 +292,10 @@ impl Decider {
                 break;
             }
         }
+        // (Measured: the steps of a gradient move on, and pictures far apart predict it badly.)
+        if self.p.calm_qp.is_some() && self.queue[0].low.as_ref().is_some_and(|l| l.gradient > 0.5) {
+            max_b = max_b.min(2);
+        }
         let mut nb = max_b;
         if self.p.b_adapt && max_b > 0 {
             if let Some(anchor) = self.anchor_low.clone() {

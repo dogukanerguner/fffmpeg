@@ -832,7 +832,7 @@ impl<'a> MbEnc<'a> {
             }
         }
         let mut range = p.me_range;
-        if self.light && self.smooth && part == PART_16X16 && p.soft_range > 0 {
+        if self.light && self.smooth && f.gradient > 0.0 && part == PART_16X16 && p.soft_range > 0 {
             // The steps of a gradient go far for little: the same level is many samples away.
             (wide, range) = (0, p.soft_range);
         }
@@ -1162,7 +1162,10 @@ impl<'a> MbEnc<'a> {
         };
         // (In an I picture there is no other way.)
         let harm = if is_intra(md.class) && f.slice_type != SLICE_I { self.deblock_harm() } else { 0 };
-        let d = d + harm;
+        let mut d = d + harm;
+        if (d as u64) << 8 <= self.enough && d > 0 {
+            d += self.blotches();
+        }
         if (d as u64) << 8 > self.enough {
             return (d as u64) << 8;
         }
@@ -1437,8 +1440,13 @@ impl<'a> MbEnc<'a> {
                 // from picture to picture: another vector or intra prediction is rid of them for a few
                 // bits. Not so where the source is as rough as the error.
                 let bits = p.soft_bits as u64 * self.lambda2 as u64;
+                // (A higher bound outside gradients: errors of the mean count on top there, too. Measured.)
+                let bits = if self.f.gradient > 0.0 { bits } else { bits * 5 / 4 };
                 let worth = |s: &Self, e: u64| e > bits && e > s.roughness() as u64 * 24;
+                // (Of the two tests the cheap one first.)
                 self.light = worth(self, ssd as u64 * 16);
+                let ssd = if self.light || !self.steps || ssd == 0 { ssd } else { ssd + self.blotch(0) };
+                self.light = self.light || worth(self, ssd as u64 * 16);
                 if self.light || !self.skips_chroma(m) {
                     return None;
                 }
@@ -1447,6 +1455,7 @@ impl<'a> MbEnc<'a> {
                     pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, p.mb_cw, p.mb_ch)
                         + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, p.mb_cw, p.mb_ch)
                 };
+                let chroma = chroma + if self.steps && chroma > 0 { self.blotch(1) + self.blotch(2) } else { 0 };
                 self.light = worth(self, ssd as u64 * 16 + chroma as u64 * 8);
                 return (!self.light).then_some(0);
             }
@@ -1457,6 +1466,48 @@ impl<'a> MbEnc<'a> {
             }
         }
         self.skips_chroma(m).then_some(beat)
+    }
+
+    /// What [`Self::blotch`] finds in all planes of a macroblock that could show steps.
+    fn blotches(&self) -> u32 {
+        if self.steps {
+            (0..3).map(|pl| self.blotch(pl)).sum()
+        } else {
+            0
+        }
+    }
+
+    /// The part of the squared error in plane `pl` that is an error of the mean of 8x8 samples, times
+    /// how much more than its share it counts: in smooth areas it is what is seen, as blocks and
+    /// steps, and the pictures predicted from this one inherit it.
+    #[inline(never)]
+    fn blotch(&self, pl: usize) -> u32 {
+        let f = self.f;
+        let (w, h, ss, rs) = match pl {
+            0 => (16, 16, self.ss, self.rs),
+            _ => (f.p.mb_cw, f.p.mb_ch, self.ssc, self.rsc),
+        };
+        let mut sum = 0u64;
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                let mut e = [0i16; 8];
+                // (Every other row tells as much.)
+                for y in [y, y + 2, y + 4, y + 6] {
+                    // SAFETY: the macroblock is inside both planes.
+                    let (a, b) = unsafe {
+                        let a = self.src[pl].add(y * ss + x) as *const [Px; 8];
+                        (&*a, &*(self.rec[pl].add(y * rs + x) as *const [Px; 8]))
+                    };
+                    for ((e, &a), &b) in e.iter_mut().zip(a).zip(b) {
+                        *e += a as i16 - b as i16;
+                    }
+                }
+                let e: i32 = e.iter().map(|&e| e as i32).sum();
+                sum += (e as i64 * e as i64) as u64;
+            }
+        }
+        let sum = sum / 16;
+        (sum as f32 * (0.75 + 2.0 * f.gradient)) as u32
     }
 
     /// The squared differences between neighbouring samples of the macroblock.

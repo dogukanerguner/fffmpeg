@@ -233,6 +233,18 @@ impl crate::lookahead::Source for Picture {
         // SAFETY: the block is inside the plane.
         unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * h) as isize), p.stride, n, h) }
     }
+
+    fn rough(&self, mbx: usize, mby: usize) -> u32 {
+        let (p, s) = (&self.y, self.y.stride);
+        assert!((mbx + 1) * 16 <= p.w && (mby + 1) * 16 <= p.h);
+        // SAFETY: the blocks are inside the macroblock, which is inside the plane.
+        unsafe {
+            let a = p.at((mbx * 16) as isize, (mby * 16) as isize);
+            // (Every other row tells as much.)
+            let side = pixel::ssd(a, 2 * s, a.add(1), 2 * s, 8, 8) + pixel::ssd(a.add(7), 2 * s, a.add(8), 2 * s, 8, 8);
+            2 * (pixel::ssd(a, 2 * s, a.add(s), 2 * s, 16, 8) + side)
+        }
+    }
 }
 
 /// `to` becomes the weighted copy of `from`, a plane of the same size, with its padding.

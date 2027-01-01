@@ -16,6 +16,10 @@
   the dither of gradients no finer ones than it is worth; `veryfast` and `faster` weigh the coefficients of noise. Streams differ from those of 1.2.0 from `superfast` on. What remains: [command line](docs/COMMAND-LINE.md).
 - **libfffh264 on soft gradients that move**: errors of one level no longer add up from picture to picture. Five new gradient clips needed 30 % more bits than libx264 with `medium` by PSNR and now need 15 % fewer
   (SSIM: 23 % more, now 18 % fewer); with `slow` it was 24 % more and is 12 % fewer. Over a wider range of CRF values the gain is smaller: 10 % and 6 % fewer. Gradients that turn around a centre can still need more (one clip: 18 % by PSNR, 21 % by SSIM).
+- **libfffh264: gradients at the same CRF** look as from libx264. They had been much smaller and worse: with `medium` at CRF 18–28 53 % fewer bytes and 3.4 dB less PSNR (14 clips).
+  A picture that is a gradient without dither is now recognised and coded finer from `veryfast` on, with two B pictures in a row at most: 0.2 dB below libx264 with 10 % fewer bytes, 8 % fewer bits at equal PSNR. Six new clips: 0.3 dB, 10 % and 6 %;
+  the worst is a circular gradient that turns, 1.1 dB below with 28 % more bytes. Coding such clips takes 1.9 times the instructions with `medium` and 1.5 times with `faster`, other video about 1 % more or less in the mean.
+  In all video errors of the mean of an 8x8 block count more in smooth areas: over 16x16 samples they are about 10 % lower (`medium`, films and other clips), at 0.2 % more bits or none. Faint dithered backgrounds in films still show larger steps than from libx264.
 - libfffh264: a **hard edge** three samples in front of an intra macroblock in a P or B picture lost up to 55 levels to the deblocking filter, in every picture of a still. Colour bars with a counter: 27 % fewer bits than libx264 at equal PSNR with `medium` (CRF 17–32), where it was 4 % fewer.
 
 ## 1.2.0 — 2026-12-31
