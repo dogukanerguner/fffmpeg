@@ -7,8 +7,8 @@ use crate::common::{
     YUVA10, YUVA12,
 };
 use fffmpeg_core::{
-    rational::rescale, ColorMatrix, ColorRange, Error, Filter, LinkInfo, Options, PixelFormat, Rational, Registry,
-    Result, VideoFrame,
+    rational::rescale, AlphaMode, ColorMatrix, ColorRange, Error, Filter, LinkInfo, Options, PixelFormat, Rational,
+    Registry, Result, VideoFrame,
 };
 
 fn planes_of(f: &VideoFrame) -> usize {
@@ -503,6 +503,7 @@ struct SetProps {
     primaries: Option<u8>,
     transfer: Option<u8>,
     chroma_loc: Option<u8>,
+    alpha: Option<AlphaMode>,
 }
 
 impl VideoFilter for SetProps {
@@ -519,6 +520,7 @@ impl VideoFilter for SetProps {
         if let Some(c) = self.chroma_loc {
             frame.chroma_loc = c;
         }
+        frame.alpha = self.alpha.unwrap_or(frame.alpha);
         out.push(frame);
         Ok(())
     }
@@ -610,7 +612,10 @@ const CHROMA_LOCATIONS: &[(&str, i64)] = &[
     ("bottomleft", 5),
     ("bottom", 6),
 ];
-const SETPARAMS: &[&str] = &["field_mode", "range", "color_primaries", "color_trc", "colorspace", "chroma_location"];
+const ALPHA_MODES: &[(&str, i64)] =
+    &[("auto", -1), ("unspecified", 0), ("unknown", 0), ("premultiplied", 1), ("straight", 2)];
+const SETPARAMS: &[&str] =
+    &["field_mode", "range", "color_primaries", "color_trc", "colorspace", "chroma_location", "alpha_mode"];
 
 fn make_setparams(o: &Options) -> Result<Box<dyn Filter>> {
     check_known("setparams", o, SETPARAMS)?;
@@ -631,6 +636,12 @@ fn make_setparams(o: &Options) -> Result<Box<dyn Filter>> {
         primaries: code("color_primaries", PRIMARIES)?,
         transfer: code("color_trc", TRANSFERS)?,
         chroma_loc: code("chroma_location", CHROMA_LOCATIONS)?,
+        alpha: match code("alpha_mode", ALPHA_MODES)? {
+            None => None,
+            Some(0) => Some(AlphaMode::Unspecified),
+            Some(1) => Some(AlphaMode::Premultiplied),
+            Some(_) => Some(AlphaMode::Straight),
+        },
     }))
 }
 

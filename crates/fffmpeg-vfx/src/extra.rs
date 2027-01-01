@@ -8,8 +8,8 @@ use crate::common::{
     YUV8, YUVA10, YUVA12, YUVA8,
 };
 use fffmpeg_core::{
-    rational::rescale_floor, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational,
-    Registry, Result, VideoFrame,
+    rational::rescale_floor, AlphaMode, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat,
+    Rational, Registry, Result, VideoFrame,
 };
 use std::collections::VecDeque;
 
@@ -326,11 +326,68 @@ fn make_rgbashift(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 // ---------------------------------------------------------------------------------------
-// premultiply (in place)
+// premultiply and unpremultiply (in place)
 // ---------------------------------------------------------------------------------------
 
+/// Multiplies the colours by the alpha plane, or divides them by it. As in ffmpeg the picture
+/// knows which of both it is, and is brought into the state that the filter starts from first.
 struct Premultiply {
     planes: i64,
+    divide: bool,
+}
+
+/// What the samples of plane `p` are measured from: black for luma, the centre for chroma.
+fn alpha_origin(frame: &VideoFrame, p: usize) -> i32 {
+    let depth = frame.format.desc().depth as u32;
+    match p {
+        _ if frame.format.is_rgb() => 0,
+        0 if frame.color.is_full() => 0,
+        0 => 16 << (depth - 8),
+        _ => 1 << (depth - 1),
+    }
+}
+
+fn multiply_by_alpha(frame: &mut VideoFrame, planes: i64) {
+    let depth = frame.format.desc().depth as u32;
+    let (half, max) = (1 << (depth - 1), peak(frame.format));
+    let (w, h) = (frame.width, frame.height);
+    let alpha = frame.planes[3].clone();
+    for p in (0..3).filter(|p| planes & (1 << p) != 0) {
+        let offset = alpha_origin(frame, p);
+        // Chroma is scaled without rounding.
+        let round = if offset == half { 0 } else { half };
+        by_depth!(frame.format, T => par_rows(&mut frame.planes[p], h, |y, row| {
+            for (d, al) in T::row_mut(row)[..w].iter_mut().zip(T::line(&alpha, y, w)) {
+                *d = T::put(((((d.get() - offset) * al.get() + round) >> depth) + offset).clamp(0, max));
+            }
+        }));
+    }
+    frame.alpha = AlphaMode::Premultiplied;
+}
+
+fn divide_by_alpha(frame: &mut VideoFrame, planes: i64) {
+    let depth = frame.format.desc().depth as u32;
+    let max = peak(frame.format);
+    let (w, h) = (frame.width, frame.height);
+    let alpha = frame.planes[3].clone();
+    for p in (0..3).filter(|p| planes & (1 << p) != 0) {
+        let offset = alpha_origin(frame, p);
+        let chroma = p > 0 && !frame.format.is_rgb();
+        by_depth!(frame.format, T => par_rows(&mut frame.planes[p], h, |y, row| {
+            for (d, al) in T::row_mut(row)[..w].iter_mut().zip(T::line(&alpha, y, w)) {
+                let a = al.get();
+                // (nothing to divide by, and nothing to do)
+                if a == 0 || a == max {
+                    continue;
+                }
+                let v = d.get() - offset;
+                let v = ((if chroma { v } else { v.max(0) } * max) / a + offset).min(max);
+                // (chroma far outside its alpha: with 8 bits ffmpeg lets it wrap around)
+                *d = T::put(if depth == 8 { v & 255 } else { v.max(0) });
+            }
+        }));
+    }
+    frame.alpha = AlphaMode::Straight;
 }
 
 impl VideoFilter for Premultiply {
@@ -347,49 +404,37 @@ impl VideoFilter for Premultiply {
         if planes_of(&frame) < 4 {
             return Err(Error::invalid("premultiply: the input has no alpha plane"));
         }
-        let rgb = frame.format.is_rgb();
-        let depth = frame.format.desc().depth as u32;
-        let (unit, half, max) = (1 << (depth - 8), 1 << (depth - 1), peak(frame.format));
-        let full = rgb || frame.color.is_full();
-        let (w, h) = (frame.width, frame.height);
-        let alpha = frame.planes[3].clone();
-        for p in 0..3 {
-            if self.planes & (1 << p) == 0 {
-                continue;
-            }
-            // Luma scales around black, chroma around its centre.
-            let offset: i32 = match (rgb, p) {
-                (true, _) => 0,
-                (false, 0) => {
-                    if full {
-                        0
-                    } else {
-                        16 * unit
-                    }
-                }
-                _ => half,
-            };
-            // Chroma is scaled without rounding.
-            let round = if offset == half { 0 } else { half };
-            by_depth!(frame.format, T => par_rows(&mut frame.planes[p], h, |y, row| {
-                for (d, al) in T::row_mut(row)[..w].iter_mut().zip(T::line(&alpha, y, w)) {
-                    *d = T::put(((((d.get() - offset) * al.get() + round) >> depth) + offset).clamp(0, max));
-                }
-            }));
+        match (self.divide, frame.alpha) {
+            (true, AlphaMode::Straight) => multiply_by_alpha(&mut frame, 15),
+            (false, AlphaMode::Premultiplied) => divide_by_alpha(&mut frame, 15),
+            _ => {}
+        }
+        if self.divide {
+            divide_by_alpha(&mut frame, self.planes);
+        } else {
+            multiply_by_alpha(&mut frame, self.planes);
         }
         out.push(frame);
         Ok(())
     }
 }
 
-fn make_premultiply(o: &Options) -> Result<Box<dyn Filter>> {
-    check_known("premultiply", o, &["planes", "inplace"])?;
+fn make_alpha_filter(name: &str, divide: bool, o: &Options) -> Result<Box<dyn Filter>> {
+    check_known(name, o, &["planes", "inplace"])?;
     if !opt_bool(o, &["inplace"], false)? {
-        return Err(Error::unsupported(
-            "premultiply: only inplace=1 (alpha taken from the same stream) is supported; the two-input form is not",
-        ));
+        return Err(Error::unsupported(format!(
+            "{name}: only inplace=1 (alpha taken from the same stream) is supported; the two-input form is not"
+        )));
     }
-    Ok(wrap(Premultiply { planes: opt_i64_range(o, &["planes"], 15, 0, 15)? }))
+    Ok(wrap(Premultiply { planes: opt_i64_range(o, &["planes"], 15, 0, 15)?, divide }))
+}
+
+fn make_premultiply(o: &Options) -> Result<Box<dyn Filter>> {
+    make_alpha_filter("premultiply", false, o)
+}
+
+fn make_unpremultiply(o: &Options) -> Result<Box<dyn Filter>> {
+    make_alpha_filter("unpremultiply", true, o)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1080,6 +1125,13 @@ pub fn register(reg: &mut Registry) {
         &["planes", "inplace"],
         make_premultiply,
     );
+    add(
+        reg,
+        "unpremultiply",
+        "UnPreMultiply first stream with its own alpha (inplace=1).",
+        &["planes", "inplace"],
+        make_unpremultiply,
+    );
     add_sig(
         reg,
         "maskedmerge",
@@ -1197,8 +1249,20 @@ mod tests {
         if !differs_before_8("premultiply") {
             exact("premultiply", "inplace=1", PixelFormat::Gbrap);
             exact("premultiply", "inplace=1", PixelFormat::Yuva444p);
+            // (deeper formats, and pictures without a mark: tests/compat/corpus-r6.txt)
+            for format in [PixelFormat::Gbrap, PixelFormat::Yuva444p] {
+                let frames = clip(format, 46, 34, 7);
+                let once = run_ok("premultiply", "inplace=1", frames.clone());
+                for args in ["inplace=1", "inplace=1:planes=5"] {
+                    let vf = format!("premultiply=inplace=1,unpremultiply={args}");
+                    let Some(theirs) = ffmpeg_vf(&vf, &frames) else { continue };
+                    let ours = run_ok("unpremultiply", args, once.clone());
+                    assert!(min_psnr(&ours, &theirs).is_infinite(), "{vf} on {format}");
+                }
+            }
         }
         assert!(registry().make_filter("premultiply", "").is_err());
+        assert!(registry().make_filter("unpremultiply", "").is_err());
     }
 
     #[test]

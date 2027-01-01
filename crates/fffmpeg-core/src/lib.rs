@@ -36,7 +36,7 @@ pub mod traits;
 
 pub use codec_id::{CodecId, MediaType};
 pub use error::{Error, Result};
-pub use frame::{AudioFrame, Frame, PictureType, Plane, VideoFrame};
+pub use frame::{AlphaMode, AudioFrame, Frame, PictureType, Plane, VideoFrame};
 pub use io::{Input, Output};
 pub use options::{Metadata, Options};
 pub use orientation::Orientation;

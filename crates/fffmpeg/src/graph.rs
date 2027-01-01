@@ -1982,9 +1982,15 @@ impl Graph {
     }
 
     /// Feed one frame into graph input `i`.
-    pub fn push(&mut self, i: usize, frame: Frame) -> Result<()> {
+    pub fn push(&mut self, i: usize, mut frame: Frame) -> Result<()> {
         if self.inputs[i].eof {
             return Ok(());
+        }
+        // (a file with transparency has its colours as they are)
+        if let Frame::Video(v) = &mut frame {
+            if v.alpha == fffmpeg_core::AlphaMode::Unspecified && v.format.has_alpha() {
+                v.alpha = fffmpeg_core::AlphaMode::Straight;
+            }
         }
         let t = self.inputs[i].target;
         // filters that outlived their own inputs keep up with the inputs still running

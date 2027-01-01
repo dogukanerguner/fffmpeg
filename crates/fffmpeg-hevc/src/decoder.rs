@@ -404,6 +404,7 @@ impl HevcDecoder {
 
     fn frame(&self, s: &Sps, key: bool) -> VideoFrame {
         VideoFrame {
+            alpha: Default::default(),
             format: format_of(s),
             width: s.width - s.crop[0] - s.crop[1],
             height: s.height - s.crop[2] - s.crop[3],

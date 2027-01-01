@@ -900,6 +900,7 @@ impl<'a> Dec<'a> {
             ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt601, ..ColorInfo::UNSPECIFIED }
         };
         Ok(VideoFrame {
+            alpha: Default::default(),
             format,
             width: w,
             height: h,

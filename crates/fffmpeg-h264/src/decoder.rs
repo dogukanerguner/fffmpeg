@@ -1625,6 +1625,7 @@ impl H264Decoder {
         }
         let (w, h) = (p.mb_w * 16 - p.crop[0] - p.crop[1], p.mb_h * 16 - p.crop[2] - p.crop[3]);
         let mut frame = VideoFrame {
+            alpha: Default::default(),
             format: pixel_format(p.format),
             width: w,
             height: h,

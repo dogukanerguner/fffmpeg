@@ -615,3 +615,12 @@ ffmpeg -y -v error -i $IN/audio.wav -t 1 -c:a tta o.mka
 
 @r6-tta-mka-in [audio] exact:o.wav
 ffmpeg -y -v error -i $IN/audio.wav -t 2 -c:a tta a.mka; ffmpeg -y -v error -i a.mka o.wav
+
+@r6-unpremultiply-8 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='X',unpremultiply=inplace=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-unpremultiply-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p10le,format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='4*X',unpremultiply=inplace=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-unpremultiply-blur [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255-X',format=gbrap,premultiply=inplace=1,tmix=frames=2,select='not(mod(n-1\,2))',unpremultiply=inplace=1,scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le" -frames:v 5 -an -c:v rawvideo o.nut

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Filter **`unpremultiply`** (`inplace=1`), and pictures know whether their colours are multiplied by alpha: `premultiply=inplace=1,tmix,...,unpremultiply=inplace=1` gives ffmpeg's samples in 8, 10 and 12 bits.
+  `setparams=alpha_mode=` sets the mark.
 - **libfffh264 on soft gradients that move**: errors of one level no longer add up from picture to picture. Five new gradient clips needed 30 % more bits than libx264 with `medium` by PSNR and now need 15 % fewer
   (SSIM: 23 % more, now 18 % fewer); with `slow` it was 24 % more and is 12 % fewer. Over a wider range of CRF values the gain is smaller: 10 % and 6 % fewer. Gradients that turn around a centre can still need more (one clip: 18 % by PSNR, 21 % by SSIM).
 - libfffh264: a **hard edge** three samples in front of an intra macroblock in a P or B picture lost up to 55 levels to the deblocking filter, in every picture of a still. Colour bars with a counter: 27 % fewer bits than libx264 at equal PSNR with `medium` (CRF 17–32), where it was 4 % fewer.

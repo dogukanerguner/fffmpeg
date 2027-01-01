@@ -62,6 +62,16 @@ pub enum PictureType {
     S,
 }
 
+/// What the colours of a picture with transparency are (ffmpeg's `alpha_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlphaMode {
+    /// Nobody said so: the filters take it for what they need.
+    #[default]
+    Unspecified,
+    Premultiplied,
+    Straight,
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub format: PixelFormat,
@@ -76,6 +86,8 @@ pub struct VideoFrame {
     pub key: bool,
     pub pict_type: PictureType,
     pub color: ColorInfo,
+    /// Whether the colours are multiplied by the alpha plane.
+    pub alpha: AlphaMode,
     /// Where the chroma samples sit: 0 unknown, 1 left, 2 center (ffmpeg's numbers).
     pub chroma_loc: u8,
     /// Field order of an interlaced frame: 0 progressive, 1 top field first, 2 bottom.
@@ -104,6 +116,7 @@ impl VideoFrame {
             })
             .collect();
         VideoFrame {
+            alpha: AlphaMode::Unspecified,
             format,
             width,
             height,
@@ -243,6 +256,7 @@ impl VideoFrame {
             self.metadata = src.metadata.clone();
         }
         self.color = src.color;
+        self.alpha = src.alpha;
     }
 
     /// Serialise as tightly packed planes (the rawvideo / yuv4mpeg layout).

@@ -76,6 +76,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Missing encoders that scripts ask for by name**: `libvpx` (VP8),
   `mpeg4`, `dnxhd`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
+* **`premultiply`, `unpremultiply`**: only `inplace=1`, not the form with two inputs. Where a YUV file with alpha goes to RGB in front of `unpremultiply`, ffmpeg multiplies by alpha before that
+  conversion and FFFmpeg after it: small differences.
 * **VP9 encoder** (`libfffvp9`, also as `libvpx-vp9`): no buffer model (`-maxrate`, `-minrate` and `-bufsize` only warn), no 4:2:2 or 4:4:4 (they are converted, with a warning), no 12 bits,
   no pictures of changing size, no noise filter for the hidden pictures, and nothing of its own for screen content. Of motion graphics at high CRF it keeps less structure in dark, flat areas than libvpx. On
   x86-64 neither it nor the decoder has vector code beyond what the compiler makes, and their speed there has not been measured.
