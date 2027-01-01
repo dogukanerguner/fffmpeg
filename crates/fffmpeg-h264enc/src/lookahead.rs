@@ -67,6 +67,8 @@ pub struct Est {
     pub global: [i16; 2],
     /// The luma weight the picture was predicted with.
     pub weight: Option<weight::Weight>,
+    /// Towards the picture before: it does not look like that one, see [`differs`].
+    pub other: bool,
 }
 
 #[inline(always)]
@@ -164,19 +166,24 @@ impl LowRes {
     }
 }
 
+/// Where macroblocks have nothing but a gradient or the dither of one, a single step up and down
+/// (`log2(variance + 1)`).
+const FLAT: f32 = 1.9;
+/// Slope and zero of [`aq_offset`].
+const AQ: [f32; 2] = [0.8, 6.4];
+
 /// QP offset of a macroblock at strength 1 by its energy, `log2(variance + 1)`: coarser where the
-/// picture is busy, finer where it is flat. Two exceptions (all values measured, on graphics and
-/// camera clips):
-/// - Below `FLAT` there is nothing but a gradient or the dither of one, a single step up and down,
-///   which costs more bits than it is worth: no finer than that.
-/// - Between there and `GRAIN` is faint texture (paper, film grain, soft light). It is lost at the
-///   QP of its variance, and structural similarity with it: finer by up to `BOOST`.
+/// picture is busy, finer where it is flat, but no finer than at `FLAT`: dither costs more bits than
+/// it is worth (values measured).
 fn aq_offset(energy: f32) -> f32 {
-    const FLAT: f32 = 1.9;
-    const GRAIN: f32 = 4.7;
-    const BOOST: f32 = 3.3;
-    let grain = (energy - FLAT).clamp(0.0, 1.0) * (GRAIN - energy).clamp(0.0, 1.0);
-    (0.8 * (energy.max(FLAT) - 6.4) - BOOST * grain).clamp(-12.0, 8.0)
+    (AQ[0] * (energy.max(FLAT) - AQ[1])).clamp(-12.0, 8.0)
+}
+
+/// How much of a macroblock with this [`aq_offset`] is faint texture (paper, soft light), from 0
+/// to 1. That is lost at the QP of its variance, and structural similarity with it.
+pub fn faint(offset: f32) -> f32 {
+    let energy = offset / AQ[0] + AQ[1];
+    (energy - FLAT).clamp(0.0, 1.0) * (4.7 - energy).clamp(0.0, 1.0)
 }
 
 /// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.
@@ -396,6 +403,27 @@ fn global_motion(cur: &LowRes, r: &Plane, est: &Est) -> Option<[i16; 2]> {
 /// [`estimate_p`] towards the picture before, with a search for motion that is out of
 /// reach of the block search when the result is poor.
 pub fn estimate_adjacent(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
+    let est = estimate_global(pool, cur, prev, prev_est);
+    Est { other: est.cost * 2 > cur.intra_sum && differs(&cur.plane, &prev.plane, cur.mb_w, cur.mb_h), ..est }
+}
+
+/// Has the mean of a good part of the macroblocks changed? Noise that is new in every picture makes
+/// prediction from another picture look as bad as at a scene cut, but the means stay.
+fn differs(a: &Plane, b: &Plane, mb_w: usize, mb_h: usize) -> bool {
+    let sum = |p: &Plane, x: usize, y: usize| -> i32 {
+        // SAFETY: the rows are inside the plane.
+        let row = |k: usize| unsafe {
+            std::slice::from_raw_parts(p.at(x as isize * 8, (y * 8 + k) as isize) as *const u8, 8)
+        };
+        (0..8).flat_map(row).map(|&v| v as i32).sum()
+    };
+    let changed =
+        (0..mb_w * mb_h).filter(|i| (sum(a, i % mb_w, i / mb_w) - sum(b, i % mb_w, i / mb_w)).abs() > 96).count();
+    changed as f32 > (mb_w * mb_h) as f32 * 0.1
+}
+
+/// [`estimate_adjacent`] without the comparison of the means.
+fn estimate_global(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
     let (est, weighted) = estimate_weighted(pool, cur, prev, prev_est.map(|a| (a, [1, 0])));
     let prev = weighted.as_ref().unwrap_or(&prev.plane);
     match global_motion(cur, prev, &est) {
@@ -621,6 +649,7 @@ pub fn estimate(
         mb_cost,
         mode,
         weight: None,
+        other: false,
         global: hint
             .map_or([0; 2], |(h, scale)| [0, 1].map(|k| (h.global[k] as i32 * scale[0]).clamp(-2000, 2000) as i16)),
         mv: [(0..n).map(|i| mv_s[0].get(i)).collect(), (0..n).map(|i| mv_s[1].get(i)).collect()],
