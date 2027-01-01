@@ -180,57 +180,52 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
     sum
 }
 
-/// Between samples by weights of eighths, into rows 64 apart. There is one more row and column.
-/// `w` is 8 or more.
+/// Between samples with four taps, into rows 64 apart. There are a row and a column more before and
+/// two behind where the taps are not a copy. `w` is 8 or more.
 #[inline]
-pub unsafe fn bilinear(a: *const u8, sa: usize, to: *mut u8, w: usize, h: usize, fx: usize, fy: usize) {
-    // SAFETY: by the caller.
-    unsafe {
-        let (x1, x0) = (vdup_n_u8(fx as u8), vdup_n_u8(8 - fx as u8));
-        let (y1, y0) = (vdup_n_u8(fy as u8), vdup_n_u8(8 - fy as u8));
-        let mix = |a: uint8x8_t, b: uint8x8_t, wa, wb| vrshrn_n_u16::<3>(vmlal_u8(vmull_u8(a, wa), b, wb));
-        let mix16 = |a: uint8x16_t, b: uint8x16_t, wa, wb| {
-            vcombine_u8(mix(vget_low_u8(a), vget_low_u8(b), wa, wb), mix(vget_high_u8(a), vget_high_u8(b), wa, wb))
-        };
-        if w >= 16 {
-            for x in (0..w).step_by(16) {
-                let (a, to) = (a.add(x), to.add(x));
-                let row = |y: usize| {
-                    let p = a.add(y * sa);
-                    if fx == 0 {
-                        vld1q_u8(p)
-                    } else {
-                        mix16(vld1q_u8(p), vld1q_u8(p.add(1)), x0, x1)
+pub unsafe fn between(a: *const u8, sa: usize, to: *mut u8, w: usize, h: usize, fx: &[i16; 4], fy: &[i16; 4]) {
+    /// One pass: four samples `step` apart make one.
+    #[inline(always)]
+    unsafe fn pass(a: *const u8, sa: usize, step: usize, to: *mut u8, w: usize, h: usize, f: &[i16; 4]) {
+        // SAFETY: by the caller.
+        unsafe {
+            // (with 128 taken from the samples no sum leaves 16 bits)
+            let middle = vdupq_n_u8(128);
+            let f = vmovn_s16(vcombine_s16(vld1_s16(f.as_ptr()), vdup_n_s16(0)));
+            let (f0, f1, f2, f3) =
+                (vdup_lane_s8::<0>(f), vdup_lane_s8::<1>(f), vdup_lane_s8::<2>(f), vdup_lane_s8::<3>(f));
+            for y in 0..h {
+                let (a, to) = (a.add(y * sa), to.add(y * 64));
+                if w >= 16 {
+                    for x in (0..w).step_by(16) {
+                        let s = |t: usize| vreinterpretq_s8_u8(veorq_u8(vld1q_u8(a.add(x + t * step)), middle));
+                        let (s0, s1, s2, s3) = (s(0), s(1), s(2), s(3));
+                        let sum =
+                            |s0, s1, s2, s3| vmlal_s8(vmlal_s8(vmlal_s8(vmull_s8(s0, f0), s1, f1), s2, f2), s3, f3);
+                        let low = sum(vget_low_s8(s0), vget_low_s8(s1), vget_low_s8(s2), vget_low_s8(s3));
+                        let high = sum(vget_high_s8(s0), vget_high_s8(s1), vget_high_s8(s2), vget_high_s8(s3));
+                        let r = vcombine_s8(vqrshrn_n_s16::<7>(low), vqrshrn_n_s16::<7>(high));
+                        vst1q_u8(to.add(x), veorq_u8(vreinterpretq_u8_s8(r), middle));
                     }
-                };
-                let mut last = row(0);
-                for y in 0..h {
-                    if fy == 0 {
-                        vst1q_u8(to.add(y * 64), last);
-                        if y + 1 < h {
-                            last = row(y + 1);
-                        }
-                    } else {
-                        let next = row(y + 1);
-                        vst1q_u8(to.add(y * 64), mix16(last, next, y0, y1));
-                        last = next;
-                    }
+                } else {
+                    let s = |t: usize| vreinterpret_s8_u8(veor_u8(vld1_u8(a.add(t * step)), vget_low_u8(middle)));
+                    let sum = vmlal_s8(vmlal_s8(vmlal_s8(vmull_s8(s(0), f0), s(1), f1), s(2), f2), s(3), f3);
+                    vst1_u8(to, veor_u8(vreinterpret_u8_s8(vqrshrn_n_s16::<7>(sum)), vget_low_u8(middle)));
                 }
             }
-        } else {
-            let row = |y: usize| {
-                let p = a.add(y * sa);
-                if fx == 0 {
-                    vld1_u8(p)
-                } else {
-                    mix(vld1_u8(p), vld1_u8(p.add(1)), x0, x1)
-                }
-            };
-            let mut last = row(0);
-            for y in 0..h {
-                let next = row(y + 1);
-                vst1_u8(to.add(y * 64), mix(last, next, y0, y1));
-                last = next;
+        }
+    }
+    // SAFETY: by the caller.
+    unsafe {
+        match (fx[1] == 128, fy[1] == 128) {
+            (true, true) => (0..h).for_each(|y| std::ptr::copy_nonoverlapping(a.add(y * sa), to.add(y * 64), w)),
+            (false, true) => pass(a.sub(1), sa, 1, to, w, h, fx),
+            (true, false) => pass(a.sub(sa), sa, sa, to, w, h, fy),
+            _ => {
+                let mut mid = std::mem::MaybeUninit::<[u8; 64 * 67]>::uninit();
+                let mid: *mut u8 = mid.as_mut_ptr().cast();
+                pass(a.sub(sa + 1), sa, 1, mid, w, h + 3, fx);
+                pass(mid, 64, 64, to, w, h, fy);
             }
         }
     }

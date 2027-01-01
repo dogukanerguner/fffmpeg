@@ -12,7 +12,7 @@
 #![allow(clippy::precedence, clippy::manual_clamp)]
 pub mod block;
 pub mod boolcoder;
-mod decoder;
+pub mod decoder;
 pub mod header;
 pub mod inter;
 pub mod intra;

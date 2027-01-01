@@ -66,11 +66,34 @@ pub struct Tune {
     pub worth: f64,
     /// The same for the differences within a picture.
     pub local: f64,
+    /// Steps without pictures coded ahead: keys, every eighth picture, fourth, second, the others.
+    pub flat: [f64; 5],
+    /// And `worth` without them.
+    pub flat_worth: f64,
+    /// Whether such pictures may be predicted from the average of two.
+    pub pairs: bool,
+    /// What an error of the chroma counts against one of the luma, and how much finer its quantizer is
+    /// (as a difference of the index).
+    pub chroma: f64,
+    pub finer_chroma: u8,
+    pub scale: f64,
 }
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: 0.1, levels: [0.6, 0.85, 1.0, 1.0, 1.05, 1.1], group: 16, worth: 0.4, local: 0.4 }
+        Tune {
+            lambda: 0.1,
+            levels: [0.6, 0.85, 1.0, 1.0, 1.05, 1.1],
+            group: 16,
+            worth: 0.4,
+            local: 0.4,
+            flat: [0.33, 0.6, 0.85, 1.0, 1.2],
+            flat_worth: 0.2,
+            pairs: true,
+            chroma: 1.5,
+            finer_chroma: 0,
+            scale: 1.0,
+        }
     }
 }
 
@@ -168,7 +191,7 @@ fn find(slots: &Slots, latest: bool, f: impl Fn(u64) -> bool) -> Option<usize> {
 fn plan(slots: &mut Slots, number: u64, level: usize, show: bool, keep: bool) -> Step {
     let key = level == 0;
     let (mut refs, mut usable, mut future) = ([0u8; 3], [false; 3], false);
-    let mut link = Link { number, from: [None; 2] };
+    let mut link = Link { number, from: [None; 2], both: true };
     if let (false, Some(last)) = (key, find(slots, true, |n| n < number)) {
         let before = slots[last].unwrap();
         let second = find(slots, true, |n| n < before);
@@ -237,6 +260,45 @@ fn group(slots: &mut Slots, start: u64, n: usize) -> Vec<Act> {
         show(slots, end, &mut acts);
     }
     acts
+}
+
+/// The level of a picture so many behind the last key picture, where none is coded ahead.
+fn level_of(since: usize) -> usize {
+    match since {
+        0 => 0,
+        _ => 4 - since.trailing_zeros().min(3) as usize,
+    }
+}
+
+/// Plans a picture predicted from those before it only: the last, the last that is better than
+/// that, and the last of the best.
+fn forward(slots: &mut Slots, number: u64, since: usize, pairs: bool) -> Step {
+    let key = number - since as u64;
+    let level = level_of(since);
+    let of = |n: u64| if n < key { usize::MAX } else { level_of((n - key) as usize) };
+    let last = find(slots, true, |n| n >= key).unwrap_or(0);
+    let before = slots[last].unwrap_or(0);
+    let mut refs = [last as u8; 3];
+    let mut usable = [true, false, false];
+    let mut link = Link { number, from: [Some(before), None], both: pairs };
+    let best = find(slots, true, |n| n >= key && n < before && of(n) < 2);
+    let better =
+        find(slots, true, |n| n >= key && n < before && of(n) < of(before) && Some(n) != best.and_then(|b| slots[b]))
+            .or_else(|| find(slots, true, |n| n >= key && n < before && Some(n) != best.and_then(|b| slots[b])));
+    for (i, r) in [(1, better), (2, best)] {
+        if let Some(r) = r {
+            (refs[i], usable[i]) = (r as u8, true);
+        }
+    }
+    link.from[1] = best.or(better).and_then(|b| slots[b]);
+    // the newest goes where nothing of use is: the two best are kept, and then the later ones
+    let second = best.and_then(|b| find(slots, true, |n| n >= key && Some(n) < slots[b] && of(n) < 2));
+    let slot = (0..8)
+        .find(|i| slots[*i].is_none() || (0..*i).any(|j| slots[j] == slots[*i]))
+        .or_else(|| (0..8).filter(|i| Some(*i) != best && Some(*i) != second).min_by_key(|i| slots[*i]))
+        .unwrap_or(0);
+    slots[slot] = Some(number);
+    Step { number, level, show: true, refresh: 1 << slot, refs, usable, future: pairs && usable[2], link }
 }
 
 fn links(acts: &[Act]) -> impl Iterator<Item = Link> + '_ {
@@ -322,9 +384,11 @@ impl<P: Pixel> Engine<P> {
         let acts = if key {
             let s = plan(&mut slots, start, 0, true, true);
             vec![Act::Code(s)]
-        } else {
+        } else if self.cfg.reorder {
             let n = self.length(0, self.since_key);
             group(&mut slots, start, n)
+        } else {
+            vec![Act::Code(forward(&mut slots, start, self.since_key, self.cfg.tune.pairs))]
         };
         let n = acts.iter().filter(|a| matches!(a, Act::Code(_))).count();
         let since = if key { 1 } else { self.since_key + n };
@@ -333,7 +397,12 @@ impl<P: Pixel> Engine<P> {
         let (mut then, mut i, mut s) = (slots, n, since);
         while i < self.queue.len() && !self.is_key(i, s) {
             let m = self.length(i, s);
-            all.extend(links(&group(&mut then, start + i as u64, m)));
+            let number = start + i as u64;
+            if self.cfg.reorder {
+                all.extend(links(&group(&mut then, number, m)));
+            } else {
+                all.push(forward(&mut then, number, s, self.cfg.tune.pairs).link);
+            }
             (i, s) = (i + m, s + m);
         }
         let lossless = matches!(self.cfg.rate, RateControl::Lossless);
@@ -388,7 +457,8 @@ impl<P: Pixel> Engine<P> {
         for s in steps {
             let worth = worth.get(&s.number).map(|w| &w[..]);
             let mean = worth.map_or(0.0, |w| w.iter().sum::<f32>() as f64 / w.len() as f64);
-            let step = base * t.levels[s.level.min(5)] * (-t.worth * mean).exp2();
+            let (levels, power) = if self.cfg.reorder { (&t.levels[..], t.worth) } else { (&t.flat[..], t.flat_worth) };
+            let step = base * t.scale * levels[s.level.min(levels.len() - 1)] * (-power * mean).exp2();
             let plan = Plan {
                 key: s.level == 0,
                 show: s.show,
@@ -399,6 +469,8 @@ impl<P: Pixel> Engine<P> {
                 context: context(s.level),
                 q_index: if lossless { 0 } else { index_of(step).max(1) },
                 lambda: t.lambda,
+                chroma: t.chroma,
+                finer_chroma: t.finer_chroma,
                 color: self.cfg.color,
                 finer: worth
                     .filter(|_| t.local > 0.0 && !lossless)

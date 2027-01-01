@@ -1,7 +1,7 @@
 //! Decides how a superblock is coded: partition, modes, vectors, transforms and coefficients, by what
 //! each costs in bits and in error.
 use crate::cost::Costs;
-use crate::kernels::{average, bilinear, residual, sad, satd, satd_about, sse};
+use crate::kernels::{average, between, residual, sad, satd, satd_about, sse};
 use crate::pic::Pic;
 use crate::quant::{dequantize, exact, quantize, Lambda, Quantizer, Work, DIST};
 use crate::syntax::*;
@@ -36,13 +36,17 @@ pub struct Effort {
     pub quarters: bool,
     /// Search in eighths of a sample where vectors are small.
     pub eighths: bool,
-    /// How many sizes smaller or larger than their neighbours blocks may be; 0: any.
+    /// How many sizes larger than their neighbours blocks may be; 0: any.
     pub range: u8,
     /// A reference is left out in the parts of a block if it was so much worse for the whole, in
     /// percent: for a vector of its own, at all.
     pub drop: [u64; 2],
     /// When a block without residual is good enough not to be split, in quarters of a bit's worth.
     pub enough: u64,
+    /// A prediction whose error is worth so many 1/256 bits is not searched further.
+    pub still: u32,
+    /// Two pictures are averaged if the cost of the worse is so many percent of the best at most.
+    pub both: u64,
 }
 
 impl Effort {
@@ -57,8 +61,10 @@ impl Effort {
             quarters: speed < 5,
             eighths: speed < 5,
             range: [0, 1][(speed > 0) as usize],
-            drop: [[60, 120], [20, 60], [10, 40]][speed.min(2)],
+            drop: [[60, 120], [20, 60], [25, 60]][speed.min(2)],
             enough: [16, 16, 32, 32, 64][speed.min(4)],
+            still: 1024,
+            both: 150,
         }
     }
 }
@@ -79,6 +85,9 @@ pub struct Shared<'a, P> {
     pub quant: [Quantizer; 2],
     /// The worth of a bit, by the class of the superblock.
     pub lambda: [Lambda; 8],
+    /// The same for the chroma, whose errors count `weight` sixteenths.
+    pub lambda_uv: [Lambda; 8],
+    pub weight: u64,
     /// For absolute differences: 64 times what a bit is worth.
     pub lambda_sad: [u64; 8],
     pub effort: Effort,
@@ -184,8 +193,8 @@ pub struct Searcher<P: Pixel> {
     ref_cost: [[u64; 4]; 6],
     /// Of this superblock.
     class: usize,
-    /// The smallest and largest size to try, log2 in units of 8 samples.
-    sizes: (usize, usize),
+    /// The largest size to try, log2 in units of 8 samples.
+    most: usize,
 }
 
 impl<P: Pixel> Default for Searcher<P> {
@@ -212,7 +221,7 @@ impl<P: Pixel> Default for Searcher<P> {
             around: [[Mv::ZERO; 4]; 6],
             ref_cost: [[0; 4]; 6],
             class: 0,
-            sizes: (0, 3),
+            most: 3,
         }
     }
 }
@@ -246,7 +255,7 @@ impl<P: Pixel> Searcher<P> {
         self.ref_cost = [[0; 4]; 6];
         self.first_col = cols.0;
         // SAFETY: by the caller.
-        self.sizes = unsafe { likely_sizes(f, cols, row, col) };
+        self.most = unsafe { likely_size(f, cols, row, col) };
         self.class = f.classes.get(row / 8 * f.grid.cols.div_ceil(8) + col / 8).map_or(0, |c| *c as usize);
         // SAFETY: by the caller.
         unsafe { self.node(f, cols, row, col, 3, u64::MAX) }
@@ -318,7 +327,7 @@ impl<P: Pixel> Searcher<P> {
         unsafe {
             let must = !(has_rows && has_cols) && log2 > 0;
             self.ref_cost[depth + 1] = self.ref_cost[depth];
-            if !must && log2 <= self.sizes.1 {
+            if !must && log2 <= self.most {
                 let rate = lambda.rate(price(PARTITION_NONE));
                 let c = self.block(f, cols, place(row, col, SUBSIZE[PARTITION_NONE][log2], depth));
                 let c = c.saturating_add(rate);
@@ -334,7 +343,7 @@ impl<P: Pixel> Searcher<P> {
             }
             let found_there = if whole == u64::MAX { around } else { self.around[depth] };
             let mut split = u64::MAX;
-            let deeper = if log2 > 0 { log2 > self.sizes.0 || must } else { f.effort.quarters && f.h.intra() };
+            let deeper = log2 > 0 || f.effort.quarters && f.h.intra();
             // a block without residual that is worth less than some bits is not worth splitting
             let enough = quiet && whole < lambda.rate(64 * (6 + 2 * log2 as u32)).saturating_mul(f.effort.enough);
             if deeper && !enough {
@@ -484,12 +493,16 @@ impl<P: Pixel> Searcher<P> {
             exact(&mut self.work, &c[..], f.costs, table, ctx)
         } else {
             let q = &f.quant[(plane > 0) as usize];
-            let l = f.lambda[self.class];
+            let l = if plane > 0 { f.lambda_uv[self.class] } else { f.lambda[self.class] };
             quantize(&mut self.work, &c[..], tx as usize, tx_type, f.costs, table, ctx, q, l, P::DEEP)
         };
         self.trial.counts.push(c.count as u16);
         self.trial.levels.extend_from_slice(&self.work.levels[..c.count]);
-        (c.count, c.rate, c.dist, c.zero)
+        if plane > 0 {
+            (c.count, c.rate, c.dist / 16 * f.weight, c.zero / 16 * f.weight)
+        } else {
+            (c.count, c.rate, c.dist, c.zero)
+        }
     }
 
     /// Codes a plane of the prediction in the trial. Rate, distortion, distortion without residual.
@@ -825,7 +838,8 @@ impl<P: Pixel> Searcher<P> {
                 let l = &self.trial.levels[at..at + count];
                 add_back(l, e.tx as usize, t, q, &mut self.back, d, rec.stride, f.h);
             }
-            (rate, sse(s, src.stride, d, rec.stride, n, n) << DIST)
+            let dist = sse(s, src.stride, d, rec.stride, n, n) << DIST;
+            (rate, if plane > 0 { dist / 16 * f.weight } else { dist })
         }
     }
 
@@ -894,19 +908,19 @@ impl<P: Pixel> Searcher<P> {
     }
 }
 
-/// The sizes blocks may have, by those around.
-unsafe fn likely_sizes<P>(f: &Shared<P>, cols: (usize, usize), row: usize, col: usize) -> (usize, usize) {
-    let (mut least, mut most) = (3, 0);
+/// The largest size blocks may have, by those around. (The smallest are not ruled out: small things
+/// on an even ground, such as letters, would suffer.)
+unsafe fn likely_size<P>(f: &Shared<P>, cols: (usize, usize), row: usize, col: usize) -> usize {
+    let mut most = 0;
     let mut look = |r: usize, c: usize| {
         // SAFETY: by the caller: finished, and inside.
         let s = unsafe { f.grid.at(r, c) }.size as usize;
         let n = W8[s].max(H8[s]).ilog2() as usize;
-        least = least.min(n);
         most = most.max(n);
     };
     let g = f.grid;
     if f.effort.range == 0 || (col == cols.0 && row == 0) {
-        return (0, 3);
+        return 3;
     }
     if col > cols.0 {
         (row..(row + 8).min(g.rows)).for_each(|r| (col - 8..col).step_by(2).for_each(|c| look(r, c)));
@@ -914,8 +928,7 @@ unsafe fn likely_sizes<P>(f: &Shared<P>, cols: (usize, usize), row: usize, col: 
     if row > 0 {
         (col..(col + 8).min(g.cols)).for_each(|c| (row - 8..row).step_by(2).for_each(|r| look(r, c)));
     }
-    let slack = f.effort.range as usize;
-    (least.saturating_sub(slack), (most + slack).min(3))
+    (most + f.effort.range as usize).min(3)
 }
 
 #[inline]

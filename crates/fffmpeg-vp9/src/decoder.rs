@@ -291,6 +291,11 @@ impl FrameDecoder {
         }
     }
 
+    /// The blocks of the last frame, for tools. Wait for the frame first.
+    pub fn blocks(&self) -> Option<&Grid> {
+        self.last_grid.as_deref()
+    }
+
     /// Forgets the stream.
     pub fn reset(&mut self) {
         self.finish();

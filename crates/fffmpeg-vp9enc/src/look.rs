@@ -197,6 +197,8 @@ unsafe fn half(from: *const u8, stride: usize, mv: (i32, i32), to: &mut [u8; N *
 pub struct Link {
     pub number: u64,
     pub from: [Option<u64>; 2],
+    /// Whether it may be predicted from the average of them.
+    pub both: bool,
 }
 
 /// Remembers the pictures and the searches while they are needed.
@@ -204,6 +206,8 @@ pub struct Link {
 pub struct Look {
     pub small: HashMap<u64, Arc<Small>>,
     found: HashMap<(u64, u64), Arc<Match>>,
+    /// Costs of a picture from the average of two.
+    pairs: HashMap<(u64, [u64; 2]), Arc<Vec<u16>>>,
 }
 
 impl Look {
@@ -215,6 +219,7 @@ impl Look {
     pub fn keep(&mut self, f: impl Fn(u64) -> bool) {
         self.small.retain(|n, _| f(*n));
         self.found.retain(|(a, b), _| f(*a) && f(*b));
+        self.pairs.retain(|(a, b), _| f(*a) && f(b[0]) && f(b[1]));
     }
 
     fn search(&mut self, a: u64, b: u64) -> Option<Arc<Match>> {
@@ -304,7 +309,12 @@ impl Look {
             let found =
                 l.from.map(|r| r.and_then(|r| Some((r, self.search(l.number, r)?, self.small.get(&r)?.clone()))));
             let both = match &found {
-                [Some(a), Some(b)] => Some(s.both([&a.2, &b.2], [&a.1, &b.1])),
+                [Some(a), Some(b)] if l.both => Some(
+                    self.pairs
+                        .entry((l.number, [a.0, b.0]))
+                        .or_insert_with(|| Arc::new(s.both([&a.2, &b.2], [&a.1, &b.1])))
+                        .clone(),
+                ),
                 _ => None,
             };
             for i in 0..n {

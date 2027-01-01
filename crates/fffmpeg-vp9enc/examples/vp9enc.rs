@@ -20,17 +20,24 @@ fn main() {
     tune.group = num("group", tune.group as f64) as usize;
     tune.worth = num("worth", tune.worth);
     tune.local = num("local", tune.local);
-    if let Some(l) = get("levels") {
-        for (t, v) in tune.levels.iter_mut().zip(l.split(',')) {
-            *t = v.parse().unwrap();
+    for (name, to) in [("levels", &mut tune.levels[..]), ("flat", &mut tune.flat[..])] {
+        for (t, v) in to.iter_mut().zip(get(name).unwrap_or_default().split(',')) {
+            *t = v.parse().unwrap_or(*t);
         }
     }
+    tune.chroma = num("chroma", tune.chroma);
+    tune.finer_chroma = num("uvq", tune.finer_chroma as f64) as u8;
+    tune.scale = num("scale", 1.0);
+    tune.pairs = num("pairs", 1.0) > 0.0;
+    tune.flat_worth = num("fworth", tune.flat_worth);
     let of = Effort::of(num("speed", 2.0) as usize);
     let effort = Effort {
         range: num("range", of.range as f64) as u8,
         drop: [num("drop", of.drop[0] as f64) as u64, num("dropall", of.drop[1] as f64) as u64],
         close: num("close", of.close as f64) as u64,
         enough: num("enough", of.enough as f64) as u64,
+        still: num("still", of.still as f64) as u32,
+        both: num("both", of.both as f64) as u64,
         finalists: num("finalists", of.finalists as f64) as usize,
         tx_depth: [num("ktx", of.tx_depth[0] as f64) as u8, num("tx", of.tx_depth[1] as f64) as u8],
         intra: [num("ki", of.intra[0] as f64) as usize, num("ii", of.intra[1] as f64) as usize],

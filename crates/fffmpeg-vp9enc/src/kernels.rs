@@ -5,6 +5,7 @@
 #[cfg(target_arch = "aarch64")]
 use crate::neon;
 use fffmpeg_vp9::pixel::Pixel;
+use fffmpeg_vp9::tables::SUBPEL_FILTERS;
 
 /// Runs the version for NEON if the samples have 8 bits (and `$ok`), and returns.
 macro_rules! fast {
@@ -183,31 +184,65 @@ unsafe fn satd8<P: Pixel>(a: *const P, sa: usize, b: *const P, sb: usize) -> u32
     (sum + 2) >> 2
 }
 
-/// Between samples by weights of eighths, into rows 64 apart: a quick stand-in for the filters.
-/// There is one more row and column.
+/// The regular filters with their outer taps folded into the next, by eighths of a sample: a quick
+/// stand-in that keeps edges as sharp, which decides whether a vector between samples is any good.
+static FOLDED: [[i16; 4]; 8] = {
+    let mut t = [[0; 4]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let f = &SUBPEL_FILTERS[0][2 * i];
+        t[i] = [f[0] + f[1] + f[2], f[3], f[4], f[5] + f[6] + f[7]];
+        i += 1;
+    }
+    t
+};
+
+/// Between samples by eighths, about as the decoder would, into rows 64 apart. There are a row and a
+/// column more before and two behind.
 #[inline]
-pub unsafe fn bilinear<P: Pixel>(a: *const P, sa: usize, to: *mut P, w: usize, h: usize, fx: usize, fy: usize) {
+pub unsafe fn between<P: Pixel>(
+    a: *const P,
+    sa: usize,
+    to: *mut P,
+    w: usize,
+    h: usize,
+    fx: usize,
+    fy: usize,
+    max: i32,
+) {
+    let (fx, fy) = (&FOLDED[fx], &FOLDED[fy]);
     #[cfg(target_arch = "aarch64")]
     if !P::DEEP && w >= 8 {
         // SAFETY: by the caller, and samples that are not deep are bytes.
-        return unsafe { neon::bilinear(a.cast(), sa, to.cast(), w, h, fx, fy) };
+        return unsafe { neon::between(a.cast(), sa, to.cast(), w, h, fx, fy) };
     }
-    let mut last = [0i32; 64];
-    for y in 0..=h {
+    let mut mid = [P::default(); 64 * 67];
+    let mix = |s: [P; 4], f: &[i16; 4]| {
+        P::clip((s.iter().zip(f).map(|(s, f)| s.int() * *f as i32).sum::<i32>() + 64) >> 7, max)
+    };
+    for y in 0..h + 3 {
+        // (without a filter the rows around are not asked for)
+        if fy[1] == 128 && !(1..=h).contains(&y) {
+            continue;
+        }
         for x in 0..w {
             // SAFETY: by the caller.
-            unsafe {
-                let p = a.add(y * sa + x);
-                let v = if fx == 0 {
-                    (*p).int()
+            let s = unsafe {
+                let p = a.add(x).wrapping_add(y * sa).wrapping_sub(sa);
+                if fx[1] == 128 {
+                    [P::default(), *p, P::default(), P::default()]
                 } else {
-                    ((*p).int() * (8 - fx as i32) + (*p.add(1)).int() * fx as i32 + 4) >> 3
-                };
-                if y > 0 {
-                    *to.add((y - 1) * 64 + x) = P::new((last[x] * (8 - fy as i32) + v * fy as i32 + 4) >> 3);
+                    [*p.sub(1), *p, *p.add(1), *p.add(2)]
                 }
-                last[x] = v;
-            }
+            };
+            mid[y * 64 + x] = mix(s, fx);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let v = mix(std::array::from_fn(|t| mid[(y + t) * 64 + x]), fy);
+            // SAFETY: by the caller.
+            unsafe { *to.add(y * 64 + x) = v };
         }
     }
 }
@@ -274,11 +309,13 @@ mod tests {
                 residual(a.as_ptr(), 64, b.as_ptr(), 64, w, h, &mut r[0]);
                 residual(da.as_ptr(), 64, db.as_ptr(), 64, w, h, &mut r[1]);
                 assert_eq!(r[0], r[1]);
+                // (with room around)
                 let (w, h) = (w.min(32), h.min(32));
+                let (a, da) = (&a[64 * 8 + 8..], &da[64 * 8 + 8..]);
                 for (fx, fy) in [(0, 0), (3, 0), (0, 5), (4, 4), (7, 1)] {
                     let (mut one, mut two) = ([0u8; 64 * 64], [0u16; 64 * 64]);
-                    bilinear(a.as_ptr(), 64, one.as_mut_ptr(), w, h, fx, fy);
-                    bilinear(da.as_ptr(), 64, two.as_mut_ptr(), w, h, fx, fy);
+                    between(a.as_ptr(), 64, one.as_mut_ptr(), w, h, fx, fy, 255);
+                    between(da.as_ptr(), 64, two.as_mut_ptr(), w, h, fx, fy, 255);
                     assert_eq!(deep(&one), two);
                 }
             }

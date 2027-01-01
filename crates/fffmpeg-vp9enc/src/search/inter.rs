@@ -131,11 +131,18 @@ impl<P: Pixel> Searcher<P> {
                 costs[r as usize] = list[start..].iter().map(|c| c.cost).min().unwrap_or(0);
             }
             self.ref_cost[p.depth + 1] = costs;
-            if f.modes.reference == ReferenceMode::Select {
+            // (where a prediction is as good as free there is nothing to gain from two)
+            let least = list.iter().map(|c| c.cost).min().unwrap_or(0);
+            let still = list.iter().any(|c| c.cost < ls * (c.rate + f.effort.still) as u64);
+            if f.modes.reference == ReferenceMode::Select && !still {
                 let (fixed, var) = f.h.compound_refs();
                 let bias = f.h.sign_bias[fixed as usize] as usize;
                 for (v, r) in var.into_iter().enumerate() {
                     if known[r as usize].new.is_none() || known[fixed as usize].new.is_none() {
+                        continue;
+                    }
+                    // one that is far worse spoils the average
+                    if costs[r as usize].max(costs[fixed as usize]) / 100 > least / 10000 * f.effort.both {
                         continue;
                     }
                     let mut pair = [r, r];
@@ -231,6 +238,7 @@ impl<P: Pixel> Searcher<P> {
         unsafe {
             let s = src.at(p.col * 8, p.row * 8);
             let two = c.refs[1] > 0;
+            let max = (1 << f.h.format.bit_depth) - 1;
             let mut from = (self.pred.as_ptr(), Y);
             if range.has(c.mvs[0]) && (!two || range.has(c.mvs[1])) {
                 for list in 0..1 + two as usize {
@@ -242,10 +250,10 @@ impl<P: Pixel> Searcher<P> {
                     if !two && fx | fy == 0 {
                         from = (at, rec.stride);
                     } else if list == 0 {
-                        bilinear(at, rec.stride, self.pred.as_mut_ptr(), w, h, fx, fy);
+                        between(at, rec.stride, self.pred.as_mut_ptr(), w, h, fx, fy, max);
                     } else {
                         let other = self.trial.samples.0[0].as_mut_ptr();
-                        bilinear(at, rec.stride, other, w, h, fx, fy);
+                        between(at, rec.stride, other, w, h, fx, fy, max);
                         average(self.pred.as_mut_ptr(), other, w, h);
                     }
                 }
@@ -367,6 +375,7 @@ impl<P: Pixel> Searcher<P> {
         let (px, py) = (p.col * 8, p.row * 8);
         let hp = f.h.high_precision && best.small() && f.effort.eighths;
         let depth = p.depth;
+        let max = (1 << f.h.format.bit_depth) - 1;
         // SAFETY: by the caller, and vectors are kept in range, which the border covers.
         unsafe {
             let s = src.at(px, py);
@@ -444,12 +453,16 @@ impl<P: Pixel> Searcher<P> {
                 let d = if fx | fy == 0 {
                     satd_about(s, src.stride, at, rec.stride, w, h)
                 } else {
-                    bilinear(at, rec.stride, buffer, w, h, fx, fy);
+                    between(at, rec.stride, buffer, w, h, fx, fy, max);
                     satd_about(s, src.stride, buffer, Y, w, h)
                 };
                 d as u64 * 16384 + ls * mv_bits(f, m, best) as u64
             };
             cost = part(now);
+            // nothing to gain that is worth the bits of another vector
+            if cost < ls * (mv_bits(f, now, best) + f.effort.still) as u64 {
+                return (now, cost);
+            }
             let mut steps: &[i16] = &[4, 2, 1];
             // the seed had a part already: go on from there
             if now == start && from != now && range.has(from) {

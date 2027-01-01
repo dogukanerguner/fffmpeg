@@ -38,6 +38,10 @@ pub struct Plan {
     pub q_index: u8,
     /// Factor for the worth of a bit.
     pub lambda: f64,
+    /// What an error of the chroma counts against one of the luma.
+    pub chroma: f64,
+    /// How much finer the quantizer of the chroma is, as a difference of the index.
+    pub finer_chroma: u8,
     pub color: (u8, bool),
     /// For every 16x16 samples how much more they matter than the average, as the logarithm of a step.
     pub finer: Option<Vec<f32>>,
@@ -195,7 +199,13 @@ impl<P: Pixel> Coder<P> {
                 ref_deltas: [1, 0, -1, -1],
                 mode_deltas: [0; 2],
             },
-            quant: Quant { base: plan.q_index, ..Quant::default() },
+            quant: Quant {
+                base: plan.q_index,
+                y_dc: 0,
+                // (finer than 1 would be lossless)
+                uv_dc: if plan.q_index > 0 { -(plan.finer_chroma.min(15) as i8) } else { 0 },
+                uv_ac: if plan.q_index > 0 { -(plan.finer_chroma.min(15) as i8) } else { 0 },
+            },
             seg: Segmentation::default(),
             tile_cols_log2: self.tile_cols_log2,
             tile_rows_log2: self.tile_rows_log2,
@@ -261,6 +271,8 @@ impl<P: Pixel> Coder<P> {
                 refs: std::array::from_fn(|i| s.refs[i].as_deref()),
                 quant: quantizers(&s.h)[0].map(Quantizer::new),
                 lambda: s.lambda.map(Lambda::new),
+                lambda_uv: s.lambda.map(|l| Lambda::new((l / p.0.chroma).max(0.001))),
+                weight: (p.0.chroma * 16.0).round() as u64,
                 lambda_sad: s.lambda.map(|l| (l.sqrt() * 64.0).round().max(1.0) as u64),
                 classes: &s.classes,
                 effort: self.effort,
