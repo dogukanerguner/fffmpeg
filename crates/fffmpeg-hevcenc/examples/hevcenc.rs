@@ -1,0 +1,188 @@
+//! `hevcenc IN.y4m OUT.hevc [key=value ...]`: codes a file with a fixed quantiser and prints what came
+//! out; with `crf=N` or `kbps=N` with look-ahead and rate control. `rec=FILE` writes what decoders should make of it.
+use fffmpeg_hevcenc::config::{Params, Rate};
+use fffmpeg_hevcenc::dsp::Px;
+use fffmpeg_hevcenc::engine::{Config, Engine, Fixed};
+use fffmpeg_hevcenc::frame::Tune;
+use fffmpeg_hevcenc::headers::{Stream, Vui};
+use fffmpeg_hevcenc::plan::{Planner, View};
+use fffmpeg_hevcenc::planner::Look;
+use fffmpeg_hevcenc::search::Effort;
+use std::io::{BufRead, Write};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut input = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&args[1]).unwrap());
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    if line.contains("p10") {
+        run::<u16>(&args, input, &line, 10)
+    } else {
+        run::<u8>(&args, input, &line, 8)
+    }
+}
+
+fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) {
+    let get = |k: &str| args[3..].iter().find_map(|a| a.strip_prefix(k)?.strip_prefix('=').map(str::to_string));
+    let num = |k: &str, d: f64| get(k).map_or(d, |v| v.parse().unwrap());
+    let set = |k: &str, to: &mut [f64]| {
+        for (t, v) in to.iter_mut().zip(get(k).unwrap_or_default().split(',')) {
+            *t = v.parse().unwrap_or(*t);
+        }
+    };
+    let field = |c: char| head.split_whitespace().find_map(|f| f.strip_prefix(c).map(str::to_string));
+    let (w, h): (usize, usize) = (field('W').unwrap().parse().unwrap(), field('H').unwrap().parse().unwrap());
+    let rate = field('F').unwrap();
+    let (fps_n, fps_d) = rate.split_once(':').unwrap();
+    let (fps_n, fps_d): (u32, u32) = (fps_n.parse().unwrap(), fps_d.parse().unwrap());
+    let of = Effort::MEDIUM;
+    let effort = Effort {
+        max_merge: num("mm", of.max_merge as f64) as usize,
+        merges: num("merges", of.merges as f64) as usize,
+        halves: num("halves", of.halves as f64) as u32,
+        quarters: num("quarters", of.quarters as f64) as u32,
+        intra: [num("intra", of.intra[0] as f64) as usize; 4],
+        chroma: num("chroma", of.chroma as f64) as usize,
+        intra_inter: num("ii", of.intra_inter),
+        intra_quarters: num("nxn", 1.0) > 0.0,
+        both: num("both", of.both as f64) as usize,
+        range: num("range", of.range as f64) as i32,
+        plain: num("plain", of.plain as u8 as f64) > 0.0,
+        early_skip: num("early", of.early_skip as u8 as f64) > 0.0,
+        skip_depth: num("skipdepth", of.skip_depth as f64) as u32,
+    };
+    let mut tune = Tune::default();
+    set("lambda", &mut tune.lambda);
+    let look = get("crf").is_some() || get("kbps").is_some();
+    let stream = Stream {
+        width: w,
+        height: h,
+        format: 1,
+        depth,
+        level: 0,
+        high_tier: false,
+        rate: fps_n as f64 / fps_d as f64,
+        max_bits: 0.0,
+        pictures: 1,
+        reorder: 0,
+        log2_ctb: num("ctb", 6.0) as u32,
+        depth_inter: num("ti", 1.0) as u32,
+        depth_intra: num("tu", 1.0) as u32,
+        amp: num("amp", 1.0) > 0.0,
+        sao: num("sao", 1.0) > 0.0,
+        temporal_mvp: num("tmvp", 1.0) > 0.0,
+        strong_smoothing: true,
+        sign_hiding: num("sdh", 1.0) > 0.0,
+        transform_skip: effort.plain,
+        weighted: look,
+        adaptive_qp: look,
+        qp_depth: if look { num("qg", 2.0) as u32 } else { 0 },
+        chroma_qp: [num("cqp", 0.0) as i8; 2],
+        deblock: num("deblock", 1.0) > 0.0,
+        deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
+        vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
+    };
+    let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 8.0) as i64, num("g", 250.0) as i64);
+    let mut layers = plan.layers.map(|v| v as f64);
+    set("layers", &mut layers);
+    plan.layers = layers.map(|v| v as f32);
+    plan.intra = num("iqp", plan.intra as f64) as f32;
+    plan.refs = [num("refs", 2.0) as usize; 2];
+    let mut params = Params::new(w, h);
+    (params.fps, params.depth) = (fps_n as f64 / fps_d as f64, depth);
+    params.rate = match get("kbps") {
+        Some(v) => Rate::Average(v.parse::<f64>().unwrap() * 1000.0),
+        None => Rate::Crf(num("crf", 28.0) as f32),
+    };
+    let real = |k: &str, to: &mut f32| *to = num(k, *to as f64) as f32;
+    real("crfo", &mut params.crf_offset);
+    real("iqp", &mut params.intra_qp);
+    real("aqs", &mut params.aq_strength);
+    real("tree", &mut params.tree_strength);
+    real("mid", &mut params.mid_cost);
+    real("join", &mut params.join_cost);
+    let mut list = params.layer_qp.map(|v| v as f64);
+    set("lqp", &mut list);
+    params.layer_qp = list.map(|v| v as f32);
+    let mut list = params.worth.map(|v| v as f64);
+    set("worth", &mut list);
+    params.worth = list.map(|v| v as f32);
+    (params.aq, params.tree) = (params.aq_strength > 0.0, params.tree_strength > 0.0);
+    params.group = num("group", params.group as f64) as usize;
+    params.adapt = num("adapt", 1.0) > 0.0;
+    params.past_b = num("pastb", 1.0) > 0.0;
+    params.refs = num("refs", params.refs as f64) as usize;
+    params.b_refs = [num("brefs", 2.0) as usize; 2];
+    params.pictures = num("dpb", params.pictures as f64) as usize;
+    params.lookahead = num("la", params.lookahead as f64) as usize;
+    params.keyint = num("g", 250.0) as usize;
+    params.open_gop = num("open", 1.0) > 0.0;
+    params.weights = num("weights", 1.0) > 0.0;
+    let planner: Box<dyn Planner<P>> = if look { Box::new(Look::new(params, None)) } else { Box::new(plan) };
+    let keep = get("rec");
+    let cfg = Config { stream, effort, tune, annexb: true, keep_output: keep.is_some() };
+    let mut e = Engine::<P>::new(cfg, planner);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
+    let mut rec = keep.map(|n| std::io::BufWriter::new(std::fs::File::create(n).unwrap()));
+    let start = std::time::Instant::now();
+    let (mut bytes, mut count, mut next) = (0, 0, 0);
+    let mut sse = [0u64; 3];
+    let verbose = num("v", 0.0) > 0.0;
+    let mut drain = |e: &mut Engine<P>| {
+        while let Some(p) = e.out.pop_front() {
+            bytes += p.data.len();
+            count += 1;
+            for c in 0..3 {
+                sse[c] += p.sse[c];
+            }
+            if verbose {
+                println!("{} {:?} qp {:.1} {} bytes sse {:?}", p.display, p.kind, p.qp, p.data.len(), p.sse);
+            }
+            out.write_all(&p.data).unwrap();
+        }
+        while let Some(i) = e.output.iter().position(|o| o.0 == next) {
+            let (_, pic) = e.output.swap_remove(i);
+            next += 1;
+            for (c, p) in pic.planes.planes.iter().enumerate() {
+                let sh = (c > 0) as usize;
+                for y in 0..(h + sh) >> sh {
+                    for v in unsafe { p.row(0, y, (w + sh) >> sh) } {
+                        let v = v.get() as u16;
+                        rec.as_mut().unwrap().write_all(&v.to_le_bytes()[..if depth > 8 { 2 } else { 1 }]).unwrap();
+                    }
+                }
+            }
+        }
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let size = if depth > 8 { 2 } else { 1 };
+    let mut raw = vec![0u8; (w * h + 2 * cw * ch) * size];
+    let mut line = String::new();
+    for _ in 0..num("n", 1e9) as usize {
+        line.clear();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        input.read_exact(&mut raw).unwrap();
+        let v: Vec<P> = match size {
+            1 => raw.iter().map(|v| P::new(*v as i32)).collect(),
+            _ => raw.chunks(2).map(|v| P::new(u16::from_le_bytes([v[0], v[1]]) as i32)).collect(),
+        };
+        let (y, c) = v.split_at(w * h);
+        let (u, v) = c.split_at(cw * ch);
+        let view = View { planes: [y, u, v], stride: [w, cw, cw], width: w, height: h, shift: (1, 1), count: 3, depth };
+        e.push(view, false);
+        drain(&mut e);
+    }
+    e.finish();
+    drain(&mut e);
+    let peak = (((1 << depth) - 1) as f64).powi(2);
+    let psnr = |sse: u64, n: usize| 10.0 * (peak * (n * count) as f64 / sse.max(1) as f64).log10();
+    println!(
+        "{count} frames, {bytes} bytes, {:.2} s, psnr {:.3} {:.3} {:.3}",
+        start.elapsed().as_secs_f64(),
+        psnr(sse[0], w * h),
+        psnr(sse[1], cw * ch),
+        psnr(sse[2], cw * ch)
+    );
+}

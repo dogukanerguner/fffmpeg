@@ -1,0 +1,352 @@
+//! Pictures in, packets out: the order of coding, the references that are kept, and the headers.
+use crate::bits::{append, nal};
+use crate::dsp::Px;
+use crate::frame::{code, Picture, Tune, Workshop};
+use crate::headers::{Slice, SliceType, Stream, Weights};
+use crate::pic::Planes;
+use crate::plan::{Done, Kind, Plan, Planner, View};
+use crate::search::Effort;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub stream: Stream,
+    pub effort: Effort,
+    pub tune: Tune,
+    /// Start codes, and parameter sets before every key picture; or sizes, and none of them.
+    pub annexb: bool,
+    /// Keep what decoders will have, for checks.
+    pub keep_output: bool,
+}
+
+/// An access unit.
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub data: Vec<u8>,
+    /// Number in display order and in coding order.
+    pub display: i64,
+    pub coding: u64,
+    pub key: bool,
+    pub kind: Kind,
+    pub qp: f32,
+    pub sse: [u64; 3],
+}
+
+pub struct Engine<P: Px> {
+    pub cfg: Config,
+    planner: Box<dyn Planner<P>>,
+    /// Source pictures that are not coded yet, by number.
+    waiting: HashMap<i64, Planes<P>>,
+    pushed: i64,
+    kept: Vec<Arc<Picture<P>>>,
+    shop: Workshop<P>,
+    /// The display number of the last picture where decoding can start.
+    last_key: i64,
+    pub out: VecDeque<Packet>,
+    /// The pictures of decoders by display number, if they are wanted.
+    pub output: Vec<(i64, Arc<Picture<P>>)>,
+}
+
+impl<P: Px> Engine<P> {
+    pub fn new(mut cfg: Config, planner: Box<dyn Planner<P>>) -> Engine<P> {
+        let limits = planner.limits();
+        (cfg.stream.pictures, cfg.stream.reorder) = (limits.pictures, limits.reorder);
+        let shop = Workshop::new(&cfg.stream);
+        Engine {
+            cfg,
+            planner,
+            waiting: HashMap::new(),
+            pushed: 0,
+            kept: Vec::new(),
+            shop,
+            last_key: 0,
+            out: VecDeque::new(),
+            output: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, view: View<P>, key: bool) {
+        let s = &self.cfg.stream;
+        let (w, h) = s.coded();
+        let mut p = Planes::new(w, h, s.planes(), s.sub(1), 0);
+        p.load(&view);
+        self.waiting.insert(self.pushed, p);
+        self.pushed += 1;
+        self.planner.push(view, key);
+        self.run();
+    }
+
+    pub fn finish(&mut self) {
+        self.planner.finish();
+        self.run();
+    }
+
+    fn run(&mut self) {
+        while let Some(plan) = self.planner.next() {
+            self.picture(&plan);
+        }
+    }
+
+    fn picture(&mut self, plan: &Plan) {
+        let src = self.waiting.remove(&plan.display).expect("a picture that was pushed");
+        let stream = &self.cfg.stream;
+        let slice = self.slice(plan);
+        let find = |poc: &i32| {
+            let display = *poc as i64 + plan.base;
+            self.kept.iter().find(|p| p.display == display).expect("a reference that was kept").clone()
+        };
+        let refs = [0, 1].map(|l| slice.refs[l].iter().map(find).collect::<Vec<_>>());
+        let mut out = Picture::new(stream);
+        out.display = plan.display;
+        let coded = code(stream, &slice, plan, &src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
+        let mut data = Vec::with_capacity(coded.unit.len() + 200);
+        if self.cfg.annexb && plan.kind.key() {
+            for s in stream.parameter_sets() {
+                append(&mut data, &s, true);
+            }
+        }
+        append(&mut data, &coded.unit, self.cfg.annexb);
+        let out = Arc::new(out);
+        self.kept.retain(|p| slice.kept.iter().any(|k| k.0 as i64 + plan.base == p.display));
+        if plan.reference {
+            self.kept.push(out.clone());
+        }
+        if self.cfg.keep_output {
+            self.output.push((plan.display, out));
+        }
+        if plan.kind.key() {
+            self.last_key = plan.display;
+        }
+        self.planner.done(Done { coding: plan.coding, bits: data.len() as u64 * 8, sse: coded.sse, qp: coded.qp });
+        self.out.push_back(Packet {
+            data,
+            display: plan.display,
+            coding: plan.coding,
+            key: plan.kind.key(),
+            kind: plan.kind,
+            qp: coded.qp,
+            sse: coded.sse,
+        });
+    }
+
+    fn slice(&self, plan: &Plan) -> Slice {
+        let stream = &self.cfg.stream;
+        let poc = (plan.display - plan.base) as i32;
+        let of = |d: i64| (d - plan.base) as i32;
+        let mut kept: Vec<(i32, bool)> = Vec::new();
+        for r in plan.refs.iter().flatten() {
+            if !kept.iter().any(|k| k.0 == of(r.display)) {
+                kept.push((of(r.display), true));
+            }
+        }
+        for d in &plan.keep {
+            if !kept.iter().any(|k| k.0 == of(*d)) && *d != plan.display {
+                kept.push((of(*d), false));
+            }
+        }
+        let kind = match plan.kind {
+            k if k.intra() => SliceType::I,
+            Kind::P => SliceType::P,
+            _ => SliceType::B,
+        };
+        let sizes = [plan.refs[0].len(), if kind == SliceType::B { plan.refs[1].len() } else { 0 }];
+        let refs = if kind == SliceType::I { Default::default() } else { Slice::plain_lists(poc, &kept, sizes) };
+        // motion is predicted from a picture that has some
+        let has_motion = |l: usize| {
+            let first = refs[l].first().map(|p| *p as i64 + plan.base);
+            first.is_some_and(|d| self.kept.iter().any(|p| p.display == d && !p.intra))
+        };
+        let from = [1, 0].into_iter().find(|l| has_motion(*l));
+        let leading = plan.display < self.last_key;
+        let mut weight_shift = [0; 2];
+        let weights = [0, 1].map(|l: usize| {
+            let of = |p: &i32| {
+                let display = *p as i64 + plan.base;
+                let w = plan.refs.iter().flatten().find(|r| r.display == display)?.weight?;
+                weight_shift = w.shift;
+                Some(Weights { scale: w.scale, offset: w.offset })
+            };
+            refs[l].iter().map(of).collect::<Vec<_>>()
+        });
+        let offset = 6 * (stream.depth as i32 - 8);
+        Slice {
+            nal: match plan.kind {
+                Kind::Idr => nal::IDR_N_LP,
+                Kind::Cra => nal::CRA,
+                _ if leading => nal::RASL_N + plan.reference as u8,
+                _ => nal::TRAIL_N + plan.reference as u8,
+            },
+            kind,
+            poc,
+            kept: if plan.kind == Kind::Idr { Vec::new() } else { kept },
+            refs,
+            temporal_mvp: stream.temporal_mvp && from.is_some(),
+            collocated: (from.unwrap_or(0), 0),
+            mvd_l1_zero: false,
+            other_contexts: false,
+            max_merge: self.cfg.effort.max_merge,
+            sao: [stream.sao, stream.sao && stream.format != 0],
+            qp: ((plan.qp + 0.5).floor() as i32).clamp(-offset, 51),
+            chroma_qp: [0, 0],
+            weight_shift,
+            weights,
+        }
+    }
+}
+
+/// A plan without any knowledge of the pictures: groups of a fixed size with a pyramid, and fixed
+/// quantisers by layer.
+pub struct Fixed {
+    pub qp: f32,
+    /// Pictures from anchor to anchor: a power of two.
+    pub group: i64,
+    /// Key pictures are at most this far apart.
+    pub interval: i64,
+    /// What layers add to the quantiser, from that of anchors on, and what intra pictures add.
+    pub layers: [f32; 6],
+    pub intra: f32,
+    /// References of list 0 and 1 at most.
+    pub refs: [usize; 2],
+    state: State,
+}
+
+#[derive(Default)]
+struct State {
+    pushed: i64,
+    coding: u64,
+    done: bool,
+    /// The last anchor, and the base of the POCs.
+    anchor: i64,
+    base: i64,
+    anchors: VecDeque<i64>,
+    ready: VecDeque<Plan>,
+}
+
+impl Fixed {
+    pub fn new(qp: f32, group: i64, interval: i64) -> Fixed {
+        Fixed {
+            qp,
+            group,
+            interval,
+            layers: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            intra: -3.0,
+            refs: [2, 2],
+            state: State { anchor: -1, ..State::default() },
+        }
+    }
+
+    fn add(&mut self, display: i64, kind: Kind, layer: u8, refs: [Vec<i64>; 2], keep: Vec<i64>, reference: bool) {
+        let of = |d: &i64| crate::plan::Ref { display: *d, weight: None, vectors: Arc::default() };
+        let layer_qp = self.layers[layer as usize];
+        let plan = Plan {
+            display,
+            coding: self.state.coding,
+            kind,
+            base: self.state.base,
+            layer,
+            depth: self.group.ilog2() as u8,
+            reference,
+            refs: refs.map(|l| l.iter().map(of).collect()),
+            keep,
+            qp: (self.qp + if kind.intra() { self.intra } else { layer_qp }).clamp(0.0, 51.0),
+            layer_qp,
+            offsets: Arc::default(),
+            intra_cost: Arc::default(),
+            inter_cost: Arc::default(),
+            gradient: 0.0,
+            noise: 0.0,
+            rows: None,
+        };
+        self.state.coding += 1;
+        self.state.ready.push_back(plan);
+    }
+
+    /// The pictures between two that are coded. `kept`: what later ones of the pyramid may need.
+    fn between(&mut self, a: i64, b: i64, layer: u8, kept: &[i64]) {
+        if b - a < 2 {
+            return;
+        }
+        let mid = (a + b) / 2;
+        let mut all: Vec<i64> = kept.to_vec();
+        all.extend(self.state.anchors.iter().copied());
+        all.sort();
+        all.dedup();
+        all.retain(|d| *d >= self.state.base);
+        let before: Vec<i64> = all.iter().rev().copied().filter(|d| *d < mid).collect();
+        let after: Vec<i64> = all.iter().copied().filter(|d| *d > mid).collect();
+        let list = |x: &[i64], n: usize| x.iter().take(n).copied().collect::<Vec<_>>();
+        let refs = [list(&before, self.refs[0]), list(&after, self.refs[1])];
+        let inner = b - a > 2;
+        self.add(mid, Kind::B, layer, refs, all.clone(), inner);
+        if inner {
+            let mut with = kept.to_vec();
+            with.push(mid);
+            self.between(a, mid, layer + 1, &with);
+            self.between(mid, b, layer + 1, &with);
+        }
+    }
+
+    fn group_to(&mut self, next: i64) {
+        let s = &mut self.state;
+        if s.anchor < 0 || next - s.base >= self.interval {
+            // (what lies before it ends with an anchor of its own)
+            if s.anchor >= 0 && next - 1 > s.anchor {
+                let before = next - 1;
+                self.anchor(before);
+            }
+            self.state.base = next;
+            self.state.anchors = [next].into();
+            self.state.anchor = next;
+            self.add(next, Kind::Idr, 0, Default::default(), Vec::new(), true);
+            return;
+        }
+        self.anchor(next);
+    }
+
+    fn anchor(&mut self, next: i64) {
+        let keep: Vec<i64> = self.state.anchors.iter().copied().collect();
+        let list: Vec<i64> = keep.iter().rev().take(self.refs[0].max(2)).copied().collect();
+        self.add(next, Kind::B, 0, [list.clone(), list], keep, true);
+        let last = self.state.anchor;
+        self.state.anchors.push_back(next);
+        while self.state.anchors.len() > 2 {
+            self.state.anchors.pop_front();
+        }
+        self.state.anchor = next;
+        self.between(last, next, 1, &[last, next]);
+    }
+}
+
+impl<P: Px> Planner<P> for Fixed {
+    fn push(&mut self, _: View<P>, _: bool) {
+        self.state.pushed += 1;
+        let next = if self.state.anchor < 0 { 0 } else { self.state.anchor + self.group };
+        if self.state.pushed > next {
+            self.group_to(next);
+        }
+    }
+
+    fn finish(&mut self) {
+        while self.state.anchor + 1 < self.state.pushed {
+            let next = (self.state.anchor + self.group).min(self.state.pushed - 1);
+            self.group_to(next);
+        }
+        self.state.done = true;
+    }
+
+    fn needs(&self) -> Option<u64> {
+        None
+    }
+
+    fn next(&mut self) -> Option<Plan> {
+        self.state.ready.pop_front()
+    }
+
+    fn done(&mut self, _: Done) {}
+
+    fn limits(&self) -> crate::plan::Limits {
+        let layers = self.group.ilog2() as usize;
+        crate::plan::Limits { pictures: 4 + layers, reorder: layers.max(1) }
+    }
+}

@@ -41,9 +41,16 @@ pub struct Params {
     /// Moves CRF so that it means what it does with x265.
     pub crf_offset: f32,
 
+    /// Fills up what a constant rate leaves unused.
+    pub filler: bool,
+    /// Pictures that are coded at the same time at the most; rate control does not know their sizes yet.
+    pub under_way: usize,
+
     /// Adaptive quantisation by what a block looks like.
     pub aq: bool,
     pub aq_strength: f32,
+    /// How much finer blocks of a gradient are at least, and more than that.
+    pub calm_qp: Option<[f32; 2]>,
     /// What is predicted from is quantised finer.
     pub tree: bool,
     pub tree_strength: f32,
@@ -95,8 +102,11 @@ impl Params {
             intra_qp: -2.9,
             layer_qp: [1.5, 2.5, 3.5, 4.5],
             crf_offset: 0.0,
+            filler: false,
+            under_way: 0,
             aq: true,
             aq_strength: 1.0,
+            calm_qp: Some([1.2, 0.0]),
             tree: true,
             tree_strength: 1.0,
             worth: [1.0; 5],
