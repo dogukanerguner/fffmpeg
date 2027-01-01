@@ -38,7 +38,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let preset = num("preset", 5.0) as usize;
     let of = fffmpeg_hevcenc::options::effort(preset);
     let mut worth = of.worth.map(|v| v as f64);
-    set("worth", &mut worth);
+    set("ask", &mut worth);
     let worth = worth.map(|v| v as f32);
     let effort = Effort {
         max_merge: num("mm", of.max_merge as f64) as usize,
@@ -57,6 +57,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         worth,
         divide_best: num("divbest", of.divide_best as u8 as f64) > 0.0,
         around: num("around", of.around as f64) as usize,
+        stripes: num("stripes", of.stripes as f64) as usize,
+        corners: num("corners", of.corners as u8 as f64) > 0.0,
+        brief: num("brief", of.brief as u8 as f64) > 0.0,
         sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
@@ -80,7 +83,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         log2_ctb: num("ctb", 6.0) as u32,
         depth_inter: num("ti", 1.0) as u32,
         depth_intra: num("tu", 1.0) as u32,
-        amp: num("amp", 1.0) > 0.0,
+        amp: effort.quarters < 7,
         sao: num("sao", 1.0) > 0.0,
         temporal_mvp: num("tmvp", 1.0) > 0.0,
         strong_smoothing: true,
@@ -92,6 +95,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         chroma_qp: [num("cqp", 0.0) as i8; 2],
         deblock: num("deblock", 1.0) > 0.0,
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
+        sets: Vec::new(),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
     };
     let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 16.0) as i64, num("g", 250.0) as i64);

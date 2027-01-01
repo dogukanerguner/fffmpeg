@@ -70,6 +70,7 @@ impl<P: Px> Engine<P> {
     pub fn new(mut cfg: Config, planner: Box<dyn Planner<P>>) -> Engine<P> {
         let limits = planner.limits();
         (cfg.stream.pictures, cfg.stream.reorder) = (limits.pictures, limits.reorder);
+        cfg.stream.sets = planner.sets();
         // (without threads one does all the work)
         let flow = (cfg.threads > 1).then(|| Flow::new(cfg.threads).ok()).flatten();
         let stream = Arc::new(cfg.stream.clone());
@@ -216,18 +217,7 @@ impl<P: Px> Engine<P> {
     fn slice(&self, plan: &Plan) -> Slice {
         let stream = &self.cfg.stream;
         let poc = (plan.display - plan.base) as i32;
-        let of = |d: i64| (d - plan.base) as i32;
-        let mut kept: Vec<(i32, bool)> = Vec::new();
-        for r in plan.refs.iter().flatten() {
-            if !kept.iter().any(|k| k.0 == of(r.display)) {
-                kept.push((of(r.display), true));
-            }
-        }
-        for d in &plan.keep {
-            if !kept.iter().any(|k| k.0 == of(*d)) && *d != plan.display {
-                kept.push((of(*d), false));
-            }
-        }
+        let kept = kept_by(plan);
         let kind = match plan.kind {
             k if k.intra() => SliceType::I,
             Kind::P => SliceType::P,
@@ -276,6 +266,23 @@ impl<P: Px> Engine<P> {
             weights,
         }
     }
+}
+
+/// The numbers of the pictures that are kept while this one is coded, and whether it refers to them.
+pub(crate) fn kept_by(plan: &Plan) -> Vec<(i32, bool)> {
+    let of = |d: i64| (d - plan.base) as i32;
+    let mut kept: Vec<(i32, bool)> = Vec::new();
+    for r in plan.refs.iter().flatten() {
+        if !kept.iter().any(|k| k.0 == of(r.display)) {
+            kept.push((of(r.display), true));
+        }
+    }
+    for d in &plan.keep {
+        if !kept.iter().any(|k| k.0 == of(*d)) && *d != plan.display {
+            kept.push((of(*d), false));
+        }
+    }
+    kept
 }
 
 /// A plan without any knowledge of the pictures: groups of a fixed size with a pyramid, and fixed

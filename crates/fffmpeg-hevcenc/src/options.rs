@@ -371,9 +371,9 @@ pub fn effort(preset: usize) -> Effort {
     Effort {
         max_merge: [2, 2, 3, 3, 3, 5, 5, 5, 5, 5][n],
         merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][n],
-        tries: [1, 1, 2, 2, 2, 3, 4, 5, 6, 8][n],
+        tries: [1, 1, 1, 1, 1, 1, 4, 5, 6, 8][n],
         halves: [7, 7, 6, 5, 5, 3, 3, 3, 3, 3][n],
-        quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][n],
+        quarters: [7, 7, 7, 7, 7, 7, 4, 4, 4, 4][n],
         intra: match n {
             0 | 1 => [1, 1, 1, 1],
             2..=6 => m.intra,
@@ -400,6 +400,8 @@ pub fn effort(preset: usize) -> Effort {
             odds / (1.0 + odds)
         }),
         plain: n == 9,
+        stripes: if n < 4 { 32 } else { 128 },
+        corners: n > 2,
         ..m
     }
 }
@@ -485,7 +487,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         log2_ctb: 6,
         depth_inter: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
         depth_intra: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
-        amp: true,
+        amp: effort.quarters < 7,
         sao: level > 0,
         temporal_mvp: true,
         strong_smoothing: true,
@@ -496,6 +498,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         qp_depth: 0,
         chroma_qp: [0; 2],
         deblock: true,
+        sets: Vec::new(),
         deblock_offsets: (0, 0),
         vui: vui(cfg, fps),
     };

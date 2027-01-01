@@ -71,6 +71,7 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         chroma_qp: [0; 2],
         deblock: true,
         deblock_offsets: (0, 0),
+        sets: Vec::new(),
         vui: Vui::default(),
     };
     let cfg = Config {

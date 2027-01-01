@@ -5,7 +5,7 @@ use crate::dsp::{self, Px};
 use crate::frame::DOWN;
 use crate::mvpred::Pb;
 use crate::pic::REACH;
-use crate::search::{between, Searcher, STRIDE};
+use crate::search::{between, rough_satd, Searcher, STRIDE};
 use crate::syntax::mvd_bins;
 
 /// What the search keeps.
@@ -255,6 +255,16 @@ impl<P: Px> Searcher<'_, P> {
                 four([(x - d, y - d), (x + d, y - d), (x - d, y + d), (x + d, y + d)], &mut best);
             }
         }
+        // (where nothing is better a sample or two away, the search ends)
+        if s.effort.brief {
+            let (x, y) = (best.1, best.2);
+            let a = four([(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)], &mut best);
+            if !a && !four([(x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2)], &mut best) {
+                let mv = Mv::new(best.1 * 4, best.2 * 4);
+                let (bits, which) = vector_bits(mv, predicted);
+                return Found { mv, which, bits, cost: best.0, idx: r };
+            }
+        }
         // hexagons, then the eight neighbours
         for _ in 0..s.effort.range / 2 {
             let (x, y) = (best.1, best.2);
@@ -302,7 +312,7 @@ impl<P: Px> Searcher<'_, P> {
                 } else {
                     between(source, pb.x * 4 + x, pb.y * 4 + y, w, h, to)
                 };
-                dsp::satd(org, stride, p, from, w, h)
+                rough_satd(org, stride, p, from, w, h, s.effort.stripes)
             };
             satd as f64 * per + vector_bits(Mv::new(x, y), predicted).0
         };
@@ -315,7 +325,11 @@ impl<P: Px> Searcher<'_, P> {
             // the corner between the better ones
             let dx = if around[0] < around[1] { -step } else { step };
             let dy = if around[2] < around[3] { -step } else { step };
-            let corner = cost(cx + dx, cy + dy, exact);
+            let corner = if s.effort.corners || around.iter().any(|c| *c < best) {
+                cost(cx + dx, cy + dy, exact)
+            } else {
+                f64::MAX
+            };
             for (c, px, py) in [
                 (around[0].min(around[1]), cx + dx, cy),
                 (around[2].min(around[3]), cx, cy + dy),

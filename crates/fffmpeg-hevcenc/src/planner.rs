@@ -155,6 +155,62 @@ impl Look {
 }
 
 impl<P: Px> Planner<P> for Look {
+    fn sets(&self) -> Vec<Vec<(i32, bool)>> {
+        // a rehearsal with pictures of nothing, for groups of all sizes
+        let mut sets: Vec<(usize, Vec<(i32, bool)>)> = Vec::new();
+        let (luma, chroma) = (vec![0u8; 64 * 64], vec![0u8; 32 * 32]);
+        let view = View {
+            planes: [&luma[..], &chroma, &chroma],
+            stride: [64, 32, 32],
+            width: 64,
+            height: 64,
+            shift: (1, 1),
+            count: 3,
+            depth: 8,
+        };
+        let mut group = self.p.group.max(1);
+        loop {
+            let p = Params {
+                width: 64,
+                height: 64,
+                depth: 8,
+                group,
+                rate: Rate::Qp(30),
+                buffer: None,
+                adapt: false,
+                aq: false,
+                tree: false,
+                weights: false,
+                scenecut: 0.0,
+                keyint: 1000,
+                lookahead: self.p.lookahead.clamp(1, 32),
+                ..(*self.p).clone()
+            };
+            let mut look = Look::new(p, None);
+            for _ in 0..6 * group + 2 {
+                Planner::<u8>::push(&mut look, view, false);
+                while let Some(plan) = Planner::<u8>::next(&mut look) {
+                    if plan.kind.key() {
+                        continue;
+                    }
+                    let set =
+                        crate::headers::relative((plan.display - plan.base) as i32, &crate::engine::kept_by(&plan));
+                    match sets.iter_mut().find(|s| s.1 == set) {
+                        Some(s) => s.0 += 1,
+                        None => sets.push((1, set)),
+                    }
+                }
+            }
+            if group == 1 {
+                break;
+            }
+            group /= 2;
+        }
+        sets.sort_by_key(|s| std::cmp::Reverse(s.0));
+        sets.truncate(32);
+        sets.into_iter().map(|s| s.1).collect()
+    }
+
     fn push(&mut self, picture: View<P>, key: bool) {
         let small = Small::new(&picture, self.pushed, self.p.sparse);
         self.pushed += 1;

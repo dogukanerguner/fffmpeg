@@ -82,6 +82,12 @@ pub struct Effort {
     pub divide_best: bool,
     /// Motion far from what is expected is looked for down to this depth.
     pub around: usize,
+    /// Blocks of this height and above are compared in every other stripe of 8 rows.
+    pub stripes: usize,
+    /// Places between samples in both directions are always looked at.
+    pub corners: bool,
+    /// The search ends early where the first steps find nothing.
+    pub brief: bool,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -92,11 +98,11 @@ impl Effort {
     pub const MEDIUM: Effort = Effort {
         max_merge: 5,
         merges: 2,
-        tries: 3,
+        tries: 1,
         near: 1.1,
         parts: 1.04,
         halves: 3,
-        quarters: 4,
+        quarters: 7,
         intra: [3, 3, 2, 2],
         chroma: 2,
         intra_inter: 1.2,
@@ -104,10 +110,13 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03],
+        worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7],
         exact: false,
         sparse: 32,
         around: 1,
+        brief: true,
+        stripes: 128,
+        corners: true,
         divide_best: false,
         range: 57,
         plain: false,
@@ -172,6 +181,29 @@ pub(crate) unsafe fn between<P: Px>(
     // SAFETY: by the caller.
     unsafe { dsp::mean(at(two[0]), stride, at(two[1]), stride, to, STRIDE, w, h) };
     (to, STRIDE)
+}
+
+/// As [`dsp::satd`]; of blocks that are at least `stripes` high only every other 8 rows are looked at.
+///
+/// # Safety
+/// As there.
+#[inline(always)]
+pub(crate) unsafe fn rough_satd<P: Px>(
+    a: *const P,
+    sa: usize,
+    b: *const P,
+    sb: usize,
+    w: usize,
+    h: usize,
+    stripes: usize,
+) -> u32 {
+    // SAFETY: by the caller.
+    unsafe {
+        if h < stripes || h & 15 != 0 {
+            return dsp::satd(a, sa, b, sb, w, h);
+        }
+        2 * (0..h / 16).map(|i| dsp::satd(a.add(i * 16 * sa), sa, b.add(i * 16 * sb), sb, w, 8)).sum::<u32>()
+    }
 }
 
 /// The samples above every row of tree blocks as they were before they were filtered.
@@ -882,7 +914,7 @@ impl<P: Px> Searcher<'_, P> {
         // what is still to be coded, by rough cost
         let mut list = [(f64::MAX, cu); 8];
         let mut count = 0;
-        for (i, (cost, index)) in ranked.iter().enumerate().take(effort.merges) {
+        for (cost, index) in ranked.iter().take(effort.merges) {
             if *cost == f64::MAX || *cost > ranked[0].0 * effort.near {
                 break;
             }
@@ -890,14 +922,19 @@ impl<P: Px> Searcher<'_, P> {
             (cu.pu[0].merge, cu.pu[0].motion) = (*index as u8, merge[*index]);
             self.predict(&merge[*index], &whole, 0, true, true);
             self.without_residual(cu, 0, depth);
-            if i == 0 {
-                self.with_residual(cu, 0, depth, !self.shot.effort.divide_best);
-            } else {
-                list[count] = (*cost, cu);
-                count += 1;
-            }
+            list[count] = (*cost, cu);
+            count += 1;
         }
-        if self.worth(guess::MOTION, depth) {
+        let done = count.min(1);
+        // (here the unit is merged and has no residual)
+        if count > 0 && !self.worth(guess::CODED, depth) {
+            return;
+        }
+        let first = self.asked.clone();
+        if count > 0 {
+            self.try_inter(list[0].1, depth, !effort.divide_best);
+        }
+        if count == 0 || self.worth(guess::MOTION, depth) {
             let asked = self.asked.clone();
             let (pu, cost) = self.find_motion(&whole, depth, &merge);
             self.rough = self.rough.min(cost);
@@ -905,16 +942,15 @@ impl<P: Px> Searcher<'_, P> {
                 (list[count].0, list[count].1.pu[0]) = (cost, pu);
                 count += 1;
             }
-            self.try_nearest(&mut list[..count], depth);
-            guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
+            self.try_nearest(&mut list[done..count], depth);
+            guess::note(asked, 0.0, self.cost(depth));
             if log2 >= effort.halves && self.worth(guess::PARTS, depth) {
                 let asked = self.asked.clone();
                 self.parts(cu, depth);
-                guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
+                guess::note(asked, 0.0, self.cost(depth));
             }
-        } else {
-            self.try_nearest(&mut list[..count], depth);
         }
+        guess::note(first, 0.0, self.cost(depth));
         let best = self.best[depth].as_ref().expect("a unit").cu;
         if effort.divide_best && best.coded && log2 < 6 && s.t.depth_inter > 0 {
             self.try_inter(best, depth, true);
@@ -922,8 +958,13 @@ impl<P: Px> Searcher<'_, P> {
         if self.worth(guess::INTRA, depth) {
             let asked = self.asked.clone();
             self.intra_unit(x, y, log2, self.rough * effort.intra_inter);
-            guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
+            guess::note(asked, 0.0, self.cost(depth));
         }
+    }
+
+    /// What the best unit so far of a depth costs.
+    fn cost(&self, depth: usize) -> f64 {
+        self.best[depth].as_ref().expect("a unit").cost
     }
 
     /// Codes the units whose rough costs are near the best.
@@ -1021,7 +1062,7 @@ impl<P: Px> Searcher<'_, P> {
                 dsp::mean(at[0].0, at[0].1, at[1].0, at[1].1, to, STRIDE, w, h);
                 at[0] = (to, STRIDE);
             }
-            dsp::satd(src, stride, at[0].0, at[0].1, w, h) as f64 * self.q.absolute
+            rough_satd(src, stride, at[0].0, at[0].1, w, h, s.effort.stripes) as f64 * self.q.absolute
         }
     }
 
