@@ -33,6 +33,22 @@ fn out_of_range(name: &str, v: &str, least: f64, most: f64) -> Error {
 
 const INT: f64 = i32::MAX as f64;
 
+/// Names that stand for numbers.
+const WORDS: [(&str, &str); 12] = [
+    ("tune", "psnr"),
+    ("tune", "ssim"),
+    ("arnr-type", "backward"),
+    ("arnr-type", "forward"),
+    ("arnr-type", "centered"),
+    ("aq-mode", "none"),
+    ("aq-mode", "variance"),
+    ("aq-mode", "complexity"),
+    ("aq-mode", "cyclic"),
+    ("aq-mode", "equator360"),
+    ("tune-content", "screen"),
+    ("tune-content", "film"),
+];
+
 /// What ffmpeg accepts for numbers, also of options that have no effect here.
 const RANGES: [(&str, f64, f64); 33] = [
     ("lag-in-frames", -1.0, INT),
@@ -157,8 +173,23 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     let o = &cfg.options;
     for (name, least, most) in RANGES {
         let Some(v) = opt(o, &[name]) else { continue };
-        if v.parse::<f64>().is_ok_and(|n| !(least..=most).contains(&n)) {
-            return Err(out_of_range(name, v, least, most));
+        match v.parse::<f64>() {
+            Ok(n) if !(least..=most).contains(&n) => return Err(out_of_range(name, v, least, most)),
+            // (beyond what libvpx takes, though not ffmpeg)
+            Ok(n) if name.starts_with("qm") && n > 63.0 => {
+                return Err(bad(format!("{v} for option '{name}' is more than 63")));
+            }
+            Err(_) if v.starts_with(|c: char| c.is_ascii_alphabetic()) && !WORDS.contains(&(name, v)) => {
+                if !["auto", "default", "min", "max"].contains(&v) {
+                    return Err(bad(format!("invalid value '{v}' for option '{name}'")));
+                }
+            }
+            _ => {}
+        }
+    }
+    for name in ["bufsize", "rc_init_occupancy"] {
+        if opt(o, &[name]).is_some_and(|v| v.starts_with('-')) {
+            return Err(bad(format!("negative value for option '{name}'")));
         }
     }
     for name in ["frame-parallel", "enable-tpl"] {

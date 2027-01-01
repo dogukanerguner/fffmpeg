@@ -242,3 +242,54 @@ pub unsafe fn predict_scaled<P: Pixel>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The passes for whole blocks give what the plain sum does, in all sizes.
+    #[test]
+    fn passes_as_written() {
+        let mut seed = 7u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                    // (many at the ends of the range)
+                    [0, 255, (seed >> 16) as u8, (seed >> 20) as u8][(seed >> 28) as usize & 3]
+                })
+                .collect()
+        };
+        for f in SUBPEL_FILTERS.iter().flatten().filter(|f| f[3] != 128) {
+            for w in [4usize, 8, 16, 32, 48, 64] {
+                for (h, average) in [(4, false), (11, true), (16, false), (5, true)] {
+                    for across in [true, false] {
+                        let (cols, rows) = if across { (w + 7, h) } else { (w, h + 7) };
+                        // (just as many samples as may be read)
+                        let src = noise(cols * rows);
+                        let there = noise(w * h);
+                        let mut out = there.clone();
+                        // SAFETY: as just made.
+                        unsafe {
+                            if across {
+                                u8::across(src.as_ptr(), cols, out.as_mut_ptr(), w, w, h, f, average, 255);
+                            } else {
+                                u8::down(src.as_ptr(), cols, out.as_mut_ptr(), w, w, h, f, average, 255);
+                            }
+                        }
+                        let step = if across { 1 } else { cols };
+                        for (i, got) in out.iter().enumerate() {
+                            let at = i / w * cols + i % w;
+                            let sum: i32 = (0..8).map(|t| src[at + t * step] as i32 * f[t] as i32).sum();
+                            let mut want = ((sum + 64) >> 7).clamp(0, 255);
+                            if average {
+                                want = (want + there[i] as i32 + 1) >> 1;
+                            }
+                            assert_eq!(*got as i32, want, "{w}x{h}, across {across}, {f:?}, at {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

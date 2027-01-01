@@ -102,3 +102,26 @@ fn ten_bits_passes_and_options() {
     let size = std::fs::metadata(d.join("two.webm")).unwrap().len();
     assert!((30_000..60_000).contains(&size), "{size} bytes for 1.2 seconds of 300 kb/s");
 }
+
+#[test]
+fn exit_status_of_wrong_values() {
+    // ERANGE where a number is out of its range, EINVAL for what is no value at all
+    for (option, value, want) in [
+        ("-crf", "70", 222),
+        ("-cpu-used", "40", 222),
+        ("-tile-columns", "9", 222),
+        ("-aq-mode", "9", 222),
+        ("-lag-in-frames", "26", 234),
+        ("-deadline", "foo", 234),
+        ("-g", "-5", 0),
+    ] {
+        let status = Command::new(FFFMPEG)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=d=0.1:s=160x96", "-c:v", "libvpx-vp9", option, value])
+            .args(["-f", "webm", "-y", "/dev/null"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(want), "{option} {value}");
+    }
+}

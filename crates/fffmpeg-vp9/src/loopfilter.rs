@@ -488,3 +488,53 @@ fn wide<const T: usize>(s: &[[i16; 8]; 16], put: &mut impl FnMut(usize, &[i16; 8
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The filters for 16 samples of 8 bits give what the plain ones do.
+    #[test]
+    fn edges_as_written() {
+        let mut seed = 1u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for round in 0..20000 {
+            // smooth sides with a step between them, more or less rough
+            let (rough, step, base) = (1 + next([2, 4, 20, 256][round % 4]), next(40), next(216));
+            let vertical = next(2) == 0;
+            let picture: Vec<u8> = (0..32 * 32)
+                .map(|i| {
+                    let over = if vertical { i % 32 >= 16 } else { i / 32 >= 16 };
+                    (base + next(rough) + if over { step } else { 0 }).min(255) as u8
+                })
+                .collect();
+            let limits = Limits::new(next(8) as u8);
+            let l = [limits.of(next(64) as u8), limits.of(next(64) as u8)];
+            let (size, two) = (next(3) as u8, next(2) == 0);
+            let (mut a, mut b) = (picture.clone(), picture);
+            let at = if vertical { 8 * 32 + 16 } else { 16 * 32 + 8 };
+            // SAFETY: 16 samples along the edge and 8 on both sides are inside.
+            unsafe {
+                let p = a.as_mut_ptr().add(at);
+                match (vertical, two) {
+                    (true, true) => u8::edge::<true, true>(p, 32, size, l, 8),
+                    (true, false) => u8::edge::<true, false>(p, 32, size, l, 8),
+                    (false, true) => u8::edge::<false, true>(p, 32, size, l, 8),
+                    (false, false) => u8::edge::<false, false>(p, 32, size, l, 8),
+                }
+                for (i, l) in l.iter().enumerate().take(1 + two as usize) {
+                    let p = b.as_mut_ptr().add(at);
+                    if vertical {
+                        filter::<u8, true>(p.add(8 * 32 * i), 32, size, *l, 8);
+                    } else {
+                        filter::<u8, false>(p.add(8 * i), 32, size, *l, 8);
+                    }
+                }
+            }
+            assert!(a == b, "round {round}: size {size}, vertical {vertical}, two {two}");
+        }
+    }
+}
