@@ -48,6 +48,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         near: num("near", of.near),
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
+        surely_split: num("sure", of.surely_split as f64) as f32,
+        maybe_split: num("maybe", of.maybe_split as f64) as f32,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
         range: num("range", of.range as f64) as i32,

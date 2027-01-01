@@ -274,6 +274,8 @@ pub struct Info {
     pub mode: Grid<u8>,
     /// By 8x8.
     pub cells: Grid<Cell>,
+    /// What a sample costs, in bits.
+    pub costs: Grid<f32>,
     /// The quantisers as the decoder has them (after [`crate::syntax::settle_qp`]).
     pub qps: Grid<i8>,
 }
@@ -284,6 +286,7 @@ impl Info {
             motion: Grid::new(w.div_ceil(4), h.div_ceil(4), Motion::NONE),
             mode: Grid::new(w.div_ceil(4), h.div_ceil(4), 1),
             cells: Grid::new(w.div_ceil(8), h.div_ceil(8), Cell::default()),
+            costs: Grid::new(w.div_ceil(8), h.div_ceil(8), 0.0),
             qps: Grid::new(w.div_ceil(8), h.div_ceil(8), 0),
         }
     }

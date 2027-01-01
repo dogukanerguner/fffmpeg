@@ -6,6 +6,7 @@ use crate::cabac::*;
 use crate::code::{Code, Cu, Info, Motion, Mv, Node, Part, Pu, NO_MERGE};
 use crate::dsp::{self, Coeffs, Px, Residual, Transform};
 use crate::filter::chroma_qp;
+use crate::guess;
 use crate::mvpred::{Lists, Pb};
 use crate::pic::{Planes, REACH};
 use crate::quant::{self, Block, Prices};
@@ -20,6 +21,13 @@ pub struct Buf<P>(Box<[P]>);
 impl<P: Px> Buf<P> {
     pub fn new() -> Buf<P> {
         Buf(vec![P::default(); 3 * STRIDE * STRIDE + 64].into())
+    }
+
+    #[inline(always)]
+    pub fn from(&self, c: usize, x: usize, y: usize) -> *const P {
+        debug_assert!(x < STRIDE && y < STRIDE);
+        // SAFETY: inside.
+        unsafe { self.0.as_ptr().add(c * STRIDE * STRIDE + y * STRIDE + x) }
     }
 
     #[inline(always)]
@@ -66,6 +74,10 @@ pub struct Effort {
     pub finer_refs: f64,
     /// Quarters of samples with the exact filters.
     pub exact: bool,
+    /// Units are not coded whole if a split is likelier than this, and not split if it is less likely
+    /// than that.
+    pub surely_split: f32,
+    pub maybe_split: f32,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -92,11 +104,13 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
+        surely_split: 1.0,
+        maybe_split: 0.1,
         exact: false,
         range: 57,
         plain: false,
         early_skip: true,
-        skip_depth: 6,
+        skip_depth: 0,
     };
 }
 
@@ -105,6 +119,9 @@ pub struct Source<'a, P> {
     pub planes: &'a Planes<P>,
     /// Luma half a sample to the right, below, and both.
     pub halves: &'a [crate::pic::Plane<P>],
+    /// How it was coded.
+    pub cells: &'a crate::code::Grid<crate::code::Cell>,
+    pub intra: bool,
     /// By plane: log2 of the denominator, scale, offset in the depth of the samples.
     pub weight: Option<[(u32, i32, i32); 3]>,
     /// Vectors to begin with, by 16x16.
@@ -286,7 +303,10 @@ pub struct Searcher<'a, P: Px> {
     group: (usize, usize),
     pub(crate) q: Quant,
     /// The best unit so far by depth, and one that is tried.
-    best: Vec<Option<Box<Cand<P>>>>,
+    pub(crate) best: Vec<Option<Box<Cand<P>>>>,
+    /// Whether the units around the present one were coded whole, by depth; the best rough cost.
+    pub(crate) tried: [bool; 4],
+    rough: f64,
     trial: Option<Box<Cand<P>>>,
     pub(crate) prices: Prices,
     /// Predictions, and samples that are kept while others are tried.
@@ -312,6 +332,8 @@ impl<'a, P: Px> Searcher<'a, P> {
             last_qp: shot.slice_qp,
             group: (usize::MAX, 0),
             q: Quant::default(),
+            tried: [false; 4],
+            rough: 0.0,
             best: (0..4).map(|_| Some(Cand::new())).collect(),
             trial: Some(Cand::new()),
             prices: Prices::new(&[0; CONTEXTS]),
@@ -377,8 +399,24 @@ impl<'a, P: Px> Searcher<'a, P> {
         let depth = t.log2_ctb - log2;
         let fits = x + n <= t.width && y + n <= t.height;
         let (start, mark, group, last_qp) = (self.ctx, self.code.mark(), self.group, self.last_qp);
-        let whole = if fits { self.unit(x, y, log2) } else { f64::MAX };
-        if log2 > 3 && (!fits || self.worth_splitting(log2)) {
+        let open = fits && log2 > 3;
+        let mut known = [0.0; guess::AFTER];
+        if open {
+            self.q = self.quant(x, y, log2);
+            known = self.known(x, y, log2);
+        }
+        let model = |after: bool| (t.inter, log2, after);
+        let coded = fits && !(open && guess::split(&known, model(false)) > self.shot.effort.surely_split);
+        self.tried[depth as usize] = coded;
+        let whole = if coded { self.unit(x, y, log2) } else { f64::MAX };
+        let split = open && {
+            if coded {
+                let best = self.best[depth as usize].as_ref().expect("a unit");
+                self.learn(&mut known, best, self.rough);
+            }
+            !coded || self.worth_splitting(log2) && guess::split(&known, model(true)) > self.shot.effort.maybe_split
+        };
+        if log2 > 3 && !fits || split {
             let (deeper, _) = syntax::beside(self.shot.info, x, y, depth);
             let mut k = Counter::new(&start);
             if fits {
@@ -392,6 +430,7 @@ impl<'a, P: Px> Searcher<'a, P> {
                     cost += self.tree(x + dx, y + dy, log2 - 1);
                 }
             }
+            //TRACE
             if cost < whole {
                 return cost;
             }
@@ -417,6 +456,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.code.nodes.extend_from_slice(&c.nodes);
         self.code.levels.extend_from_slice(&c.levels);
         s.info.paint(&c.cu, s.t.log2_ctb);
+        s.info.costs.paint(x / 8, y / 8, n / 8, n / 8, (c.cost / (n * n) as f64) as f32);
         s.info.qps.paint(x / 8, y / 8, n / 8, n / 8, c.cu.qp);
         if c.cu.coded {
             self.group = (x >> s.t.log2_qg, y >> s.t.log2_qg);
@@ -498,7 +538,7 @@ impl<'a, P: Px> Searcher<'a, P> {
     // ------------------------------------------------------------------ transform blocks
 
     #[inline(always)]
-    fn source(&self, c: usize, x: usize, y: usize) -> (*const P, usize) {
+    pub(crate) fn source(&self, c: usize, x: usize, y: usize) -> (*const P, usize) {
         let p = &self.shot.src.planes[c];
         (p.at(x, y), p.stride)
     }
@@ -820,6 +860,7 @@ impl<P: Px> Searcher<'_, P> {
             }
         }
         let mut rough = ranked[0].0;
+        self.rough = rough;
         if nothing_left && effort.early_skip && self.best[depth].as_ref().expect("a unit").cu.skip {
             return;
         }
@@ -857,6 +898,7 @@ impl<P: Px> Searcher<'_, P> {
             }
             rough = rough.min(best.0);
         }
+        self.rough = rough;
         list[..count].sort_by(|a, b| a.0.partial_cmp(&b.0).expect("numbers"));
         for (cost, cu) in list.iter().take(count.min(effort.tries)) {
             if *cost > rough * effort.near {
@@ -1360,6 +1402,9 @@ impl<P: Px> Searcher<'_, P> {
         let size = log2.min(5);
         let count = s.effort.intra[size as usize - 2].min(8);
         let (modes, rough) = self.rank_modes(x, y, size, &likely, count);
+        if limit == f64::MAX {
+            self.rough = rough * if log2 > 5 { 4.0 } else { 1.0 };
+        }
         // (only a quarter of the largest units was looked at)
         if rough * if log2 > 5 { 4.0 } else { 1.0 } >= limit {
             return;

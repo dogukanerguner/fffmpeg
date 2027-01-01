@@ -157,7 +157,14 @@ pub fn code<P: Px>(
                     (slice.weight_shift[(c > 0) as usize] as u32, g.scale[c] as i32, (g.offset[c] as i32) << up)
                 })
             });
-            Source { planes: &p.planes, halves: &p.halves, weight, vectors: known.map_or(&[][..], |r| &r.vectors[..]) }
+            Source {
+                planes: &p.planes,
+                halves: &p.halves,
+                cells: &p.info.cells,
+                intra: p.intra,
+                weight,
+                vectors: known.map_or(&[][..], |r| &r.vectors[..]),
+            }
         };
         (0..refs[l].len()).map(of).collect::<Vec<_>>()
     });
