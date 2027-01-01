@@ -736,8 +736,7 @@ impl Params {
             skip_bias: if !psy && pi >= 3 { 26 } else { 16 },
             skip_bits: match pi {
                 0 | 1 => 0,
-                2 => 60,
-                3 => 30,
+                2 => 80,
                 _ => 40,
             },
             skip_gain: 32,

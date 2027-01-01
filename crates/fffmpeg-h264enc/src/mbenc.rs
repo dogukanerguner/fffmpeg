@@ -647,7 +647,7 @@ impl<'a> MbEnc<'a> {
         self.noise = f.slice_type != SLICE_I
             && f.aq.is_some_and(|a| a[mbi] < -1.4)
             && f.look.is_some_and(|(inter, intra)| inter[mbi] as u32 * 100 > intra[mbi] as u32 * 88);
-        self.edges = f.aq.is_some_and(|a| a[mbi] > 0.5);
+        self.edges = f.slice_type == SLICE_I && f.aq.is_some_and(|a| a[mbi] > 0.5);
         if f.p.trellis_noise {
             self.rdoq = self.noise;
         }
