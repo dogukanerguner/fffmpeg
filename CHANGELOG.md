@@ -1,13 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2027-01-01
 
 - **VP9 decoder** in Rust, written from the specification: profiles 0 to 3 (8, 10 and 12 bits, 4:2:0 to 4:4:4 and RGB), scaled references, tiles,
-  several threads. It gives ffmpeg's pictures bit for bit on all platforms, and is the default for VP9 (VideoToolbox: `-c:v vp9_videotoolbox`). `-c:v libvpx-vp9` in front of
+  several threads. It gives ffmpeg's pictures bit for bit (compared on Apple Silicon), and is the default for VP9 (VideoToolbox: `-c:v vp9_videotoolbox`). `-c:v libvpx-vp9` in front of
   `-i` reads the transparency of WebM files (`yuva420p`), as in ffmpeg.
 - **VP9 encoder** `libfffvp9`, also under the name `libvpx-vp9`: `-crf` with `-b:v 0`, `-b:v`, both, `-lossless`, two passes, `-deadline`, `-cpu-used`, `yuv420p`, `yuv420p10le`, and
   `yuva420p` for transparent WebM. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#vp9-encoding-libfffvp9).
 - Matroska and WebM: transparency of VP9 is read and written. MP4: the level of a VP9 stream is computed from its size and rate where it was always 1.0.
+- **libfffh264 on graphics** (titles, gradients, rendered films): 3 to 4 % fewer bits at equal SSIM with `veryfast` and `faster`, 1 to 2 % with `medium` and `slow` (mean of 33 clips, CRF 15–31), PSNR 0.5 to 3 % better.
+  Camera clips: within 0.5 % by PSNR, 0.1 to 0.7 % better by SSIM (12 clips of four scenes). Processor instructions: within 2 % in the mean.
+  Noise no longer starts a new scene (a film with grain had 8 intra pictures in 120, now 2, as from libx264); faint texture that stays on screen, such as paper, gets finer quantisers;
+  the dither of gradients no finer ones than it is worth; `veryfast` and `faster` weigh the coefficients of noise. Streams differ from those of 1.3.0 from `superfast` on. What remains: [command line](docs/COMMAND-LINE.md).
 
 ## 1.3.0 — 2027-01-01
 

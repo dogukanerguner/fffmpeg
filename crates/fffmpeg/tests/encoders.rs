@@ -363,8 +363,10 @@ fn prores() {
     let source = ["-f", "lavfi", "-i", "testsrc2=s=330x182:r=25:d=0.2,format=yuva444p10le"];
     let version = Command::new("ffprobe").arg("-version").output().unwrap().stdout;
     let version = String::from_utf8_lossy(&version).replace("ffprobe version ", "");
-    let major = version.trim_start_matches('n').split('.').next().and_then(|v| v.parse::<u32>().ok());
-    let recent = major.is_some_and(|v| v >= 8);
+    let mut numbers = version.trim_start_matches('n').split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
+    let recent =
+        matches!((numbers.next(), numbers.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (8, 1));
+    let mut wrong = Vec::new();
     for (name, options, pixels) in [
         ("hq", "-c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le", "yuv422p10le"),
         ("alpha", "-c:v prores_ks -profile:v 4444 -vendor apl0 -pix_fmt yuva444p10le", "yuva444p12le"),
@@ -381,21 +383,29 @@ fn prores() {
             // (both decoders calculate alike on AArch64; elsewhere it has not been tried)
             let format = ["-f", "rawvideo", "-pix_fmt", pixels];
             let [a, b] = ALL.map(|bin| decode(bin, &file, &format));
-            assert_eq!(a.len(), b.len(), "{file}");
+            if a.len() != b.len() {
+                wrong.push(format!("{file}: {} and {} bytes", a.len(), b.len()));
+            }
             let off = a
                 .chunks_exact(2)
                 .zip(b.chunks_exact(2))
                 .map(|(a, b)| u16::from_le_bytes([a[0], a[1]]).abs_diff(u16::from_le_bytes([b[0], b[1]])));
-            assert!(off.max() <= Some(1), "{file}");
+            let off = off.max();
+            if !matches!(off, Some(0 | 1)) {
+                wrong.push(format!("{file}: samples differ by {off:?}"));
+            }
             let entries =
                 "stream=codec_name,codec_long_name,profile,codec_tag_string,pix_fmt,width,height,field_order,\
                            sample_aspect_ratio,bits_per_raw_sample,nb_frames,color_range";
-            // (older versions do not name the range of ProRes)
+            // (8.0 does not name the range of ProRes)
             if recent {
                 told.push(probe("ffprobe", &file, entries));
             }
             told.push(probe(FFFPROBE, &file, entries));
         }
-        assert!(told.windows(2).all(|t| t[0] == t[1]), "{name}: {told:#?}");
+        if told.windows(2).any(|t| t[0] != t[1]) {
+            wrong.push(format!("{name}: {told:#?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

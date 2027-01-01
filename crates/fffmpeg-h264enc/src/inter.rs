@@ -1585,7 +1585,9 @@ impl<'a> MbEnc<'a> {
             let (src, ss, rec, rs) = (self.src[0], self.ss, self.rec[0], self.rs);
             // SAFETY: the macroblock is inside both planes.
             let ssd = unsafe { pixel::ssd(src, ss, rec, rs, 16, 16) };
-            if ssd as u64 * 16 > p.skip_bits as u64 * self.lambda2 as u64 {
+            // Another vector does not predict noise either.
+            let bits = if self.noise { p.skip_bits.max(120) } else { p.skip_bits };
+            if ssd as u64 * 16 > bits as u64 * self.lambda2 as u64 {
                 // SAFETY: as above.
                 let satd = unsafe { pixel::satd(src, ss, rec, rs, 16, 16) };
                 beat = (satd - satd.checked_div(p.skip_gain)?).max(1);

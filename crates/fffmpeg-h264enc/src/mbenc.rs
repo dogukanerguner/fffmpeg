@@ -85,6 +85,8 @@ pub struct FrameEnc<'a> {
     pub bare: u8,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
+    /// Adaptive quantisation offsets at strength 1.
+    pub aq: Option<&'a [f32]>,
     pub dsp: Dsp,
     pub qt: &'static QuantTables,
     /// Look-ahead motion vectors (whole samples) per macroblock towards the first
@@ -416,6 +418,10 @@ pub struct MbEnc<'a> {
     pub(crate) rd: bool,
     /// Rate-distortion optimised quantisation.
     pub(crate) rdoq: bool,
+    /// Faint texture that no other picture predicts: noise.
+    pub(crate) noise: bool,
+    /// High contrast: hard edges, most often.
+    pub(crate) edges: bool,
     pub(crate) tmp: Al<[Px; 1024]>,
     /// The last column of a refresh: nothing may depend on the one to the right of it.
     last_fresh: bool,
@@ -454,6 +460,8 @@ impl<'a> MbEnc<'a> {
             lambda: 1,
             lambda2: 1,
             rd: f.p.rd,
+            noise: false,
+            edges: false,
             rdoq: f.p.trellis > 1 || (f.p.trellis == 1 && f.p.rd_level < 2),
             tmp: Al([0; 1024]),
             last_fresh: false,
@@ -686,6 +694,15 @@ impl<'a> MbEnc<'a> {
         }
         self.lambda = lambda_tab()[self.qp as usize];
         self.lambda2 = lambda2_tab()[self.qp as usize];
+        let mbi = mby * f.st.g.mb_w + mbx;
+        // (all values measured)
+        self.noise = f.slice_type != SLICE_I
+            && f.aq.is_some_and(|a| a[mbi] < -1.4)
+            && f.look.is_some_and(|(inter, intra)| inter[mbi] as u32 * 100 > intra[mbi] as u32 * 88);
+        self.edges = f.slice_type == SLICE_I && f.aq.is_some_and(|a| a[mbi] > 0.5);
+        if f.p.trellis_noise {
+            self.rdoq = self.noise;
+        }
         let md = self.md();
         md.qp = self.qp;
         md.t8x8 = false;
@@ -749,7 +766,11 @@ impl<'a> MbEnc<'a> {
                 if !p.i8x8 || self.last_fresh || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
                 }
-            } else if !p.i4x4 || whole || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
+            } else if !p.i4x4
+                || whole
+                || (first == I8X8
+                    && best.1 <= self.lambda * p.i4_min.map_or(0, |m| if self.edges { m.min(100) } else { m }))
+            {
                 continue;
             }
             // The second of them works where the first one's result is.

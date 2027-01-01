@@ -52,6 +52,9 @@ const B_COST: f64 = 0.5;
 /// Strength of the macroblock tree at `qcomp` 0 (measured).
 const TREE_STRENGTH: f32 = 4.0;
 
+/// Lowers the QP of faint texture that later pictures predict from (measured).
+const FAINT: f32 = 3.3;
+
 /// Pictures in display order that wait for a decision.
 /// How much finer than here the source's quantiser may be for its picture types to be taken
 /// where they cost nothing extra.
@@ -115,7 +118,7 @@ impl Decider {
         } else {
             t_min + (t_max - t_min) * (gop - min_k) / (max_k - min_k).max(1.0)
         };
-        adj.cost as f64 >= (1.0 - bias) * low.intra_sum as f64
+        adj.other && adj.cost as f64 >= (1.0 - bias) * low.intra_sum as f64
     }
 
     /// Cost estimate of queue entry `k` predicted from `r0` (and `r1`), cached.
@@ -205,7 +208,10 @@ impl Decider {
             .enumerate()
             .map(|(i, (&p, &ic))| {
                 let ic = ic.max(1) as f32 * weight.map_or(1.0, |w| w[i]);
-                -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
+                let kept = crate::fmath::log2(((ic + p) / ic) as f64) as f32;
+                // Faint texture is worth its bits where later pictures take it over.
+                let faint = if self.p.aq_strength > 0.0 { lookahead::faint(low.aq[i]) } else { 0.0 };
+                -strength * kept - FAINT * self.p.aq_strength * faint * (kept / 3.0).min(1.0)
             })
             .collect()
     }

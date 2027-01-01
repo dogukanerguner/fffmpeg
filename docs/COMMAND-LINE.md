@@ -596,6 +596,18 @@ These are the defaults of both, which in libx264 give up some PSNR and SSIM for 
 | `-tune psnr` | −4 % | 0 % | 0 % |
 | `-tune ssim` | −4 % | −2 % | −1 % |
 
+(These tables were measured with 1.2.0; the quantisers have changed a little since.)
+
+**Graphics** (33 clips that were never coded before: test patterns, moving text, stills with zoom and pan, rendered films; 720p and 1080p, CRF 15–31), against libx264 at the same preset, luma PSNR / SSIM:
+
+| | `veryfast` | `faster` | `medium` | `slow` |
+|---|---|---|---|---|
+| mean | −8 / −3 % | −5 / −1 % | −10 / −9 % | −12 / −12 % |
+| clips that need over 5 % more by SSIM | 5 | 8 | 3 | 3 |
+
+At the same CRF the files are smaller than libx264's (17 % with `faster`, 24 of the clips) and the PSNR 0.5 dB and the SSIM a little lower; a CRF about one lower gives the same quality. The weak spots: large black and white cells
+that stand still between changes (43 to 82 % more bits, though with little loss in either), some fast gradients with `medium` (up to 15 %), and one cartoon with `veryfast` (20 %).
+
 From `superfast` on, single clips range from −27 % to +7 % (PSNR), with `medium` from −21 % to +1 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
 quantiser):
 

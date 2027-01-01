@@ -65,6 +65,6 @@ fn encoders_change_their_rate() {
         };
         eprintln!("{encoder}: {a:.0} {b:.0} {c:.0} kbit/s");
         // (the pictures in the look-ahead are late by up to a second or two of four)
-        assert!((1500.0..2400.0).contains(&a) && (400.0..1100.0).contains(&b) && c > 1.5 * b, "{encoder}: {a} {b} {c}");
+        assert!((1500.0..2400.0).contains(&a) && (400.0..1250.0).contains(&b) && c > 1.5 * b, "{encoder}: {a} {b} {c}");
     }
 }

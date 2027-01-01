@@ -77,6 +77,11 @@ fn transparent_webm() {
     // the decoder of libvpx sees the transparency, ffmpeg's own does not
     sums(&d, "a.webm", "yuva420p", &["-c:v", "libvpx-vp9"]);
     sums(&d, "a.webm", "yuv420p", &["-c:v", "libvpx-vp9"]);
+    // (FFV1 keeps it in its own pictures: no mark in the file)
+    for (bin, to) in [("ffmpeg", "theirs.mkv"), (FFFMPEG, "ours.mkv")] {
+        run(bin, &d, &["-i", "in.mkv", "-an", "-c:v", "ffv1", to]);
+    }
+    assert_eq!(probe(&d, "ours.mkv"), probe(&d, "theirs.mkv"));
     let gray = ["-c:v", "libvpx-vp9", "-i", "a.webm", "-vf", "alphaextract", "-f", "rawvideo", "a.gray"];
     run(FFFMPEG, &d, &gray);
     let a = std::fs::read(d.join("a.gray")).unwrap();
