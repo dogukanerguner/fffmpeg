@@ -17,6 +17,8 @@ use std::sync::Arc;
 /// A finished picture, which others may be predicted from.
 pub struct Picture<P> {
     pub planes: Planes<P>,
+    /// Luma half a sample to the right, below, and both; none where nothing refers to the picture.
+    pub halves: Vec<crate::pic::Plane<P>>,
     pub info: Info,
     pub display: i64,
     pub poc: i32,
@@ -30,6 +32,7 @@ impl<P: Px> Picture<P> {
         let (w, h) = s.coded();
         Picture {
             planes: Planes::new(w, h, s.planes(), s.sub(1), BORDER),
+            halves: Vec::new(),
             info: Info::new(w, h),
             display: 0,
             poc: 0,
@@ -155,7 +158,14 @@ pub fn code<P: Px>(
                     (slice.weight_shift[(c > 0) as usize] as u32, g.scale[c] as i32, (g.offset[c] as i32) << up)
                 })
             });
-            Source { planes: &p.planes, weight, vectors: known.map_or(&[][..], |r| &r.vectors[..]) }
+            Source {
+                planes: &p.planes,
+                halves: &p.halves,
+                cells: &p.info.cells,
+                intra: p.intra,
+                weight,
+                vectors: known.map_or(&[][..], |r| &r.vectors[..]),
+            }
         };
         (0..refs[l].len()).map(of).collect::<Vec<_>>()
     });
@@ -256,6 +266,40 @@ pub fn code<P: Px>(
         // SAFETY: as above.
         unsafe { p.extend(0, p.h) };
     }
+    if plan.reference {
+        out.halves = halves(&out.planes.planes[0], stream.depth);
+    }
     let unit = nal_unit(slice.nal, 0, &writer.finish());
     Coded { unit, sse, qp: sum_qp as f32 / (w * h / 64) as f32 }
+}
+
+/// The samples between those of a plane with its border, for the search.
+fn halves<P: Px>(p: &crate::pic::Plane<P>, depth: u32) -> Vec<crate::pic::Plane<P>> {
+    // (filters read a few samples more)
+    const MORE: i32 = BORDER as i32 - 8;
+    let of = |part: (usize, usize)| {
+        let out = crate::pic::Plane::new(p.w, p.h, BORDER);
+        let (w, h) = (p.w as i32 + MORE, p.h as i32 + MORE);
+        for y in (-MORE..h).step_by(64) {
+            for x in (-MORE..w).step_by(64) {
+                let (w, h) = ((w - x).min(64) as usize, (h - y).min(64) as usize);
+                // SAFETY: inside the border of both.
+                unsafe {
+                    crate::dsp::mc(
+                        p.beyond(x, y),
+                        p.stride,
+                        part,
+                        false,
+                        w,
+                        h,
+                        depth,
+                        out.beyond(x, y) as *mut P,
+                        p.stride,
+                    )
+                };
+            }
+        }
+        out
+    };
+    [(2, 0), (0, 2), (2, 2)].map(of).into()
 }
