@@ -1,5 +1,5 @@
 //! The loop filter (section 8.8).
-use crate::block::{Block, Grid, BLOCK_16X16, H8, W8};
+use crate::block::{Block, Grid, BLOCK_16X16, BLOCK_64X64, H8, W8};
 use crate::header::FrameHeader;
 use crate::pixel::Pixel;
 
@@ -44,6 +44,24 @@ struct Edges {
 impl Edges {
     fn new() -> Edges {
         Edges { down: [[0; 8]; 3], across: [[0; 16]; 3], levels: [[0; 8]; 8] }
+    }
+
+    /// Those of a superblock that is one block without residual and inside the picture: its left and
+    /// its upper side.
+    fn sides(tx: u8, level: u8, (sx, sy): (usize, usize), row: usize, col: usize) -> Edges {
+        let mut e = Edges::new();
+        if level > 0 {
+            let (w, h) = (8 >> sx, 8 >> sy);
+            let size = tx.clamp(1, 2) as usize;
+            e.levels[..h].fill([level; 8]);
+            if col > 0 {
+                e.down[size][..h].fill(1);
+            }
+            if row > 0 {
+                e.across[size][0] = ((1u32 << w) - 1) as u8;
+            }
+        }
+        e
     }
 
     /// Steps 7 to 15 of 8.8.2 for a plane that is not subsampled, a row of a block at a time.
@@ -145,10 +163,15 @@ pub unsafe fn superblock<P: Pixel>(
     // SAFETY (all of it): by the caller.
     unsafe {
         let mut edges = Edges::new();
+        let b = grid.at(row, col);
+        let inside = row + 8 <= grid.rows && col + 8 <= grid.cols;
+        let whole = b.size == BLOCK_64X64 && b.is_inter() && b.skip && inside;
         for (plane, t) in planes.iter().enumerate() {
             let (sx, sy) = (t.sub.0 as usize, t.sub.1 as usize);
             // (both chroma planes have the same)
             match (plane, sx + sy) {
+                (0, _) if whole => edges = Edges::sides(b.tx, level(b), (sx, sy), row, col),
+                (1, _) if whole => edges = Edges::sides(b.uv_tx, level(b), (sx, sy), row, col),
                 (0, _) => edges = Edges::full(grid, |b| b.tx, &level, row, col),
                 (1, 0) => edges = Edges::full(grid, |b| b.uv_tx, &level, row, col),
                 (1, _) => edges = Edges::sub(grid, &level, (sx, sy), row, col),
