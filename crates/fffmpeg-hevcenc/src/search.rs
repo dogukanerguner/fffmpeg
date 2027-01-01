@@ -565,6 +565,8 @@ impl<'a, P: Px> Searcher<'a, P> {
         if open {
             self.q = self.quant(x, y, log2);
             known = self.known(x, y, log2);
+            // (not that of the last unit: which one that was depends on the threads)
+            self.effort = &self.shot.efforts[0];
             if t.inter {
                 coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > self.effort.worth[guess::WHOLE];
             }
