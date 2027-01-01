@@ -58,7 +58,7 @@ impl Progress {
     }
 
     pub fn publish(&self, rows: usize) {
-        self.rows.store(rows, Ordering::SeqCst);
+        self.rows.fetch_max(rows, Ordering::SeqCst);
         if self.waiting.swap(false, Ordering::SeqCst) {
             drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.changed.notify_all();

@@ -6,7 +6,7 @@ use crate::header::{split_superframe, FrameHeader, Header, Persistent};
 use crate::parse::{Above, Segments};
 use crate::picture::{Picture, Samples, DONE};
 use crate::probs::{CompressedInfo, Probs};
-use crate::recon::{Adaptation, Columns, Job, Reference, Verdict, Worker};
+use crate::recon::{Adaptation, Job, Parts, Reference, Verdict, Worker};
 use crate::thread::Pool;
 use fffmpeg_core::{
     CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
@@ -176,7 +176,7 @@ impl FrameDecoder {
         if rest.len() < tile_rows * tile_cols * 5 - 4 {
             return Err(bad("truncated frame"));
         }
-        let mut parts = Vec::new();
+        let mut tiles = Vec::new();
         for i in 0..tile_rows * tile_cols {
             let part = if i + 1 == tile_rows * tile_cols {
                 rest
@@ -188,7 +188,7 @@ impl FrameDecoder {
                 part
             };
             let start = part.as_ptr() as usize - data.as_ptr() as usize;
-            parts.push(start..start + part.len());
+            tiles.push(start..start + part.len());
         }
         // references
         let mut refs: [Option<Reference>; 3] = Default::default();
@@ -240,10 +240,10 @@ impl FrameDecoder {
             Arc::make_mut(&mut contexts)[context] = probs.clone();
         }
         self.start_pool();
-        // (the next frame waits for the probabilities: read this one as soon as possible)
-        let columns = match &self.pool {
-            Some(p) if adaptation.is_some() => Some(Columns::new(tile_cols, p.used())),
-            _ => None,
+        // (columns of tiles side by side, and if the next frame waits for the probabilities, reading first)
+        let (parts, ahead) = match &self.pool {
+            Some(p) => (tile_cols.min(p.size()), adaptation.is_some()),
+            None => (1, false),
         };
         let verdict = Arc::<Verdict>::default();
         let segments = (h.seg.enabled && h.seg.update_map).then(|| Arc::new(Segments::new(cols * rows)));
@@ -275,7 +275,7 @@ impl FrameDecoder {
             modes,
             probs,
             data: data.to_vec(),
-            parts,
+            tiles,
             above: Above::new(cols),
             grid,
             prev,
@@ -284,13 +284,14 @@ impl FrameDecoder {
             pic,
             refs,
             adaptation,
-            columns,
+            ahead,
+            parts: Parts::new(parts),
             verdict: verdict.clone(),
             header: Arc::new(h),
         };
         match &self.pool {
-            Some(p) => p.submit(job, if s.adapting.is_some() { tile_cols - 1 } else { 0 }),
-            None => self.worker.run(&job),
+            Some(p) => p.submit(job),
+            None => self.worker.run(&job, 0),
         }
         if let Some(old) = old {
             verdict.known().inspect_err(|_| self.state = old)?;

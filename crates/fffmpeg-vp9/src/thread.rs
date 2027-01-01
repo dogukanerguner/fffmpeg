@@ -5,30 +5,21 @@
 //! start in decoding order, depend on earlier ones only, and announce the end of their frame whatever
 //! happens, so all waits end.
 //!
-//! A frame that needs the probabilities the one before ends with can start once all of that is read.
-//! Such frames are therefore read before they are predicted, columns of tiles side by side by
-//! whichever threads have nothing else to do ([`Work::Help`]).
-use crate::parse::TileData;
+//! Columns of tiles of a frame are done side by side. A frame that needs the probabilities the one
+//! before ends with can start once all of that is read; such frames are read before they are predicted.
 use crate::recon::{lock, Job, Worker};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-enum Work {
-    Frame(Arc<Job>),
-    /// Read tiles of a frame whose own thread has started.
-    Help(Arc<Job>),
-}
-
 #[derive(Default)]
 struct State {
-    work: VecDeque<Work>,
-    /// Frames that have not ended.
+    /// Parts of jobs.
+    work: VecDeque<(Arc<Job>, usize)>,
+    /// Parts that have not ended.
     open: usize,
     shutdown: bool,
-    /// Lists of finished jobs, to fill again.
-    used: Vec<Vec<TileData>>,
 }
 
 #[derive(Default)]
@@ -46,7 +37,7 @@ pub struct Pool {
 fn work(common: &Common) {
     let mut worker = Worker::default();
     loop {
-        let work = {
+        let (job, part) = {
             let mut s = lock(&common.state);
             loop {
                 // (also during shutdown: others may wait for this one)
@@ -59,21 +50,13 @@ fn work(common: &Common) {
                 s = common.work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let job = match work {
-            Work::Frame(j) => j,
-            Work::Help(j) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| j.read_columns()));
-                continue;
-            }
-        };
-        if catch_unwind(AssertUnwindSafe(|| worker.run(&job))).is_err() {
+        if catch_unwind(AssertUnwindSafe(|| worker.run(&job, part))).is_err() {
             worker = Worker::default();
         }
-        // let go of the pictures before the job counts as done (a helper that comes late does so soon)
-        let used = Arc::into_inner(job).map(|mut j| j.used()).filter(|u| !u.is_empty());
+        // let go of the pictures before the job counts as done
+        drop(job);
         let mut s = lock(&common.state);
         s.open -= 1;
-        s.used.extend(used);
         drop(s);
         common.done.notify_all();
     }
@@ -95,26 +78,19 @@ impl Pool {
         self.threads.len()
     }
 
-    /// Lists of an earlier job.
-    pub fn used(&self) -> Vec<TileData> {
-        lock(&self.common.state).used.pop().unwrap_or_default()
-    }
-
-    /// Queues a job, once there are fewer than threads. `helpers`: how many threads may read it beside
-    /// its own.
-    pub fn submit(&self, job: Job, helpers: usize) {
+    /// Queues a job, once not every thread has something to do.
+    pub fn submit(&self, job: Job) {
+        let parts = job.parts.len();
         let job = Arc::new(job);
         let mut s = lock(&self.common.state);
         while s.open >= self.threads.len() {
             s = self.common.done.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        s.open += 1;
-        let help = (0..helpers.min(self.threads.len() - 1)).map(|_| Work::Help(job.clone())).collect::<Vec<_>>();
-        s.work.push_back(Work::Frame(job));
-        s.work.extend(help);
+        s.open += parts;
+        s.work.extend((0..parts).map(|i| (job.clone(), i)));
         drop(s);
-        match helpers {
-            0 => self.common.work.notify_one(),
+        match parts {
+            1 => self.common.work.notify_one(),
             _ => self.common.work.notify_all(),
         }
     }
