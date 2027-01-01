@@ -57,7 +57,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 
 impl<P: Px> H265Encoder<P> {
     fn new(cfg: &EncoderConfig, asked: Asked) -> Result<H265Encoder<P>> {
-        let psy = asked.texture();
+        let psy = if asked.lossless { [0.0; 2] } else { asked.texture() };
         let Asked { params: p, stream, effort, threads, .. } = asked;
         let format = cfg.params.pix_fmt.unwrap_or(PixelFormat::Yuv420p);
         let mut params = cfg.params.clone();
@@ -104,8 +104,11 @@ impl<P: Px> H265Encoder<P> {
             None
         };
         let depth = stream.depth;
+        let fill = p.buffer.map_or(0.0, |b| b.size * b.start.max((b.rate / p.fps / b.size).min(1.0)));
         let config = Config {
             stream,
+            hash: asked.hash,
+            fill,
             effort,
             tune: Tune { psy, ..Tune::default() },
             annexb: asked.annexb,

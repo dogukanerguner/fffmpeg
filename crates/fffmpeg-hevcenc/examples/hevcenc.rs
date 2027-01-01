@@ -113,6 +113,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         qp_depth: if look { num("qg", 2.0) as u32 } else { 0 },
         chroma_qp: [num("cqp", 0.0) as i8; 2],
         deblock: num("deblock", 1.0) > 0.0,
+        lossless: false,
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
         sets: Vec::new(),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
@@ -178,6 +179,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         repeat: true,
         delimiters: false,
         messages: Vec::new(),
+        hash: None,
+        fill: 0.0,
         keep_output: keep.is_some(),
         threads: num("threads", 1.0) as usize,
     };

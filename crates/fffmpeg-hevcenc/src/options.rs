@@ -1,8 +1,9 @@
 //! The options of the encoder: the names, meanings and errors they have with ffmpeg's `libx265`, those of
 //! `-x265-params` included. (Found out by running it.)
 use crate::config::{Buffer, Params, Rate};
+use crate::hash;
 use crate::headers::sei::Mastering;
-use crate::headers::{Stream, Vui};
+use crate::headers::{Hrd, Stream, Vui};
 use crate::search::Effort;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::pixfmt::{ColorMatrix, ColorRange};
@@ -19,6 +20,9 @@ pub struct Asked {
     /// Start codes; or sizes, for containers that have the parameter sets in their headers.
     pub annexb: bool,
     pub lossless: bool,
+    pub hash: Option<hash::Kind>,
+    /// Tell decoders about the buffer, and when pictures leave it.
+    pub hrd: bool,
     /// Parameter sets before every key picture.
     pub repeat: bool,
     /// Access unit delimiters.
@@ -109,8 +113,8 @@ const NO_EFFECT: &str = " allow-non-conformance analysis-load analysis-load-reus
     analysis-reuse-level analysis-reuse-mode analysis-save analysis-save-reuse-level analyze-src-pics aq-motion asm \
     atc-sei b-adapt b-intra b-pyramid bframe-bias const-vbv constrained-intra copy-pic crf-max crf-min csv csv-log-level ctu-info \
     cu-lossless cu-stats dhdr10-info dhdr10-opt dynamic-rd dynamic-refine early-skip early-skip-level eob eos fades fast-intra \
-    fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hash hrd hdr-opt hdr10-opt hevc-aq \
-    high-tier hist-scenecut hist-threshold hme hme-range hme-search idr-recovery-sei info intra-refresh interlace \
+    fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hdr-opt hdr10-opt hevc-aq \
+    high-tier hist-scenecut hist-threshold hme hme-range hme-search idr-recovery-sei info intra-refresh \
     lambda-file limit-modes limit-refs limit-sao limit-tu log log-file log-file-level log-level log2-max-poc-lsb \
     lookahead-slices lookahead-threads lowpass-dct max-ausize-factor me max-luma min-luma \
     multi-pass-opt-analysis multi-pass-opt-distortion multi-pass-opt-rps nr-inter nr-intra opt-cu-delta-qp \
@@ -518,6 +522,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         qp_depth: 0,
         chroma_qp: [0; 2],
         deblock: true,
+        lossless: false,
         sets: Vec::new(),
         deblock_offsets: (0, 0),
         vui: vui(cfg, fps),
@@ -586,6 +591,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         annexb: !cfg.global_header,
         repeat: !cfg.global_header,
         lossless: false,
+        hash: None,
+        hrd: false,
         aud: false,
         mastering: None,
         light: None,
@@ -693,6 +700,8 @@ fn vui(cfg: &EncoderConfig, fps: Rational) -> Vui {
         colour: [primaries, transfer, matrix].iter().any(|c| *c != 2).then_some((primaries, transfer, matrix)),
         chroma_loc: None,
         timing: u32::try_from(fps.den).ok().zip(u32::try_from(fps.num).ok()),
+        fields: None,
+        hrd: None,
     }
 }
 
@@ -778,6 +787,19 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "merange" => v.set(&mut e.range, |n| n.clamp(4.0, 1024.0) as i32),
         "max-merge" => v.set(&mut e.max_merge, |n| n.max(0.0) as usize),
         "lossless" => a.lossless = truth(),
+        "hash" => v.set(&mut a.hash, |n| match n as i32 {
+            1 => Some(hash::Kind::Md5),
+            2 => Some(hash::Kind::Crc),
+            3 => Some(hash::Kind::Sum),
+            _ => None,
+        }),
+        "hrd" => a.hrd = truth(),
+        "interlace" | "interlaceMode" => match value {
+            "tff" | "1" => s.vui.fields = Some(true),
+            "bff" | "2" => s.vui.fields = Some(false),
+            "prog" | "0" | "false" => s.vui.fields = None,
+            _ => v.complain(),
+        },
         "temporal-mvp" => s.temporal_mvp = truth(),
         "strong-intra-smoothing" => s.strong_smoothing = truth(),
         "signhide" => s.sign_hiding = truth(),
@@ -821,7 +843,8 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "pass" => v.set(&mut a.pass, |n| match n as i32 {
             1 => 1,
             2 => 2,
-            3 => 3,
+            // (x265 reads and writes with both)
+            3 | 4 => 3,
             _ => 0,
         }),
         "stats" => a.stats = value.to_string(),
@@ -883,6 +906,9 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
 fn truth_word(v: &str) -> Option<bool> {
     truth(v).filter(|_| v.parse::<f64>().is_err())
 }
+
+/// The quantiser whose lambda goes with the bits of differences that are not transformed.
+const LOSSLESS_QP: i32 = 10;
 
 /// Checks what x265 checks when it is opened, and puts the rest where it belongs.
 fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
@@ -1003,11 +1029,25 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
 
     // ---- blocks
     s.log2_ctb = g.ctu.ilog2();
+    p.ctb = g.ctu as usize;
     // (`min-cu-size` and `max-tu-size` only spare x265 work)
     a.effort.merges = a.effort.merges.min(a.effort.max_merge);
     s.amp &= a.effort.quarters < 7;
     if a.lossless {
-        return Err(Error::unsupported("libfffh265: lossless coding is not supported"));
+        // the quantiser only weighs the length of motion against errors of prediction; nothing else may
+        // change a sample
+        (p.rate, p.buffer, p.filler) = (Rate::Qp(LOSSLESS_QP), None, false);
+        (p.aq, p.tree, p.steady) = (false, false, [0.0; 3]);
+        (s.lossless, s.deblock, s.sao, s.sign_hiding, s.transform_skip) = (true, false, false, false, false);
+        s.max_bits = 0.0;
+        // (when something is worth a try was learned from coding with loss)
+        a.effort.worth = [-1.0; crate::guess::KINDS];
+        (a.effort.near, a.effort.intra_inter) = (1.3, f64::MAX);
+    }
+    if let Some(b) = p.buffer.filter(|_| a.hrd && s.vui.timing.is_some()) {
+        s.vui.hrd = Some(Hrd::new(b.rate, b.size));
+    } else if a.hrd {
+        warn_once("[libfffh265] hrd needs vbv-bufsize and vbv-maxrate, ignored".into());
     }
     // (areas with a quantiser of their own: our default is finer than x265's)
     let area = g.qg.unwrap_or(16).clamp(8, g.ctu).ilog2();

@@ -15,6 +15,8 @@ pub struct Tools {
     pub depth_intra: u32,
     pub amp: bool,
     pub sign_hiding: bool,
+    /// All units are without transforms and quantisers, and exact.
+    pub lossless: bool,
     pub transform_skip: bool,
     pub strong_smoothing: bool,
     /// Levels come with quantisers, one for each square of `1 << log2_qg` samples.
@@ -647,6 +649,9 @@ pub fn beside(info: &Info, x: usize, y: usize, depth: u32) -> (usize, usize) {
 /// `coding_unit()`. `skipped`: how many neighbours are. `qp`: the difference of quantisers, if it has
 /// not been sent for the group; taken when it is.
 pub fn coding_unit<C: Coder>(c: &mut C, t: &Tools, cu: &Cu, walk: &mut Walk, skipped: usize, qp: &mut Option<i32>) {
+    if t.lossless {
+        c.bin(CU_BYPASS, true);
+    }
     if t.inter {
         c.bin(CU_SKIP + skipped, cu.skip);
         if cu.skip {

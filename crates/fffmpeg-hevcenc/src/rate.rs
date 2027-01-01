@@ -334,7 +334,11 @@ impl Control {
         let over = if b.size < b.rate / 4.0 { OVER_SHORT } else { OVER };
         let most = (ROOM * fill).max(1.0).min((over * last.bits).max(each).max(0.35 * fill));
         let least = if self.constant { (fill + each - b.size).min(0.98 * most).max(0.0) } else { 0.0 };
-        Some(Rows { lag: (costs.len() / 6).clamp(2, 4), expect, least, most })
+        // (where a picture much larger than expected would be late, rows go by those just above them, though
+        // fewer can be coded at a time then)
+        let tight = fill - 2.5 * last.bits < 0.1 * b.size;
+        let lag = if tight { (costs.len() / 12).clamp(1, 2) } else { (costs.len() / 6).clamp(2, 4) };
+        Some(Rows { lag, expect, least, most })
     }
 
     /// Bits that must be added to a picture of `bits` so that the buffer does not run over.
@@ -425,7 +429,7 @@ impl Watch {
             let step_for = |bits: f64| 6.0 / ROW_SLOPE * log2(rest / (bits - fixed).max(rest * 0.03));
             let (hi, lo) = (step_for(r.least).floor(), step_for(r.most).ceil());
             let last = self.step[y - 1];
-            (0.0f64.min(hi).max(lo) as i32).clamp(last - 2, last + 8).clamp(-8, 25)
+            (0.0f64.min(hi).max(lo) as i32).clamp(last - 2, last + 12).clamp(-8, 25)
         };
         self.step.push(step);
         step

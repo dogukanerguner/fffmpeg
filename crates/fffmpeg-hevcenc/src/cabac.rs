@@ -23,6 +23,8 @@ pub const CBF_LUMA: usize = 30;
 pub const CBF_CHROMA: usize = 32;
 /// The last of [`CBF_CHROMA`], which only 4:4:4 needs (its initial value is that of contexts not in use).
 pub const CBF_CHROMA_DEEP: usize = 154;
+/// (not in use without lossless blocks; its initial value is that, too)
+pub const CU_BYPASS: usize = 155;
 pub const MVD_GREATER0: usize = 36;
 pub const MVD_GREATER1: usize = 37;
 pub const CU_QP_DELTA: usize = 38;
