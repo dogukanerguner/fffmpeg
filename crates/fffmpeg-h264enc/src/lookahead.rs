@@ -19,6 +19,8 @@ pub trait Source: Sync {
     fn halve(&self, y: usize, to: &mut [u8]);
     /// Sum and sum of squares of the samples of a macroblock in one of the planes.
     fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32);
+    /// Squared differences between neighbouring luma samples of a macroblock.
+    fn rough(&self, mbx: usize, mby: usize) -> u32;
     /// Columns and rows of a macroblock's chroma blocks.
     fn mb_c(&self) -> [usize; 2];
 }
@@ -33,6 +35,11 @@ pub struct LowRes {
     pub intra_sum: u64,
     /// Adaptive quantisation: QP offset of every macroblock at strength 1.
     pub aq: Vec<f32>,
+    /// How much every macroblock is part of a gradient without dither or noise, from 0 to 1.
+    pub calm: Vec<f32>,
+    /// How much the picture as a whole is a gradient, from 0 to 1: whether nearly all macroblocks
+    /// that have anything in them are `calm`.
+    pub gradient: f32,
     /// Weight of every macroblock in the macroblock tree: a finely quantised one carries
     /// more information. Empty without adaptive quantisation.
     pub weight: Vec<f32>,
@@ -104,9 +111,12 @@ impl LowRes {
         let stats;
         let chroma = pic.mb_c()[0] * pic.mb_c()[1];
         let mut energy = vec![0f32; if aq { mb_w * mb_h } else { 0 }];
+        let mut calm = vec![0f32; energy.len()];
+        let (mut busy, mut calm_sum) = (0, 0.0);
         {
             let intra_s = crate::frame::Shared::new(mb_w * mb_h, 0u16);
             let energy_s = crate::frame::Shared::new(energy.len(), 0f32);
+            let calm_s = crate::frame::Shared::new(energy.len(), 0f32);
             let sums_s = crate::frame::Shared::new(if want_stats { mb_h } else { 0 }, [[0u64; 2]; 3]);
             par::for_each(pool, mb_h, |my| {
                 let mut sums = [[0u64; 2]; 3];
@@ -130,9 +140,16 @@ impl LowRes {
                                 let more = if k == 0 { 1.0 } else { n as f32 / 64.0 };
                                 (ss as f32 - (s as f32 * s as f32) / n as f32) / more
                             };
-                            let v = (var(0, 256) + var(1, chroma) + var(2, chroma)) / (1 << (2 * S::MORE)) as f32;
+                            let one = (1 << (2 * S::MORE)) as f32;
+                            let y = var(0, 256) / one;
+                            let v = y + (var(1, chroma) + var(2, chroma)) / one;
                             if aq {
                                 energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
+                                // (luma alone: chroma has no dither where luma has none)
+                                if v > 1.0 && v < 256.0 * 511.0 {
+                                    let rough = pic.rough(mx, my) as f32 / one;
+                                    calm_s.set(my * mb_w + mx, calm_of(v, rough / (y + 12.0)));
+                                }
                             }
                         }
                     }
@@ -153,16 +170,20 @@ impl LowRes {
             for (i, v) in intra.iter_mut().enumerate() {
                 *v = intra_s.get(i);
             }
-            for (i, v) in energy.iter_mut().enumerate() {
-                *v = energy_s.get(i);
+            for (i, (e, c)) in energy.iter_mut().zip(&mut calm).enumerate() {
+                (*e, *c) = (energy_s.get(i), calm_s.get(i));
+                busy += (*e >= 0.006) as u32;
+                calm_sum += *c;
             }
         }
+        let share = calm_sum / busy.max(1) as f32;
+        let gradient = ((share - 0.78) * 10.0).clamp(0.0, 1.0);
         if aq {
             energy.iter_mut().for_each(|e| *e = aq_offset(*e));
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-applied(a) as f64 / 6.0) as f32).collect();
-        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse, stats }
+        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, calm, gradient, weight, display, sparse, stats }
     }
 }
 
@@ -197,6 +218,21 @@ pub fn applied(offset: f32) -> f32 {
 /// there is nothing at all.
 pub fn smooth(offset: f32) -> f32 {
     (LEAST - offset).max(0.0) / (AQ[0] * FLAT)
+}
+
+/// How many steps finer than that a macroblock of a gradient is quantised, by its [`aq_offset`]: the
+/// more the fewer levels it has.
+pub fn finer(offset: f32, b_picture: bool) -> f32 {
+    let energy = offset / AQ[0] + AQ[1];
+    ((FLAT - energy) * 0.6).clamp(0.0, 1.0) * if b_picture { 5.5 } else { 9.5 }
+}
+
+/// How much a macroblock with a sum of squared deviations of `v` (all planes) is part of a gradient
+/// by its `roughness`, the squared differences between neighbours over that of luma: dither and noise
+/// have 2 to 4, a step of one level at most 1. A hard edge has 0.25 and a steep ramp less.
+fn calm_of(v: f32, roughness: f32) -> f32 {
+    let calm = if v < 256.0 * 15.0 { (1.75 - roughness) * 2.0 } else { (0.2 - roughness) * 10.0 };
+    calm.clamp(0.0, 1.0)
 }
 
 /// How much of a macroblock with this [`aq_offset`] is faint texture (paper, soft light), from 0
@@ -768,5 +804,22 @@ mod tests {
         assert!(at(FLAT) < at(3.0) && at(3.0) < at(6.0));
         assert_eq!([offset(3.0), offset(FLAT)], [0.0; 2]);
         assert!((offset(0.0) - 1.0).abs() < 1e-5);
+    }
+
+    /// Only a picture whose macroblocks are ramps without dither counts as a gradient.
+    #[test]
+    fn gradients_are_told_from_dither_and_edges() {
+        let of = |luma: &dyn Fn(i32, i32) -> i32| {
+            let pic = crate::frame::Picture::new(10, 8, [8, 8], LPAD);
+            for (x, y) in (0..128).flat_map(|y| (0..160).map(move |x| (x, y))) {
+                // SAFETY: the sample is inside the plane, which nothing else refers to.
+                unsafe { *pic.y.at(x as isize, y as isize) = luma(x, y) as u8 };
+            }
+            LowRes::new(None, &pic, 10, 8, 0, true, false, false, None).gradient
+        };
+        assert_eq!(of(&|_, _| 90), 0.0, "flat");
+        assert_eq!(of(&|x, y| 60 + (x + 2 * y) / 11), 1.0, "a gradient");
+        assert_eq!(of(&|x, y| 60 + (x + 2 * y + 11 * ((x ^ y) & 1)) / 11), 0.0, "a dithered one");
+        assert_eq!(of(&|x, _| if x / 20 % 2 == 0 { 30 } else { 200 }), 0.0, "bars");
     }
 }

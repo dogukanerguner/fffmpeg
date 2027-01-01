@@ -85,6 +85,8 @@ pub struct FrameEnc<'a> {
     pub bare: u8,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
+    /// See [`crate::lookahead::LowRes::gradient`].
+    pub gradient: f32,
     /// Adaptive quantisation offsets at strength 1.
     pub aq: Option<&'a [f32]>,
     pub dsp: Dsp,
@@ -423,6 +425,8 @@ pub struct MbEnc<'a> {
     /// Faint texture or none in a P or B picture, and not even dither.
     pub(crate) soft: bool,
     pub(crate) smooth: bool,
+    /// Errors of the mean in it can show as blocks and steps.
+    pub(crate) steps: bool,
     /// A macroblock that would be skipped but for small errors: only whole ones are worth a try.
     pub(crate) light: bool,
     /// High contrast: hard edges, most often.
@@ -470,6 +474,7 @@ impl<'a> MbEnc<'a> {
             noise: false,
             soft: false,
             smooth: false,
+            steps: false,
             light: false,
             edges: false,
             harm: None,
@@ -767,6 +772,9 @@ impl<'a> MbEnc<'a> {
         if f.p.trellis_noise {
             self.rdoq = self.noise;
         }
+        // (A macroblock without any difference shows no steps, unless it is part of a gradient.)
+        self.steps =
+            self.smooth && (f.gradient > 0.0 || f.aq.is_some_and(|a| crate::lookahead::smooth(a[mbi]) < 0.998));
         self.harm = None;
         self.light = false;
         let md = self.md();

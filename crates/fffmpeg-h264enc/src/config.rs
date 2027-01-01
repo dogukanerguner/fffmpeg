@@ -127,6 +127,9 @@ pub struct Params {
     pub pb_factor: f32,
     pub qcomp: f32,
     pub aq_strength: f32,
+    /// The macroblocks of a picture that is a gradient are quantised finer by at least the first of
+    /// these, see [`crate::lookahead::finer`], and by the second on top of that (none: like any other).
+    pub calm_qp: Option<[f32; 2]>,
     pub chroma_qp_offset: i32,
     pub me: MeMethod,
     pub me_range: i32,
@@ -203,7 +206,7 @@ pub struct Params {
     pub skip_bits: u32,
     /// ... and so many in a macroblock without texture, where errors show and add up, ...
     pub soft_bits: u32,
-    /// Range of the search for these, if they are smooth (0: the usual search).
+    /// Range of the search for these, if they are smooth and the picture is a gradient (0: the usual search).
     pub soft_range: i32,
     /// ... or if another vector for all of it does not lower the SATD by one part in so many (0:
     /// it is decided like any other macroblock).
@@ -781,6 +784,13 @@ impl Params {
                 0 | 1 => 0,
                 2 => 80,
                 _ => 40,
+            },
+            calm_qp: match pi {
+                0 | 1 => None,
+                2 => Some([2.0, 0.0]),
+                3 => Some([2.0, 1.8]),
+                4 => Some([1.5, 1.0]),
+                _ => Some([1.2, 0.0]),
             },
             soft_bits: match pi {
                 0..=2 => 80,

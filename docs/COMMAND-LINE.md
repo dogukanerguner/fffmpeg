@@ -608,7 +608,7 @@ These are the defaults of both, which in libx264 give up some PSNR and SSIM for 
 At the same CRF the files are smaller than libx264's (17 % with `faster`, 24 of the clips) and the PSNR 0.5 dB and the SSIM a little lower; a CRF about one lower gives the same quality. The weak spots: large black and white cells
 that stand still between changes (43 to 82 % more bits, though with little loss in either), and one cartoon with `veryfast` (20 %).
 
-The table is from before the change for soft gradients that move. That was measured with clips of its own (720p gradients, CRF 15–31, against libx264, PSNR / SSIM):
+The table is from before the changes for gradients. The first, for those that move, was measured with clips of its own (720p gradients, CRF 15–31, against libx264, PSNR / SSIM):
 
 | | `medium` before | `medium` | `slow` before | `slow` |
 |---|---|---|---|---|
@@ -616,8 +616,20 @@ The table is from before the change for soft gradients that move. That was measu
 | the worst by each measure | +43 / +36 % | −9 / −6 % | +44 / +30 % | −3 / −9 % |
 | a circular gradient used while tuning | +98 / +83 % | +18 / +21 % | +91 / +78 % | +17 / +20 % |
 
-At the same CRF the five streams are 58 to 75 % smaller than libx264's and have 1.6 to 5.9 dB less PSNR (`medium`, CRF 23), so the CRF ranges share only about 3 dB of quality. With more CRF values on either side (libx264 15–43, libfffh264 11–31)
-the five are at −10 / −13 % with `medium` and −6 / −8 % with `slow`, the circular one at +11 / +14 % and +14 / +16 %. Where banding shows, a lower CRF helps.
+At the same CRF these five streams were 58 to 75 % smaller than libx264's, with 1.6 to 5.9 dB less PSNR (`medium`, CRF 23), and showed blocks. Since then a picture that is a gradient without dither is recognised and coded finer
+(from `veryfast` on). Measured at CRF 18, 23 and 28 against libx264 at the same preset and CRF, with 14 clips used while tuning and 6 coded once afterwards (bits at equal PSNR / SSIM against libx264 at CRF 13–43):
+
+| | `faster` | `fast` | `medium` | `slow` |
+|---|---|---|---|---|
+| 14 clips: luma PSNR at the same CRF, mean / worst | −0.11 / −0.97 dB | −0.29 / −0.97 dB | −0.17 / −0.92 dB | −0.19 / −0.99 dB |
+| 14 clips: bytes at the same CRF | −14 % | −18 % | −10 % | −8 % |
+| 14 clips: bits at equal quality | −12 / −9 % | −14 / −12 % | −8 / −5 % | −5 / −1 % |
+| 6 new clips: luma PSNR at the same CRF, mean / worst | −0.15 / −0.86 dB | −0.25 / −0.80 dB | −0.34 / −1.14 dB | −0.44 / −1.24 dB |
+| 6 new clips: bytes at the same CRF | −13 % | −12 % | −10 % | −9 % |
+| 6 new clips: bits at equal quality | −12 / −7 % | −10 / −8 % | −6 / −3 % | −3 / 0 % |
+
+Circular gradients that turn around their centre are the weak spot: one of the new clips needs 28 to 42 % more bits than libx264 at equal PSNR, and the circular one of the table above 78 % more (`medium`). Gradients with dither or grain, as in the backgrounds of
+many films, are not treated this way: there the PSNR at the same CRF is between 0.7 dB below and 0.1 dB above libx264's, but errors of the mean over 16x16 samples in smooth areas are 1.4 to 2.9 times as large (`medium`, 5 films), and at high contrast larger steps show. A lower CRF helps. Coding a gradient takes 1.9 times the instructions of before with `medium` and 1.5 times with `faster` (6 clips).
 
 From `superfast` on, single clips range from −27 % to +7 % (PSNR), with `medium` from −21 % to +1 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
 quantiser):

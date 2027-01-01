@@ -283,6 +283,7 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
         bare: j.bare,
         qp_mb: &j.qp_mb,
         // (there are none with a constant quantiser)
+        gradient: j.inp.low.as_ref().map_or(0.0, |l| l.gradient),
         aq: j.inp.low.as_ref().map(|l| &l.aq[..]).filter(|a| p.aq_strength > 0.0 && !a.is_empty()),
         dsp,
         qt: quant_tables(),
@@ -1234,12 +1235,20 @@ impl H264Encoder {
     fn set_qp(&self, job: &mut Job) {
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
         let aq = if cqp || self.p.aq_strength <= 0.0 { None } else { job.inp.low.as_ref().map(|l| &l.aq[..]) };
+        // In a picture that is a gradient its errors are seen, and there is little else to spend bits on.
+        let low = job.inp.low.as_ref().filter(|l| l.gradient > 0.0).zip(self.p.calm_qp);
+        let finer = |i: usize, a: f32| {
+            low.map_or(0.0, |(l, [least, more])| {
+                let by = lookahead::finer(a, job.slice_type == SLICE_B).max(least) + more;
+                l.gradient * l.calm[i] * by
+            })
+        };
         let mut sum = 0i64;
         for (i, out) in job.qp_mb.iter_mut().enumerate() {
             let mut q = job.base_qp as f32;
             if let Some(a) = aq {
                 let b = if job.slice_type == SLICE_B { lookahead::smooth(a[i]) * SMOOTH_B } else { 0.0 };
-                q += (lookahead::applied(a[i]) + b) * self.p.aq_strength;
+                q += (lookahead::applied(a[i]) + b - finer(i, a[i])) * self.p.aq_strength;
             }
             if let Some(t) = &job.tree {
                 q += t[i];
@@ -2402,9 +2411,9 @@ mod tests {
             (&[("preset", "veryfast"), ("crf", "26")], 0x47a0_b5a8_0b86_7f1c),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0xbc69_3faa_abb6_2d78,
+                0x5a74_7cdf_f38d_1f57,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3946_b8e4_0543_3dbd),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xd831_6a08_bb85_ce94),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xc08f_23ca_de66_1d28),
         ];
         let got: Vec<u64> = cases
@@ -2421,7 +2430,7 @@ mod tests {
             0x26b7_1707_ef81_cc23,
             0x9bde_a015_2e3f_cdf4,
             0xfec1_c530_4053_40c9,
-            0xf20f_ae26_b880_6eec,
+            0x3095_9f57_8428_daf8,
             0xf27f_0e80_86fe_3f9b,
         ];
         let want: Vec<u64> = if DEPTH == 8 { cases.iter().map(|c| c.1).collect() } else { deep.to_vec() };
