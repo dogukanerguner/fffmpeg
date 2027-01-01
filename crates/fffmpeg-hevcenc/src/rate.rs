@@ -359,7 +359,19 @@ impl Control {
             let k = bits * scale / (f.cost as f64 + self.still);
             let g = &mut self.guess[f.class];
             // (a picture of skipped blocks says little about the next one: no big steps)
+            let was = *g;
             *g = *g * 0.5 + k.clamp(*g / LEARN, *g * LEARN) * 0.5;
+            // (what the first picture of a class shows holds for the classes that have had none: at the start
+            // of a stream a wrong guess for each in turn would empty a small buffer)
+            let more = (k / was).clamp(1.0, LEARN);
+            if f.class > 0 && self.last_cost[f.class] == 0 && self.p.buffer.is_some() {
+                self.guess[f.class] = was * more.max(self.guess[f.class] / was);
+                for c in f.class + 1..self.guess.len() {
+                    if self.last_cost[c] == 0 {
+                        self.guess[c] *= more;
+                    }
+                }
+            }
             self.last_cost[f.class] = f.cost;
         }
         let all = bits + self.filler(bits);
