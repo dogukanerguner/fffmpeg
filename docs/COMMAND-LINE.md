@@ -756,10 +756,13 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Presets** `ultrafast` to `placebo`, **tunes** `psnr`, `ssim`, `grain`, `fastdecode`, `zerolatency`, `animation`. `-threads`; the stream does not depend on their number.
 * **Structure:** `-g`, `-keyint_min`, `-bf`, `-refs`, `-force_key_frames`, `-flags +cgop`; and from `-x265-params` what has a counterpart here, such as `ctu`, `qg-size`, `aq-strength`, `cutree`, `deblock`, `sao`, `master-display`, `max-cll`, `mcstf`.
   Noise is taken out of the pictures that others are predicted from, which libx265 does only with `mcstf=1`; `mcstf=0` and `-tune grain` switch it off.
-* **Formats:** `yuv420p` and `yuv420p10le`, with even width and height up to 8192. No lossless coding.
+* **Formats:** `yuv420p` and `yuv420p10le`, with even width and height up to 8192.
+* **Lossless:** `-x265-params lossless=1`. The first 12 pictures of three clips (two from cameras, motion graphics) took 1 to 3.5 % fewer bytes than with libx265 (`medium`).
+* **Messages:** `-x265-params hash=1` (MD5; 2 CRC, 3 checksum) lets decoders check every picture, `hrd=1` with `-maxrate` and `-bufsize` describes the buffer and when pictures leave it,
+  `interlace=tff` or `bff` marks a stream whose pictures are fields, `aud=1` separates access units.
 * **Texture:** blocks with grain, water or leaves keep more of it than the smallest error would leave. `-x265-params psy-rd=` (2 by default) and `psy-rdoq=` (1) say how much; `-tune psnr` and `-tune ssim` switch both off.
-* **Without effect**, with a warning: among others `rd`, `subme`, `hash`, `hrd`, `slices`, `intra-refresh`.
-* **Exit statuses** were compared with ffmpeg's for 241 sets of options; six differ (`-tag:v abcd`, `-threads -1`, `-s 2x200`, and `lossless=1`, `pass=4`, `eob=1` in `-x265-params`).
+* **Without effect**, with a warning: among others `rd`, `subme`, `slices`, `intra-refresh`. Closed captions (`-a53cc`) and user data (`-udu_sei`) of the source are not carried over.
+* **Exit statuses** were compared with ffmpeg's for 241 sets of options; four differ: `-tag:v abcd`, `-threads -1`, `eob=1` in `-x265-params` (ffmpeg fails while it encodes), and pictures of less than 16 samples across or down, which libx265 refuses and FFFmpeg encodes.
 
 Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5. Bits at equal quality (BD-rate),
 and the difference of quality at the same CRF:

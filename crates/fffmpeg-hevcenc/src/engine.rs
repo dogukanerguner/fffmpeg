@@ -2,7 +2,8 @@
 use crate::bits::{append, filler, nal};
 use crate::dsp::Px;
 use crate::frame::{Job, Picture, Tune, Workshop};
-use crate::headers::{Slice, SliceType, Stream, Weights};
+use crate::hash;
+use crate::headers::{sei, Slice, SliceType, Stream, Weights};
 use crate::par::{Flow, Task};
 use crate::pic::Planes;
 use crate::plan::{Done, Kind, Plan, Planner, View};
@@ -25,6 +26,10 @@ pub struct Config {
     pub delimiters: bool,
     /// NAL units to go before key pictures, behind the parameter sets.
     pub messages: Vec<Vec<u8>>,
+    /// How decoders can check their pictures.
+    pub hash: Option<hash::Kind>,
+    /// How full the buffer of `stream.vui.hrd` is at the beginning, in bits.
+    pub fill: f64,
     /// Keep what decoders will have, for checks.
     pub keep_output: bool,
     /// The stream does not depend on it.
@@ -65,6 +70,9 @@ pub struct Engine<P: Px> {
     old_sources: Vec<Arc<Planes<P>>>,
     /// The display number of the last picture where decoding can start.
     last_key: i64,
+    /// What is in the buffer of decoders before the next packet is taken out, and when that began to count.
+    fill: f64,
+    period: u64,
     pub out: VecDeque<Packet>,
     /// The pictures of decoders by display number, if they are wanted.
     pub output: Vec<(i64, Arc<Picture<P>>)>,
@@ -79,6 +87,8 @@ impl<P: Px> Engine<P> {
         let flow = (cfg.threads > 1).then(|| Flow::new(cfg.threads).ok()).flatten();
         let stream = Arc::new(cfg.stream.clone());
         Engine {
+            fill: cfg.fill,
+            period: 0,
             cfg,
             planner,
             waiting: HashMap::new(),
@@ -101,7 +111,7 @@ impl<P: Px> Engine<P> {
     pub fn push(&mut self, view: View<P>, key: bool) {
         let s = &self.cfg.stream;
         let (w, h) = s.coded();
-        let old = free(&mut self.old_sources);
+        let old = free(&mut self.old_sources, |_| true);
         let mut p = old.unwrap_or_else(|| Planes::new(w, h, s.planes(), s.sub(1), steady::ROOM));
         p.load(&view);
         self.waiting.insert(self.pushed, Arc::new(p));
@@ -166,9 +176,13 @@ impl<P: Px> Engine<P> {
         }
         let shop = self.shops.pop().unwrap_or_else(|| Workshop::new(&self.stream));
         let kept: Vec<i64> = slice.kept.iter().map(|k| k.0 as i64 + plan.base).collect();
-        let out = free(&mut self.old).unwrap_or_else(|| Picture::new(&self.stream));
+        // (only references need planes of halves: such pictures are used for others only if there is no other)
+        let of_kind = |p: &Arc<Picture<P>>| p.halves.is_empty() != plan.reference;
+        let out = free(&mut self.old, of_kind).or_else(|| free(&mut self.old, |_| true));
+        let out = out.unwrap_or_else(|| Picture::new(&self.stream));
         let (effort, tune) = (self.cfg.effort, self.cfg.tune);
-        let job = Job::new(self.stream.clone(), slice, plan, seen.clone(), refs, (shop, out), effort, tune);
+        let job =
+            Job::new(self.stream.clone(), slice, plan, seen.clone(), refs, (shop, out), effort, tune, self.cfg.hash);
         let (still, gone) = self.kept.drain(..).partition(|p| kept.contains(&p.display));
         self.kept = still;
         self.old.extend::<Vec<_>>(gone);
@@ -218,7 +232,25 @@ impl<P: Px> Engine<P> {
         let annexb = self.cfg.annexb;
         let (coded, plan, out, shop) = job.take();
         self.shops.push(shop);
+        let (hrd, fields) = (self.stream.vui.hrd, self.stream.vui.fields);
+        if let Some(h) = hrd.filter(|_| plan.kind.key()) {
+            let of = |bits: f64| 90000.0 * bits / h.rate();
+            let now = of(self.fill).clamp(1.0, of(h.size()).max(1.0)).floor();
+            append(&mut data, &sei::buffering([now as u32, (of(h.size()) - now).max(0.0) as u32]), annexb);
+        }
+        if hrd.is_some() || fields.is_some() {
+            let shown = (plan.display + self.stream.reorder as i64 - plan.coding as i64).max(0) as u32;
+            let times = hrd.map(|_| ((plan.coding - self.period) as u32, shown));
+            let top = fields.map(|top| top == ((plan.display - plan.base) % 2 == 0));
+            append(&mut data, &sei::timing(top, times), annexb);
+        }
+        if plan.kind.key() {
+            self.period = plan.coding;
+        }
         append(&mut data, &coded.unit, annexb);
+        if let Some(h) = coded.hash {
+            append(&mut data, &h, annexb);
+        }
         if self.cfg.keep_output {
             self.output.push((plan.display, out));
         } else if !plan.reference {
@@ -228,6 +260,10 @@ impl<P: Px> Engine<P> {
         let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });
         if fill > 0 {
             append(&mut data, &filler(fill), annexb);
+        }
+        if let Some(h) = hrd {
+            let each = h.rate() / self.stream.rate.max(1.0);
+            self.fill = (self.fill - data.len() as f64 * 8.0 + each).clamp(0.0, h.size());
         }
         self.out.push_back(Packet {
             data,
@@ -303,8 +339,8 @@ fn rank(p: &Plan) -> i64 {
 }
 
 /// Takes something out that nobody else has.
-fn free<T>(from: &mut Vec<Arc<T>>) -> Option<T> {
-    let i = from.iter().position(|p| Arc::strong_count(p) == 1)?;
+fn free<T>(from: &mut Vec<Arc<T>>, fits: impl Fn(&Arc<T>) -> bool) -> Option<T> {
+    let i = from.iter().position(|p| Arc::strong_count(p) == 1 && fits(p))?;
     Arc::into_inner(from.swap_remove(i))
 }
 

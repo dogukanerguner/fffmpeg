@@ -62,6 +62,13 @@ impl BitWriter {
         self.put(n, 0);
     }
 
+    /// Fills the last byte of a message, if something is left of it.
+    pub fn align(&mut self) {
+        if self.n != 0 {
+            self.trail();
+        }
+    }
+
     /// The bytes; what does not fill the last one is lost.
     pub fn bytes(self) -> Vec<u8> {
         debug_assert!(self.n == 0);

@@ -4,6 +4,7 @@ use crate::cabac::{init_contexts, Coder, Contexts, Counter, Writer};
 use crate::code::{Code, Grid, Info, Order, Shared};
 use crate::dsp::{self, Px};
 use crate::filter::{chroma_qp, Edges, Filter};
+use crate::hash::{self, Hash};
 use crate::headers::{Slice, SliceType, Stream};
 use crate::mvpred::{Lists, Past, MAX_REFS};
 use crate::par::{Task, Wave};
@@ -35,7 +36,7 @@ impl<P: Px> Picture<P> {
         let (w, h) = s.coded();
         Picture {
             planes: Planes::new(w, h, s.planes(), s.sub(1), BORDER),
-            halves: (0..3).map(|_| Plane::new(w, h, BORDER)).collect(),
+            halves: Vec::new(),
             finished: AtomicUsize::new(0),
             info: Info::new(w, h),
             display: 0,
@@ -97,6 +98,8 @@ pub struct Coded {
     pub unit: Vec<u8>,
     pub sse: [u64; 3],
     pub qp: f32,
+    /// The NAL unit with its hash, if one was asked for.
+    pub hash: Option<Vec<u8>>,
 }
 
 /// How far vectors lead down at most: rows of references may still be under way.
@@ -121,6 +124,7 @@ struct Tail {
     counter: Counter,
     writer: Option<Writer>,
     sse: [u64; 3],
+    hash: Option<Vec<Hash>>,
 }
 
 /// A picture that is coded, by any number of threads.
@@ -163,6 +167,7 @@ impl<P: Px> Job<P> {
         (shop, mut out): (Workshop<P>, Picture<P>),
         effort: Effort,
         tune: Tune,
+        hash: Option<hash::Kind>,
     ) -> Job<P> {
         let (w, h) = stream.coded();
         let tools = Tools {
@@ -174,6 +179,7 @@ impl<P: Px> Job<P> {
             depth_intra: stream.depth_intra,
             amp: stream.amp,
             sign_hiding: stream.sign_hiding,
+            lossless: stream.lossless,
             transform_skip: stream.transform_skip,
             strong_smoothing: stream.strong_smoothing,
             adaptive_qp: stream.adaptive_qp,
@@ -187,6 +193,9 @@ impl<P: Px> Job<P> {
             depth: stream.depth,
             sao: if stream.sao { slice.sao } else { [false; 2] },
         };
+        if plan.reference && out.halves.is_empty() {
+            out.halves = (0..3).map(|_| Plane::new(w, h, BORDER)).collect();
+        }
         out.finished = AtomicUsize::new(0);
         out.display = plan.display;
         out.refs = [0, 1].map(|l| std::array::from_fn(|i| slice.refs[l].get(i).copied().unwrap_or(0)));
@@ -221,6 +230,7 @@ impl<P: Px> Job<P> {
                 counter: Counter::new(&initial),
                 writer,
                 sse: [0; 3],
+                hash: hash.map(|k| vec![Hash::new(k); stream.planes()]),
             }),
             result: Mutex::new(None),
             finished: AtomicBool::new(false),
@@ -447,7 +457,8 @@ impl<P: Px> Job<P> {
             self.complete(tail, &filter, row);
             let unit = nal_unit(self.slice.nal, 0, &tail.writer.take().expect("a writer").finish());
             let qp = tail.sum_qp as f32 / (tools.width * tools.height / 64) as f32;
-            *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Coded { unit, sse: tail.sse, qp });
+            let hash = tail.hash.take().map(hash::message);
+            *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Coded { unit, sse: tail.sse, qp, hash });
             self.finished.store(true, Ordering::Release);
         }
     }
@@ -481,6 +492,10 @@ impl<P: Px> Job<P> {
                         _ => dsp::scalar::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
                     };
                 }
+            }
+            if let Some(h) = &mut tail.hash {
+                // SAFETY: as above.
+                (from..to).for_each(|y| h[c].row(unsafe { p.row(0, y, p.w) }, y));
             }
             // SAFETY: as above.
             unsafe { p.extend(from, to) };

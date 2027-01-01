@@ -17,6 +17,7 @@ pub mod fmath;
 pub mod frame;
 pub mod gop;
 pub mod guess;
+pub mod hash;
 pub mod headers;
 pub mod look;
 pub mod motion;
