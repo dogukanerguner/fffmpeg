@@ -421,8 +421,8 @@ pub fn effort(preset: usize) -> Effort {
         finer_refs: if slow { 1.3 } else { m.finer_refs },
         worth: match n {
             0 => [0.85, 0.99, 0.85, 0.7, 0.74, 0.1, 0.9, 0.2],
-            1 => [0.85, 0.97, 0.9, 0.6, 0.5, 0.08, 0.8, 0.1],
-            2 => [0.8, 0.95, 0.85, 0.6, 0.4, 0.05, 0.85, 0.1],
+            1 => [0.93, 0.97, 0.9, 0.6, 0.5, 0.08, 0.8, 0.1],
+            2 => [0.9, 0.95, 0.93, 0.7, 0.4, 0.05, 0.85, 0.1],
             _ => m.worth.map(|p| {
                 // (the odds have to be better by so much)
                 let odds = p / (1.0 - p) * [16.0, 6.0, 3.5, 2.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
@@ -430,8 +430,12 @@ pub fn effort(preset: usize) -> Effort {
             }),
         },
         plain: n == 9,
-        // (where little is tried, it is tried everywhere)
-        heavy: if slow || n < 5 { f64::MAX } else { m.heavy },
+        heavy: match n {
+            0 => 0.5,
+            1..=4 => 0.25,
+            5 => m.heavy,
+            _ => f64::MAX,
+        },
         means: if n < 3 { 0.0 } else { m.means },
         quarters_near: if slow { 1.5 } else { m.quarters_near },
         both_near: if slow { 1.3 } else { m.both_near },
