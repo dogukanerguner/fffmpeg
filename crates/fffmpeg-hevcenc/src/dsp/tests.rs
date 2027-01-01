@@ -428,3 +428,71 @@ fn lanes_as_scalar() {
     }
     assert!(by_lanes > 600);
 }
+
+#[test]
+fn half_samples() {
+    let mut r = Random(77);
+    for round in 0..60 {
+        let (w, h) = ([16, 32, 64, 20, 8][round % 5], [64, 8, 33][round % 3]);
+        let src: Vec<u8> = r.samples(120 * 80, 8, round % 4);
+        let (mut a, mut b) = ([[0u8; 64 * 64]; 3], [[0u8; 64 * 64]; 3]);
+        // SAFETY: the margins of the filters are there.
+        unsafe {
+            let p = src.as_ptr().add(8 * 120 + 16);
+            halves(p, 120, w, h, 8, a.each_mut().map(|a| a.as_mut_ptr()), 64);
+            for (part, b) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(&mut b) {
+                mc(p, 120, part, false, w, h, 8, b.as_mut_ptr(), 64);
+            }
+        }
+        assert!(a == b, "{w}x{h}, round {round}");
+    }
+}
+
+/// How long kernels take; `cargo test --release -- --ignored --nocapture times`.
+#[test]
+#[ignore]
+fn times() {
+    let mut r = Random(5);
+    let src: Vec<u8> = r.samples(256 * 256, 8, 2);
+    let other: Vec<u8> = r.samples(256 * 256, 8, 2);
+    let mut out = [[0u8; 64 * 64]; 3];
+    let (p, q) = (unsafe { src.as_ptr().add(16 * 256 + 16) }, unsafe { other.as_ptr().add(16 * 256 + 16) });
+    let time = |what: &str, f: &mut dyn FnMut() -> u64| {
+        let mut best = f64::MAX;
+        let mut sum = 0u64;
+        for _ in 0..30 {
+            let t = std::time::Instant::now();
+            for _ in 0..2000 {
+                sum = sum.wrapping_add(std::hint::black_box(f()));
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / 2000.0);
+        }
+        println!("{what:28} {best:8.1} ns  ({})", sum & 1);
+    };
+    // SAFETY: inside, with margins.
+    unsafe {
+        let mut o = out.each_mut().map(|a| a.as_mut_ptr());
+        time("halves 64x64, by three mc", &mut || {
+            for (part, d) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(o) {
+                mc(p, 256, part, false, 64, 64, 8, d, 64);
+            }
+            0
+        });
+        time("halves 64x64", &mut || {
+            halves(p, 256, 64, 64, 8, std::hint::black_box(o), 64);
+            0
+        });
+        o.rotate_left(1);
+        for (w, h) in [(8, 8), (16, 16), (32, 32), (64, 64)] {
+            time(&format!("satd {w}x{h}"), &mut || satd(p, 256, q, 256, w, h) as u64);
+            time(&format!("sad {w}x{h}"), &mut || sad(p, 256, q, 256, w, h) as u64);
+            time(&format!("sad_x4 {w}x{h}"), &mut || {
+                sad_x4(p, 256, [q, q.add(1), q.add(2), q.add(3)], 256, w, h).iter().sum::<u32>() as u64
+            });
+            time(&format!("mc 2D {w}x{h}"), &mut || {
+                mc(p, 256, (1, 3), false, w, h, 8, o[0], 64);
+                0
+            });
+        }
+    }
+}

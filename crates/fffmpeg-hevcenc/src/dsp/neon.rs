@@ -1110,3 +1110,76 @@ pub unsafe fn sao_edge<P: Px>(
     }
     Edge { sum: sums, count: counts }
 }
+
+/// -1, 4, -11, 40, 40, -11, 4, -1 over eight rows or columns, to 16 bits: the sum is within them, and what
+/// runs over on the way comes back.
+#[inline(always)]
+unsafe fn middle(r: [uint8x16_t; 8]) -> [int16x8_t; 2] {
+    unsafe {
+        let add = |a: uint8x16_t, b: uint8x16_t| {
+            let (l, h) = (vaddl_u8(vget_low_u8(a), vget_low_u8(b)), vaddl_high_u8(a, b));
+            [vreinterpretq_s16_u16(l), vreinterpretq_s16_u16(h)]
+        };
+        let (a, b, c, d) = (add(r[3], r[4]), add(r[2], r[5]), add(r[1], r[6]), add(r[0], r[7]));
+        std::array::from_fn(|i| {
+            let s = vmlaq_n_s16(vmulq_n_s16(a[i], 40), b[i], -11);
+            vsubq_s16(vaddq_s16(s, vshlq_n_s16::<2>(c[i])), d[i])
+        })
+    }
+}
+
+/// See [`super::halves`]; `w` is a multiple of 16.
+pub unsafe fn halves(src: *const u8, stride: usize, w: usize, h: usize, d: [*mut u8; 3], sd: usize) {
+    // the sums over rows, for three columns before the block and more than four behind it
+    let mut rows = [0i16; 16 + 64 + 16];
+    const TAPS: [i16; 4] = [40, -11, 4, -1];
+    unsafe {
+        let taps = vld1_s16(TAPS.as_ptr());
+        for y in 0..h {
+            let p = src.add(y * stride);
+            let down = |x: usize| {
+                let at = p.add(x).sub(3 * stride);
+                middle(std::array::from_fn(|i| vld1q_u8(at.add(i * stride))))
+            };
+            let to = d.map(|d| d.add(y * sd));
+            // (the three in front of it lie at 13..16)
+            let first = middle(std::array::from_fn(|i| {
+                let v = vld1_u8(p.sub(3 * stride).add(i * stride).sub(3));
+                vcombine_u8(v, v)
+            }));
+            vst1q_s16(rows.as_mut_ptr().add(13), first[0]);
+            for x in (0..w).step_by(16) {
+                let s = down(x);
+                vst1q_s16(rows.as_mut_ptr().add(16 + x), s[0]);
+                vst1q_s16(rows.as_mut_ptr().add(24 + x), s[1]);
+                vst1q_u8(to[1].add(x), vqrshrun_high_n_s16::<6>(vqrshrun_n_s16::<6>(s[0]), s[1]));
+                let right = middle(std::array::from_fn(|i| vld1q_u8(p.add(x + i).sub(3))));
+                vst1q_u8(to[0].add(x), vqrshrun_high_n_s16::<6>(vqrshrun_n_s16::<6>(right[0]), right[1]));
+            }
+            let last = middle(std::array::from_fn(|i| {
+                let v = vld1_u8(p.sub(3 * stride).add(i * stride + w));
+                vcombine_u8(v, v)
+            }));
+            vst1q_s16(rows.as_mut_ptr().add(16 + w), last[0]);
+            for x in (0..w).step_by(8) {
+                let at = |i: usize| vld1q_s16(rows.as_ptr().add(13 + x + i));
+                let pairs = [(at(3), at(4)), (at(2), at(5)), (at(1), at(6)), (at(0), at(7))];
+                let mut l = vmull_lane_s16::<0>(vget_low_s16(pairs[0].0), taps);
+                let mut r = vmull_high_lane_s16::<0>(pairs[0].0, taps);
+                l = vmlal_lane_s16::<0>(l, vget_low_s16(pairs[0].1), taps);
+                r = vmlal_high_lane_s16::<0>(r, pairs[0].1, taps);
+                macro_rules! pair {
+                    ($($i:literal)*) => {$(
+                        l = vmlal_lane_s16::<$i>(l, vget_low_s16(pairs[$i].0), taps);
+                        r = vmlal_high_lane_s16::<$i>(r, pairs[$i].0, taps);
+                        l = vmlal_lane_s16::<$i>(l, vget_low_s16(pairs[$i].1), taps);
+                        r = vmlal_high_lane_s16::<$i>(r, pairs[$i].1, taps);
+                    )*};
+                }
+                pair!(1 2 3);
+                let s = vqrshrun_high_n_s32::<12>(vqrshrun_n_s32::<12>(l), r);
+                vst1_u8(to[2].add(x), vqmovn_u16(s));
+            }
+        }
+    }
+}

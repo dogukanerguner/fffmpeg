@@ -356,6 +356,9 @@ impl Decider {
             // the last anchor comes first: it is coded best
             let anchor = self.display(-1);
             past.sort_by_key(|d| *d != anchor);
+            // (pictures between are nearer, but would have to be done first: anchors need only anchors, so that
+            // threads have several groups to work on)
+            past.retain(|d| *d == anchor || self.held.iter().any(|h| h.0 == *d && h.1 == 0));
             past.truncate(self.p.refs);
             return if kind == Kind::B { [past.clone(), past] } else { [past, Vec::new()] };
         }

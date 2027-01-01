@@ -113,9 +113,8 @@ impl<P: Px> Engine<P> {
     }
 
     fn run(&mut self) {
-        // (an anchor can begin before all pictures of the group before it are done; large ones take memory)
-        let more = if self.stream.width * self.stream.height > 1920 * 1088 { 6 } else { 18 };
-        let most = self.flow.as_ref().map_or(1, |f| f.threads() + more);
+        // (an anchor can begin before all pictures of the group before it are done; more gain nothing)
+        let most = self.flow.as_ref().map_or(1, |f| f.threads() + 6);
         loop {
             while self.jobs.front().is_some_and(|j| j.0.finished()) {
                 self.retire();
@@ -185,7 +184,7 @@ impl<P: Px> Engine<P> {
             None => job.provide(filter(&seen, &near)),
         }
         match &self.flow {
-            Some(f) => f.add(job.clone()),
+            Some(f) => f.add(job.clone(), rank(&job.plan)),
             None => job.work(true, &|| ()),
         }
         self.jobs.push_back((job, data));
@@ -196,7 +195,7 @@ impl<P: Px> Engine<P> {
         let Some((mut job, mut data)) = self.jobs.pop_front() else { return };
         if let Some(f) = &self.flow {
             f.wait(&|| job.finished());
-            f.retire();
+            f.retire(rank(&job.plan));
         }
         // (a thread that looked for work may still hold it for a moment)
         let job = loop {
@@ -282,6 +281,13 @@ impl<P: Px> Engine<P> {
             weights,
         }
     }
+}
+
+/// Which picture is the most urgent: the lowest number. Each has its own. Anchors go before older pictures
+/// that nothing waits for, as they are the longest chain of pictures that need each other.
+fn rank(p: &Plan) -> i64 {
+    let ahead = [8, 4, 2].get(p.layer as usize).copied().unwrap_or(0);
+    ((p.coding as i64 - ahead) << 32) + p.coding as i64
 }
 
 /// The numbers of the pictures that are kept while this one is coded, and whether it refers to them.

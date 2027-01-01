@@ -456,10 +456,18 @@ impl<P: Px> Job<P> {
             let (sx, sy) = stream.sub(c);
             let (w, h) = (stream.width.div_ceil(1 << sx), stream.height.div_ceil(1 << sy));
             let (from, to) = (row * ctb >> sy, ((row + 1) * ctb >> sy).min(p.h));
-            for y in from..to.min(h) {
+            let rows = to.min(h).saturating_sub(from);
+            for x in (0..w).step_by(64) {
+                let n = (w - x).min(64);
                 // SAFETY: the row is finished, and nobody else has it yet.
-                let (a, b) = unsafe { (p.row(0, y, w), self.seen.planes[c].row(0, y, w)) };
-                tail.sse[c] += a.iter().zip(b).map(|(a, b)| (a.get() - b.get()).pow(2) as u64).sum::<u64>();
+                unsafe {
+                    let (a, b) = (p.at(x, from), self.seen.planes[c].at(x, from));
+                    tail.sse[c] += match n % 2 {
+                        0 => dsp::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
+                        // (kernels take even widths)
+                        _ => dsp::scalar::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
+                    };
+                }
             }
             // SAFETY: as above.
             unsafe { p.extend(from, to) };
@@ -494,16 +502,15 @@ fn halves<P: Px>(p: &Plane<P>, out: &[Plane<P>], (from, to): (usize, usize), dep
     const MORE: i32 = BORDER as i32 - 8;
     let y0 = if from == 0 { -MORE } else { from as i32 - 8 };
     let y1 = if to == p.h { p.h as i32 + MORE } else { to as i32 - 8 };
-    for (part, out) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(out) {
-        let w = p.w as i32 + MORE;
-        for y in (y0..y1).step_by(64) {
-            for x in (-MORE..w).step_by(64) {
-                let (w, h) = ((w - x).min(64) as usize, (y1 - y).min(64) as usize);
-                // SAFETY: inside the border of both.
-                unsafe {
-                    dsp::mc(p.beyond(x, y), p.stride, part, false, w, h, depth, out.beyond(x, y) as *mut P, p.stride)
-                };
-            }
+    let w = p.w as i32 + MORE;
+    for y in (y0..y1).step_by(64) {
+        for x in (-MORE..w).step_by(64) {
+            let (w, h) = ((w - x).min(64) as usize, (y1 - y).min(64) as usize);
+            // (the border has room for whole stripes)
+            let w = w.next_multiple_of(16).min((p.w as i32 + BORDER as i32 - 8 - x) as usize);
+            let to = [0, 1, 2].map(|i| out[i].beyond(x, y) as *mut P);
+            // SAFETY: inside the border of both.
+            unsafe { dsp::halves(p.beyond(x, y), p.stride, w, h, depth, to, p.stride) };
         }
     }
 }
