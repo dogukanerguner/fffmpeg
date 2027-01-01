@@ -3,6 +3,7 @@ use crate::block::*;
 use crate::boolcoder::BoolDecoder;
 use crate::header::{tile_offset, FrameHeader, SEG_ALT_L, SEG_REF, SEG_SKIP};
 use crate::mvpred::{is_sub8x8, mode_type, At, MvSearch};
+use crate::picture::Progress;
 use crate::probs::*;
 use crate::scan::{Entry, SCANS};
 use crate::shared::Shared;
@@ -39,7 +40,7 @@ pub struct TileData {
 }
 
 impl TileData {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.blocks.clear();
         self.counts.clear();
         self.coefs.clear();
@@ -61,6 +62,19 @@ impl Above {
     }
 }
 
+/// The segment of every block of a frame.
+pub struct Segments {
+    pub map: Shared<u8>,
+    /// The rows of blocks that are known.
+    pub parsed: Progress,
+}
+
+impl Segments {
+    pub fn new(blocks: usize) -> Segments {
+        Segments { map: Shared::new(blocks), parsed: Progress::default() }
+    }
+}
+
 /// What all tiles of a frame share.
 pub struct FrameContext<'a> {
     pub h: &'a FrameHeader,
@@ -69,9 +83,9 @@ pub struct FrameContext<'a> {
     pub grid: &'a Grid,
     /// The motion of the frame before, if it counts.
     pub prev: Option<&'a Grid>,
-    /// The segments the frame starts from, and those it says.
-    pub prev_segments: Option<&'a [u8]>,
-    pub segments: &'a Shared<u8>,
+    /// The segments the frame starts from (`None`: all 0), and where those it says go.
+    pub prev_segments: Option<&'a Segments>,
+    pub segments: Option<&'a Segments>,
     pub above: &'a Above,
     /// Which references can be predicted from.
     pub usable: [bool; 4],
@@ -129,9 +143,9 @@ struct Left {
     seg_pred: [u8; 8],
 }
 
-pub struct TileParser<'a, 'b> {
+struct TileParser<'a, 'b, 'd> {
     f: &'b FrameContext<'a>,
-    d: BoolDecoder<'b>,
+    d: BoolDecoder<'d>,
     search: MvSearch<'b>,
     left: Left,
     out: &'b mut TileData,
@@ -139,61 +153,60 @@ pub struct TileParser<'a, 'b> {
     cache: [u8; 1024],
 }
 
-/// Reads a tile. `counts` goes up by what is in it.
-pub fn parse_tile(
-    f: &FrameContext,
-    data: &[u8],
-    tile_row: usize,
-    tile_col: usize,
-    out: &mut TileData,
-    counts: &mut Counts,
-) -> Result<()> {
-    let h = f.h;
-    out.clear();
-    out.rows = (
-        tile_offset(tile_row, h.mi_rows(), h.tile_rows_log2),
-        tile_offset(tile_row + 1, h.mi_rows(), h.tile_rows_log2),
-    );
-    out.cols = (
-        tile_offset(tile_col, h.mi_cols(), h.tile_cols_log2),
-        tile_offset(tile_col + 1, h.mi_cols(), h.tile_cols_log2),
-    );
-    let (rows, cols) = (out.rows, out.cols);
-    let d = BoolDecoder::new(data)?;
-    let search =
-        MvSearch { grid: f.grid, prev: f.prev, sign_bias: h.sign_bias, high_precision: h.high_precision, cols };
-    let mut p = TileParser { f, d, search, left: Left::default(), out, counts, cache: [0; 1024] };
-    // SAFETY: the columns of a tile are written by its parser only, and tiles above each other are
-    // parsed one after the other.
-    unsafe {
-        // (tiles go on with the contexts of those above them)
-        if tile_row == 0 {
-            let end = if cols.1 == h.mi_cols() { f.above.partition.len() } else { cols.1 };
-            let n = end - cols.0;
-            for (i, a) in f.above.nonzero.iter().enumerate() {
-                let sub = if i > 0 { h.format.sub_x } else { 0 };
-                a.ptr().add(2 * cols.0 >> sub).write_bytes(0, 2 * n >> sub);
-            }
-            f.above.partition.ptr().add(cols.0).write_bytes(0, n);
-            f.above.seg_pred.ptr().add(cols.0).write_bytes(0, n);
-        }
-        for row in (rows.0..rows.1).step_by(8) {
-            p.left = Left::default();
-            let start = Start { blocks: p.out.blocks.len(), counts: p.out.counts.len(), coefs: p.out.coefs.len() };
-            p.out.starts.push(start);
-            for col in (cols.0..cols.1).step_by(8) {
-                p.partition(row, col, 3)?;
-            }
-        }
+/// A tile that is read a row of superblocks at a time.
+pub struct Tile<'a> {
+    d: BoolDecoder<'a>,
+    pub rows: (usize, usize),
+    pub cols: (usize, usize),
+}
+
+impl<'a> Tile<'a> {
+    pub fn new(h: &FrameHeader, data: &'a [u8], tile_row: usize, tile_col: usize) -> Result<Tile<'a>> {
+        let row = |i| tile_offset(i, h.mi_rows(), h.tile_rows_log2);
+        let col = |i| tile_offset(i, h.mi_cols(), h.tile_cols_log2);
+        Ok(Tile {
+            d: BoolDecoder::new(data)?,
+            rows: (row(tile_row), row(tile_row + 1)),
+            cols: (col(tile_col), col(tile_col + 1)),
+        })
     }
-    Ok(())
+
+    /// Reads the superblocks at block row `row` and appends them to `out`. `counts` goes up by what is
+    /// in them. Waits for what the row needs of earlier frames.
+    ///
+    /// # Safety
+    /// Nobody else reads or writes the tile's columns of what the frame writes, and the rows before
+    /// were read, those of the tiles above included.
+    pub unsafe fn row(&mut self, f: &FrameContext, row: usize, out: &mut TileData, counts: &mut Counts) -> Result<()> {
+        let h = f.h;
+        let end = (row + 8).min(self.rows.1);
+        if let Some(p) = f.prev {
+            p.parsed.wait(end);
+        }
+        if let Some(s) = f.prev_segments.filter(|_| h.seg.enabled) {
+            s.parsed.wait(end);
+        }
+        (out.rows, out.cols) = (self.rows, self.cols);
+        out.starts.push(Start { blocks: out.blocks.len(), counts: out.counts.len(), coefs: out.coefs.len() });
+        let cols = self.cols;
+        let search =
+            MvSearch { grid: f.grid, prev: f.prev, sign_bias: h.sign_bias, high_precision: h.high_precision, cols };
+        let d = self.d.clone();
+        let mut p = TileParser { f, d, search, left: Left::default(), out, counts, cache: [0; 1024] };
+        for col in (cols.0..cols.1).step_by(8) {
+            // SAFETY: by the caller.
+            unsafe { p.partition(row, col, 3)? };
+        }
+        self.d = p.d;
+        Ok(())
+    }
 }
 
 /// Bits of the extra value of the largest tokens, by their probabilities.
 static CAT: [&[u8]; 5] = [&[159], &[165, 145], &[173, 148, 140], &[176, 155, 140, 135], &[180, 157, 141, 134, 130]];
 static CAT6: [u8; 18] = [255, 255, 255, 255, 254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
-impl<'a> TileParser<'a, '_> {
+impl TileParser<'_, '_, '_> {
     /// 6.4.3. All `unsafe` functions here: the position is inside the tile, whose columns nobody else writes.
     unsafe fn partition(&mut self, row: usize, col: usize, log2: usize) -> Result<()> {
         let (rows, cols) = (self.f.grid.rows, self.f.grid.cols);
@@ -318,10 +331,11 @@ impl<'a> TileParser<'a, '_> {
 
     unsafe fn put_segment(&mut self, b: &Block, row: usize, col: usize) {
         let g = self.f.grid;
+        let Some(to) = self.f.segments else { return };
         for y in row..(row + H8[b.size as usize] as usize).min(g.rows) {
             let n = (W8[b.size as usize] as usize).min(g.cols - col);
             // SAFETY: inside the frame, and by the caller.
-            unsafe { self.f.segments.ptr().add(y * g.cols + col).write_bytes(b.segment, n) };
+            unsafe { to.map.ptr().add(y * g.cols + col).write_bytes(b.segment, n) };
         }
     }
 
@@ -364,7 +378,8 @@ impl<'a> TileParser<'a, '_> {
         let (w, h) = (W8[b.size as usize] as usize, H8[b.size as usize] as usize);
         let predicted = match self.f.prev_segments {
             Some(p) => (row..(row + h).min(g.rows))
-                .flat_map(|y| &p[y * g.cols + col..y * g.cols + (col + w).min(g.cols)])
+                // SAFETY: inside the map, and these rows were waited for.
+                .flat_map(|y| unsafe { p.map.slice(y * g.cols + col, w.min(g.cols - col)) })
                 .fold(7, |a, v| a.min(*v)),
             None => 0,
         };

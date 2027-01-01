@@ -3,11 +3,10 @@
 use crate::block::Grid;
 use crate::boolcoder::BoolDecoder;
 use crate::header::{split_superframe, FrameHeader, Header, Persistent};
-use crate::parse::{filter_levels, parse_tile, quantizers, Above, FrameContext, TileData};
+use crate::parse::{Above, Segments};
 use crate::picture::{Picture, Samples, DONE};
-use crate::probs::{CompressedInfo, Counts, Probs};
-use crate::recon::{Job, Reference, Worker};
-use crate::shared::Shared;
+use crate::probs::{CompressedInfo, Probs};
+use crate::recon::{Adaptation, Columns, Job, Reference, Verdict, Worker};
 use crate::thread::Pool;
 use fffmpeg_core::{
     CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
@@ -33,10 +32,13 @@ pub struct Output {
     pub color: Option<(u8, bool)>,
 }
 
-/// Decodes frames to pictures.
-pub struct FrameDecoder {
+/// What the next frame starts from.
+#[derive(Clone)]
+struct State {
     persistent: Persistent,
-    contexts: [Probs; 4],
+    contexts: Arc<[Probs; 4]>,
+    /// The frame that says what one of the contexts is from now on, once it is read.
+    adapting: Option<(Arc<Verdict>, usize)>,
     slots: [Option<Arc<Picture>>; 8],
     /// Colour as the last frame that said so has it.
     color: Option<(u8, bool)>,
@@ -45,13 +47,42 @@ pub struct FrameDecoder {
     last_size: (usize, usize),
     last_shown: bool,
     last_grid: Option<Arc<Grid>>,
-    /// The segment of every block, as last said.
-    segments: Vec<u8>,
-    new_segments: Shared<u8>,
-    above: Option<(usize, Above)>,
+    /// The segment of every block, as last said; `None`: all 0.
+    segments: Option<Arc<Segments>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            persistent: Persistent::default(),
+            contexts: Arc::new(std::array::from_fn(|_| Probs::default())),
+            adapting: None,
+            slots: Default::default(),
+            color: None,
+            last_key: false,
+            last_size: (0, 0),
+            last_shown: false,
+            last_grid: None,
+            segments: None,
+        }
+    }
+}
+
+/// A frame that was accepted.
+#[derive(Default)]
+struct Accepted {
+    /// `None`: it is not shown.
+    output: Option<Output>,
+    /// Comes later if its tiles are still being read. If it is bad, the frame and all that followed do
+    /// not count.
+    verdict: Option<Arc<Verdict>>,
+}
+
+/// Decodes frames to pictures.
+pub struct FrameDecoder {
+    state: State,
     pictures: Vec<Arc<Picture>>,
     grids: Vec<Arc<Grid>>,
-    tiles: Vec<TileData>,
     threads: usize,
     pool: Option<Pool>,
     worker: Worker,
@@ -60,20 +91,9 @@ pub struct FrameDecoder {
 impl Default for FrameDecoder {
     fn default() -> Self {
         FrameDecoder {
-            persistent: Persistent::default(),
-            contexts: std::array::from_fn(|_| Probs::default()),
-            slots: Default::default(),
-            color: None,
-            last_key: false,
-            last_size: (0, 0),
-            last_shown: false,
-            last_grid: None,
-            segments: Vec::new(),
-            new_segments: Shared::new(0),
-            above: None,
+            state: State::default(),
             pictures: Vec::new(),
             grids: Vec::new(),
-            tiles: Vec::new(),
             threads: 1,
             pool: None,
             worker: Worker::default(),
@@ -108,8 +128,11 @@ impl FrameDecoder {
 
     fn grid(&mut self, cols: usize, rows: usize) -> Arc<Grid> {
         self.grids.retain(|g| (g.cols, g.rows) == (cols, rows));
-        if let Some(g) = self.grids.iter_mut().find_map(|g| Arc::get_mut(g).is_some().then_some(g)) {
-            return g.clone();
+        for g in &mut self.grids {
+            if let Some(free) = Arc::get_mut(g) {
+                free.parsed.restart();
+                return g.clone();
+            }
         }
         let g = Arc::new(Grid::new(cols, rows));
         self.grids.push(g.clone());
@@ -118,16 +141,28 @@ impl FrameDecoder {
 
     /// Decodes one frame (not a superframe). `None`: it is not shown.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Output>> {
+        self.frame(data, true).map(|a| a.output)
+    }
+
+    /// Decodes one frame. `wait`: until it is certain that it is good.
+    fn frame(&mut self, data: &[u8], wait: bool) -> Result<Accepted> {
         // what a frame that turns out to be damaged changes counts for nothing
-        let mut state = self.persistent.clone();
+        if let Some((verdict, i)) = self.state.adapting.take() {
+            // (if that one was bad, whoever did not wait will do all from there on again)
+            if let Some(probs) = verdict.wait()? {
+                Arc::make_mut(&mut self.state.contexts)[i] = (*probs).clone();
+            }
+        }
+        let mut state = self.state.persistent.clone();
         let header = state.parse(data).map_err(|e| match e {
             Error::Eof => bad("truncated header"),
             e => e,
         })?;
         let (h, at) = match header {
             Header::Existing(i) => {
-                let pic = self.slots[i as usize].clone().ok_or_else(|| bad("missing picture to show"))?;
-                return Ok(Some(Output { pic, key: false, intra: false, color: self.color }));
+                let pic = self.state.slots[i as usize].clone().ok_or_else(|| bad("missing picture to show"))?;
+                let output = Some(Output { pic, key: false, intra: false, color: self.state.color });
+                return Ok(Accepted { output, verdict: None });
             }
             Header::Frame(h, at) => (*h, at),
         };
@@ -152,13 +187,14 @@ impl FrameDecoder {
                 rest = &more[size..];
                 part
             };
-            parts.push(part);
+            let start = part.as_ptr() as usize - data.as_ptr() as usize;
+            parts.push(start..start + part.len());
         }
         // references
         let mut refs: [Option<Reference>; 3] = Default::default();
         if !h.intra() {
             for (r, i) in refs.iter_mut().zip(h.ref_idx) {
-                let pic = self.slots[i as usize].clone().ok_or_else(|| bad("missing reference picture"))?;
+                let pic = self.state.slots[i as usize].clone().ok_or_else(|| bad("missing reference picture"))?;
                 *r = Reference::new(pic, &h);
             }
             if refs.iter().all(|r| r.is_none()) {
@@ -166,13 +202,13 @@ impl FrameDecoder {
             }
         }
         // probabilities
-        let mut contexts = self.contexts.clone();
+        let mut contexts = self.state.contexts.clone();
         let mut context = h.context as usize;
         if h.independent() {
             if h.key || h.error_resilient || h.reset_context == 3 {
-                contexts = std::array::from_fn(|_| Probs::default());
+                contexts = Arc::new(std::array::from_fn(|_| Probs::default()));
             } else if h.reset_context == 2 {
-                contexts[context] = Probs::default();
+                Arc::make_mut(&mut contexts)[context] = Probs::default();
             }
             context = 0;
         }
@@ -187,99 +223,88 @@ impl FrameDecoder {
         let modes = probs.read_updates(&mut BoolDecoder::new(compressed)?, &info);
 
         // what the frame before leaves
+        let last = &self.state;
         let (cols, rows) = (h.mi_cols(), h.mi_rows());
         let size = (h.width, h.height);
-        let same_size = self.last_size == size;
-        if !same_size || h.independent() || self.segments.len() != cols * rows {
-            self.segments.clear();
-            self.segments.resize(cols * rows, 0);
-        }
-        if self.new_segments.len() != cols * rows {
-            self.new_segments = Shared::new(cols * rows);
-        }
-        if self.above.as_ref().is_none_or(|a| a.0 != cols) {
-            self.above = Some((cols, Above::new(cols)));
-        }
-        let use_prev = same_size && self.last_shown && !h.error_resilient && !h.intra();
-        let prev = self.last_grid.take().filter(|_| use_prev);
-        let grid = self.grid(cols, rows);
+        let same_size = last.last_size == size;
+        let prev_segments = last.segments.clone().filter(|_| same_size && !h.independent());
+        let use_prev = same_size && last.last_shown && !h.error_resilient && !h.intra();
+        let prev = last.last_grid.clone().filter(|_| use_prev);
+        let last_key = last.last_key;
 
-        let mut tiles = std::mem::take(&mut self.tiles);
-        tiles.resize_with(parts.len(), TileData::default);
-        let mut counts = Box::<Counts>::default();
-        let f = FrameContext {
-            h: &h,
-            modes,
-            probs: &probs,
-            grid: &grid,
-            prev: prev.as_deref(),
-            prev_segments: Some(&self.segments),
-            segments: &self.new_segments,
-            above: &self.above.as_ref().unwrap().1,
-            usable: [true, refs[0].is_some(), refs[1].is_some(), refs[2].is_some()],
-            quant: quantizers(&h),
-            levels: filter_levels(&h),
+        let adaptation = (h.refresh_context && !h.error_resilient && !h.parallel).then(|| Adaptation {
+            from: contexts[context].clone(),
+            coef_factor: if !h.intra() && last_key { 128 } else { 112 },
+        });
+        if h.refresh_context && adaptation.is_none() {
+            Arc::make_mut(&mut contexts)[context] = probs.clone();
+        }
+        self.start_pool();
+        // (the next frame waits for the probabilities: read this one as soon as possible)
+        let columns = match &self.pool {
+            Some(p) if adaptation.is_some() => Some(Columns::new(tile_cols, p.used())),
+            _ => None,
         };
-        for (i, part) in parts.iter().enumerate() {
-            if let Err(e) = parse_tile(&f, part, i / tile_cols, i % tile_cols, &mut tiles[i], &mut counts) {
-                self.tiles = tiles;
-                return Err(e);
-            }
-        }
-
-        // the frame is good: its effects on the next
-        if !h.error_resilient && !h.parallel {
-            let mut p = contexts[context].clone();
-            let factor = if !h.intra() && self.last_key { 128 } else { 112 };
-            p.adapt_coefs(&counts, factor);
-            if h.intra() {
-                (p.tx, p.skip) = (probs.tx, probs.skip);
-            } else {
-                p.adapt_others(&counts, h.filter == 4, modes.tx_mode == 4, h.high_precision);
-            }
-            probs = p;
-        }
-        if h.refresh_context {
-            contexts[context] = probs;
-        }
-        self.contexts = contexts;
-        self.persistent = state;
-        self.last_key = h.key;
-        self.last_size = size;
-        self.last_shown = h.show;
-        self.last_grid = Some(grid.clone());
-        if h.seg.enabled && h.seg.update_map {
-            self.segments.copy_from_slice(self.new_segments.get_mut());
-        }
-        if h.color.is_some() {
-            self.color = h.color;
-        }
+        let verdict = Arc::<Verdict>::default();
+        let segments = (h.seg.enabled && h.seg.update_map).then(|| Arc::new(Segments::new(cols * rows)));
+        let grid = self.grid(cols, rows);
         let pic = self.picture(&h);
-        for (i, s) in self.slots.iter_mut().enumerate() {
+
+        // what it leaves itself if it is good
+        let old = (wait || self.pool.is_none()).then(|| self.state.clone());
+        let s = &mut self.state;
+        s.contexts = contexts;
+        s.adapting = adaptation.is_some().then(|| (verdict.clone(), context));
+        s.persistent = state;
+        s.last_key = h.key;
+        s.last_size = size;
+        s.last_shown = h.show;
+        s.last_grid = Some(grid.clone());
+        s.segments = segments.clone().or_else(|| prev_segments.clone());
+        if h.color.is_some() {
+            s.color = h.color;
+        }
+        for (i, slot) in s.slots.iter_mut().enumerate() {
             if h.refresh >> i & 1 == 1 {
-                *s = Some(pic.clone());
-                self.persistent.sizes[i] = Some(size);
+                *slot = Some(pic.clone());
+                s.persistent.sizes[i] = Some(size);
             }
         }
-        let out = Output { pic: pic.clone(), key: h.key, intra: h.intra(), color: self.color };
-        let shown = h.show;
-        self.start(Job { header: Arc::new(h), grid, tiles, pic, refs });
-        Ok(shown.then_some(out))
+        let output = h.show.then(|| Output { pic: pic.clone(), key: h.key, intra: h.intra(), color: s.color });
+        let job = Job {
+            modes,
+            probs,
+            data: data.to_vec(),
+            parts,
+            above: Above::new(cols),
+            grid,
+            prev,
+            prev_segments,
+            segments,
+            pic,
+            refs,
+            adaptation,
+            columns,
+            verdict: verdict.clone(),
+            header: Arc::new(h),
+        };
+        match &self.pool {
+            Some(p) => p.submit(job, if s.adapting.is_some() { tile_cols - 1 } else { 0 }),
+            None => self.worker.run(&job),
+        }
+        if let Some(old) = old {
+            verdict.known().inspect_err(|_| self.state = old)?;
+            return Ok(Accepted { output, verdict: None });
+        }
+        Ok(Accepted { output, verdict: Some(verdict) })
     }
 
-    fn start(&mut self, mut job: Job) {
+    fn start_pool(&mut self) {
         if self.threads > 1 && self.pool.is_none() {
             let pool = Pool::new(self.threads);
             match pool.size() {
                 0 => self.threads = 1,
                 _ => self.pool = Some(pool),
-            }
-        }
-        match &self.pool {
-            Some(p) => self.tiles = p.submit(job).unwrap_or_default(),
-            None => {
-                self.worker.run(&job);
-                self.tiles = std::mem::take(&mut job.tiles);
             }
         }
     }
@@ -293,7 +318,7 @@ impl FrameDecoder {
 
     /// The blocks of the last frame, for tools. Wait for the frame first.
     pub fn blocks(&self) -> Option<&Grid> {
-        self.last_grid.as_deref()
+        self.state.last_grid.as_deref()
     }
 
     /// Forgets the stream.
@@ -350,13 +375,41 @@ pub fn planes(pic: &Arc<Picture>) -> Vec<Plane> {
         .collect()
 }
 
+/// A frame for the pipeline, and its pictures (the second has the alpha).
+type Shown = (VideoFrame, Vec<Arc<Picture>>);
+
+/// What comes of a packet.
+#[derive(Default)]
+struct Work {
+    shown: Vec<Shown>,
+    verdicts: Vec<Arc<Verdict>>,
+}
+
+/// A packet whose frames are being read.
+struct Pending {
+    packet: Packet,
+    /// What it started from.
+    before: State,
+    alpha_before: Option<State>,
+    verdicts: Vec<Arc<Verdict>>,
+    /// What comes of it if all frames up to its last are good.
+    shown: Vec<Shown>,
+    error: Option<Error>,
+}
+
 /// VP9 for the pipeline.
+///
+/// With several threads it goes on with the next packet before it is known whether all tiles of a frame
+/// can be read. If they cannot, which is rare, everything from that packet on is decoded once more,
+/// one frame after the other, so that the result does not depend on the number of threads.
 pub struct Vp9Decoder {
     frames: FrameDecoder,
     /// Decodes the alpha beside the pictures. There is one if the decoder was asked for as
     /// `libvpx-vp9`, which gives one picture for a packet at most, too.
     alpha: Option<FrameDecoder>,
-    out: VecDeque<(VideoFrame, Vec<Arc<Picture>>)>,
+    pending: VecDeque<Pending>,
+    out: VecDeque<Shown>,
+    errors: VecDeque<Error>,
     color: ColorInfo,
     sar: Rational,
     eof: bool,
@@ -366,10 +419,95 @@ impl Vp9Decoder {
     pub fn new(params: &CodecParameters, threads: usize) -> Vp9Decoder {
         let mut frames = FrameDecoder::default();
         frames.set_threads(threads);
-        Vp9Decoder { frames, alpha: None, out: VecDeque::new(), color: params.color, sar: params.sar, eof: false }
+        Vp9Decoder {
+            frames,
+            alpha: None,
+            pending: VecDeque::new(),
+            out: VecDeque::new(),
+            errors: VecDeque::new(),
+            color: params.color,
+            sar: params.sar,
+            eof: false,
+        }
     }
 
-    fn output(&mut self, o: Output, alpha: Option<Output>, packet: &Packet) -> Result<()> {
+    /// Decodes the frames of a packet; what it says of them is for `to`.
+    fn packet(&mut self, packet: &Packet, wait: bool, to: &mut Work) -> Result<()> {
+        let mut result = Ok(());
+        let mut last = None;
+        for part in split_superframe(&packet.data) {
+            match self.frames.frame(part, wait) {
+                Ok(a) => {
+                    to.verdicts.extend(a.verdict);
+                    match a.output {
+                        Some(o) if self.alpha.is_some() => last = Some(o),
+                        Some(o) => to.shown.push(self.output(o, None, packet)?),
+                        None => {}
+                    }
+                }
+                Err(e) => result = result.and(Err(e)),
+            }
+        }
+        if let Some(frames) = &mut self.alpha {
+            let mut alpha = None;
+            for part in packet.alpha.iter().flat_map(|a| split_superframe(a)) {
+                match frames.frame(part, wait) {
+                    Ok(a) => {
+                        to.verdicts.extend(a.verdict);
+                        alpha = a.output.or(alpha);
+                    }
+                    Err(e) => result = result.and(Err(e)),
+                }
+            }
+            if let Some(o) = last {
+                to.shown.push(self.output(o, alpha, packet)?);
+            }
+        }
+        result
+    }
+
+    /// Passes on what is certain. `wait`: until the first packet is.
+    fn settle(&mut self, mut wait: bool) {
+        while let Some(p) = self.pending.front() {
+            if wait {
+                p.verdicts.iter().for_each(|v| v.settled());
+                wait = false;
+            }
+            match p.verdicts.iter().map(|v| v.good()).find(|g| *g != Some(true)) {
+                Some(None) => return,
+                Some(_) => return self.again(),
+                None => {}
+            }
+            if let Some(p) = self.pending.pop_front() {
+                self.out.extend(p.shown);
+                self.errors.extend(p.error);
+            }
+        }
+    }
+
+    /// Decodes the packets from the first that is not certain on again, each frame once the one before is.
+    fn again(&mut self) {
+        let all = std::mem::take(&mut self.pending);
+        self.frames.finish();
+        if let Some(a) = &self.alpha {
+            a.finish();
+        }
+        for (i, p) in all.into_iter().enumerate() {
+            if i == 0 {
+                self.frames.state = p.before;
+                if let (Some(a), Some(s)) = (&mut self.alpha, p.alpha_before) {
+                    a.state = s;
+                }
+            }
+            drop((p.shown, p.verdicts));
+            let mut work = Work::default();
+            let result = self.packet(&p.packet, true, &mut work);
+            self.out.extend(work.shown);
+            self.errors.extend(result.err());
+        }
+    }
+
+    fn output(&self, o: Output, alpha: Option<Output>, packet: &Packet) -> Result<Shown> {
         let mut color = self.color;
         let mut rgb = false;
         if let Some((space, full)) = o.color {
@@ -401,43 +539,37 @@ impl Vp9Decoder {
         f.pict_type = if o.intra { PictureType::I } else { PictureType::P };
         f.color = color;
         f.sar = self.sar;
-        self.out.push_back((f, std::iter::once(o.pic).chain(alpha.map(|a| a.pic)).collect()));
-        Ok(())
+        Ok((f, std::iter::once(o.pic).chain(alpha.map(|a| a.pic)).collect()))
     }
 }
 
 impl Decoder for Vp9Decoder {
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
         self.eof = false;
-        let mut result = Ok(());
-        let mut last = None;
-        for part in split_superframe(&packet.data) {
-            match self.frames.decode(part) {
-                Ok(Some(o)) if self.alpha.is_some() => last = Some(o),
-                Ok(Some(o)) => self.output(o, None, packet)?,
-                Ok(None) => {}
-                Err(e) => result = result.and(Err(e)),
-            }
+        let mut work = Work::default();
+        if self.frames.threads == 1 {
+            let result = self.packet(packet, true, &mut work);
+            self.out.extend(work.shown);
+            return result;
         }
-        if let Some(frames) = &mut self.alpha {
-            let mut alpha = None;
-            for part in packet.alpha.iter().flat_map(|a| split_superframe(a)) {
-                match frames.decode(part) {
-                    Ok(o) => alpha = o.or(alpha),
-                    Err(e) => result = result.and(Err(e)),
-                }
-            }
-            if let Some(o) = last {
-                self.output(o, alpha, packet)?;
-            }
-        }
-        result
+        let (before, alpha_before) = (self.frames.state.clone(), self.alpha.as_ref().map(|a| a.state.clone()));
+        let error = self.packet(packet, false, &mut work).err();
+        let Work { shown, verdicts } = work;
+        self.pending.push_back(Pending { packet: packet.clone(), before, alpha_before, verdicts, shown, error });
+        self.settle(false);
+        // (maybe that of an earlier packet)
+        self.errors.pop_front().map_or(Ok(()), Err)
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
+        self.settle(false);
         // a frame in the making is worth waiting for only at the end, or when enough others are
-        let ready = self.eof || self.out.len() > self.frames.threads || self.frames.threads == 1;
-        let next = self.out.front().is_some_and(|(_, p)| ready || p.iter().all(|p| p.progress.finished()));
+        let lead = self.out.len() + self.pending.iter().map(|p| p.shown.len()).sum::<usize>();
+        let wait = self.eof || lead > self.frames.threads || self.frames.threads == 1;
+        while wait && self.out.is_empty() && self.errors.is_empty() && !self.pending.is_empty() {
+            self.settle(true);
+        }
+        let next = self.out.front().is_some_and(|(_, p)| wait || p.iter().all(|p| p.progress.finished()));
         match next.then(|| self.out.pop_front()).flatten() {
             Some((mut f, pic)) => {
                 f.planes = planes(&pic[0]);
@@ -446,8 +578,11 @@ impl Decoder for Vp9Decoder {
                 }
                 Ok(Frame::Video(f))
             }
-            None if self.eof => Err(Error::Eof),
-            None => Err(Error::Again),
+            None => Err(match self.errors.pop_front() {
+                Some(e) => e,
+                None if self.eof => Error::Eof,
+                None => Error::Again,
+            }),
         }
     }
 
@@ -461,7 +596,9 @@ impl Decoder for Vp9Decoder {
         if let Some(a) = &mut self.alpha {
             a.reset();
         }
+        self.pending.clear();
         self.out.clear();
+        self.errors.clear();
         self.eof = false;
     }
 }

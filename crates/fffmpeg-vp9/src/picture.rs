@@ -42,7 +42,7 @@ impl Picture {
     }
 }
 
-/// How many rows of luma are final, for those who predict from the picture meanwhile.
+/// How many rows are final: of luma for those who predict from a picture meanwhile, or of blocks.
 #[derive(Default)]
 pub struct Progress {
     rows: AtomicUsize,

@@ -1,5 +1,6 @@
 //! Blocks: what is known about each, the grid that finds them, and the contexts their
 //! neighbours give (section 9.3.2).
+use crate::picture::Progress;
 use crate::shared::Shared;
 
 pub const BLOCK_4X4: u8 = 0;
@@ -112,11 +113,19 @@ pub struct Grid {
     /// The position whose entry in `blocks` counts.
     owner: Shared<u32>,
     blocks: Shared<Block>,
+    /// The rows of blocks that are known, for those who start from the motion of this frame.
+    pub parsed: Progress,
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
-        Grid { cols, rows, owner: Shared::new(cols * rows), blocks: Shared::new(cols * rows) }
+        Grid {
+            cols,
+            rows,
+            owner: Shared::new(cols * rows),
+            blocks: Shared::new(cols * rows),
+            parsed: Progress::default(),
+        }
     }
 
     /// # Safety
