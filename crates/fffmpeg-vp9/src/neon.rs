@@ -505,15 +505,17 @@ pub unsafe fn across<const AVERAGE: bool>(
         let middle = vdupq_n_u8(128);
         let f = vmovn_s16(vld1q_s16(f.as_ptr()));
         let f = vcombine_s8(f, f);
-        let order = [0, 16, 32].map(|i| vld1q_u8(FOURS.as_ptr().add(i)));
+        let at = FOURS.as_ptr();
+        let order = [vld1q_u8(at), vld1q_u8(at.add(16)), vld1q_u8(at.add(32))];
         let one = vdupq_n_u8(1);
         // (the last sample may not be read, so that the vector begins one earlier)
-        let later = order.map(|o| vaddq_u8(o, one));
+        let later = [vaddq_u8(order[0], one), vaddq_u8(order[1], one), vaddq_u8(order[2], one)];
         let zero = vdupq_n_s32(0);
         // eight sums of 16 bits; with 128 taken from the samples they fit
         let sums = |s: uint8x16_t, o: &[uint8x16_t; 3]| {
             let s = veorq_u8(s, middle);
-            let [a, b, c] = o.map(|o| vreinterpretq_s8_u8(vqtbl1q_u8(s, o)));
+            let four = |o| vreinterpretq_s8_u8(vqtbl1q_u8(s, o));
+            let (a, b, c) = (four(o[0]), four(o[1]), four(o[2]));
             let low = vdotq_laneq_s32::<1>(vdotq_laneq_s32::<0>(zero, a, f), b, f);
             let high = vdotq_laneq_s32::<1>(vdotq_laneq_s32::<0>(zero, b, f), c, f);
             vuzp1q_s16(vreinterpretq_s16_s32(low), vreinterpretq_s16_s32(high))
@@ -537,7 +539,8 @@ pub unsafe fn across<const AVERAGE: bool>(
         let half = vget_low_u8(middle);
         if w >= 8 {
             // (the two halves overlap by a sample, which is left out)
-            let order = order.map(|o| vaddq_u8(o, vandq_u8(vcgtq_u8(o, vdupq_n_u8(7)), one)));
+            let behind = |o, by| vaddq_u8(o, vandq_u8(vcgtq_u8(o, vdupq_n_u8(7)), by));
+            let order = [order[0], behind(order[1], one), behind(order[2], one)];
             for j in 0..h {
                 let (from, to) = (src.add(j * stride), dst.add(j * dst_stride));
                 let s = vcombine_u8(vld1_u8(from), vld1_u8(from.add(7)));
@@ -549,11 +552,13 @@ pub unsafe fn across<const AVERAGE: bool>(
             }
             return;
         }
-        let order = [0, 1].map(|i| vaddq_u8(order[i], vandq_u8(vcgtq_u8(order[i], vdupq_n_u8(7)), vdupq_n_u8(5))));
+        let five = vandq_u8(vcgtq_u8(order[1], vdupq_n_u8(7)), vdupq_n_u8(5));
+        let order = [order[0], vaddq_u8(order[1], five)];
         for j in 0..h {
             let (from, to) = (src.add(j * stride), dst.add(j * dst_stride));
             let s = veorq_u8(vcombine_u8(vld1_u8(from), vld1_u8(from.add(3))), middle);
-            let [a, b] = order.map(|o| vreinterpretq_s8_u8(vqtbl1q_u8(s, o)));
+            let four = |o| vreinterpretq_s8_u8(vqtbl1q_u8(s, o));
+            let (a, b) = (four(order[0]), four(order[1]));
             let sum = vmovn_s32(vdotq_laneq_s32::<1>(vdotq_laneq_s32::<0>(zero, a, f), b, f));
             let mut r = veor_u8(vreinterpret_u8_s8(vqrshrn_n_s16::<7>(vcombine_s16(sum, sum))), half);
             if AVERAGE {
