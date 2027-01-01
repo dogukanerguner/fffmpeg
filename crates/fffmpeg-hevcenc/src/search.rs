@@ -82,6 +82,12 @@ pub struct Effort {
     pub divide_best: bool,
     /// Motion far from what is expected is looked for down to this depth.
     pub around: usize,
+    /// Blocks of this height and above are compared in every other stripe of 8 rows.
+    pub stripes: usize,
+    /// Places between samples in both directions are always looked at.
+    pub corners: bool,
+    /// The search ends early where the first steps find nothing.
+    pub brief: bool,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -104,10 +110,13 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03, 0.6],
+        worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7],
         exact: false,
         sparse: 32,
         around: 1,
+        brief: true,
+        stripes: 128,
+        corners: true,
         divide_best: false,
         range: 57,
         plain: false,
@@ -172,6 +181,29 @@ pub(crate) unsafe fn between<P: Px>(
     // SAFETY: by the caller.
     unsafe { dsp::mean(at(two[0]), stride, at(two[1]), stride, to, STRIDE, w, h) };
     (to, STRIDE)
+}
+
+/// As [`dsp::satd`]; of blocks that are at least `stripes` high only every other 8 rows are looked at.
+///
+/// # Safety
+/// As there.
+#[inline(always)]
+pub(crate) unsafe fn rough_satd<P: Px>(
+    a: *const P,
+    sa: usize,
+    b: *const P,
+    sb: usize,
+    w: usize,
+    h: usize,
+    stripes: usize,
+) -> u32 {
+    // SAFETY: by the caller.
+    unsafe {
+        if h < stripes || h & 15 != 0 {
+            return dsp::satd(a, sa, b, sb, w, h);
+        }
+        2 * (0..h / 16).map(|i| dsp::satd(a.add(i * 16 * sa), sa, b.add(i * 16 * sb), sb, w, 8)).sum::<u32>()
+    }
 }
 
 /// The samples above every row of tree blocks as they were before they were filtered.
@@ -1030,7 +1062,7 @@ impl<P: Px> Searcher<'_, P> {
                 dsp::mean(at[0].0, at[0].1, at[1].0, at[1].1, to, STRIDE, w, h);
                 at[0] = (to, STRIDE);
             }
-            dsp::satd(src, stride, at[0].0, at[0].1, w, h) as f64 * self.q.absolute
+            rough_satd(src, stride, at[0].0, at[0].1, w, h, s.effort.stripes) as f64 * self.q.absolute
         }
     }
 

@@ -386,6 +386,8 @@ pub fn effort(preset: usize) -> Effort {
             odds / (1.0 + odds)
         }),
         plain: n == 9,
+        stripes: if n < 4 { 32 } else { 128 },
+        corners: n > 2,
         ..m
     }
 }
