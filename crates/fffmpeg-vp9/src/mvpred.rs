@@ -100,7 +100,7 @@ impl MvSearch<'_> {
         let block = |p: &[i8; 2]| {
             let (row, col) = (at.row as isize + p[0] as isize, at.col as isize + p[1] as isize);
             let inside = row >= 0 && row < g.rows as isize && col >= self.cols.0 as isize && col < self.cols.1 as isize;
-            // SAFETY: inside. Positions not decoded yet have some older block, which is sound.
+            // SAFETY: inside the columns of the tile, above or to the left, where blocks were read before.
             inside.then(|| unsafe { g.at(row as usize, col as usize) })
         };
         for p in &places[..2] {

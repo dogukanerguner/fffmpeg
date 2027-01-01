@@ -29,8 +29,10 @@
 //!
 //! In debug builds every 8x8 samples of a plane, and every block, context and segment, has a state: nobody's yet,
 //! written by this part of this job, with the filter of this job, or announced. Each access is held against it, and one
-//! that the table does not allow panics. What a state says is always older than the access it is held against, so there
-//! are no false alarms; an access that is too early is found if it is too early in that run.
+//! that the table does not allow panics. The states are not synchronised themselves, so that they do not hide an order
+//! that is missing. Where the order of the table is kept, nothing panics; an access that is too early is found if it is
+//! too early in that run. Single samples of the same 8x8, and samples that a transform or filter reads in the block it
+//! is at, are not told apart.
 use std::ops::Range;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicU32, Ordering};
