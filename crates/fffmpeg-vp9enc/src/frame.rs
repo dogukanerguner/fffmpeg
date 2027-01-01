@@ -15,8 +15,8 @@ use fffmpeg_vp9::parse::{filter_levels, quantizers, Above};
 use fffmpeg_vp9::picture::Progress;
 use fffmpeg_vp9::pixel::Pixel;
 use fffmpeg_vp9::probs::{CompressedInfo, Counts, Modes, Probs, ReferenceMode};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// What a class of superblocks differs by from the next: the logarithm of a step.
 const CLASS: f32 = 0.15;
@@ -353,8 +353,10 @@ impl<P: Pixel> Coder<P> {
         out
     }
 
-    /// Searches all superblocks, a row by each thread, each some superblocks behind the one above. In a
-    /// second frame they are behind the same ones of the first, whose motion they look at.
+    /// Searches all superblocks. One can be searched as soon as those to the left and above are
+    /// finished, and in a second frame the same one of the first, whose motion it looks at. Of these
+    /// each thread takes the one that the longest way to the end begins with, so that fast cores do not
+    /// wait for slow ones.
     fn search(&mut self, frames: &[Shared<P>]) -> Vec<Box<Counts>> {
         let grid = frames[0].grid;
         let (rows, cols) = (grid.rows.div_ceil(8), grid.cols.div_ceil(8));
@@ -368,58 +370,72 @@ impl<P: Pixel> Coder<P> {
             lane.above.partition.get_mut().fill(0);
         }
         let lanes = &self.lanes;
-        let progress: Vec<Progress> = (0..rows * frames.len()).map(|_| Progress::default()).collect();
-        let next = AtomicUsize::new(0);
+        let front = Mutex::new(Front::new(rows, cols, frames.len()));
+        let changed = Condvar::new();
+        let lock = || front.lock().unwrap_or_else(|e| e.into_inner());
         let total: Vec<Mutex<Box<Counts>>> = frames.iter().map(|_| Mutex::default()).collect();
         let work = |s: &Mutex<Searcher<P>>| {
             let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
             let mut counts: Vec<Box<Counts>> = frames.iter().map(|_| Box::default()).collect();
-            loop {
-                let n = next.fetch_add(1, Ordering::Relaxed);
-                if n >= rows * frames.len() {
-                    break;
+            let mut mine = 0;
+            let mut q = lock();
+            while q.left > 0 {
+                let Some(n) = q.pick(mine) else {
+                    q.waiting += 1;
+                    q = changed.wait(q).unwrap_or_else(|e| e.into_inner());
+                    q.waiting -= 1;
+                    continue;
+                };
+                mine = n;
+                q.busy[n] = true;
+                let (sb, mut ctx) = (q.next[n], q.contexts[n]);
+                if q.waiting > 0 && q.pick(n).is_some() {
+                    changed.notify_one();
                 }
-                let (frame, row) = (n / rows, n % rows);
+                drop(q);
+                let (frame, row, col) = (n / rows, n % rows, sb * 8);
                 let (f, Lane { above, tokens }) = (&frames[frame], &lanes[frame]);
-                for tile in 0..tiles {
-                    let of = |i| tile_offset(i, grid.cols, f.h.tile_cols_log2);
-                    let span = (of(tile), of(tile + 1));
-                    let mut out = tokens[row * tiles + tile].lock().unwrap_or_else(|e| e.into_inner());
-                    out.clear();
-                    let mut ctx = Contexts::default();
-                    for col in (span.0..span.1).step_by(8) {
-                        if row > 0 {
-                            progress[n - 1].wait((col / 8 + 2).min(cols));
-                        }
-                        if frame > 0 {
-                            progress[n - rows].wait(col / 8 + 1);
-                        }
-                        // SAFETY: the superblock is this thread's, and those around it are finished:
-                        // to the left by this thread, above and in the frame before as just waited for.
-                        unsafe {
-                            take_above(above, &mut ctx, col, true);
-                            s.ctx = ctx;
-                            s.superblock(f, span, row * 8, col);
-                            let mut e = Emit {
-                                h: f.h,
-                                modes: f.modes,
-                                probs: f.probs,
-                                grid: f.grid,
-                                cols: span,
-                                counts: &mut counts[frame],
-                                out: &mut out,
-                            };
-                            e.superblock(&s.leaves, &mut ctx, row * 8, col);
-                            take_above(above, &mut ctx, col, false);
-                        }
-                        progress[n].publish(col / 8 + 1);
-                    }
+                let of = |i| tile_offset(i, grid.cols, f.h.tile_cols_log2);
+                let tile = (0..tiles).find(|t| col < of(t + 1)).unwrap_or(tiles - 1);
+                let span = (of(tile), of(tile + 1));
+                let mut out = tokens[row * tiles + tile].lock().unwrap_or_else(|e| e.into_inner());
+                if col == span.0 {
+                    ctx = Contexts::default();
                 }
+                // SAFETY: the superblock is this thread's, and those around it are finished, as is the
+                // same one of the frame before.
+                unsafe {
+                    take_above(above, &mut ctx, col, true);
+                    s.ctx = ctx;
+                    s.superblock(f, span, row * 8, col);
+                    let mut e = Emit {
+                        h: f.h,
+                        modes: f.modes,
+                        probs: f.probs,
+                        grid: f.grid,
+                        cols: span,
+                        counts: &mut counts[frame],
+                        out: &mut out,
+                    };
+                    e.superblock(&s.leaves, &mut ctx, row * 8, col);
+                    take_above(above, &mut ctx, col, false);
+                }
+                drop(out);
+                q = lock();
+                q.contexts[n] = ctx;
+                q.busy[n] = false;
+                q.next[n] += 1;
+                q.left -= 1;
             }
+            drop(q);
+            changed.notify_all();
             for (t, c) in total.iter().zip(&counts) {
                 t.lock().unwrap_or_else(|e| e.into_inner()).add(c);
             }
         };
+        for t in lanes[..frames.len()].iter().flat_map(|l| &l.tokens) {
+            t.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         let n = self.threads.min(rows * frames.len());
         std::thread::scope(|scope| {
             for s in &self.searchers[1..n] {
@@ -434,30 +450,35 @@ impl<P: Pixel> Coder<P> {
     fn choose_filter(&self, h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pic<P>, step: f64) -> u8 {
         let depth = 1 << (self.bit_depth - 8);
         let guess = (self.filter * step / depth as f64).round().clamp(0.0, 63.0) as i32;
-        let known: Mutex<[Option<u64>; 64]> = Mutex::new([None; 64]);
-        let try_level = |level: i32| {
-            let e = filtered_error(h, grid, src, rec, level as u8);
-            known.lock().unwrap_or_else(|e| e.into_inner())[level as usize] = Some(e);
-        };
+        // (every fourth row of superblocks of large pictures)
+        let every = if grid.rows > 60 { 4 } else { 1 };
+        let rows: Vec<usize> = (0..grid.rows).step_by(8 * every).collect();
+        let mut known = [None; 64];
         let mut best = guess;
         for width in [4, 2, 1] {
             let list: Vec<i32> = [best, best - width, best + width]
                 .into_iter()
-                .filter(|l| {
-                    (0..64).contains(l) && known.lock().unwrap_or_else(|e| e.into_inner())[*l as usize].is_none()
-                })
+                .filter(|l| (0..64).contains(l) && known[*l as usize].is_none())
                 .collect();
-            if self.threads > 1 {
+            let sums: Vec<AtomicU64> = list.iter().map(|_| AtomicU64::new(0)).collect();
+            let next = AtomicUsize::new(0);
+            let work = || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let (Some(row), l) = (rows.get(i / list.len().max(1)), i % list.len().max(1)) else { break };
+                sums[l].fetch_add(filtered_error(h, grid, src, rec, list[l] as u8, *row), Ordering::Relaxed);
+            };
+            if !list.is_empty() {
                 std::thread::scope(|s| {
-                    for l in &list {
-                        s.spawn(|| try_level(*l));
+                    for _ in 1..self.threads.min(list.len() * rows.len()) {
+                        s.spawn(work);
                     }
+                    work();
                 });
-            } else {
-                list.iter().for_each(|l| try_level(*l));
             }
-            let k = known.lock().unwrap_or_else(|e| e.into_inner());
-            best = (0..64).filter(|l| k[*l as usize].is_some()).min_by_key(|l| k[*l as usize]).unwrap();
+            for (l, s) in list.iter().zip(sums) {
+                known[*l as usize] = Some(s.into_inner());
+            }
+            best = (0..64).filter(|l| known[*l as usize].is_some()).min_by_key(|l| known[*l as usize]).unwrap();
         }
         best as u8
     }
@@ -536,6 +557,51 @@ impl<P: Pixel> Coder<P> {
     }
 }
 
+/// The superblocks that are still to be searched, in rows of one frame or two.
+struct Front {
+    rows: usize,
+    cols: usize,
+    /// The next of each row.
+    next: Vec<usize>,
+    /// Whether it is being searched.
+    busy: Vec<bool>,
+    contexts: Vec<Contexts>,
+    left: usize,
+    /// Threads without work.
+    waiting: usize,
+}
+
+impl Front {
+    fn new(rows: usize, cols: usize, frames: usize) -> Front {
+        let n = rows * frames;
+        Front {
+            rows,
+            cols,
+            next: vec![0; n],
+            busy: vec![false; n],
+            contexts: vec![Contexts::default(); n],
+            left: n * cols,
+            waiting: 0,
+        }
+    }
+
+    /// The row whose next superblock should be searched first; `mine` if it is no worse.
+    fn pick(&self, mine: usize) -> Option<usize> {
+        let ready = |n: &usize| {
+            let (n, at) = (*n, self.next[*n]);
+            !self.busy[n]
+                && at < self.cols
+                && (n % self.rows == 0 || self.next[n - 1] > at)
+                && (n < self.rows || self.next[n - self.rows] > at)
+        };
+        // superblocks one after the other from there to the last
+        let way = |n: usize| {
+            self.cols - self.next[n] + self.rows - n % self.rows + (n + self.rows < self.next.len()) as usize
+        };
+        (0..self.next.len()).filter(ready).max_by_key(|n| (way(*n), *n == mine, usize::MAX - *n))
+    }
+}
+
 /// Between the contexts of the frame and those of a superblock.
 ///
 /// # Safety
@@ -566,61 +632,58 @@ fn targets<P: Pixel>(rec: &Pic<P>) -> [Target<P>; 3] {
     })
 }
 
-/// Squared error of the luma after the loop filter at a level.
-fn filtered_error<P: Pixel>(h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pic<P>, level: u8) -> u64 {
+/// Squared error of the luma of a row of superblocks after the loop filter at a level.
+fn filtered_error<P: Pixel>(h: &FrameHeader, grid: &Grid, src: &Pic<P>, rec: &Pic<P>, level: u8, row: usize) -> u64 {
     let (s, r) = (&src.planes[0], &rec.planes[0]);
     let mut h = h.clone();
     h.lf.level = level;
     let levels = filter_levels(&h);
     let limits = Limits::new(h.lf.sharpness);
-    // rows of superblocks in a buffer with one above; every fourth of large pictures
-    let every = if grid.rows > 60 { 4 } else { 1 };
     let mut sum = 0;
     let stride = r.full.0 + 16;
+    // the row in a buffer, with some of the one above
     let mut buffer = vec![P::default(); stride * (64 + 8)];
-    for row in (0..grid.rows).step_by(8 * every) {
-        let (top, n) = (row * 8, 64.min(r.full.1 - row * 8));
-        let above = if row > 0 { 8 } else { 0 };
-        for y in 0..n + above {
-            // SAFETY: finished pictures, inside.
-            let from = unsafe { r.row(0, top + y - above, r.full.0) };
-            buffer[(y + 8 - above) * stride + 8..][..r.full.0].copy_from_slice(from);
+    let (top, n) = (row * 8, 64.min(r.full.1 - row * 8));
+    let above = if row > 0 { 8 } else { 0 };
+    for y in 0..n + above {
+        // SAFETY: finished pictures, inside.
+        let from = unsafe { r.row(0, top + y - above, r.full.0) };
+        buffer[(y + 8 - above) * stride + 8..][..r.full.0].copy_from_slice(from);
+    }
+    if level > 0 {
+        // SAFETY: the pointer is only used for this row and the 8 samples above it.
+        let data = unsafe { buffer.as_mut_ptr().add(8 * stride + 8).wrapping_sub(top * stride) };
+        let t = [Target { data, stride, sub: (0, 0) }];
+        for col in (0..grid.cols).step_by(8) {
+            // SAFETY: the buffer is this function's.
+            unsafe {
+                superblock(
+                    &h,
+                    grid,
+                    &limits,
+                    &t,
+                    |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)],
+                    row,
+                    col,
+                )
+            };
         }
-        if level > 0 {
-            // SAFETY: the pointer is only used for this row and the 8 samples above it.
-            let data = unsafe { buffer.as_mut_ptr().add(8 * stride + 8).wrapping_sub(top * stride) };
-            let t = [Target { data, stride, sub: (0, 0) }];
-            for col in (0..grid.cols).step_by(8) {
-                // SAFETY: the buffer is this function's.
-                unsafe {
-                    superblock(
-                        &h,
-                        grid,
-                        &limits,
-                        &t,
-                        |b| levels[b.segment as usize][b.refs[0] as usize][mode_type(b.mode)],
-                        row,
-                        col,
-                    )
-                };
-            }
+    }
+    for y in 0..n.min(r.height - top) {
+        // (the last rows change with the next superblocks)
+        if y + 8 >= 64 {
+            break;
         }
-        for y in 0..n.min(r.height - top) {
-            // (the last rows change with the next superblocks)
-            if y + 8 >= 64 {
-                break;
+        // SAFETY: a finished picture.
+        let a = unsafe { s.row(0, top + y, s.width) };
+        let b = &buffer[(y + 8) * stride + 8..][..s.width];
+        for (a, b) in a.chunks(64).zip(b.chunks(64)) {
+            let mut row = 0u32;
+            for (a, b) in a.iter().zip(b) {
+                let d = P::distance(*a, *b) as u32;
+                row += d * d;
             }
-            // SAFETY: a finished picture.
-            let a = unsafe { s.row(0, top + y, s.width) };
-            let b = &buffer[(y + 8) * stride + 8..][..s.width];
-            for (a, b) in a.chunks(64).zip(b.chunks(64)) {
-                let mut row = 0u32;
-                for (a, b) in a.iter().zip(b) {
-                    let d = P::distance(*a, *b) as u32;
-                    row += d * d;
-                }
-                sum += row as u64;
-            }
+            sum += row as u64;
         }
     }
     sum

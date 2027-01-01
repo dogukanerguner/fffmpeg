@@ -2,6 +2,7 @@
 use fffmpeg_core::{Error, Result};
 
 /// Reads booleans of known probability from one partition. Past its end come zeros.
+#[derive(Clone)]
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
     /// The next bits, the highest first.
@@ -69,7 +70,7 @@ impl<'a> BoolDecoder<'a> {
         bit
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn literal(&mut self, n: u32) -> u32 {
         (0..n).fold(0, |x, _| x << 1 | self.read(128) as u32)
     }

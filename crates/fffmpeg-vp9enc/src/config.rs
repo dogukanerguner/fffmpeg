@@ -21,11 +21,70 @@ fn num(o: &Options, names: &[&str], range: std::ops::RangeInclusive<f64>) -> Res
         return Ok(None);
     }
     if !range.contains(&n) {
-        let (a, b) = (range.start(), range.end());
-        return Err(bad(format!("value {v} for option '{}' is out of range [{a} - {b}]", names[0])));
+        return Err(out_of_range(names[0], v, *range.start(), *range.end()));
     }
     Ok(Some(n))
 }
+
+/// (The command line gives this an exit status of its own.)
+fn out_of_range(name: &str, v: &str, least: f64, most: f64) -> Error {
+    bad(format!("value {v} for option '{name}' is out of range [{least} - {most}]"))
+}
+
+const INT: f64 = i32::MAX as f64;
+
+/// Names that stand for numbers.
+const WORDS: [(&str, &str); 12] = [
+    ("tune", "psnr"),
+    ("tune", "ssim"),
+    ("arnr-type", "backward"),
+    ("arnr-type", "forward"),
+    ("arnr-type", "centered"),
+    ("aq-mode", "none"),
+    ("aq-mode", "variance"),
+    ("aq-mode", "complexity"),
+    ("aq-mode", "cyclic"),
+    ("aq-mode", "equator360"),
+    ("tune-content", "screen"),
+    ("tune-content", "film"),
+];
+
+/// What ffmpeg accepts for numbers, also of options that have no effect here.
+const RANGES: [(&str, f64, f64); 33] = [
+    ("lag-in-frames", -1.0, INT),
+    ("rc_lookahead", 0.0, 25.0),
+    ("arnr-maxframes", -1.0, INT),
+    ("arnr-strength", -1.0, INT),
+    ("arnr-type", -1.0, INT),
+    ("arnr_max_frames", 0.0, 15.0),
+    ("arnr_strength", 0.0, 6.0),
+    ("arnr_type", 1.0, 3.0),
+    ("tune", -1.0, INT),
+    ("max-intra-rate", -1.0, INT),
+    ("crf", -1.0, 63.0),
+    ("static-thresh", 0.0, INT),
+    ("noise-sensitivity", 0.0, 4.0),
+    ("undershoot-pct", -1.0, 100.0),
+    ("overshoot-pct", -1.0, 1000.0),
+    ("auto-alt-ref", -1.0, 6.0),
+    ("cpu-used", -8.0, 8.0),
+    ("speed", -16.0, 16.0),
+    ("lossless", -1.0, 1.0),
+    ("tile-columns", -1.0, 6.0),
+    ("tile-rows", -1.0, 2.0),
+    ("aq-mode", -1.0, 4.0),
+    ("level", -1.0, 6.2),
+    ("tune-content", -1.0, 2.0),
+    ("corpus-complexity", -1.0, 10000.0),
+    ("min-gf-interval", -1.0, INT),
+    ("sharpness", -1.0, 7.0),
+    ("qmin", -1.0, 69.0),
+    ("qmax", -1.0, 1024.0),
+    ("b", 0.0, i64::MAX as f64),
+    ("maxrate", 0.0, INT),
+    ("threads", 0.0, INT),
+    ("slices", 0.0, INT),
+];
 
 fn flag(o: &Options, names: &[&str]) -> Result<Option<bool>> {
     Ok(match opt(o, names).map(str::to_ascii_lowercase).as_deref() {
@@ -112,6 +171,30 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         }
     };
     let o = &cfg.options;
+    for (name, least, most) in RANGES {
+        let Some(v) = opt(o, &[name]) else { continue };
+        match v.parse::<f64>() {
+            Ok(n) if !(least..=most).contains(&n) => return Err(out_of_range(name, v, least, most)),
+            // (beyond what libvpx takes, though not ffmpeg)
+            Ok(n) if name.starts_with("qm") && n > 63.0 => {
+                return Err(bad(format!("{v} for option '{name}' is more than 63")));
+            }
+            Err(_) if v.starts_with(|c: char| c.is_ascii_alphabetic()) && !WORDS.contains(&(name, v)) => {
+                if !["auto", "default", "min", "max"].contains(&v) {
+                    return Err(bad(format!("invalid value '{v}' for option '{name}'")));
+                }
+            }
+            _ => {}
+        }
+    }
+    for name in ["bufsize", "rc_init_occupancy"] {
+        if opt(o, &[name]).is_some_and(|v| v.starts_with('-')) {
+            return Err(bad(format!("negative value for option '{name}'")));
+        }
+    }
+    for name in ["frame-parallel", "enable-tpl"] {
+        flag(o, &[name])?;
+    }
     for (name, nothing) in NO_EFFECT {
         if opt(o, &[name]).is_some_and(|v| v != "-1" && v != "auto" && !nothing.contains(&v)) {
             warn_once(format!("[libfffvp9] Option '{name}' has no effect with this encoder."));
@@ -172,14 +255,23 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     };
 
     // ---- groups of pictures
-    let gop = match num(o, &["g"], 0.0..=1e9)? {
+    let gop = match num(o, &["g"], -1e10..=1e10)?.filter(|g| *g >= 0.0) {
         Some(g) => g as usize,
         // the most libvpx has by itself
         None => 128,
     };
-    let lag = num(o, &["lag-in-frames", "rc_lookahead"], 0.0..=1e9)?.unwrap_or(25.0).min(25.0) as usize;
+    let lag = num(o, &["lag-in-frames", "rc_lookahead"], -1.0..=INT)?.filter(|v| *v >= 0.0).unwrap_or(25.0) as usize;
+    if lag > 25 {
+        // (an error of libvpx, not one of the range)
+        return Err(bad(format!("{lag} pictures of look-ahead are more than 25")));
+    }
     let reorder = flag_or_count(o, "auto-alt-ref")?.unwrap_or(true) && deadline != "realtime";
-    let resilient = opt(o, &["error-resilient"]).is_some_and(|v| v != "0" && v != "-1");
+    let resilient = match opt(o, &["error-resilient"]) {
+        None | Some("0") => false,
+        Some(v) if v.parse::<f64>().is_ok() => true,
+        Some(v) if v.split(['+', '-']).all(|f| matches!(f, "" | "default" | "partitions")) => true,
+        Some(v) => return Err(bad(format!("invalid value '{v}' for option 'error-resilient'"))),
+    };
 
     // ---- tiles: the numbers are logarithms, and less than asked for if the picture is too narrow
     let (least, most) = tile_cols_range(width.div_ceil(8));
@@ -211,7 +303,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     };
     let sharpness = num(o, &["sharpness"], 0.0..=7.0)?.unwrap_or(0.0) as u8;
 
-    let pass = match num(o, &["pass"], 0.0..=3.0)?.unwrap_or(0.0) as u8 {
+    let pass = match num(o, &["pass"], -1e10..=1e10)?.unwrap_or(0.0) as i64 as u8 & 3 {
         0 => None,
         n => {
             let name = opt(o, &["stats"]).unwrap_or("ffmpeg2pass-0.log");

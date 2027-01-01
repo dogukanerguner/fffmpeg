@@ -4,7 +4,7 @@ use crate::boolcoder::BoolDecoder;
 use crate::header::{tile_offset, FrameHeader, SEG_ALT_L, SEG_REF, SEG_SKIP};
 use crate::mvpred::{is_sub8x8, mode_type, At, MvSearch};
 use crate::probs::*;
-use crate::scan::{band, SCANS};
+use crate::scan::{Entry, SCANS};
 use crate::shared::Shared;
 use crate::tables::*;
 use fffmpeg_core::{Error, Result};
@@ -655,19 +655,14 @@ impl<'a> TileParser<'a, '_> {
                     } else {
                         MODE_TO_TX[b.mode as usize]
                     };
-                    let ctx = above[x..x + step].iter().any(|v| *v != 0) as usize
-                        + left[y..y + step].iter().any(|v| *v != 0) as usize;
+                    let ctx = any_set(above, x, tx) + any_set(&left, y, tx);
                     let nonzero = self.tokens(tx, tx_type as usize, plane > 0, inter, ctx, quant);
                     any |= nonzero;
-                    // (what is outside the frame counts as zero)
-                    for (i, v) in above[x..x + step].iter_mut().enumerate() {
-                        *v = (nonzero && x + i < e.inside.0) as u8;
-                    }
-                    for (i, v) in left[y..y + step].iter_mut().enumerate() {
-                        *v = (nonzero && y + i < e.inside.1) as u8;
-                    }
+                    set_all(above, x, tx, nonzero);
+                    set_all(&mut left, y, tx, nonzero);
                 }
             }
+            // (what is outside the frame counts as zero)
             for v in &mut above[e.inside.0.min(e.w4)..e.w4] {
                 *v = 0;
             }
@@ -682,82 +677,110 @@ impl<'a> TileParser<'a, '_> {
     /// 6.4.24
     #[inline]
     fn tokens(&mut self, tx: usize, tx_type: usize, uv: bool, inter: bool, ctx: usize, quant: [i32; 2]) -> bool {
-        let probs = &self.f.probs.coef[tx][uv as usize][inter as usize];
-        let token_counts = &mut self.counts.token[tx][uv as usize][inter as usize];
-        let more_counts = &mut self.counts.more_coefs[tx][uv as usize][inter as usize];
+        let probs = self.f.probs.coef[tx][uv as usize][inter as usize].as_flattened();
+        let token_counts = self.counts.token[tx][uv as usize][inter as usize].as_flattened_mut();
+        let more_counts = self.counts.more_coefs[tx][uv as usize][inter as usize].as_flattened_mut();
         let depth = self.f.h.format.bit_depth as usize;
-        let d = &mut self.d;
+        // (a copy, which can stay in registers)
+        let mut d = self.d.clone();
         let scan = SCANS[tx][tx_type];
-        let before = self.out.coefs.len();
-        let mut check = true;
-        let mut ctx = ctx;
+        self.out.coefs.reserve(1024);
+        let out: &mut [_; 1024] = self.out.coefs.spare_capacity_mut().first_chunk_mut().unwrap();
+        let mut n = 0;
         let mut c = 0;
+        let mut at = ctx;
         let mut q = quant[0];
         let cache = &mut self.cache;
-        while c < scan.len() {
-            let e = &scan[c];
-            if c > 0 {
-                ctx = (1 + cache[e.near[0] as usize & 1023] + cache[e.near[1] as usize & 1023]) as usize >> 1;
+        // where a coefficient's probabilities are
+        let place = |cache: &[u8; 1024], e: &Entry| {
+            let near = 1 + cache[e.near[0] as usize & 1023] + cache[e.near[1] as usize & 1023];
+            e.band as usize + (near as usize >> 1)
+        };
+        'all: loop {
+            let more = d.read(probs[at][0]);
+            more_counts[at][more as usize] += 1;
+            if !more {
+                break;
             }
-            let k = band(tx, c);
-            let p = &probs[k][ctx];
-            if check {
-                let more = d.read(p[0]);
-                more_counts[k][ctx][more as usize] += 1;
-                if !more {
-                    break;
-                }
-            }
-            c += 1;
-            if !d.read(p[1]) {
-                token_counts[k][ctx][0] += 1;
-                cache[e.pos as usize & 1023] = 0;
-                check = false;
+            while !d.read(probs[at][1]) {
+                token_counts[at][0] += 1;
+                cache[scan[c].pos as usize & 1023] = 0;
                 q = quant[1];
-                continue;
+                c += 1;
+                let Some(e) = scan.get(c) else { break 'all };
+                at = place(cache, e);
             }
-            let v;
-            let energy;
-            if !d.read(p[2]) {
-                token_counts[k][ctx][1] += 1;
-                (v, energy) = (1, 1);
-            } else {
-                token_counts[k][ctx][2] += 1;
-                let t = &PARETO[p[2] as usize];
-                if !d.read(t[0]) {
-                    if !d.read(t[1]) {
-                        (v, energy) = (2, 2);
-                    } else {
-                        (v, energy) = (3 + d.read(t[2]) as i32, 3);
-                    }
-                } else if !d.read(t[3]) {
-                    energy = 4;
-                    v = if !d.read(t[4]) { 5 + extra(d, CAT[0]) } else { 7 + extra(d, CAT[1]) };
-                } else {
-                    energy = 5;
-                    v = if !d.read(t[5]) {
-                        if !d.read(t[6]) {
-                            11 + extra(d, CAT[2])
-                        } else {
-                            19 + extra(d, CAT[3])
-                        }
-                    } else if !d.read(t[7]) {
-                        35 + extra(d, CAT[4])
-                    } else {
-                        67 + extra(d, &CAT6[12 - depth..])
-                    };
-                }
-            }
-            cache[e.pos as usize & 1023] = energy;
-            check = true;
+            let p = probs[at][2];
+            let large = d.read(p);
+            token_counts[at][1 + large as usize] += 1;
+            let (v, energy) = if large { large_value(&mut d, &PARETO[p as usize], depth) } else { (1, 1) };
+            let pos = scan[c].pos;
+            cache[pos as usize & 1023] = energy;
             let v = v.wrapping_mul(q) >> (tx == 3) as u32;
             q = quant[1];
             let v = if d.read(128) { -v } else { v };
             let value = if depth == 8 { v as i16 as i32 } else { v };
-            self.out.coefs.push(Coef { pos: e.pos, value });
+            out[n & 1023].write(Coef { pos, value });
+            n += 1;
+            c += 1;
+            let Some(e) = scan.get(c) else { break };
+            at = place(cache, e);
         }
-        self.out.counts.push((self.out.coefs.len() - before) as u16);
+        self.d = d;
+        // SAFETY: there is room, and so many were written: one at most for each place in the scan.
+        unsafe { self.out.coefs.set_len(self.out.coefs.len() + n) };
+        self.out.counts.push(n as u16);
         c > 0
+    }
+}
+
+/// A coefficient of two or more, and what it counts in contexts.
+#[inline(always)]
+fn large_value(d: &mut BoolDecoder, t: &[u8; 8], depth: usize) -> (i32, u8) {
+    if !d.read(t[0]) {
+        if !d.read(t[1]) {
+            (2, 2)
+        } else {
+            (3 + d.read(t[2]) as i32, 3)
+        }
+    } else if !d.read(t[3]) {
+        (if !d.read(t[4]) { 5 + extra(d, CAT[0]) } else { 7 + extra(d, CAT[1]) }, 4)
+    } else {
+        let v = if !d.read(t[5]) {
+            if !d.read(t[6]) {
+                11 + extra(d, CAT[2])
+            } else {
+                19 + extra(d, CAT[3])
+            }
+        } else if !d.read(t[7]) {
+            35 + extra(d, CAT[4])
+        } else {
+            67 + extra(d, &CAT6[12 - depth..])
+        };
+        (v, 5)
+    }
+}
+
+/// Whether any of the `1 << tx` entries from `at` on is set.
+#[inline(always)]
+fn any_set(v: &[u8], at: usize, tx: usize) -> usize {
+    let v = &v[at..];
+    (match tx {
+        0 => v[0] != 0,
+        1 => v[..2] != [0; 2],
+        2 => v[..4] != [0; 4],
+        _ => v[..8] != [0; 8],
+    }) as usize
+}
+
+#[inline(always)]
+fn set_all(v: &mut [u8], at: usize, tx: usize, to: bool) {
+    let v = &mut v[at..];
+    match tx {
+        0 => v[0] = to as u8,
+        1 => v[..2].copy_from_slice(&[to as u8; 2]),
+        2 => v[..4].copy_from_slice(&[to as u8; 4]),
+        _ => v[..8].copy_from_slice(&[to as u8; 8]),
     }
 }
 

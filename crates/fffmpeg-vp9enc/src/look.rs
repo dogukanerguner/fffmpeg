@@ -8,7 +8,10 @@ use crate::kernels::{sad, satd};
 use crate::pic::{Pic, Plane};
 use fffmpeg_vp9::pixel::Pixel;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Samples of a block in the small picture; twice that in the real one.
 const N: usize = 8;
@@ -201,18 +204,135 @@ pub struct Link {
     pub both: bool,
 }
 
+/// Work for the threads that look at pictures as they come in.
+type Job = Box<dyn FnOnce() -> Seen + Send>;
+
+/// A picture at half the size, and how it follows from the one before.
+struct Seen {
+    number: u64,
+    small: Arc<Small>,
+    found: Option<Match>,
+}
+
+/// Those threads, and how many pictures they have not given back.
+struct Scouts {
+    jobs: Option<Sender<Job>>,
+    seen: Receiver<Seen>,
+    out: usize,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Scouts {
+    fn new(n: usize) -> Option<Scouts> {
+        let (jobs, todo) = channel::<Job>();
+        let todo = Arc::new(Mutex::new(todo));
+        let (done, seen) = channel();
+        let threads: Vec<_> = (0..n)
+            .filter_map(|_| {
+                let (todo, done) = (todo.clone(), done.clone());
+                let work = move || loop {
+                    let job = todo.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = job else { break };
+                    if done.send(job()).is_err() {
+                        break;
+                    }
+                };
+                std::thread::Builder::new().name("vp9 look-ahead".into()).spawn(work).ok()
+            })
+            .collect();
+        (!threads.is_empty()).then_some(Scouts { jobs: Some(jobs), seen, out: 0, threads })
+    }
+}
+
+impl Drop for Scouts {
+    fn drop(&mut self) {
+        self.jobs = None;
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Runs `f` for every number below `n`, on several threads; the results in order.
+fn side_by_side<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if threads < 2 || n < 2 {
+        return (0..n).map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let done: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(to) = done.get(i) else { break };
+        let v = f(i);
+        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads.min(n) {
+            s.spawn(work);
+        }
+        work();
+    });
+    done.into_iter().filter_map(|d| d.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
 /// Remembers the pictures and the searches while they are needed.
 #[derive(Default)]
 pub struct Look {
-    pub small: HashMap<u64, Arc<Small>>,
+    scouts: Option<Scouts>,
+    /// Where the latest picture comes from, for the next to be compared with.
+    last: Option<Receiver<Arc<Small>>>,
+    small: HashMap<u64, Arc<Small>>,
     found: HashMap<(u64, u64), Arc<Match>>,
     /// Costs of a picture from the average of two.
     pairs: HashMap<(u64, [u64; 2]), Arc<Vec<u16>>>,
 }
 
 impl Look {
-    pub fn add(&mut self, number: u64, s: Arc<Small>) {
-        self.small.insert(number, s);
+    /// The next picture, whose border is filled. With more than one thread it is looked at beside what
+    /// else goes on.
+    pub fn add<P: Pixel>(&mut self, number: u64, pic: Arc<Pic<P>>, bit_depth: u8, threads: usize) {
+        let (to, here) = channel();
+        let before = self.last.replace(here);
+        // (jobs are begun in this order, so that none waits for one that waits for a thread)
+        let job = move || {
+            let small = Arc::new(Small::new(&pic, bit_depth));
+            drop(pic);
+            let _ = to.send(small.clone());
+            let found = before.and_then(|b| b.recv().ok()).map(|b| small.search(&b));
+            Seen { number, small, found }
+        };
+        if threads > 1 && self.scouts.is_none() {
+            self.scouts = Scouts::new(threads);
+        }
+        match self.scouts.as_mut() {
+            Some(Scouts { jobs: Some(jobs), out, .. }) => {
+                *out += 1;
+                jobs.send(Box::new(job)).expect("the look-ahead goes on");
+            }
+            _ => self.put(job()),
+        }
+    }
+
+    fn put(&mut self, s: Seen) {
+        self.small.insert(s.number, s.small);
+        if let (Some(m), true) = (s.found, s.number > 0) {
+            self.found.insert((s.number, s.number - 1), Arc::new(m));
+        }
+    }
+
+    /// Waits until a picture that was added has been looked at.
+    fn wait(&mut self, number: u64) {
+        while !self.small.contains_key(&number) {
+            let Some(s) = self.scouts.as_mut().filter(|s| s.out > 0) else { break };
+            let seen = s.seen.recv().expect("the look-ahead goes on");
+            s.out -= 1;
+            self.put(seen);
+        }
+    }
+
+    /// What the blocks of a picture cost by themselves.
+    pub fn intra(&self, number: u64) -> Option<&[u16]> {
+        self.small.get(&number).map(|s| &s.intra[..])
     }
 
     /// Forgets pictures.
@@ -246,22 +366,30 @@ impl Look {
                 }
             }
         }
-        if threads < 2 || todo.len() < 2 {
-            return;
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let done = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for _ in 0..threads.min(todo.len()) {
-                s.spawn(|| {
-                    while let Some(k) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let m = Arc::new(self.small[&k.0].search(&self.small[&k.1]));
-                        done.lock().unwrap_or_else(|e| e.into_inner()).push((*k, m));
-                    }
-                });
-            }
+        let found = side_by_side(threads, todo.len(), |i| {
+            let (a, b) = todo[i];
+            Arc::new(self.small[&a].search(&self.small[&b]))
         });
-        self.found.extend(done.into_inner().unwrap_or_else(|e| e.into_inner()));
+        self.found.extend(todo.into_iter().zip(found));
+        // and the averages of two
+        let mut todo = Vec::new();
+        for l in links {
+            let (true, [Some(a), Some(b)]) = (l.both, l.from) else { continue };
+            let k = (l.number, [a, b]);
+            if self.pairs.contains_key(&k) || todo.iter().any(|t: &(_, _, _)| t.0 == k) {
+                continue;
+            }
+            let get = |r: u64| Some((self.small.get(&r)?, self.found.get(&(l.number, r))?));
+            if let (Some(s), Some(a), Some(b)) = (self.small.get(&l.number), get(a), get(b)) {
+                todo.push((k, s, [a, b]));
+            }
+        }
+        let pairs = side_by_side(threads, todo.len(), |i| {
+            let (_, s, [a, b]) = &todo[i];
+            Arc::new(s.both([a.0, b.0], [a.1, b.1]))
+        });
+        let keys: Vec<_> = todo.iter().map(|t| t.0).collect();
+        self.pairs.extend(keys.into_iter().zip(pairs));
     }
 
     /// What a picture costs with the better of its references.
@@ -281,6 +409,7 @@ impl Look {
         if number == 0 {
             return true;
         }
+        self.wait(number);
         let Some(m) = self.search(number, number - 1) else { return false };
         let s = &self.small[&number];
         let (mut intra, mut inter) = (0u64, 0u64);
@@ -295,6 +424,7 @@ impl Look {
     /// For pictures in the order of coding: what every block of them is worth to those after, as the
     /// logarithm (to the base 2) of (itself and others) / itself.
     pub fn worth(&mut self, links: &[Link], threads: usize) -> HashMap<u64, Vec<f32>> {
+        links.iter().for_each(|l| self.wait(l.number));
         self.prepare(links, threads);
         let mut passed: HashMap<u64, Vec<f32>> = HashMap::new();
         let mut out = HashMap::new();

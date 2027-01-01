@@ -162,6 +162,7 @@ lane!(
     i32
 );
 lane!(
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     /// For samples of 10 and 12 bits.
     Deep,
     i64
@@ -176,6 +177,15 @@ type Quad = crate::neon::Four;
 type Eight = Narrow<8>;
 #[cfg(not(target_arch = "aarch64"))]
 type Quad = Narrow<4>;
+/// The same for deep samples.
+#[cfg(target_arch = "aarch64")]
+type DeepEight = crate::neon::Longs;
+#[cfg(target_arch = "aarch64")]
+type DeepQuad = crate::neon::Long;
+#[cfg(not(target_arch = "aarch64"))]
+type DeepEight = Deep<8>;
+#[cfg(not(target_arch = "aarch64"))]
+type DeepQuad = Deep<4>;
 
 const SINPI: [i32; 4] = [5283, 9929, 13377, 15212];
 
@@ -293,7 +303,7 @@ pub unsafe fn inverse_add<P: Pixel>(
         return;
     }
     if P::DEEP {
-        typed::<Deep<4>, Deep<8>, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
+        typed::<DeepQuad, DeepEight, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     } else {
         typed::<Quad, Eight, P>(coefs, rows, cols, tx, tx_type, dst, stride, max)
     }
@@ -459,7 +469,7 @@ pub fn forward(residual: &[i16], coefs: &mut [i32], tx: usize, tx_type: usize, d
         }
     }
     if deep {
-        typed::<Deep<4>, Deep<8>>(residual, coefs, tx, tx_type)
+        typed::<DeepQuad, DeepEight>(residual, coefs, tx, tx_type)
     } else {
         typed::<Quad, Eight>(residual, coefs, tx, tx_type)
     }
