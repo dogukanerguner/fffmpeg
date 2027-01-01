@@ -158,6 +158,7 @@ impl Job {
             usable: [true, self.refs[0].is_some(), self.refs[1].is_some(), self.refs[2].is_some()],
             quant: quantizers(h),
             levels: filter_levels(h),
+            counted: self.adaptation.is_some(),
         }
     }
 
@@ -429,7 +430,7 @@ impl<P: PlanesOf> Recon<'_, P> {
         let mut counts = t.counts[start.counts..].iter();
         let mut coefs = &t.coefs[start.coefs..];
         for at in &t.blocks[start.blocks..end] {
-            let (row, col) = (*at as usize / self.grid.cols, *at as usize % self.grid.cols);
+            let (row, col) = (at.0 as usize, at.1 as usize);
             // SAFETY: the blocks of this row are known.
             let b = unsafe { self.grid.at(row, col) };
             for plane in 0..3 {
