@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2027-01-01
 
 - **VP9 decoder** in Rust, written from the specification: profiles 0 to 3 (8, 10 and 12 bits, 4:2:0 to 4:4:4 and RGB), scaled references, tiles,
   several threads. It gives ffmpeg's pictures bit for bit (compared on Apple Silicon), and is the default for VP9 (VideoToolbox: `-c:v vp9_videotoolbox`). `-c:v libvpx-vp9` in front of

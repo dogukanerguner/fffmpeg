@@ -19,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.3**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.4**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.
@@ -36,10 +36,12 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   and are faster on every machine of the tables except where listed under "level" and "behind".
 * Apple ProRes on every platform, written here: on three 1080p clips `prores_ks` gave files 0–8 % smaller than ffmpeg's with 0.9–6.3 dB more PSNR at the same profile, for 0.3 to 0.6 times the
   processor time (Apple M5). On nearly lossless 4444 material it is up to 0.6 dB behind.
+* VP9 on every platform, written here, for WebM with and without transparency: on six clips `libfffvp9` needed 13–37 % fewer bits than libvpx-vp9 at equal PSNR (luma and chroma) and 20–43 % fewer at equal SSIM,
+  for 0.63–0.86 times the processor cycles (`-deadline good -cpu-used 2`, one pass, Apple M5). Elapsed time is level, and so are transparent files.
 * `libfffh264 -guided auto` uses what an H.264 source already knows when it is transcoded again: up to a third fewer bits on low bit rate sources, little or nothing on good ones ([details](docs/COMMAND-LINE.md)).
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).
-  Single clips can differ: on one of motion graphics, with `-preset faster`, it needs 12 % fewer bits at equal PSNR but 9 % more at equal SSIM.
+  Single clips can differ: on one of motion graphics, with `-preset faster`, it needs 16 % fewer bits at equal PSNR but 4 % more at equal SSIM, and slow gradients take about a fifth more with `medium`.
 * Things ffmpeg does not have: see [the list](#things-ffmpeg-does-not-have).
 
 **Level with ffmpeg** (within ±10 %, or depending on the processor)
@@ -51,6 +53,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 **Behind**
 
+* VP9 decoding: about 1.5 times ffmpeg's processor time (one 1080p clip, one thread, Apple M5).
 * `libfffh264 -preset ultrafast` on x86-64 takes 1.4–1.6 times as long as libx264 (for about a third fewer bits), and 1.0–1.1 times on AArch64.
 * With `-b:v` or `-maxrate` the native H.264 encoder codes one picture after the other; coding several at a time cost 0.1–0.4 dB there and was taken out.
 * The AAC encoder: transients (castanets, drums) are worse than ffmpeg's at equal bit rate, by a wide margin at low sample rates; below 22 kHz

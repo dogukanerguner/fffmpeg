@@ -329,8 +329,10 @@ impl MatroskaMuxer {
                     // unknown, which is not the same as square
                     ebml::put_uint(b, id::DISPLAY_UNIT, 4);
                 }
-                if par.pix_fmt.is_some_and(|f| f.name() == "yuva420p") || st.metadata.get_ci("alpha_mode") == Some("1")
-                {
+                // (other codecs have the transparency in their own pictures)
+                let beside = matches!(tr.codec, CodecId::Vp8 | CodecId::Vp9)
+                    && par.pix_fmt.is_some_and(|f| f.name() == "yuva420p");
+                if beside || st.metadata.get_ci("alpha_mode") == Some("1") {
                     ebml::put_uint(b, id::ALPHA_MODE, 1);
                 }
                 // The rotation of the picture is counter-clockwise in -180..=180 here; a mirrored
