@@ -761,22 +761,22 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Exit statuses** were compared with ffmpeg's for 241 sets of options; six differ (`-tag:v abcd`, `-threads -1`, `-s 2x200`, and `lossless=1`, `pass=4`, `eob=1` in `-x265-params`).
 
 Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5. Bits at equal quality (BD-rate),
-processor cycles, and the difference of quality at the same CRF:
+and the difference of quality at the same CRF:
 
-| Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | cycles | at the same CRF: PSNR / SSIM |
-|---|---|---|---|---|---|---|
-| `ultrafast` | −37.7 % | −38.3 % | −48.4 % | −35.6 % | 0.64× | −0.73 / +1.00 dB |
-| `superfast` | −30.4 % | −31.7 % | −37.5 % | −28.8 % | 0.68× | −0.15 / +0.28 dB |
-| `veryfast` ¹ | −31.7 % | −31.5 % | −32.3 % | −33.0 % | 0.66× | −0.11 / −0.14 dB |
-| `faster` ¹ | −33.2 % | −32.9 % | −33.9 % | −34.7 % | 0.73× | −0.12 / −0.18 dB |
-| `fast` | −32.8 % | −33.2 % | −32.4 % | −33.8 % | 0.68× | +0.07 / −0.04 dB |
-| `medium` | −31.9 % | −31.6 % | −33.7 % | −33.6 % | 0.77× | +0.01 / −0.02 dB |
-| `slow` | −23.2 % | −24.3 % | −26.5 % | −20.6 % | 0.62× | −0.07 / −0.01 dB |
+| Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | at the same CRF: PSNR / SSIM |
+|---|---|---|---|---|---|
+| `ultrafast` | −37.7 % | −38.3 % | −48.4 % | −35.6 % | −0.73 / +1.00 dB |
+| `superfast` | −30.4 % | −31.7 % | −37.5 % | −28.8 % | −0.15 / +0.28 dB |
+| `veryfast` ¹ | −31.7 % | −31.5 % | −32.3 % | −33.0 % | −0.11 / −0.14 dB |
+| `faster` ¹ | −33.2 % | −32.9 % | −33.9 % | −34.7 % | −0.12 / −0.18 dB |
+| `fast` | −32.8 % | −33.2 % | −32.4 % | −33.8 % | +0.07 / −0.04 dB |
+| `medium` | −31.9 % | −31.6 % | −33.7 % | −33.6 % | +0.01 / −0.02 dB |
+| `slow` | −23.2 % | −24.3 % | −26.5 % | −20.6 % | −0.07 / −0.01 dB |
 
 ¹ With a CRF scale that was 0.3 lower afterwards, by which quality at the same CRF is about 0.1 dB better than here.
 
-The smallest gains were those of a camera clip by VMAF: 2.3 % at `slow` and 3.1 % at `ultrafast`. Six clips that the encoder was not tuned on, at `medium`: −37.3, −36.9, −38.7 and −37.6 % at 0.79 times the cycles, the least 20.1 %.
-Slides come out up to 2.4 dB SSIM lower than with libx265 at the same CRF, in about half the size. The presets `slower`, `veryslow` and `placebo` were not compared. Processors other than Apple's were not measured at all.
+The smallest gains were those of a camera clip by VMAF: 2.3 % at `slow` and 3.1 % at `ultrafast`. Six clips that the encoder was not tuned on, at `medium`: −37.3, −36.9, −38.7 and −37.6 %, the least 20.1 %.
+Slides come out up to 2.4 dB SSIM lower than with libx265 at the same CRF, in about half the size. The presets `slower`, `veryslow` and `placebo` were not compared. The time it takes is not settled yet, so that no figures are given.
 
 #### VP9 encoding (`libfffvp9`)
 
