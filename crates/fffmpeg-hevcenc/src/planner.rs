@@ -136,7 +136,12 @@ impl Look {
             gradient: s.gradient,
             noise: 0.0,
             rows,
-            steady: if d.reference { self.p.steady.get(d.layer as usize).copied().unwrap_or(0.0) } else { 0.0 },
+            // (pays only where several are predicted from it)
+            steady: if d.reference && self.p.keyint > 1 && self.p.group > 1 {
+                self.p.steady.get(d.layer as usize).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            },
             keep: d.keep,
         }
     }
