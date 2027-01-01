@@ -279,7 +279,7 @@ fn intra_modes() {
         for round in 0..60 {
             let log2 = 2 + round % 4;
             let n = 1usize << log2;
-            let a = r.samples::<P>(S * 40, depth, (round / 4) as usize % 4);
+            let a = r.samples::<P>(S * 50, depth, (round / 4) as usize % 4);
             let e = r.samples::<P>(258, depth, (round / 3) as usize % 4);
             let mut plain = Edges { left: [0; 129], top: [0; 129] };
             for i in 0..=2 * n {
