@@ -10,6 +10,10 @@
 - `drawbox` and `drawgrid` draw on packed RGB in the exact colour; they went through YUV.
 - FFV1, MPEG-1 and MPEG-2 video are written in limited range, as in ffmpeg. `-color_range tv` converts a full-range source.
 - PNG: primaries and transfer are written and read (`cICP`, `sRGB`, `cHRM`, `gAMA`), so a screenshot of an HDR video says that it is one. Matroska: RGB video is marked as such.
+- **libfffh264 on graphics** (titles, gradients, rendered films): 3 to 4 % fewer bits at equal SSIM with `veryfast` and `faster`, 1 to 2 % with `medium` and `slow` (mean of 33 clips, CRF 15–31), PSNR 0.5 to 3 % better.
+  Camera clips: within 0.5 % by PSNR, 0.1 to 0.7 % better by SSIM (12 clips of four scenes). Processor instructions: within 2 % in the mean.
+  Noise no longer starts a new scene (a film with grain had 8 intra pictures in 120, now 2, as from libx264); faint texture that stays on screen, such as paper, gets finer quantisers;
+  the dither of gradients no finer ones than it is worth; `veryfast` and `faster` weigh the coefficients of noise. Streams differ from those of 1.2.0 from `superfast` on. What remains: [command line](docs/COMMAND-LINE.md).
 
 ## 1.2.0 — 2026-12-31
 
