@@ -179,3 +179,12 @@ M4=(-f lavfi -i testsrc2=s=352x288:r=25:d=3 -pix_fmt yuv420p -c:v mpeg4 -q:v 4 -
 "${F[@]}" "${M4[@]}" -flags +mv4+qpel -mpeg_quant 1 m4q.mp4
 "${F[@]}" "${M4[@]}" -flags +ilme+ildct m4i.mkv
 "${F[@]}" "${M4[@]}" -flags +bitexact -vtag XVID m4x.avi
+
+# --- H.265 without chroma, and in RGB --------------------------------------------------------
+H265=(-c:v libx265 -x265-params log-level=none)
+for f in gray gray10le; do
+  "${F[@]}" -f lavfi -i testsrc2=s=256x256:r=25 -frames:v 5 -vf "crop=200:99:exact=1,format=$f" "${H265[@]}" "h265-$f.mkv" || true
+done
+for f in gbrp gbrp10le; do
+  "${F[@]}" -f lavfi -i testsrc2=s=200x100:r=25 -frames:v 5 -vf "format=$f" "${H265[@]}" "h265-$f.mkv" || true
+done

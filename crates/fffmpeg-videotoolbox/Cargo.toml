@@ -8,3 +8,5 @@ repository.workspace = true
 
 [dependencies]
 fffmpeg-core.workspace = true
+# the parameter sets of H.265, read to the end
+fffmpeg-hevc = { path = "../fffmpeg-hevc", version = "1.5.0" }

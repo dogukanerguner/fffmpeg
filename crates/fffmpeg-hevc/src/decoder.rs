@@ -403,9 +403,15 @@ impl HevcDecoder {
     }
 
     fn frame(&self, s: &Sps, key: bool) -> VideoFrame {
+        let format = format_of(s);
+        let mut color = self.color;
+        if !format.is_yuv() {
+            // (the marks say what the samples are, not how to make YUV of them)
+            (color.range, color.matrix) = (ColorRange::Unspecified, ColorMatrix::Unspecified);
+        }
         VideoFrame {
             alpha: Default::default(),
-            format: format_of(s),
+            format,
             width: s.width - s.crop[0] - s.crop[1],
             height: s.height - s.crop[2] - s.crop[3],
             planes: Vec::new(),
@@ -414,7 +420,7 @@ impl HevcDecoder {
             time_base: self.time_base,
             key,
             pict_type: PictureType::Unknown,
-            color: self.color,
+            color,
             chroma_loc: s.chroma_loc.map_or((s.chroma_format_idc == 1) as u8, |c| c + 1),
             field: 0,
             hold_us: 0,
@@ -611,13 +617,12 @@ fn frame_depth(s: &Sps) -> u8 {
 
 fn format_of(s: &Sps) -> PixelFormat {
     use PixelFormat::*;
-    let rgb = s.colour.is_some_and(|c| c.2 == 0);
     let by_depth = match s.chroma_format_idc {
         0 => [Gray8, Gray10le, Gray12le],
         1 => [Yuv420p, Yuv420p10le, Yuv420p12le],
         2 => [Yuv422p, Yuv422p10le, Yuv422p12le],
         // (the planes are G, B, R in the stream as well)
-        _ if rgb => [Gbrp, Gbrp10le, Gbrp12le],
+        _ if s.is_rgb() => [Gbrp, Gbrp10le, Gbrp12le],
         _ => [Yuv444p, Yuv444p10le, Yuv444p12le],
     };
     by_depth[(frame_depth(s) as usize - 8) / 2]

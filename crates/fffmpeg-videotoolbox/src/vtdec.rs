@@ -502,6 +502,15 @@ impl VtDecoder {
                 let sps =
                     self.sets.sets.iter().find(|s| codec.unit_type(s) == 33).ok_or_else(|| Error::invalid("no SPS"))?;
                 let s = bitstream::parse_hevc_sps(sps)?;
+                // (it gives pictures with planes of chroma, which are `gray` in ffmpeg and our decoder)
+                if s.chroma_format_idc == 0 {
+                    return Err(Error::unsupported("hevc_videotoolbox: pictures without chroma"));
+                }
+                // (and takes the planes of RGB for YUV)
+                let whole = fffmpeg_hevc::ps::Sps::parse(&fffmpeg_core::h26x::unescape_rbsp(&sps[2..]));
+                if whole.is_ok_and(|s| s.is_rgb()) {
+                    return Err(Error::unsupported("hevc_videotoolbox: RGB"));
+                }
                 (s.chroma_format_idc, s.bit_depth_luma, (s.max_num_reorder as usize).min(MAX_REORDER), None)
             }
         };
