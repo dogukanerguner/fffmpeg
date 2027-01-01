@@ -272,7 +272,8 @@ impl Stream {
         let beside = (coded.0 - self.width, coded.1 - self.height);
         w.flag(beside != (0, 0));
         if beside != (0, 0) {
-            let (x, y) = self.sub(1);
+            // (without chroma the unit is one sample, 6.2)
+            let (x, y) = if self.format == 0 { (0, 0) } else { self.sub(1) };
             w.ue(0);
             w.ue(beside.0 as u32 >> x);
             w.ue(0);

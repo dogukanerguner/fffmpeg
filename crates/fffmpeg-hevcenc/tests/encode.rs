@@ -28,9 +28,14 @@ fn picture(format: PixelFormat, w: usize, h: usize, n: usize) -> VideoFrame {
             put(v + (seed >> 24) as i32 % 5 - 2);
         }
     }
-    for k in 0..2 {
-        for y in 0..h.div_ceil(2) {
-            for x in 0..w.div_ceil(2) {
+    let (planes, by) = match format {
+        PixelFormat::Gray8 => (0, 1),
+        PixelFormat::Yuv444p => (2, 1),
+        _ => (2, 2),
+    };
+    for k in 0..planes {
+        for y in 0..h.div_ceil(by) {
+            for x in 0..w.div_ceil(by) {
                 put(if k == 0 { 96 + ((x + n) % 64) as i32 } else { 104 + ((y + 2 * n) % 48) as i32 });
             }
         }
@@ -161,6 +166,21 @@ fn any_size() {
             let out = decode(&c);
             assert_eq!(out.len(), 5, "{size:?}");
             assert_eq!((out[0].width, out[0].height), size);
+        }
+    }
+}
+
+/// Where chroma does not halve it every size will do, and the decoder cuts to that size.
+#[test]
+fn any_size_without_halves() {
+    for format in [PixelFormat::Gray8, PixelFormat::Yuv444p] {
+        for size in [(1, 1), (7, 3), (33, 65), (200, 100)] {
+            let c = encode(format, size, 4, &[("preset", "3"), ("crf", "16")]);
+            let d = decode(&c);
+            assert_eq!(d.len(), 4);
+            // (it looks at the sizes as well)
+            let quality = psnr(&c.source, &d);
+            assert!(quality > 36.0 || size.0 < 8, "{format:?} {size:?}: {quality}");
         }
     }
 }
