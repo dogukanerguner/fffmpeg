@@ -5,6 +5,9 @@ use crate::look::{Link, Look};
 /// How fast the bits fall with the step: keys, others.
 const POWER: [f64; 2] = [0.85, 1.15];
 
+/// Pictures after which the quantizers repeat if none is coded ahead.
+const CYCLE: usize = 8;
+
 /// What the look-ahead estimates of a picture.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cost {
@@ -122,16 +125,25 @@ impl Rate {
             }
         }
         let mut step = f64::exp2(high);
+        if key {
+            self.left = 0;
+        }
         if self.base > 0.0 && !key {
             step = step.clamp(self.base * 0.7, self.base * 1.5);
         }
         self.base = if let RateControl::Quality(q) = self.kind { q } else { step.clamp(finest.max(1.0), 1828.0) };
-        self.cost = match &self.first_pass {
+        let cost: f64 = match &self.first_pass {
             Some(all) => all.iter().skip(self.done).take(n).map(|c| c.0).sum(),
             None => costs.iter().take(n).map(|c| if c.key { c.intra } else { c.inter }).sum(),
         };
-        self.bits = 0.0;
-        self.left = n;
+        if self.left > 0 {
+            // one picture of several that belong together
+            self.cost += cost;
+        } else {
+            (self.bits, self.cost) = (0.0, cost);
+            // (single pictures are not alike: good ones and others take turns)
+            self.left = if key || n > 1 { n } else { CYCLE };
+        }
         self.key = key;
         self.base
     }

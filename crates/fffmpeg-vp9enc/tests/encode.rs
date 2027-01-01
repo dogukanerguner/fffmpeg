@@ -165,12 +165,64 @@ fn any_size() {
 
 #[test]
 fn threads_do_not_change_the_stream() {
-    let of = |threads| {
-        let c = encode(YUV, (320, 192), 20, &[("crf", "32"), ("b", "0"), ("threads", threads)]);
-        c.packets.into_iter().map(|p| p.data).collect::<Vec<_>>()
-    };
-    let one = of("1");
-    assert!(one == of("4"));
+    for (format, ahead) in [(YUV, "1"), (YUV, "0"), (PixelFormat::Yuva420p, "0")] {
+        let of = |threads| {
+            let options = [("crf", "32"), ("b", "0"), ("auto-alt-ref", ahead), ("threads", threads)];
+            let c = encode(format, (320, 192), 20, &options);
+            c.packets.into_iter().map(|p| (p.data, p.alpha)).collect::<Vec<_>>()
+        };
+        let one = of("1");
+        assert!(one == of("4"));
+    }
+}
+
+/// Without pictures coded ahead every packet is one frame, some of them better than the others.
+#[test]
+fn nothing_ahead() {
+    let c = encode(YUV, (176, 144), 34, &[("crf", "30"), ("b", "0"), ("auto-alt-ref", "0")]);
+    assert_eq!(c.packets.len(), 34);
+    for p in &c.packets {
+        // the marker of a superframe
+        assert!(p.data.last().unwrap() & 0xe0 != 0xc0, "several frames");
+    }
+    let size = |n: usize| c.packets[n].data.len();
+    assert!(size(8) > size(7) && size(8) > size(9) && size(16) > size(15) && size(16) > size(17));
+    let out = decode(&c);
+    assert!(psnr(&c.source, &out) > 34.0, "{}", psnr(&c.source, &out));
+}
+
+/// Transparency that takes next to nothing is not worth errors that can be seen.
+#[test]
+fn transparency_that_stands_still() {
+    let options = [("crf", "35"), ("b", "0"), ("auto-alt-ref", "0")];
+    let (w, h) = (176, 144);
+    let mut e = fffmpeg_vp9enc::make_encoder(&config(PixelFormat::Yuva420p, w, h, &options)).unwrap();
+    let mut clip = Clip { source: Vec::new(), packets: Vec::new() };
+    for n in 0..30 {
+        let mut all = picture(PixelFormat::Yuva420p, w, h, n).to_packed_bytes();
+        let from = all.len() - w * h;
+        all[from..].iter_mut().enumerate().for_each(|(i, a)| *a = (i % w * 255 / w) as u8);
+        let mut f = VideoFrame::from_packed_bytes(PixelFormat::Yuva420p, w, h, &all).unwrap();
+        (f.pts, f.time_base) = (Some(n as i64), Rational::new(1, 25));
+        e.send_frame(&Frame::Video(f.clone())).unwrap();
+        clip.source.push(f);
+    }
+    e.flush().unwrap();
+    while let Ok(p) = e.receive_packet() {
+        clip.packets.push(p);
+    }
+    let bytes = |f: fn(&Packet) -> usize| clip.packets.iter().map(f).sum::<usize>();
+    let (colours, alpha) = (bytes(|p| p.data.len()), bytes(|p| p.alpha.as_ref().unwrap().len()));
+    assert!(alpha * 10 < colours, "{alpha} of {colours}");
+    let (mut sum, mut n) = (0.0, 0);
+    for (a, b) in clip.source.iter().zip(decode(&clip)) {
+        let (a, b) = (a.to_packed_bytes(), b.to_packed_bytes());
+        let from = a.len() - w * h;
+        sum += a[from..].iter().zip(&b[from..]).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+        n += w * h;
+    }
+    let psnr = 10.0 * (255.0f64.powi(2) * n as f64 / sum.max(1e-9)).log10();
+    assert!(psnr > 45.0, "{psnr:.1} dB, {alpha} of {colours} bytes");
 }
 
 #[test]
