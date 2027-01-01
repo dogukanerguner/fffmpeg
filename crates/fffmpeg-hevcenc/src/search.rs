@@ -414,7 +414,9 @@ impl<'a, P: Px> Searcher<'a, P> {
 
     fn quant(&self, x: usize, y: usize, log2: u32) -> Quant {
         let s = self.shot;
-        let wanted = s.wanted_qp(x, y, 1 << log2) + self.step as f32;
+        // (a group has one quantiser)
+        let n = 1 << log2.max(s.t.log2_qg);
+        let wanted = s.wanted_qp(x & !(n - 1), y & !(n - 1), n) + self.step as f32;
         let offset = 6 * (s.t.depth as i32 - 8);
         let sent = ((wanted + 0.5).floor() as i32).clamp(-offset, 51);
         let sent = if s.t.adaptive_qp { sent } else { s.slice_qp };
