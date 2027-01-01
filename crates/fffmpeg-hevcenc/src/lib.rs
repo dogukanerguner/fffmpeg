@@ -8,12 +8,15 @@
 pub mod bits;
 pub mod cabac;
 pub mod code;
+pub mod config;
 pub mod dsp;
 pub mod engine;
 pub mod filter;
 pub mod fmath;
 pub mod frame;
+pub mod gop;
 pub mod headers;
+pub mod look;
 pub mod motion;
 pub mod mvpred;
 pub mod pic;

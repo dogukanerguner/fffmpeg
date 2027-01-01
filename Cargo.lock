@@ -729,6 +729,7 @@ dependencies = [
  "fffmpeg-core",
  "fffmpeg-h264",
  "fffmpeg-hevc",
+ "rayon",
 ]
 
 [[package]]

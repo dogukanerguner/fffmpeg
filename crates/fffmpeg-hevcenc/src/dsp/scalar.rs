@@ -451,7 +451,7 @@ pub fn dst(r: &[i16], stride: usize, out: &mut [i16], depth: u32) {
 #[inline(always)]
 pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) -> u32 {
     let mut count = 0;
-    for (c, l) in c.chunks_exact(16).zip(level.chunks_exact_mut(16)) {
+    for (c, l) in c.as_chunks::<16>().0.iter().zip(level.as_chunks_mut::<16>().0) {
         let mut some = 0i32;
         for i in 0..16 {
             let v = ((c[i] as i32).abs() * scale + add) >> shift;
@@ -466,7 +466,7 @@ pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) 
 
 #[inline(always)]
 pub fn dequantise(level: &[i16], c: &mut [i16], scale: i32, shift: i32) {
-    for (l, c) in level.chunks_exact(16).zip(c.chunks_exact_mut(16)) {
+    for (l, c) in level.as_chunks::<16>().0.iter().zip(c.as_chunks_mut::<16>().0) {
         for i in 0..16 {
             let v = l[i] as i32 * scale;
             let v = if shift > 0 { (v + (1 << (shift - 1))) >> shift } else { v << -shift };
@@ -551,15 +551,17 @@ pub unsafe fn sao_band<P: Px>(
     h: usize,
     depth: u32,
 ) -> Band {
-    let mut e = Band { sum: [0; 32], count: [0; 32] };
+    // (number and sum in one: the sum is within 2^24. Four tables in turn, as neighbours are mostly of
+    // the same band and each addition would wait for the one before it)
+    let mut all = [[0i64; 32]; 4];
     for y in 0..h {
         for x in 0..w {
             // SAFETY: by the caller.
             let (v, o) = unsafe { ((*rec.add(y * sr + x)).wide(), (*org.add(y * so + x)).wide()) };
-            let k = (v >> (depth - 5)) as usize & 31;
-            e.sum[k] += (o - v) as i32;
-            e.count[k] += 1;
+            all[x & 3][(v >> (depth - 5)) as usize & 31] += (1 << 32) + (o - v) as i64;
         }
     }
-    e
+    let all: [i64; 32] = std::array::from_fn(|i| all.iter().map(|t| t[i]).sum());
+    let count = all.map(|v| ((v + (1 << 31)) >> 32) as u32);
+    Band { sum: all.map(|v| v as i32), count }
 }
