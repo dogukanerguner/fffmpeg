@@ -63,7 +63,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 **Missing**
 
-* No software H.265 encoder (macOS has the hardware one), no MPEG-4 part 2 encoder, no WMV or WMA decoder, and the rest of
+* No software H.265 encoder in the default build (one written here is behind the feature `hevcenc`; macOS has the hardware one), no MPEG-4 part 2 encoder, no WMV or WMA decoder, and the rest of
   [Known limitations](docs/LIMITATIONS.md). Roughly 1.5 % of the [command-line corpus](docs/TESTING.md#command-line-compatibility-corpus) differs from ffmpeg (4547 of 4612 rows pass).
 * Never tried: Low-Latency HLS in Safari and Apple's players, live ingest of YouTube, Twitch and Facebook (no account was used), real cameras,
   HTTP/2, multicast across routers or on Windows. SRTP exists for `srtp://`, not inside `rtsp://`.

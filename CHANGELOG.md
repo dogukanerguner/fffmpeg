@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **H.265 encoder** `libfffh265` in Rust, written from the specification, for now only in builds with the Cargo feature `hevcenc`: `-c:v libx265` with its presets, `-crf`, `-qp`, `-b:v`, `-maxrate`, two passes and most of `-x265-params`;
+  `yuv420p` and `yuv420p10le`. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265-not-in-the-default-build).
+
 ## 1.5.0 — 2027-01-01
 
 - **VP9 decoding is faster**: with several threads columns of tiles and pictures are decoded side by side, the coefficients included. Three 1080p streams of libvpx-vp9 take 0.37 to 0.59 times the elapsed time of 1.4.0 with all

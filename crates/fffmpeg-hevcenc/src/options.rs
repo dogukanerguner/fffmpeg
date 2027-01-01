@@ -746,8 +746,13 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "crqpoffs" => v.set(&mut s.chroma_qp[1], |n| n as i8),
         "weightp" => (p.weights, s.weighted) = (truth(), truth()),
         "psy-rd" if on == Some(false) => a.psy[0] = Some(0.0),
-        "psy-rd" => v.set(&mut a.psy[0], |n| Some(n as f32)),
-        "psy-rdoq" => v.set(&mut a.psy[1], |n| Some(n as f32)),
+        "psy-rd" | "psy-rdoq" => {
+            // (checked, and no more: the search knows no such thing yet)
+            v.set(&mut a.psy[(key == "psy-rdoq") as usize], |n| Some(n as f32));
+            if value.parse::<f64>().is_ok_and(|n| n > 0.0) {
+                warn_once(format!("[libfffh265] x265 parameter '{key}' has no effect with this encoder."));
+            }
+        }
         "ctu" => v.set(&mut g.ctu, |n| n as u32),
         "min-cu-size" => v.set(&mut g.min_cu, |n| n as u32),
         "max-tu-size" => v.set(&mut g.max_tu, |n| n as u32),

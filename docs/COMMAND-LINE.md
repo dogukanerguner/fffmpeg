@@ -741,6 +741,43 @@ other, so that more threads help less than at a constant quality.
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
 
+#### H.265 encoding (`libfffh265`), not in the default build
+
+FFFmpeg has its own H.265 encoder, written in Rust from the public specification (no C, no code of another encoder). It is new and only in
+builds with `cargo build --release --features hevcenc`. There `-c:v libx265`, `-c:v hevc` and `-c:v h265` select it, with a line in the log that says so, and it takes the options of libx265:
+
+```sh
+fffmpeg -i in.mov -c:v libx265 -preset medium -crf 26 -tag:v hvc1 -c:a aac out.mp4
+fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyint=100:aq-strength=0.8 out.mkv
+```
+
+* **Quality and rate:** `-crf`, `-qp`, `-b:v`, `-maxrate` with `-bufsize`, `-pass 1` / `-pass 2`. The same CRF gives about the quality of libx265 with the same preset (see the table). Second passes of four clips of 2 to 4 seconds
+  were between 0.2 % below and 3.5 % above the rate.
+* **Presets** `ultrafast` to `placebo`, **tunes** `psnr`, `ssim`, `grain`, `fastdecode`, `zerolatency`, `animation`. `-threads`; the stream does not depend on their number.
+* **Structure:** `-g`, `-keyint_min`, `-bf`, `-refs`, `-force_key_frames`, `-flags +cgop`; and from `-x265-params` what has a counterpart here, such as `ctu`, `qg-size`, `aq-strength`, `cutree`, `deblock`, `sao`, `master-display`, `max-cll`, `mcstf`.
+  Noise is taken out of the pictures that others are predicted from, which libx265 does only with `mcstf=1`; `mcstf=0` and `-tune grain` switch it off.
+* **Formats:** `yuv420p` and `yuv420p10le`, with even width and height up to 8192. No lossless coding.
+* **Without effect**, with a warning: among others `psy-rd`, `psy-rdoq`, `rd`, `subme`, `hash`, `hrd`, `slices`, `intra-refresh`.
+* **Exit statuses** were compared with ffmpeg's for 241 sets of options; six differ (`-tag:v abcd`, `-threads -1`, `-s 2x200`, and `lossless=1`, `pass=4`, `eob=1` in `-x265-params`).
+
+Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5. Bits at equal quality (BD-rate),
+processor cycles, and the difference of quality at the same CRF:
+
+| Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | cycles | at the same CRF: PSNR / SSIM |
+|---|---|---|---|---|---|---|
+| `ultrafast` | −37.7 % | −38.3 % | −48.4 % | −35.6 % | 0.64× | −0.73 / +1.00 dB |
+| `superfast` | −30.4 % | −31.7 % | −37.5 % | −28.8 % | 0.68× | −0.15 / +0.28 dB |
+| `veryfast` ¹ | −31.7 % | −31.5 % | −32.3 % | −33.0 % | 0.66× | −0.11 / −0.14 dB |
+| `faster` ¹ | −33.2 % | −32.9 % | −33.9 % | −34.7 % | 0.73× | −0.12 / −0.18 dB |
+| `fast` | −32.8 % | −33.2 % | −32.4 % | −33.8 % | 0.68× | +0.07 / −0.04 dB |
+| `medium` | −31.9 % | −31.6 % | −33.7 % | −33.6 % | 0.77× | +0.01 / −0.02 dB |
+| `slow` | −23.2 % | −24.3 % | −26.5 % | −20.6 % | 0.62× | −0.07 / −0.01 dB |
+
+¹ With a CRF scale that was 0.3 lower afterwards, by which quality at the same CRF is about 0.1 dB better than here.
+
+The smallest gains were those of a camera clip by VMAF: 2.3 % at `slow` and 3.1 % at `ultrafast`. Six clips that the encoder was not tuned on, at `medium`: −37.3, −36.9, −38.7 and −37.6 % at 0.79 times the cycles, the least 20.1 %.
+Slides come out up to 2.4 dB SSIM lower than with libx265 at the same CRF, in about half the size. The presets `slower`, `veryslow` and `placebo` were not compared. Processors other than Apple's were not measured at all.
+
 #### VP9 encoding (`libfffvp9`)
 
 FFFmpeg has its own VP9 encoder, written in Rust from the public specification of the format (no C, no code of another encoder). It is
