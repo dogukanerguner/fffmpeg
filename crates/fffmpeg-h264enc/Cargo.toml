@@ -12,5 +12,5 @@ prof = []
 
 [dependencies]
 fffmpeg-core.workspace = true
-fffmpeg-h264 = { path = "../fffmpeg-h264", version = "1.4.0" }
-fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "1.4.0" }
+fffmpeg-h264 = { path = "../fffmpeg-h264", version = "1.5.0" }
+fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "1.5.0" }
