@@ -161,7 +161,7 @@ impl LowRes {
             energy.iter_mut().for_each(|e| *e = aq_offset(*e));
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
-        let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
+        let weight = energy.iter().map(|&a| crate::fmath::exp2(-applied(a) as f64 / 6.0) as f32).collect();
         LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse, stats }
     }
 }
@@ -172,11 +172,31 @@ const FLAT: f32 = 1.9;
 /// Slope and zero of [`aq_offset`].
 const AQ: [f32; 2] = [0.8, 6.4];
 
-/// QP offset of a macroblock at strength 1 by its energy, `log2(variance + 1)`: coarser where the
-/// picture is busy, finer where it is flat, but no finer than at `FLAT`: dither costs more bits than
-/// it is worth (values measured).
+/// Least QP offset, that of `FLAT`.
+const LEAST: f32 = AQ[0] * (FLAT - AQ[1]);
+/// How much faster than it has fallen the offset rises again below `FLAT`: a pure gradient is predicted
+/// well at any QP, and its steps of one level cost more bits than they are worth.
+const SMOOTH: f32 = 1.5;
+
+/// What the energy of a macroblock, `log2(variance + 1)`, says about its QP: coarser where the
+/// picture is busy, finer where it is flat (values measured). See [`applied`].
 fn aq_offset(energy: f32) -> f32 {
-    (AQ[0] * (energy.max(FLAT) - AQ[1])).clamp(-12.0, 8.0)
+    (AQ[0] * (energy - AQ[1])).clamp(-12.0, 8.0)
+}
+
+/// The QP offset at strength 1 for an [`aq_offset`].
+pub fn applied(offset: f32) -> f32 {
+    if offset < LEAST {
+        LEAST + (LEAST - offset) * SMOOTH
+    } else {
+        offset
+    }
+}
+
+/// How smooth a macroblock with this [`aq_offset`] is: from 0 where there may be dither to 1 where
+/// there is nothing at all.
+pub fn smooth(offset: f32) -> f32 {
+    (LEAST - offset).max(0.0) / (AQ[0] * FLAT)
 }
 
 /// How much of a macroblock with this [`aq_offset`] is faint texture (paper, soft light), from 0
@@ -742,8 +762,11 @@ mod tests {
         let faint_at = |variance: f64| faint(aq_offset(crate::fmath::log2(variance + 1.0) as f32));
         assert!([0.0, 1.0, 200.0].into_iter().all(|v| faint_at(v) < 1e-5));
         assert!([8.0, 10.0].into_iter().all(|v| faint_at(v) == 1.0));
-        // No finer than where dither ends.
-        assert_eq!(aq_offset(0.0), aq_offset(1.5));
-        assert!(aq_offset(3.0) < aq_offset(6.0));
+        let (at, offset) = (|e: f32| applied(aq_offset(e)), |e: f32| smooth(aq_offset(e)));
+        // The finest QP is for dither, not for a gradient without any.
+        assert!(at(FLAT) < at(0.5) && at(0.5) < at(0.0) && at(0.0) < at(5.0));
+        assert!(at(FLAT) < at(3.0) && at(3.0) < at(6.0));
+        assert_eq!([offset(3.0), offset(FLAT)], [0.0; 2]);
+        assert!((offset(0.0) - 1.0).abs() < 1e-5);
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **libfffh264 on soft gradients that move**: errors of one level no longer add up from picture to picture. Five new gradient clips needed 30 % more bits than libx264 with `medium` by PSNR and now need 15 % fewer
+  (SSIM: 23 % more, now 18 % fewer); with `slow` it was 24 % more and is 12 % fewer. Over a wider range of CRF values the gain is smaller: 10 % and 6 % fewer. Gradients that turn around a centre can still need more (one clip: 18 % by PSNR, 21 % by SSIM).
+- libfffh264: a **hard edge** three samples in front of an intra macroblock in a P or B picture lost up to 55 levels to the deblocking filter, in every picture of a still. Colour bars with a counter: 27 % fewer bits than libx264 at equal PSNR with `medium` (CRF 17–32), where it was 4 % fewer.
+
 ## 1.4.0 — 2027-01-01
 
 - **VP9 decoder** in Rust, written from the specification: profiles 0 to 3 (8, 10 and 12 bits, 4:2:0 to 4:4:4 and RGB), scaled references, tiles,

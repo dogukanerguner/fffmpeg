@@ -988,6 +988,11 @@ impl<'a> MbEnc<'a> {
                 wide = u32::MAX / 256;
             }
         }
+        let mut range = p.me_range;
+        if self.light && self.smooth && part == PART_16X16 && p.soft_range > 0 {
+            // The steps of a gradient go far for little: the same level is many samples away.
+            (wide, range) = (0, p.soft_range);
+        }
         let me = MeBlock {
             // SAFETY: the partition is inside the source macroblock.
             src: unsafe { self.src[0].add(y4 * 4 * self.ss + x4 * 4) },
@@ -1014,7 +1019,7 @@ impl<'a> MbEnc<'a> {
             lo,
             hi,
         };
-        let found = me.search(p.me, p.me_range, cands, p.subme);
+        let found = me.search(p.me, range, cands, p.subme);
         if found.wide > 0 {
             f.st.wide.set(mbi, found.wide.max(f.st.wide.get(mbi)));
         }
@@ -1075,6 +1080,7 @@ impl<'a> MbEnc<'a> {
             return self.encode_bare(md, pskip_ok.then_some(&skip_motion));
         }
 
+        let nref = if self.light { 1 } else { nref };
         // ---- 16x16
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
@@ -1125,7 +1131,7 @@ impl<'a> MbEnc<'a> {
         let mut all = Cands::default();
         all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
-        if p.p8x8 && best.cost > lambda * p.part_min[0] && !self.guide_whole() {
+        if p.p8x8 && !self.light && best.cost > lambda * p.part_min[0] && !self.guide_whole() {
             let (r16, c16) = (best.refi[0][0], best.cost);
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
@@ -1314,6 +1320,9 @@ impl<'a> MbEnc<'a> {
                 + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, f.p.mb_cw, f.p.mb_ch)
                 + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, f.p.mb_cw, f.p.mb_ch)
         };
+        // (In an I picture there is no other way.)
+        let harm = if is_intra(md.class) && f.slice_type != SLICE_I { self.deblock_harm() } else { 0 };
+        let d = d + harm;
         if (d as u64) << 8 > self.enough {
             return (d as u64) << 8;
         }
@@ -1326,9 +1335,9 @@ impl<'a> MbEnc<'a> {
     }
 
     /// Is skipping, whose prediction is `skip` (SATD) away, a rival for a macroblock that
-    /// can be had for `best`?
+    /// can be had for `best`? (Always without texture, where SATD says little.)
     fn near(&self, skip: u32, best: u32) -> bool {
-        skip as u64 * 64 <= best as u64 * self.f.p.skip_near as u64
+        self.soft || skip as u64 * 64 <= best as u64 * self.f.p.skip_near as u64
     }
 
     /// Choose between skip, intra and the inter candidates by rate-distortion cost, and
@@ -1336,6 +1345,8 @@ impl<'a> MbEnc<'a> {
     fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
         let _prof = crate::prof::guard(crate::prof::RD);
         let level = self.f.p.rd_level;
+        // (The vectors of a gradient are worth a closer look, which is quick there.)
+        let level = if level == 2 && (self.light || self.smooth) { 3 } else { level };
         // (Where skipping is lossless it has been chosen already.)
         let skip = skip.filter(|_| !self.f.p.lossless);
         let (best, class) = cands.best();
@@ -1585,15 +1596,48 @@ impl<'a> MbEnc<'a> {
             let (src, ss, rec, rs) = (self.src[0], self.ss, self.rec[0], self.rs);
             // SAFETY: the macroblock is inside both planes.
             let ssd = unsafe { pixel::ssd(src, ss, rec, rs, 16, 16) };
-            // Another vector does not predict noise either.
-            let bits = if self.noise { p.skip_bits.max(120) } else { p.skip_bits };
-            if ssd as u64 * 16 > bits as u64 * self.lambda2 as u64 {
+            if self.soft {
+                // A gradient moves by errors of one level, which no quantiser sees and which add up
+                // from picture to picture: another vector or intra prediction is rid of them for a few
+                // bits. Not so where the source is as rough as the error.
+                let bits = p.soft_bits as u64 * self.lambda2 as u64;
+                let worth = |s: &Self, e: u64| e > bits && e > s.roughness() as u64 * 24;
+                self.light = worth(self, ssd as u64 * 16);
+                if self.light || !self.skips_chroma(m) {
+                    return None;
+                }
+                // SAFETY: the macroblock's chroma blocks are inside all planes.
+                let chroma = unsafe {
+                    pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, p.mb_cw, p.mb_ch)
+                        + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, p.mb_cw, p.mb_ch)
+                };
+                self.light = worth(self, ssd as u64 * 16 + chroma as u64 * 8);
+                return (!self.light).then_some(0);
+            }
+            if ssd as u64 * 16 > p.skip_bits as u64 * self.lambda2 as u64 {
                 // SAFETY: as above.
                 let satd = unsafe { pixel::satd(src, ss, rec, rs, 16, 16) };
                 beat = (satd - satd.checked_div(p.skip_gain)?).max(1);
             }
         }
         self.skips_chroma(m).then_some(beat)
+    }
+
+    /// The squared differences between neighbouring samples of the macroblock.
+    fn roughness(&self) -> u32 {
+        let mut sum = 0u32;
+        for y in 0..15 {
+            // SAFETY: the macroblock is inside the source plane.
+            let [a, b] = unsafe {
+                let at = self.src[0].add(y * self.ss);
+                [&*(at as *const [Px; 16]), &*(at.add(self.ss) as *const [Px; 16])]
+            };
+            for x in 0..15 {
+                let (h, v) = (a[x + 1] as i32 - a[x] as i32, b[x] as i32 - a[x] as i32);
+                sum += (h * h + v * v) as u32;
+            }
+        }
+        sum
     }
 
     /// The last part of the early skip test: predict chroma, which is only worth it when
@@ -1862,7 +1906,7 @@ impl<'a> MbEnc<'a> {
         let mut uni = None;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
-            let nref = if doubt > 0 { 1 } else { f.refs[l].len() };
+            let nref = if doubt > 0 || self.light { 1 } else { f.refs[l].len() };
             let mut bsad = u32::MAX;
             for r in 0..nref {
                 if r > 0 && self.guide_skips_ref(l, r) {
@@ -1929,7 +1973,7 @@ impl<'a> MbEnc<'a> {
         let least = lbest[0].3.min(lbest[1].3);
         // A list that is much worse for the macroblock hardly helps a part of it.
         let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
-        if f.p.b8x8 && best.cost > lambda * f.p.part_min[1] && !self.guide_whole() {
+        if f.p.b8x8 && !self.light && best.cost > lambda * f.p.part_min[1] && !self.guide_whole() {
             let mv16 = [lbest[0].1, lbest[1].1];
             // As in P pictures; a few more stay candidates when several are compared.
             let give_up = if f.p.rd_level < 2 { f.p.rect_slack.max(64) } else { 80 };
