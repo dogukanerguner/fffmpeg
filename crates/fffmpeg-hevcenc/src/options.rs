@@ -29,13 +29,21 @@ pub struct Asked {
     /// Transfer for decoders that only know what the VUI says otherwise.
     pub preferred_transfer: Option<u8>,
     /// How much texture is preferred to smoothness, in decisions and in quantisation, if it was said.
-    /// (Nothing uses it yet.)
+    /// On the scale of x265, whose default for the first is 2; see [`Asked::texture`].
     pub psy: [Option<f32>; 2],
     /// Bit 0: write statistics, bit 1: read them.
     pub pass: u8,
     pub stats: String,
     /// 0: as many as there are processors.
     pub threads: usize,
+}
+
+impl Asked {
+    /// How much texture counts, for [`crate::frame::Tune`]. (Measured so that as much is left as x265 leaves at
+    /// the same size, where little costs bits; 1 of the second is ours by default, as `slower` of x265 has it.)
+    pub fn texture(&self) -> [f32; 2] {
+        [0.4 * self.psy[0].unwrap_or(2.0), 2.5 * self.psy[1].unwrap_or(1.0).min(10.0)]
+    }
 }
 
 /// An argument ffmpeg itself refuses.
@@ -449,7 +457,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     };
     let mut p = Params { fps: fps.as_f64(), depth, ..Params::preset(width, height, level) };
     let effort = effort(level);
-    let mut psy = None;
+    let mut psy = [None; 2];
     let mut g = Given {
         crf: None,
         qp: None,
@@ -506,19 +514,19 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     match tune {
         None | Some("film") if tune.is_none() => {}
         Some("psnr") => {
-            (psy, p.aq) = (Some(0.0), false);
+            (psy, p.aq) = ([Some(0.0); 2], false);
         }
-        Some("ssim") => psy = Some(0.0),
+        Some("ssim") => psy = [Some(0.0); 2],
         Some("grain") => {
             // (every picture as good as the next: grain that comes and goes is seen)
-            (psy, s.sao) = (Some(4.0), false);
+            (psy, s.sao) = ([Some(4.0); 2], false);
             (g.ip, g.pb, p.tree) = (1.1, 1.0, false);
             (p.aq, p.steady) = (false, [0.0; 3]);
         }
         Some("fastdecode" | "fast-decode") => (s.deblock, s.sao, p.weights) = (false, false, false),
         Some("zerolatency" | "zero-latency") => zero_latency = true,
         Some("animation") => {
-            (psy, p.aq_strength, s.deblock_offsets) = (Some(0.4), 0.4, (1, 1));
+            (psy, p.aq_strength, s.deblock_offsets) = ([Some(0.4); 2], 0.4, (1, 1));
             g.bframes = g.bframes.max(6);
         }
         _ => return Err(unknown()),
@@ -579,7 +587,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         params: p,
         stream: s,
         effort,
-        psy: [psy, None],
+        psy,
     };
     if let Some(v) = opt(o, "profile") {
         profile(v, &mut asked.params, format, depth)?;
@@ -746,13 +754,8 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "crqpoffs" => v.set(&mut s.chroma_qp[1], |n| n as i8),
         "weightp" => (p.weights, s.weighted) = (truth(), truth()),
         "psy-rd" if on == Some(false) => a.psy[0] = Some(0.0),
-        "psy-rd" | "psy-rdoq" => {
-            // (checked, and no more: the search knows no such thing yet)
-            v.set(&mut a.psy[(key == "psy-rdoq") as usize], |n| Some(n as f32));
-            if value.parse::<f64>().is_ok_and(|n| n > 0.0) {
-                warn_once(format!("[libfffh265] x265 parameter '{key}' has no effect with this encoder."));
-            }
-        }
+        "psy-rd" => v.set(&mut a.psy[0], |n| Some(n as f32)),
+        "psy-rdoq" => v.set(&mut a.psy[1], |n| Some(n as f32)),
         "ctu" => v.set(&mut g.ctu, |n| n as u32),
         "min-cu-size" => v.set(&mut g.min_cu, |n| n as u32),
         "max-tu-size" => v.set(&mut g.max_tu, |n| n as u32),

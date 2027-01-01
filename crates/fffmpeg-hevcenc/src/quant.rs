@@ -65,6 +65,9 @@ pub struct Block {
     pub qp: i32,
     pub depth: u32,
     pub hide: bool,
+    /// What it is worth in bits to keep a step of what a coefficient says (not of the first one): texture
+    /// that is there, where errors alone would rather have none.
+    pub keep: f32,
 }
 
 impl Block {
@@ -256,12 +259,13 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
             let most = levels[p].unsigned_abs() as u32;
             let u = c[p].unsigned_abs() as f32 * to_steps;
             // against a level of 0: (u - l)^2 - u^2
-            let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight;
+            let keep = if at + k == 0 { 0.0 } else { b.keep };
+            let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight - keep * u.min(l as f32);
             let one = |l: u32| gain(l) + run.price(l, g1, g2);
             let (mut best, mut l) = (one(most), most);
             // (one less is worse by this much, and a smaller level saves only a few bits)
             let more = u - most as f32 + 1.0;
-            if most > 1 && (2.0 * more - 1.0) * weight < 6.0 {
+            if most > 1 && (2.0 * more - 1.0) * weight + keep < 6.0 {
                 let less = one(most - 1);
                 if less < best {
                     (best, l) = (less, most - 1);

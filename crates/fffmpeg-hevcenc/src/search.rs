@@ -44,6 +44,9 @@ impl<P: Px> Default for Buf<P> {
     }
 }
 
+/// The calmest quarter of a texture is at least so busy against the rest: none, and all of it.
+const TEXTURE: [f32; 2] = [0.25, 0.5];
+
 /// How hard to look.
 #[derive(Clone, Copy, Debug)]
 pub struct Effort {
@@ -72,6 +75,10 @@ pub struct Effort {
     /// samples if their cost is below this many times the best.
     pub same_refs: bool,
     pub finer_refs: f64,
+    /// Parts only search the lists of the whole.
+    pub same_lists: bool,
+    /// Quarters of samples are looked at where halves say that they may be better.
+    pub bent: bool,
     /// Quarters of samples with the exact filters.
     pub exact: bool,
     /// What is only tried if it is likelier than this to be better, by what it is (see [`guess`]).
@@ -109,6 +116,8 @@ impl Effort {
         intra_quarters: true,
         both: 1,
         same_refs: true,
+        same_lists: false,
+        bent: true,
         finer_refs: 1.1,
         worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7],
         exact: false,
@@ -237,6 +246,8 @@ pub struct Shot<'a, P> {
     /// Lambda at `qp`.
     pub lambda: f64,
     pub effort: Effort,
+    /// What lost texture costs in bits: by the unit of `absolute`, and by step of a coefficient.
+    pub psy: [f32; 2],
 }
 
 impl<P: Px> Shot<'_, P> {
@@ -347,6 +358,9 @@ pub struct Searcher<'a, P: Px> {
     pub(crate) prices: Prices,
     /// Predictions, and samples that are kept while others are tried.
     pub(crate) pred: [Buf<P>; 4],
+    /// How much of the tree block is texture, by 16x16, and of the unit.
+    texture: [f32; 16],
+    grain: f32,
     /// Added to all quantisers, to keep to a size.
     pub step: i32,
     kept: Vec<Buf<P>>,
@@ -369,6 +383,8 @@ impl<'a, P: Px> Searcher<'a, P> {
             code: Code::default(),
             last_qp: shot.slice_qp,
             step: 0,
+            texture: [0.0; 16],
+            grain: 0.0,
             group: (usize::MAX, 0),
             q: Quant::default(),
             tried: [false; 4],
@@ -395,6 +411,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.code.clear();
         self.group = (usize::MAX, 0);
         self.motion.restart();
+        self.find_texture(x, y);
         let cost = self.tree(x, y, self.shot.t.log2_ctb);
         // what the next row needs of the last line
         let s = self.shot;
@@ -410,6 +427,52 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
         cost
+    }
+
+    /// Looks for texture: what is busy everywhere, and not only along an edge.
+    fn find_texture(&mut self, x: usize, y: usize) {
+        let s = self.shot;
+        self.texture = [0.0; 16];
+        if s.psy == [0.0; 2] {
+            return;
+        }
+        for (i, out) in self.texture.iter_mut().enumerate() {
+            let (x, y) = (x + i % 4 * 16, y + i / 4 * 16);
+            if x + 16 > s.t.width || y + 16 > s.t.height {
+                continue;
+            }
+            // SAFETY: inside the picture.
+            let rows: [&[P]; 16] = std::array::from_fn(|i| unsafe { s.src.planes[0].row(x, y + i, 16) });
+            // differences of neighbours by 4x4
+            let mut busy = [0i32; 16];
+            for (i, rows) in rows.chunks_exact(4).enumerate() {
+                for (j, busy) in busy[i * 4..i * 4 + 4].iter_mut().enumerate() {
+                    for r in 0..4 {
+                        let row = &rows[r][j * 4..j * 4 + 4];
+                        let down = &rows[if r < 3 { r + 1 } else { 2 }][j * 4..j * 4 + 4];
+                        for k in 0..4 {
+                            let right = row[if k < 3 { k + 1 } else { 2 }].get();
+                            *busy += (row[k].get() - right).abs() + (row[k].get() - down[k].get()).abs();
+                        }
+                    }
+                }
+            }
+            busy.sort_unstable();
+            let all = busy.iter().sum::<i32>() as f32;
+            // (noise of less than a step says nothing)
+            let few = 512.0 * (1 << (s.t.depth - 8)) as f32;
+            let calm = busy[..4].iter().sum::<i32>() as f32 * 4.0;
+            if all > few {
+                *out = ((calm / all - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    /// How much of a unit is texture.
+    fn grain_of(&self, x: usize, y: usize, log2: u32) -> f32 {
+        let ctb = (1usize << self.shot.t.log2_ctb) - 1;
+        let (x, y, n) = ((x & ctb) / 16, (y & ctb) / 16, 1usize << log2.saturating_sub(4));
+        (0..n * n).map(|i| self.texture[(y + i / n) * 4 + x + i % n]).sum::<f32>() / (n * n) as f32
     }
 
     fn quant(&self, x: usize, y: usize, log2: u32) -> Quant {
@@ -582,6 +645,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         let s = self.shot;
         let depth = (s.t.log2_ctb - log2) as usize;
         self.q = self.quant(x, y, log2);
+        self.grain = self.grain_of(x, y, log2);
         self.prices = Prices::new(&self.ctx);
         self.known = self.known(x, y, log2);
         self.best[depth].as_mut().expect("a unit").cost = f64::MAX;
@@ -630,7 +694,8 @@ impl<'a, P: Px> Searcher<'a, P> {
         let t = &self.shot.t;
         let n = 1usize << log2;
         let depth = t.depth;
-        let b = Block { log2, chroma: c > 0, scan, qp: self.q.qp[c], depth, hide: t.sign_hiding };
+        let keep = if c == 0 { self.shot.psy[1] * self.grain } else { 0.0 };
+        let b = Block { log2, chroma: c > 0, scan, qp: self.q.qp[c], depth, hide: t.sign_hiding, keep };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
         let mut best = Coded { some: false, plain: false, cost: zero + flag[0] };
@@ -845,6 +910,17 @@ impl<P: Px> Searcher<'_, P> {
         sum
     }
 
+    /// What it costs that there is less to see in a unit than there was, or more.
+    fn texture_lost(&self, rec: &mut Buf<P>, x: usize, y: usize, n: usize) -> f64 {
+        let psy = (self.shot.psy[0] * self.grain) as f64;
+        if psy == 0.0 {
+            return 0.0;
+        }
+        let (src, stride) = self.source(0, x, y);
+        // SAFETY: a unit inside the picture.
+        psy * self.q.absolute * unsafe { dsp::psy(src, stride, rec.at(0, 0, 0), STRIDE, n, n) } as f64
+    }
+
     /// Codes an inter unit, whose prediction is in `self.pred[p]`, with its residual.
     /// `divide`: blocks are tried in quarters. Returns whether it has any.
     fn with_residual(&mut self, cu: Cu, p: usize, depth: usize, divide: bool) -> bool {
@@ -864,7 +940,7 @@ impl<P: Px> Searcher<'_, P> {
             } else {
                 c.nodes.clear();
             }
-            c.error = self.error_of(&mut c.rec, x, y, n);
+            c.error = self.error_of(&mut c.rec, x, y, n) + self.texture_lost(&mut c.rec, x, y, n);
             self.compare(depth, c);
         } else {
             self.trial = Some(c);
@@ -887,7 +963,7 @@ impl<P: Px> Searcher<'_, P> {
         let mut c = self.take_trial(cu);
         let (x, y, n) = (cu.x as usize, cu.y as usize, cu.size());
         let mut pred = std::mem::replace(&mut self.pred[p], Buf::nothing());
-        c.error = self.error_of(&mut pred, x, y, n);
+        c.error = self.error_of(&mut pred, x, y, n) + self.texture_lost(&mut pred, x, y, n);
         self.take_prediction(&mut c, &mut pred, n);
         self.pred[p] = pred;
         self.compare(depth, c)
@@ -922,8 +998,10 @@ impl<P: Px> Searcher<'_, P> {
             }
             let mut cu = cu;
             (cu.pu[0].merge, cu.pu[0].motion) = (*index as u8, merge[*index]);
-            self.predict(&merge[*index], &whole, 0, true, true);
-            self.without_residual(cu, 0, depth);
+            // (the first one stays there)
+            let place = if count == 0 { 0 } else { 2 };
+            self.predict(&merge[*index], &whole, place, true, true);
+            self.without_residual(cu, place, depth);
             list[count] = (*cost, cu);
             count += 1;
         }
@@ -934,7 +1012,7 @@ impl<P: Px> Searcher<'_, P> {
         }
         let first = self.asked.clone();
         if count > 0 {
-            self.try_inter(list[0].1, depth, !effort.divide_best);
+            self.with_residual(list[0].1, 0, depth, !effort.divide_best);
         }
         if count == 0 || self.worth(guess::MOTION, depth) {
             let asked = self.asked.clone();
@@ -1200,6 +1278,23 @@ impl<P: Px> Searcher<'_, P> {
 
 // ---------------------------------------------------------------------- intra prediction
 
+/// The `N` modes from `first` on that cost least, the best first.
+#[inline(always)]
+fn lowest<const N: usize>(costs: &[f64; 35], first: usize) -> [u8; N] {
+    let mut best = [(f64::MAX, first as u8); N];
+    for (m, c) in costs.iter().enumerate().skip(first) {
+        if *c < best[N - 1].0 {
+            let mut i = N - 1;
+            while i > 0 && *c < best[i - 1].0 {
+                best[i] = best[i - 1];
+                i -= 1;
+            }
+            best[i] = (*c, m as u8);
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// The three modes that are likely for a block (8.4.2), from those to its left and above it.
 pub fn likely_modes(info: &Info, x: usize, y: usize, log2_ctb: u32) -> [u8; 3] {
     let a = if x > 0 { info.mode.at(x / 4 - 1, y / 4) } else { 1 };
@@ -1318,12 +1413,10 @@ impl<P: Px> Searcher<'_, P> {
         }
         look(seen, &mut costs);
         for step in [2i32, 1] {
-            let mut order: [usize; 33] = std::array::from_fn(|i| i + 2);
-            order.sort_by(|a, b| costs[*a].partial_cmp(&costs[*b]).expect("numbers"));
             let mut next = 0u64;
-            for m in order.iter().take(2) {
+            for m in lowest::<2>(&costs, 2) {
                 for d in [-step, step] {
-                    let m = *m as i32 + d;
+                    let m = m as i32 + d;
                     if (2..35).contains(&m) && seen >> m & 1 == 0 {
                         next |= 1 << m;
                     }
@@ -1332,10 +1425,12 @@ impl<P: Px> Searcher<'_, P> {
             look(next, &mut costs);
             seen |= next;
         }
-        let mut order: [usize; 35] = std::array::from_fn(|i| i);
-        order.sort_by(|a, b| costs[*a].partial_cmp(&costs[*b]).expect("numbers"));
-        let best = std::array::from_fn(|i| order[i.min(count - 1)] as u8);
-        (best, costs[order[0]])
+        let mut best = lowest::<8>(&costs, 0);
+        let least = costs[best[0] as usize];
+        for i in count..8 {
+            best[i] = best[count - 1];
+        }
+        (best, least)
     }
 
     /// Codes a luma block of an intra unit with its tree and returns the cost. Samples go to the picture;
@@ -1509,12 +1604,13 @@ impl<P: Px> Searcher<'_, P> {
         let likely = likely_modes(s.info, x, y, s.t.log2_ctb);
         let size = log2.min(5);
         let count = s.effort.intra[size as usize - 2].min(8);
+        let large = if log2 > 5 { 4.0 } else { 1.0 };
         let (modes, rough) = self.rank_modes(x, y, size, &likely, count);
         if limit == f64::MAX {
-            self.rough = rough * if log2 > 5 { 4.0 } else { 1.0 };
+            self.rough = rough * large;
         }
         // (only a quarter of the largest units was looked at)
-        if rough * if log2 > 5 { 4.0 } else { 1.0 } >= limit {
+        if rough * large >= limit {
             return;
         }
         let mode_bits = |m: u8| if sent_mode(m, &likely) < 3 { 2.0 } else { 6.0 };
@@ -1599,7 +1695,7 @@ impl<P: Px> Searcher<'_, P> {
             // SAFETY: inside the picture.
             unsafe { dsp::copy(p.at(x >> sx, y >> sy), p.stride, c.rec.at(i, 0, 0), STRIDE, n >> sx, n >> sy) };
         }
-        c.error = self.error_of(&mut c.rec, x, y, n);
+        c.error = self.error_of(&mut c.rec, x, y, n) + self.texture_lost(&mut c.rec, x, y, n);
         self.compare(depth, c);
     }
 

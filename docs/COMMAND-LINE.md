@@ -757,7 +757,8 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Structure:** `-g`, `-keyint_min`, `-bf`, `-refs`, `-force_key_frames`, `-flags +cgop`; and from `-x265-params` what has a counterpart here, such as `ctu`, `qg-size`, `aq-strength`, `cutree`, `deblock`, `sao`, `master-display`, `max-cll`, `mcstf`.
   Noise is taken out of the pictures that others are predicted from, which libx265 does only with `mcstf=1`; `mcstf=0` and `-tune grain` switch it off.
 * **Formats:** `yuv420p` and `yuv420p10le`, with even width and height up to 8192. No lossless coding.
-* **Without effect**, with a warning: among others `psy-rd`, `psy-rdoq`, `rd`, `subme`, `hash`, `hrd`, `slices`, `intra-refresh`.
+* **Texture:** blocks with grain, water or leaves keep more of it than the smallest error would leave. `-x265-params psy-rd=` (2 by default) and `psy-rdoq=` (1) say how much; `-tune psnr` and `-tune ssim` switch both off.
+* **Without effect**, with a warning: among others `rd`, `subme`, `hash`, `hrd`, `slices`, `intra-refresh`.
 * **Exit statuses** were compared with ffmpeg's for 241 sets of options; six differ (`-tag:v abcd`, `-threads -1`, `-s 2x200`, and `lossless=1`, `pass=4`, `eob=1` in `-x265-params`).
 
 Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5. Bits at equal quality (BD-rate),

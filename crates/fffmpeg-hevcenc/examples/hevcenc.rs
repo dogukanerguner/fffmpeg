@@ -45,7 +45,10 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         merges: num("merges", of.merges as f64) as usize,
         halves: num("halves", of.halves as f64) as u32,
         quarters: num("quarters", of.quarters as f64) as u32,
-        intra: get("intra").map_or(of.intra, |v| [v.parse().unwrap(); 4]),
+        intra: get("intra").map_or(of.intra, |v| {
+            let v: Vec<usize> = v.split(',').map(|v| v.parse().unwrap()).collect();
+            std::array::from_fn(|i| v[i.min(v.len() - 1)])
+        }),
         chroma: num("chroma", of.chroma as f64) as usize,
         intra_inter: num("ii", of.intra_inter),
         intra_quarters: num("nxn", of.intra_quarters as u8 as f64) > 0.0,
@@ -60,6 +63,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         stripes: num("stripes", of.stripes as f64) as usize,
         corners: num("corners", of.corners as u8 as f64) > 0.0,
         brief: num("brief", of.brief as u8 as f64) > 0.0,
+        bent: num("bent", of.bent as u8 as f64) > 0.0,
+        same_lists: num("lists", of.same_lists as u8 as f64) > 0.0,
         sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
@@ -68,6 +73,10 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     };
     let mut tune = Tune::default();
     set("lambda", &mut tune.lambda);
+    tune.psy = [num("psy", 0.8) as f32, num("psyq", 2.5) as f32];
+    let mut by = tune.psy_by.map(|v| v as f64);
+    set("psyby", &mut by);
+    tune.psy_by = by.map(|v| v as f32);
     let look = get("crf").is_some() || get("kbps").is_some();
     let stream = Stream {
         width: w,

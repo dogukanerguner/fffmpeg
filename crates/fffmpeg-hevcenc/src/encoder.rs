@@ -57,6 +57,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 
 impl<P: Px> H265Encoder<P> {
     fn new(cfg: &EncoderConfig, asked: Asked) -> Result<H265Encoder<P>> {
+        let psy = asked.texture();
         let Asked { params: p, stream, effort, threads, .. } = asked;
         let format = cfg.params.pix_fmt.unwrap_or(PixelFormat::Yuv420p);
         let mut params = cfg.params.clone();
@@ -102,7 +103,7 @@ impl<P: Px> H265Encoder<P> {
         let config = Config {
             stream,
             effort,
-            tune: Tune::default(),
+            tune: Tune { psy, ..Tune::default() },
             annexb: asked.annexb,
             repeat: asked.repeat,
             delimiters: asked.aud,
