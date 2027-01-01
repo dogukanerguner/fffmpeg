@@ -106,6 +106,8 @@ pub struct Plan {
     pub noise: f32,
     /// The sizes that CTU rows should come to, if the buffer of the decoder is at stake.
     pub rows: Option<Arc<Rows>>,
+    /// How much noise is taken out of the picture before it is coded (see [`crate::steady`]); 0: none.
+    pub steady: f32,
 }
 
 /// Limits of the size of a picture under way, see [`Plan::rows`]. The QP of a row can answer to the bits

@@ -29,6 +29,7 @@ pub mod planner;
 pub mod quant;
 pub mod rate;
 pub mod search;
+pub mod steady;
 pub mod syntax;
 
 pub use encoder::{make_encoder, H265Encoder};

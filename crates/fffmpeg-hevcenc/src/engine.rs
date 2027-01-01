@@ -6,7 +6,8 @@ use crate::headers::{Slice, SliceType, Stream, Weights};
 use crate::pic::Planes;
 use crate::plan::{Done, Kind, Plan, Planner, View};
 use crate::search::Effort;
-use std::collections::{HashMap, VecDeque};
+use crate::steady::{self, steady};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -43,8 +44,11 @@ pub struct Packet {
 pub struct Engine<P: Px> {
     pub cfg: Config,
     planner: Box<dyn Planner<P>>,
-    /// Source pictures that are not coded yet, by number.
+    /// Source pictures that are not coded yet, by number, and those shortly before them.
     waiting: HashMap<i64, Planes<P>>,
+    /// Pictures from this one on are not all coded; those that are.
+    open: i64,
+    coded: HashSet<i64>,
     pushed: i64,
     kept: Vec<Arc<Picture<P>>>,
     shop: Workshop<P>,
@@ -64,6 +68,8 @@ impl<P: Px> Engine<P> {
             cfg,
             planner,
             waiting: HashMap::new(),
+            open: 0,
+            coded: HashSet::new(),
             pushed: 0,
             kept: Vec::new(),
             shop,
@@ -76,7 +82,7 @@ impl<P: Px> Engine<P> {
     pub fn push(&mut self, view: View<P>, key: bool) {
         let s = &self.cfg.stream;
         let (w, h) = s.coded();
-        let mut p = Planes::new(w, h, s.planes(), s.sub(1), 0);
+        let mut p = Planes::new(w, h, s.planes(), s.sub(1), steady::ROOM);
         p.load(&view);
         self.waiting.insert(self.pushed, p);
         self.pushed += 1;
@@ -96,7 +102,11 @@ impl<P: Px> Engine<P> {
     }
 
     fn picture(&mut self, plan: &Plan) {
-        let src = self.waiting.remove(&plan.display).expect("a picture that was pushed");
+        let src = self.waiting.get(&plan.display).expect("a picture that was pushed");
+        let near = (-steady::SIDE..=steady::SIDE).filter(|d| *d != 0 && plan.steady > 0.0);
+        let near: Vec<_> = near.filter_map(|d| Some((d, self.waiting.get(&(plan.display + d))?))).collect();
+        let less = (!near.is_empty()).then(|| steady(src, &near, plan.qp, plan.steady, self.cfg.stream.depth));
+        let src = less.as_ref().unwrap_or(src);
         let stream = &self.cfg.stream;
         let slice = self.slice(plan);
         let find = |poc: &i32| {
@@ -106,7 +116,7 @@ impl<P: Px> Engine<P> {
         let refs = [0, 1].map(|l| slice.refs[l].iter().map(find).collect::<Vec<_>>());
         let mut out = Picture::new(stream);
         out.display = plan.display;
-        let coded = code(stream, &slice, plan, &src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
+        let coded = code(stream, &slice, plan, src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
         let mut data = Vec::with_capacity(coded.unit.len() + 200);
         let annexb = self.cfg.annexb;
         if self.cfg.delimiters {
@@ -129,6 +139,11 @@ impl<P: Px> Engine<P> {
         }
         if plan.kind.key() {
             self.last_key = plan.display;
+        }
+        self.coded.insert(plan.display);
+        while self.coded.remove(&self.open) {
+            self.waiting.remove(&(self.open - steady::SIDE));
+            self.open += 1;
         }
         let bits = data.len() as u64 * 8;
         let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });
@@ -274,6 +289,7 @@ impl Fixed {
             gradient: 0.0,
             noise: 0.0,
             rows: None,
+            steady: 0.0,
         };
         self.state.coding += 1;
         self.state.ready.push_back(plan);

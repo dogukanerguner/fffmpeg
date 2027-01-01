@@ -85,6 +85,9 @@ pub struct Params {
     pub pictures: usize,
     /// Explicit weights for fades.
     pub weights: bool,
+    /// Noise is taken out of pictures that others are predicted from: strength for anchors and key pictures,
+    /// and for the first layers of the pyramid.
+    pub steady: [f32; 3],
 }
 
 impl Params {
@@ -128,6 +131,7 @@ impl Params {
             b_refs: [2, 2],
             pictures: 6,
             weights: true,
+            steady: [0.0; 3],
         }
     }
 

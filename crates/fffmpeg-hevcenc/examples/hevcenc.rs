@@ -124,6 +124,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     set("worth", &mut list);
     params.worth = list.map(|v| v as f32);
     (params.aq, params.tree) = (params.aq_strength > 0.0, params.tree_strength > 0.0);
+    let mut list = params.steady.map(|v| v as f64);
+    set("steady", &mut list);
+    params.steady = list.map(|v| v as f32);
     params.group = num("group", params.group as f64) as usize;
     params.adapt = num("adapt", params.adapt as u8 as f64) > 0.0;
     params.past_b = num("pastb", 1.0) > 0.0;
