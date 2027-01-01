@@ -51,13 +51,14 @@ thread_local! {
 }
 
 /// A number for a job that none of those near it has. (0 in release builds.)
+#[cfg(debug_assertions)]
 pub fn job() -> u32 {
-    #[cfg(debug_assertions)]
-    {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        return NEXT.fetch_add(1, Ordering::Relaxed) % 0xff_fffe + 1;
-    }
-    #[cfg(not(debug_assertions))]
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) % 0xff_fffe + 1
+}
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn job() -> u32 {
     0
 }
 
@@ -67,25 +68,23 @@ pub struct Role {
     before: u32,
 }
 
+#[cfg(debug_assertions)]
 impl Role {
-    #[inline(always)]
-    pub fn part(_job: u32, _part: usize) -> Role {
-        #[cfg(debug_assertions)]
-        {
-            assert!(_part < FILTER as usize - 1);
-            return Role { before: ROLE.replace(_job << 8 | (_part as u32 + 1)) };
-        }
-        #[cfg(not(debug_assertions))]
-        Role {}
+    pub fn part(job: u32, part: usize) -> Role {
+        assert!(part < FILTER as usize - 1);
+        Role { before: ROLE.replace(job << 8 | (part as u32 + 1)) }
     }
 
-    #[inline(always)]
-    pub fn filter(_job: u32) -> Role {
-        #[cfg(debug_assertions)]
-        return Role { before: ROLE.replace(_job << 8 | FILTER) };
-        #[cfg(not(debug_assertions))]
-        Role {}
+    pub fn filter(job: u32) -> Role {
+        Role { before: ROLE.replace(job << 8 | FILTER) }
     }
+}
+
+#[cfg(not(debug_assertions))]
+#[rustfmt::skip]
+impl Role {
+    #[inline(always)] pub fn part(_: u32, _: usize) -> Role { Role {} }
+    #[inline(always)] pub fn filter(_: u32) -> Role { Role {} }
 }
 
 #[cfg(debug_assertions)]
