@@ -195,7 +195,7 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     let mut costs = [[[0f32; 2]; 16]; 64];
     let mut masks = [0u16; 64];
     let mut nears = [0u8; 64];
-    let mut coded = [0u8; 9];
+    let mut coded = [0u16; 9];
     let mut state = 1usize;
     for i in (0..=last).rev() {
         let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);

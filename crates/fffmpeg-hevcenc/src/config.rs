@@ -103,7 +103,7 @@ impl Params {
             qcomp: 0.6,
             intra_qp: -2.9,
             layer_qp: [1.5, 2.5, 3.5, 4.5],
-            crf_offset: 0.0,
+            crf_offset: 3.0,
             filler: false,
             under_way: 0,
             aq: true,

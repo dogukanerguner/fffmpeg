@@ -1,0 +1,287 @@
+//! Streams of the encoder through our decoder, and through ffmpeg where it is installed.
+use fffmpeg_core::{
+    CodecId, CodecParameters, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational, VideoFrame,
+};
+
+/// A moving, textured picture: gradients, a drifting pattern, a box and a little noise.
+fn picture(format: PixelFormat, w: usize, h: usize, n: usize) -> VideoFrame {
+    let deep = format == PixelFormat::Yuv420p10le;
+    let mut seed = 0x1234_5678u32.wrapping_add(n as u32 * 7919);
+    let mut out = Vec::new();
+    let mut put = |v: i32| {
+        if deep {
+            out.extend_from_slice(&((v.clamp(0, 255) as u16) * 4 + (v & 3) as u16).to_le_bytes());
+        } else {
+            out.push(v.clamp(0, 255) as u8);
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = (x + 2 * n, y + n / 2);
+            let mut v = ((sx * 3 + sy * 2) % 256) as i32 / 2 + 40;
+            v += if (sx / 16 + sy / 16) % 2 == 0 { 30 } else { 0 };
+            let (bx, by) = ((20 + 5 * n) % w, (10 + 3 * n) % h);
+            if x >= bx && x < bx + 24 && y >= by && y < by + 20 {
+                v = 220 - ((x - bx) * 4) as i32;
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            put(v + (seed >> 24) as i32 % 5 - 2);
+        }
+    }
+    for k in 0..2 {
+        for y in 0..h.div_ceil(2) {
+            for x in 0..w.div_ceil(2) {
+                put(if k == 0 { 96 + ((x + n) % 64) as i32 } else { 104 + ((y + 2 * n) % 48) as i32 });
+            }
+        }
+    }
+    let mut f = VideoFrame::from_packed_bytes(format, w, h, &out).unwrap();
+    f.pts = Some(n as i64);
+    f.time_base = Rational::new(1, 25);
+    f
+}
+
+fn config(format: PixelFormat, w: usize, h: usize, options: &[(&str, &str)]) -> EncoderConfig {
+    let mut p = CodecParameters::video(CodecId::Hevc, w, h, format);
+    p.frame_rate = Rational::new(25, 1);
+    let mut c = EncoderConfig::new(p, Rational::new(1, 25));
+    for (k, v) in options {
+        c.options.set(*k, *v);
+    }
+    c
+}
+
+struct Clip {
+    source: Vec<VideoFrame>,
+    packets: Vec<Packet>,
+    extradata: Vec<u8>,
+}
+
+fn encode(format: PixelFormat, (w, h): (usize, usize), frames: usize, options: &[(&str, &str)]) -> Clip {
+    encode_with(&config(format, w, h, options), frames)
+}
+
+fn encode_with(c: &EncoderConfig, frames: usize) -> Clip {
+    let (format, w, h) = (c.params.pix_fmt.unwrap(), c.params.width, c.params.height);
+    let mut e = fffmpeg_hevcenc::make_encoder(c).unwrap();
+    let mut clip = Clip { source: Vec::new(), packets: Vec::new(), extradata: e.params().extradata.clone() };
+    for n in 0..=frames {
+        if n < frames {
+            let f = picture(format, w, h, n);
+            e.send_frame(&Frame::Video(f.clone())).unwrap();
+            clip.source.push(f);
+        } else {
+            e.flush().unwrap();
+        }
+        loop {
+            match e.receive_packet() {
+                Ok(p) => clip.packets.push(p),
+                Err(Error::Again | Error::Eof) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    clip
+}
+
+fn decode(clip: &Clip) -> Vec<VideoFrame> {
+    let mut o = Options::new();
+    o.set("threads", "2");
+    let first = &clip.source[0];
+    let mut p = CodecParameters::video(CodecId::Hevc, first.width, first.height, first.format);
+    p.extradata = clip.extradata.clone();
+    let mut d = fffmpeg_hevc::make_decoder(&p, &o).unwrap();
+    let mut out = Vec::new();
+    for p in clip.packets.iter().map(Some).chain([None]) {
+        match p {
+            Some(p) => d.send_packet(p).unwrap(),
+            None => d.flush().unwrap(),
+        }
+        while let Ok(Frame::Video(f)) = d.receive_frame() {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// PSNR over all planes and pictures, on the scale of the samples' bytes.
+fn psnr(a: &[VideoFrame], b: &[VideoFrame]) -> f64 {
+    let (mut sum, mut n) = (0f64, 0usize);
+    for (a, b) in a.iter().zip(b) {
+        assert_eq!((a.width, a.height, a.format), (b.width, b.height, b.format));
+        let (a, b) = (a.to_packed_bytes(), b.to_packed_bytes());
+        sum += a.iter().zip(&b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+        n += a.len();
+    }
+    10.0 * (255.0f64.powi(2) * n as f64 / sum.max(1e-9)).log10()
+}
+
+const YUV: PixelFormat = PixelFormat::Yuv420p;
+const DEEP: PixelFormat = PixelFormat::Yuv420p10le;
+
+fn bytes(c: &Clip) -> usize {
+    c.packets.iter().map(|p| p.data.len()).sum()
+}
+/// The types of the NAL units of a packet with start codes.
+fn units(data: &[u8]) -> Vec<u8> {
+    (0..data.len().saturating_sub(4)).filter(|i| data[*i..][..4] == [0, 0, 0, 1]).map(|i| data[i + 4] >> 1).collect()
+}
+
+/// Every picture comes once, in an order that can be decoded.
+fn check_order(c: &Clip) {
+    let mut pts: Vec<i64> = c.packets.iter().map(|p| p.pts.unwrap()).collect();
+    pts.sort();
+    assert_eq!(pts, (0..c.source.len() as i64).collect::<Vec<_>>());
+    assert!(c.packets.windows(2).all(|p| p[0].dts < p[1].dts));
+    assert!(c.packets.iter().all(|p| p.dts <= p.pts && p.duration == 1));
+    assert!(c.packets[0].key);
+}
+
+#[test]
+fn quality_and_order() {
+    for (format, size) in [(YUV, (176, 144)), (DEEP, (160, 96))] {
+        let c = encode(format, size, 40, &[("crf", "24")]);
+        check_order(&c);
+        let out = decode(&c);
+        assert_eq!(out.len(), 40);
+        let least = if format == YUV { 33.0 } else { 20.0 };
+        assert!(psnr(&c.source, &out) > least, "{}", psnr(&c.source, &out));
+        // parameter sets in front of the first picture, which is an IDR picture
+        assert_eq!(units(&c.packets[0].data), [32, 33, 34, 20]);
+        assert!(c.extradata.is_empty());
+    }
+}
+
+#[test]
+fn any_size() {
+    for size in [(1, 1), (2, 2), (8, 8), (9, 7), (16, 130), (65, 64), (66, 18)] {
+        for preset in ["0", "5"] {
+            let c = encode(YUV, size, 5, &[("preset", preset), ("crf", "20")]);
+            check_order(&c);
+            let out = decode(&c);
+            assert_eq!(out.len(), 5, "{size:?}");
+            let (w, h) = (out[0].width, out[0].height);
+            // (the conformance window counts in chroma samples)
+            assert!(w.abs_diff(size.0) <= 1 && h.abs_diff(size.1) <= 1, "{size:?}: {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn headers_for_containers() {
+    let mut cfg = config(YUV, 96, 80, &[("crf", "30")]);
+    cfg.global_header = true;
+    let c = encode_with(&cfg, 12);
+    assert_eq!((c.extradata[0], c.extradata[1] & 31, c.extradata[21] & 3), (1, 1, 3));
+    for p in &c.packets {
+        // sizes instead of start codes, and no parameter sets
+        let mut rest = &p.data[..];
+        while !rest.is_empty() {
+            let n = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            assert!(rest[4] >> 1 < 32);
+            rest = &rest[4 + n..];
+        }
+    }
+    assert_eq!(decode(&c).len(), 12);
+}
+
+#[test]
+fn key_pictures() {
+    let keys = |o: &[(&str, &str)]| -> Vec<(i64, u8)> {
+        let c = encode(YUV, (64, 64), 50, o);
+        check_order(&c);
+        assert_eq!(decode(&c).len(), 50);
+        let of = |p: &Packet| (p.pts.unwrap(), *units(&p.data).last().unwrap());
+        c.packets.iter().filter(|p| p.key).map(of).collect()
+    };
+    assert_eq!(keys(&[("g", "20"), ("sc_threshold", "0")]).iter().map(|k| k.0).collect::<Vec<_>>(), [0, 20, 40]);
+    // (an open group begins with a CRA picture)
+    assert_eq!(keys(&[("g", "20")])[1].1, 21);
+    assert_eq!(keys(&[("g", "20"), ("flags", "+cgop")])[1].1, 20);
+    assert_eq!(keys(&[("force_key_frames", "0.52,1")]), [(0, 20), (13, 20), (25, 20)]);
+    assert_eq!(keys(&[("g", "1")]).len(), 50);
+}
+
+#[test]
+fn messages() {
+    let c = encode(
+        YUV,
+        (64, 64),
+        3,
+        &[(
+            "x265-params",
+            "aud=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+        )],
+    );
+    assert_eq!(units(&c.packets[0].data), [35, 32, 33, 34, 39, 39, 20]);
+    assert!(units(&c.packets[1].data)[0] == 35);
+    assert_eq!(decode(&c).len(), 3);
+}
+
+#[test]
+fn rates() {
+    let size = (320, 192);
+    let c = encode(YUV, size, 100, &[("b", "300k")]);
+    let rate = bytes(&c) as f64 * 8.0 / 4.0;
+    assert!((rate / 3e5 - 1.0).abs() < 0.15, "{rate}");
+    // a constant rate is filled up, and the buffer of a decoder neither runs dry nor over
+    let c = encode(YUV, size, 100, &[("x265-params", "bitrate=400:vbv-maxrate=400:vbv-bufsize=400:strict-cbr=1")]);
+    let mut fill = 0.9 * 4e5;
+    for (i, p) in c.packets.iter().enumerate() {
+        fill -= p.data.len() as f64 * 8.0;
+        assert!(fill >= 0.0, "picture {i}: {fill}");
+        fill += 4e5 / 25.0;
+        assert!(fill < 4e5 + 100.0, "picture {i}: {fill}");
+    }
+    assert_eq!(decode(&c).len(), 100);
+}
+
+#[test]
+fn two_passes() {
+    let file = std::env::temp_dir().join(format!("libfffh265-{}.log", std::process::id()));
+    let stats = file.to_str().unwrap();
+    let pass = |n: &str| encode(YUV, (320, 192), 100, &[("b", "300k"), ("pass", n), ("stats", stats)]);
+    pass("1");
+    let c = pass("2");
+    let rate = bytes(&c) as f64 * 8.0 / 4.0;
+    std::fs::write(&file, "nonsense").unwrap();
+    let broken =
+        fffmpeg_hevcenc::make_encoder(&config(YUV, 320, 192, &[("b", "300k"), ("pass", "2"), ("stats", stats)]));
+    std::fs::remove_file(&file).unwrap();
+    assert!(matches!(broken, Err(Error::InvalidData(_))));
+    assert!((rate / 3e5 - 1.0).abs() < 0.08, "{rate}");
+    assert_eq!(decode(&c).len(), 100);
+}
+
+/// Bit for bit what ffmpeg decodes, where there is one.
+#[test]
+fn ffmpeg_agrees() {
+    for (format, name) in [(YUV, "yuv420p"), (DEEP, "yuv420p10le")] {
+        for o in [
+            "preset=0",
+            "preset=3:tune=grain",
+            "preset=5",
+            "preset=8",
+            "qp=12",
+            "g=10:bf=3",
+            "x265-params=ctu=16:qg-size=8",
+        ] {
+            let options: Vec<(&str, &str)> = match o.strip_prefix("x265-params=") {
+                Some(p) => vec![("x265-params", p)],
+                None => o.split(':').map(|o| o.split_once('=').unwrap()).collect(),
+            };
+            let c = encode(format, (176, 100), 24, &options);
+            let file = std::env::temp_dir().join(format!("libfffh265-{}.hevc", std::process::id()));
+            std::fs::write(&file, c.packets.iter().flat_map(|p| p.data.clone()).collect::<Vec<u8>>()).unwrap();
+            let run = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&file)
+                .args(["-f", "rawvideo", "-pix_fmt", name, "-"])
+                .output();
+            std::fs::remove_file(&file).unwrap();
+            let Ok(run) = run else { return };
+            let ours: Vec<u8> = decode(&c).iter().flat_map(|f| f.to_packed_bytes()).collect();
+            assert!(run.stderr.is_empty() && run.stdout == ours, "{name} {o}");
+        }
+    }
+}

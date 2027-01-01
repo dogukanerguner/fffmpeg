@@ -233,7 +233,7 @@ pub fn residual<C: Coder>(
             }
         }
     }
-    let mut coded = [0u8; 9];
+    let mut coded = [0u16; 9];
     let mut state = 1usize;
     for i in (0..=last).rev() {
         if i < last {
