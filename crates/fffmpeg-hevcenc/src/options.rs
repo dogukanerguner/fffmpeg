@@ -104,7 +104,7 @@ const NO_EFFECT: &str = " allow-non-conformance analysis-load analysis-load-reus
     fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hash hrd hdr-opt hdr10-opt hevc-aq \
     high-tier hist-scenecut hist-threshold hme hme-range hme-search idr-recovery-sei info intra-refresh interlace \
     lambda-file limit-modes limit-refs limit-sao limit-tu log log-file log-file-level log-level log2-max-poc-lsb \
-    lookahead-slices lookahead-threads lowpass-dct max-ausize-factor mcstf me max-luma min-luma \
+    lookahead-slices lookahead-threads lowpass-dct max-ausize-factor me max-luma min-luma \
     multi-pass-opt-analysis multi-pass-opt-distortion multi-pass-opt-rps nr-inter nr-intra opt-cu-delta-qp \
     opt-qp-pps opt-ref-list-length-pps overscan pic-struct pme pmode pools psnr qblur cplxblur \
     qp-adaptation-range qpstep radl rc-grain rd rd-refine rdoq rdoq-level rdpenalty refine-analysis-type \
@@ -496,7 +496,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
             // (every picture as good as the next: grain that comes and goes is seen)
             (psy, s.sao) = (Some(4.0), false);
             (g.ip, g.pb, p.tree) = (1.1, 1.0, false);
-            p.aq = false;
+            (p.aq, p.steady) = (false, [0.0; 3]);
         }
         Some("fastdecode" | "fast-decode") => (s.deblock, s.sao, p.weights) = (false, false, false),
         Some("zerolatency" | "zero-latency") => zero_latency = true,
@@ -723,6 +723,7 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "aq-mode" => v.set(&mut g.aq_mode, |n| n.clamp(0.0, 100.0) as u32),
         "aq-strength" => v.set(&mut p.aq_strength, |n| n as f32),
         "cutree" => p.tree = truth(),
+        "mcstf" => p.steady = if truth() { [1.0, 0.0, 0.0] } else { [0.0; 3] },
         "qg-size" => v.set(&mut g.qg, |n| Some(n as u32)),
         "cbqpoffs" => v.set(&mut s.chroma_qp[0], |n| n as i8),
         "crqpoffs" => v.set(&mut s.chroma_qp[1], |n| n as i8),
