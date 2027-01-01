@@ -731,14 +731,15 @@ Apple M5. Bits at equal quality (BD-rate; PSNR is that of the three planes as (6
 
 | Clip | bits, PSNR | bits, SSIM | bits, U / V alone | processor time |
 |---|---|---|---|---|
-| crowd | −19.1 % | −22.3 % | −21 / −20 % | 0.90× |
-| rush hour | −16.1 % | −23.2 % | −20 / −21 % | 1.06× |
-| ducks | −35.4 % | −34.0 % | −41 / −37 % | 0.86× |
-| four people | −20.8 % | −19.1 % | −24 / −23 % | 0.67× |
-| motion graphics | −31.7 % | −36.4 % | −28 / −33 % | 0.79× |
-| mean | **−24.6 %** | **−27.0 %** | −27 / −27 % | **0.85×** |
+| crowd | −20.6 % | −23.5 % | −23 / −22 % | 0.92× |
+| rush hour | −16.7 % | −24.0 % | −20 / −22 % | 1.23× |
+| ducks | −35.8 % | −34.5 % | −41 / −37 % | 0.92× |
+| four people | −21.7 % | −20.0 % | −25 / −23 % | 0.65× |
+| motion graphics | −32.8 % | −37.9 % | −29 / −34 % | 0.76× |
+| mean | **−25.5 %** | **−28.0 %** | −27 / −27 % | **0.89×** |
 
-Six clips that the encoder was not tuned on: −19.6 % and −22.3 % on average, the worst −6.4 % and −7.6 %. At `-cpu-used 4`, both encoders: −25.6 % and −28.0 %. That is one pass of libvpx, as the command has it;
+Six clips that the encoder was not tuned on: −20.5 % and −23.2 % on average, the worst −6.7 % and −7.8 %. Drawn graphics gain nothing: a title with turning shapes +2.5 % and −1.7 %,
+`testsrc2` +3.7 % and +12.8 %. At `-cpu-used 4`, both encoders: −25.6 % and −28.0 %. That is one pass of libvpx, as the command has it;
 against its two passes the mean is −13.4 % and −10.2 %, and the motion graphics clip needs 3 % more bits by SSIM.
 
 With `-auto-alt-ref 0` no picture is coded ahead of its time, and the gain is smaller: −9.1 % and −9.9 % on the five clips, in about the same processor time.
