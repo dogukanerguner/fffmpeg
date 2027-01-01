@@ -13,6 +13,8 @@ pub struct Scratch<P> {
     pub blocks: Box<[dsp::Block; 2]>,
     /// Vectors that were found for whole units, by depth, list and reference.
     found: [[[Mv; 16]; 2]; 4],
+    /// The best reference of whole units, by depth and list.
+    taken: [[u8; 2]; 4],
     /// A block of luma, and what the second of two predictions should be.
     block: Box<[P]>,
     target: Box<[P]>,
@@ -21,7 +23,13 @@ pub struct Scratch<P> {
 impl<P: Px> Scratch<P> {
     pub fn new() -> Scratch<P> {
         let some = || vec![P::default(); STRIDE * STRIDE + 64].into();
-        Scratch { blocks: Box::new([dsp::NO_BLOCK; 2]), found: Default::default(), block: some(), target: some() }
+        Scratch {
+            blocks: Box::new([dsp::NO_BLOCK; 2]),
+            found: Default::default(),
+            taken: [[0; 2]; 4],
+            block: some(),
+            target: some(),
+        }
     }
 
     pub fn restart(&mut self) {
@@ -78,10 +86,26 @@ impl<P: Px> Searcher<'_, P> {
         };
         let mut best: [Option<Found>; 2] = [None; 2];
         let mut predicted = [[[Mv::default(); 2]; 16]; 2];
+        let whole = pb.w == pb.cs && pb.h == pb.cs;
+        // vectors in whole samples first
+        let mut rough = [[None; 16]; 2];
         for l in 0..1 + s.lists.b as usize {
             for r in 0..s.lists.count[l] {
+                // (parts take the references of the whole)
+                if !whole && s.effort.same_refs && self.motion.taken[depth][l] as usize != r {
+                    continue;
+                }
                 predicted[l][r] = s.lists.predict(&s.info.motion, pb, l, r);
                 let p = &predicted[l][r];
+                // the same picture in the other list
+                let twin = (0..s.lists.count[0]).find(|i| l == 1 && s.lists.refs[0][*i] == s.lists.refs[1][r]);
+                if let Some(f) = twin.and_then(|i| rough[0][i]) {
+                    let f: Found = f;
+                    let (bits, which) = vector_bits(f.mv, p);
+                    let more = bits + reference(l, r) - f.bits + lists(l) - lists(0);
+                    rough[l][r] = Some(Found { bits: bits + reference(l, r), which, idx: r, cost: f.cost + more, ..f });
+                    continue;
+                }
                 let mut starts = [Mv::default(); 12];
                 let mut n = 1;
                 let mut add = |mv: Mv| {
@@ -112,12 +136,42 @@ impl<P: Px> Searcher<'_, P> {
                 let mut f = self.uni(pb, l, r, p, &starts[..n]);
                 f.bits += reference(l, r);
                 f.cost += reference(l, r) + lists(l);
-                if pb.w == pb.cs && pb.h == pb.cs {
-                    self.motion.found[depth][l][r] = f.mv;
+                rough[l][r] = Some(f);
+            }
+        }
+        // then finer ones, for what may be the best
+        let mut fine: [[Option<Found>; 16]; 2] = [[None; 16]; 2];
+        for l in 0..1 + s.lists.b as usize {
+            let least = rough[l].iter().flatten().map(|f| f.cost).fold(f64::MAX, f64::min);
+            for r in 0..s.lists.count[l] {
+                let Some(mut f) = rough[l][r] else { continue };
+                if f.cost > least * s.effort.finer_refs {
+                    continue;
                 }
+                let p = predicted[l][r];
+                let other = f.bits - vector_bits(f.mv, &p).0;
+                let twin = (0..s.lists.count[0]).find(|i| l == 1 && s.lists.refs[0][*i] == s.lists.refs[1][r]);
+                if let Some(t) = twin.and_then(|i| fine[0][i]) {
+                    let (bits, which) = vector_bits(t.mv, &p);
+                    (f.mv, f.which, f.bits) = (t.mv, which, bits + other);
+                    f.cost = t.cost - t.bits - lists(0) + f.bits + lists(l);
+                } else {
+                    let (mv, cost) = self.refine(pb, l, r, f.mv, &p, None);
+                    let (bits, which) = vector_bits(mv, &p);
+                    f = Found { mv, which, bits: bits + other, cost: cost + other + lists(l), idx: r };
+                }
+                fine[l][r] = Some(f);
                 if best[l].is_none_or(|b| f.cost < b.cost) {
                     best[l] = Some(f);
                 }
+            }
+            if whole {
+                for r in 0..s.lists.count[l] {
+                    if let Some(f) = fine[l][r].or(rough[l][r]) {
+                        self.motion.found[depth][l][r] = f.mv;
+                    }
+                }
+                self.motion.taken[depth][l] = best[l].map_or(0, |b| b.idx as u8);
             }
         }
         let flag = price(MERGE_FLAG, false);
@@ -147,7 +201,7 @@ impl<P: Px> Searcher<'_, P> {
         (winner.0, winner.1 + flag)
     }
 
-    /// Searches one reference.
+    /// Searches one reference in whole samples.
     fn uni(&mut self, pb: &Pb, l: usize, r: usize, predicted: &[Mv; 2], starts: &[Mv]) -> Found {
         let s = self.shot;
         let plane = &s.refs[l][r].planes.planes[0];
@@ -209,13 +263,9 @@ impl<P: Px> Searcher<'_, P> {
         let (x, y) = (best.1, best.2);
         four([(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)], &mut best);
         four([(x - 1, y - 1), (x + 1, y - 1), (x - 1, y + 1), (x + 1, y + 1)], &mut best);
-        let weight = s.refs[l][r].weight.is_some();
-        let _ = weight;
-        // parts of samples, by the transformed difference
-        let whole = Mv::new(best.1 * 4, best.2 * 4);
-        let (mv, cost) = self.refine(pb, l, r, whole, predicted, None);
+        let mv = Mv::new(best.1 * 4, best.2 * 4);
         let (bits, which) = vector_bits(mv, predicted);
-        Found { mv, which, bits, cost, idx: r }
+        Found { mv, which, bits, cost: best.0, idx: r }
     }
 
     /// Looks around a vector in halves, then in quarters. `target`: what to look for in place of the

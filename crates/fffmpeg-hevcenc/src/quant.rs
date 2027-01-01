@@ -152,15 +152,16 @@ impl Run {
     }
 }
 
-/// Levels by rate and distortion. `c`: the coefficients; returns how many levels are not 0.
-pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32) -> u32 {
+/// Levels by rate and distortion. `c`: the coefficients. Returns how many levels are not 0, and what the
+/// block costs in bits with what its errors are worth, against one without levels.
+pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32) -> (u32, f32) {
     let n = 1usize << b.log2;
     let (c, levels) = (&c[..n * n], &mut levels[..n * n]);
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);
     // the nearest levels, which are the largest to be looked at
     let count = dsp::quantise(c, levels, dsp::QUANT_SCALE[b.qp as usize % 6], 1 << (shift - 1), shift);
     if count == 0 {
-        return 0;
+        return (0, 0.0);
     }
     let to_steps = 1.0 / b.step();
     let weight = b.weight(lambda);
@@ -305,7 +306,7 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     }
     let Some((end, k)) = end else {
         levels.fill(0);
-        return 0;
+        return (0, 0.0);
     };
     for i in end..=last {
         for q in if i == end { k + 1 } else { 0 }..16 {
@@ -314,14 +315,15 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         }
     }
     if b.hide {
-        hide_signs(c, levels, b, lambda, Some(prices));
+        best += hide_signs(c, levels, b, lambda, Some(prices));
     }
-    dsp_count(levels)
+    (dsp_count(levels), best)
 }
 
 /// Makes the sum of the levels of each block of 4x4 tell the sign of its first one, where that is hidden
-/// (7.4.9.11): one level of it is changed where that costs least.
-fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Option<&Prices>) {
+/// (7.4.9.11): one level of it is changed where that costs least. Returns what it costs, less the bits of the
+/// signs.
+fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Option<&Prices>) -> f32 {
     let n = 1usize << b.log2;
     let blocks = &SCANS.blocks[b.scan][b.log2 as usize - 2];
     let inside = &SCANS.inside[b.scan];
@@ -333,6 +335,7 @@ fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Opt
         (p.significant[at][1] - p.significant[at][0] + 1.0 + g[0], g[1] - g[0] + 0.5)
     });
     let mut behind = false;
+    let mut total = 0.0;
     for i in (0..n * n / 16).rev() {
         let at = blocks[i].1 as usize * 4 * n + blocks[i].0 as usize * 4;
         let place = |k: usize| at + (inside[k] as usize >> 2) * n + (inside[k] as usize & 3);
@@ -349,7 +352,11 @@ fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Opt
         let (low, high) = (mask.trailing_zeros(), 31 - mask.leading_zeros());
         let top = if behind { 15 } else { high };
         behind = true;
-        if high - low <= 3 || (levels[place(low as usize)] < 0) as u32 == sum & 1 {
+        if high - low <= 3 {
+            continue;
+        }
+        total -= 1.0;
+        if (levels[place(low as usize)] < 0) as u32 == sum & 1 {
             continue;
         }
         let mut best = (f32::MAX, 0, 0i16);
@@ -394,6 +401,8 @@ fn hide_signs(c: &[i16], levels: &mut [i16], b: &Block, lambda: f32, prices: Opt
         // (raising or lowering the largest is always possible)
         if best.0 < f32::MAX {
             levels[best.1] = best.2;
+            total += best.0;
         }
     }
+    total
 }
