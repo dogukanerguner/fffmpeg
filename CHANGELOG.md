@@ -14,6 +14,9 @@
   Camera clips: within 0.5 % by PSNR, 0.1 to 0.7 % better by SSIM (12 clips of four scenes). Processor instructions: within 2 % in the mean.
   Noise no longer starts a new scene (a film with grain had 8 intra pictures in 120, now 2, as from libx264); faint texture that stays on screen, such as paper, gets finer quantisers;
   the dither of gradients no finer ones than it is worth; `veryfast` and `faster` weigh the coefficients of noise. Streams differ from those of 1.2.0 from `superfast` on. What remains: [command line](docs/COMMAND-LINE.md).
+- **libfffh264 on soft gradients that move**: errors of one level no longer add up from picture to picture. Five new gradient clips needed 30 % more bits than libx264 with `medium` by PSNR and now need 15 % fewer
+  (SSIM: 23 % more, now 18 % fewer); with `slow` it was 24 % more and is 12 % fewer. Gradients that turn around a centre can still need more (one clip: 18 % by PSNR, 21 % by SSIM).
+- libfffh264: a **hard edge** three samples in front of an intra macroblock in a P or B picture lost up to 55 levels to the deblocking filter, in every picture of a still. Colour bars with a counter: 27 % fewer bits than libx264 at equal PSNR with `medium` (CRF 17–32), where it was 4 % fewer.
 
 ## 1.2.0 — 2026-12-31
 

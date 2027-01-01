@@ -586,7 +586,15 @@ These are the defaults of both, which in libx264 give up some PSNR and SSIM for 
 | clips that need over 5 % more by SSIM | 5 | 8 | 3 | 3 |
 
 At the same CRF the files are smaller than libx264's (17 % with `faster`, 24 of the clips) and the PSNR 0.5 dB and the SSIM a little lower; a CRF about one lower gives the same quality. The weak spots: large black and white cells
-that stand still between changes (43 to 82 % more bits, though with little loss in either), some fast gradients with `medium` (up to 15 %), and one cartoon with `veryfast` (20 %).
+that stand still between changes (43 to 82 % more bits, though with little loss in either), and one cartoon with `veryfast` (20 %).
+
+The table is from before the change for soft gradients that move. That was measured with clips of its own (720p gradients, CRF 15–31, against libx264, PSNR / SSIM):
+
+| | `medium` before | `medium` | `slow` before | `slow` |
+|---|---|---|---|---|
+| 5 gradients coded once, after the last change | +30 / +23 % | −15 / −18 % | +24 / +18 % | −12 / −15 % |
+| the worst by each measure | +43 / +36 % | −9 / −6 % | +44 / +30 % | −3 / −9 % |
+| a circular gradient used while tuning | +98 / +83 % | +18 / +21 % | +91 / +78 % | +17 / +20 % |
 
 From `superfast` on, single clips range from −27 % to +7 % (PSNR), with `medium` from −21 % to +1 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
 quantiser):
