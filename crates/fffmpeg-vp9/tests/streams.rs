@@ -37,15 +37,21 @@ fn stream(name: &str) -> (CodecParameters, Vec<Packet>) {
     packets(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.webm")))
 }
 
-/// All frames, and how many packets were refused.
+/// All frames, and how many errors there were.
 fn decode(params: &CodecParameters, packets: &[Packet], threads: &str) -> (Vec<VideoFrame>, usize) {
+    let (frames, errors) = decode_all(params, packets, threads);
+    (frames, errors.len())
+}
+
+/// All frames, and the errors.
+fn decode_all(params: &CodecParameters, packets: &[Packet], threads: &str) -> (Vec<VideoFrame>, Vec<String>) {
     let mut o = Options::new();
     o.set("threads", threads);
     let mut d: Box<dyn Decoder> = fffmpeg_vp9::make_library_decoder(params, &o).unwrap();
-    let (mut frames, mut errors) = (Vec::new(), 0);
+    let (mut frames, mut errors) = (Vec::new(), Vec::new());
     for p in packets.iter().map(Some).chain([None]) {
         match p {
-            Some(p) => errors += d.send_packet(p).is_err() as usize,
+            Some(p) => errors.extend(d.send_packet(p).err().map(|e| e.to_string())),
             None => d.flush().unwrap(),
         }
         loop {
@@ -53,7 +59,7 @@ fn decode(params: &CodecParameters, packets: &[Packet], threads: &str) -> (Vec<V
                 Ok(Frame::Video(f)) => frames.push(f),
                 Ok(_) => {}
                 Err(Error::Again | Error::Eof) => break,
-                Err(_) => errors += 1,
+                Err(e) => errors.push(e.to_string()),
             }
         }
     }
@@ -113,6 +119,44 @@ fn damaged_streams() {
         }
     }
     assert!(errors > 100);
+}
+
+/// A tile that ends too early gives a picture, from zeros, and one error, by any number of threads.
+#[test]
+fn tiles_that_end_too_early() {
+    const SAID: &str = "invalid data: vp9: a tile ends too early";
+    let bytes = |v: &[VideoFrame]| v.iter().map(|f| f.to_packed_bytes()).collect::<Vec<_>>();
+    for name in ["segments444", "size-34x34", "tiles"] {
+        let (params, good) = stream(name);
+        let cut = |p: &mut Packet| p.data.truncate(p.data.len() - p.data.len() / 3);
+        let whole = bytes(&decode(&params, &good, "1").0);
+        // the last one only, and many: those behind them go wrong as well, as the probabilities are others
+        let (mut last, mut many) = (good.clone(), good.clone());
+        last.last_mut().into_iter().for_each(cut);
+        many.iter_mut().skip(1).step_by(2).for_each(cut);
+        let n = good.len() - 1;
+        let mut before = None;
+        for threads in ["1", "2", "4", "10"] {
+            let (frames, errors) = decode_all(&params, &last, threads);
+            let frames = bytes(&frames);
+            assert_eq!(errors, [SAID], "{name}, {threads} threads");
+            assert_eq!(frames.len(), n + 1, "{name}, {threads} threads");
+            assert!(frames[..n] == whole[..n] && frames[n] != whole[n], "{name}, {threads} threads");
+            let (others, errors) = decode_all(&params, &many, threads);
+            assert!(others.len() == n + 1 && errors.len() >= n / 2, "{name}, {threads} threads: {errors:?}");
+            assert!(errors.iter().all(|e| e == SAID), "{name}, {threads} threads: {errors:?}");
+            let all = (frames, bytes(&others), errors);
+            assert!(*before.get_or_insert(all.clone()) == all, "{name}, {threads} threads");
+        }
+    }
+    // the same for the picture with the alpha
+    let (params, mut bad) = stream("alpha");
+    let alpha = bad[0].alpha.as_mut().expect("alpha");
+    alpha.truncate(alpha.len() - alpha.len() / 3);
+    for threads in ["1", "4"] {
+        let (frames, errors) = decode_all(&params, &bad, threads);
+        assert_eq!((frames.len(), errors), (5, vec![SAID.to_string()]), "{threads}");
+    }
 }
 
 /// A frame comes out as soon as it is done: with one thread at once, with several without another packet.

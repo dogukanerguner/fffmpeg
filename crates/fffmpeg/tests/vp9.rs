@@ -108,6 +108,47 @@ fn ten_bits_passes_and_options() {
     assert!((30_000..60_000).contains(&size), "{size} bytes for 1.2 seconds of 300 kb/s");
 }
 
+/// A tile that ends too early, in the last picture: ffmpeg refuses it, we show it, and both say so and end with
+/// the same status under `-xerror`, with any number of threads.
+#[test]
+fn a_tile_that_ends_too_early() {
+    let Some(d) = setup("short", "yuv420p") else { return };
+    // (without hidden pictures: one frame a packet)
+    encode(&d, &["-pix_fmt", "yuv420p", "-an", "-auto-alt-ref", "0"], "a.ivf");
+    let mut data = std::fs::read(d.join("a.ivf")).unwrap();
+    let size = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 32;
+    while at + 12 + size(at) < data.len() {
+        at += 12 + size(at);
+    }
+    // (where the last row of superblocks has begun, ffmpeg says nothing)
+    let left = size(at) / 8;
+    data.truncate(at + 12 + left);
+    data[at..at + 4].copy_from_slice(&(left as u32).to_le_bytes());
+    std::fs::write(d.join("short.ivf"), data).unwrap();
+    let decode = |bin: &str, threads: &str, options: &[&str]| {
+        let args = ["-threads", threads, "-i", "short.ivf", "-f", "framemd5", "-"];
+        let o = Command::new(bin).current_dir(&d).args(["-v", "error"]).args(options).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let pictures: Vec<String> = text.lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+        (o.status.code(), pictures, String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    const REFUSED: &str = "Error submitting packet to decoder: Invalid data found when processing input";
+    let theirs = decode("ffmpeg", "1", &[]);
+    assert!(theirs.0 == Some(0) && theirs.1.len() == 29 && theirs.2.contains(REFUSED), "{theirs:?}");
+    assert_eq!(decode("ffmpeg", "1", &["-xerror"]).0, Some(183));
+    let one = decode(FFFMPEG, "1", &[]).1;
+    assert!(one.len() == 30 && one[..29] == theirs.1, "{one:?}");
+    for threads in ["1", "2", "4", "10"] {
+        let (code, pictures, said) = decode(FFFMPEG, threads, &[]);
+        assert!(code == Some(0) && pictures == one, "{threads} threads: {code:?}");
+        let count = |what: &str| said.matches(what).count();
+        assert_eq!((count("vp9: a tile ends too early"), count(REFUSED)), (1, 1), "{threads} threads: {said}");
+        let (code, _, said) = decode(FFFMPEG, threads, &["-xerror"]);
+        assert!(code == Some(183) && said.contains("a tile ends too early"), "{threads} threads: {code:?} {said}");
+    }
+}
+
 #[test]
 fn exit_status_of_wrong_values() {
     // ERANGE where a number is out of its range, EINVAL for what is no value at all

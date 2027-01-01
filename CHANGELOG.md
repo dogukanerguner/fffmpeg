@@ -6,6 +6,7 @@
   cores of an Apple M5 and 0.48 to 0.70 times its processor time with one thread. Against ffmpeg that is 0.61 to 0.95 times the elapsed time and, with one thread, 0.97 to 1.08 times the processor time.
   The pictures do not depend on the number of threads, nor do those of damaged files.
 - `-xerror` also stops at errors that a decoder reports with a later packet.
+- A VP9 picture with a tile that ends too early is still shown, but is now a decoding error.
 
 ## 1.4.0 — 2027-01-01
 
