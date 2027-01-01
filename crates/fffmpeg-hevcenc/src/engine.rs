@@ -1,5 +1,5 @@
 //! Pictures in, packets out: the order of coding, the references that are kept, and the headers.
-use crate::bits::{append, nal};
+use crate::bits::{append, filler, nal};
 use crate::dsp::Px;
 use crate::frame::{code, Picture, Tune, Workshop};
 use crate::headers::{Slice, SliceType, Stream, Weights};
@@ -14,8 +14,14 @@ pub struct Config {
     pub stream: Stream,
     pub effort: Effort,
     pub tune: Tune,
-    /// Start codes, and parameter sets before every key picture; or sizes, and none of them.
+    /// Start codes, or sizes.
     pub annexb: bool,
+    /// Parameter sets before every key picture.
+    pub repeat: bool,
+    /// Access unit delimiters.
+    pub delimiters: bool,
+    /// NAL units to go before key pictures, behind the parameter sets.
+    pub messages: Vec<Vec<u8>>,
     /// Keep what decoders will have, for checks.
     pub keep_output: bool,
 }
@@ -29,6 +35,7 @@ pub struct Packet {
     pub coding: u64,
     pub key: bool,
     pub kind: Kind,
+    pub layer: u8,
     pub qp: f32,
     pub sse: [u64; 3],
 }
@@ -101,12 +108,17 @@ impl<P: Px> Engine<P> {
         out.display = plan.display;
         let coded = code(stream, &slice, plan, &src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
         let mut data = Vec::with_capacity(coded.unit.len() + 200);
-        if self.cfg.annexb && plan.kind.key() {
-            for s in stream.parameter_sets() {
-                append(&mut data, &s, true);
+        let annexb = self.cfg.annexb;
+        if self.cfg.delimiters {
+            append(&mut data, &crate::headers::delimiter(slice.kind), annexb);
+        }
+        if plan.kind.key() {
+            let sets = self.cfg.repeat.then(|| stream.parameter_sets());
+            for s in sets.iter().flatten().chain(&self.cfg.messages) {
+                append(&mut data, s, annexb);
             }
         }
-        append(&mut data, &coded.unit, self.cfg.annexb);
+        append(&mut data, &coded.unit, annexb);
         let out = Arc::new(out);
         self.kept.retain(|p| slice.kept.iter().any(|k| k.0 as i64 + plan.base == p.display));
         if plan.reference {
@@ -118,13 +130,18 @@ impl<P: Px> Engine<P> {
         if plan.kind.key() {
             self.last_key = plan.display;
         }
-        self.planner.done(Done { coding: plan.coding, bits: data.len() as u64 * 8, sse: coded.sse, qp: coded.qp });
+        let bits = data.len() as u64 * 8;
+        let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });
+        if fill > 0 {
+            append(&mut data, &filler(fill), annexb);
+        }
         self.out.push_back(Packet {
             data,
             display: plan.display,
             coding: plan.coding,
             key: plan.kind.key(),
             kind: plan.kind,
+            layer: plan.layer,
             qp: coded.qp,
             sse: coded.sse,
         });
@@ -343,7 +360,9 @@ impl<P: Px> Planner<P> for Fixed {
         self.state.ready.pop_front()
     }
 
-    fn done(&mut self, _: Done) {}
+    fn done(&mut self, _: Done) -> usize {
+        0
+    }
 
     fn limits(&self) -> crate::plan::Limits {
         let layers = self.group.ilog2() as usize;

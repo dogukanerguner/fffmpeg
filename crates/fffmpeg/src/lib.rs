@@ -188,6 +188,8 @@ fn build_registry() -> Registry {
     fffmpeg_h264enc::register(&mut reg);
     #[cfg(feature = "hevc")]
     fffmpeg_hevc::register(&mut reg);
+    #[cfg(feature = "hevcenc")]
+    fffmpeg_hevcenc::register(&mut reg);
     #[cfg(feature = "vp9")]
     fffmpeg_vp9::register(&mut reg);
     #[cfg(feature = "vp9enc")]

@@ -30,7 +30,7 @@ pub struct Params {
 
     pub rate: Rate,
     pub buffer: Option<Buffer>,
-    /// Limits of the quantiser.
+    /// Limits of the quantiser. Above 51 only the price of bits rises: levels become rarer.
     pub qmin: f32,
     pub qmax: f32,
     /// 1: constant quantiser, 0: constant size.
@@ -41,9 +41,16 @@ pub struct Params {
     /// Moves CRF so that it means what it does with x265.
     pub crf_offset: f32,
 
+    /// Fills up what a constant rate leaves unused.
+    pub filler: bool,
+    /// Pictures that are coded at the same time at the most; rate control does not know their sizes yet.
+    pub under_way: usize,
+
     /// Adaptive quantisation by what a block looks like.
     pub aq: bool,
     pub aq_strength: f32,
+    /// How much finer blocks of a gradient are at least, and more than that.
+    pub calm_qp: Option<[f32; 2]>,
     /// What is predicted from is quantised finer.
     pub tree: bool,
     pub tree_strength: f32,
@@ -62,6 +69,8 @@ pub struct Params {
     pub open_gop: bool,
     /// Pictures in a group at the most: B pictures in a row, and an anchor. 1 to 16.
     pub group: usize,
+    /// Pictures inside a group refer to each other.
+    pub pyramid: bool,
     /// Groups are shorter where that is better.
     pub adapt: bool,
     /// Weight of the cost of a B picture, and how much more a longer group may cost.
@@ -90,13 +99,16 @@ impl Params {
             rate: Rate::Crf(28.0),
             buffer: None,
             qmin: 0.0,
-            qmax: 51.0,
+            qmax: 69.0,
             qcomp: 0.6,
             intra_qp: -2.9,
             layer_qp: [1.5, 2.5, 3.5, 4.5],
-            crf_offset: 0.0,
+            crf_offset: 3.0,
+            filler: false,
+            under_way: 0,
             aq: true,
             aq_strength: 1.0,
+            calm_qp: Some([1.2, 0.0]),
             tree: true,
             tree_strength: 1.0,
             worth: [1.0; 5],
@@ -107,6 +119,7 @@ impl Params {
             scenecut: 40.0,
             open_gop: true,
             group: 8,
+            pyramid: true,
             adapt: true,
             mid_cost: 0.6,
             join_cost: 1.0,
@@ -115,6 +128,20 @@ impl Params {
             b_refs: [2, 2],
             pictures: 6,
             weights: true,
+        }
+    }
+
+    /// The defaults of a preset, 0 to 9.
+    pub fn preset(width: usize, height: usize, preset: usize) -> Params {
+        let n = preset.min(9);
+        Params {
+            preset: n,
+            lookahead: [8, 12, 20, 24, 28, 32, 40, 48, 60, 60][n],
+            sparse: n < 2,
+            adapt: n > 0,
+            refs: [1, 2, 2, 2, 3, 3, 4, 4, 4, 5][n],
+            b_refs: [[1, 1], [1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [2, 2], [3, 2], [3, 2]][n],
+            ..Params::new(width, height)
         }
     }
 

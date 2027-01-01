@@ -50,7 +50,7 @@ impl Kind {
 /// Offsets are on the scale of 8 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Weight {
-    /// log2 of the denominators of luma and chroma.
+    /// log2 of the denominators of luma and chroma: the same for all references of a picture.
     pub shift: [u8; 2],
     pub scale: [i16; 3],
     pub offset: [i16; 3],
@@ -142,7 +142,8 @@ pub trait Planner<P>: Send {
     /// of threads.
     fn needs(&self) -> Option<u64>;
     fn next(&mut self) -> Option<Plan>;
-    fn done(&mut self, done: Done);
+    /// A picture is finished, in coding order. Gives the bytes it has to be filled up with, for a constant rate.
+    fn done(&mut self, done: Done) -> usize;
     /// The most pictures that are kept at once, including the one being coded, and the most that go
     /// before one in coding order but follow it in display order: for the SPS, and for the decoding times.
     fn limits(&self) -> Limits;

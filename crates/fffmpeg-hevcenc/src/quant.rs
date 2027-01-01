@@ -212,7 +212,7 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         last -= 1;
     }
     let Work { block_cost, flags, costs, masks, nears } = work;
-    let mut coded = [0u8; 9];
+    let mut coded = [0u16; 9];
     let mut state = 1usize;
     for i in (0..=last).rev() {
         let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);

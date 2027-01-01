@@ -823,7 +823,9 @@ fn find_encoder(
 fn holds_back(encoder: &str, preset: Option<&str>) -> bool {
     match encoder {
         "h264_videotoolbox" | "hevc_videotoolbox" => true,
-        "libx264" | "libx265" | "libfffh264" => !matches!(preset, Some("ultrafast" | "superfast" | "0" | "1")),
+        "libx264" | "libx265" | "libfffh264" | "libfffh265" => {
+            !matches!(preset, Some("ultrafast" | "superfast" | "0" | "1"))
+        }
         "libsvtav1" => preset.is_none_or(|p| p.parse::<u32>().is_ok_and(|p| p <= 10)),
         _ => false,
     }
@@ -3997,7 +3999,14 @@ fn create_encoder(
     cfg.global_header = job.global_header;
     cfg.threads = job.threads;
     let make = job.desc.encoder.ok_or_else(|| Error::not_found("codec has no encoder"))?;
-    let open_err = |e: Error| Error::InvalidArgument(format!("could not open encoder '{}': {e}", job.desc.name));
+    let open_err = |e: Error| {
+        let text = format!("could not open encoder '{}': {e}", job.desc.name);
+        match e {
+            // (what x265 itself refuses has ffmpeg's status for invalid data)
+            Error::InvalidData(_) if job.desc.name == "libfffh265" => Error::InvalidData(text),
+            _ => Error::InvalidArgument(text),
+        }
+    };
     // `-chunks auto|N`: chunk-parallel encoding (video only).
     let chunks = cfg.options.remove("chunks");
     let chunk_workers = cfg.options.remove("chunk_workers").and_then(|v| v.parse().ok()).unwrap_or(0);

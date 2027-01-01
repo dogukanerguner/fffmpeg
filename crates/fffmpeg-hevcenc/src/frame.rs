@@ -1,6 +1,6 @@
 //! One picture: its blocks, the filters, and the slice.
 use crate::bits::nal_unit;
-use crate::cabac::{init_contexts, Coder, Contexts, Writer};
+use crate::cabac::{init_contexts, Coder, Contexts, Counter, Writer};
 use crate::code::Order;
 use crate::code::{Code, Grid, Info};
 use crate::dsp::Px;
@@ -9,6 +9,7 @@ use crate::headers::{Slice, SliceType, Stream};
 use crate::mvpred::{Lists, Past, MAX_REFS};
 use crate::pic::{Planes, BORDER};
 use crate::plan::Plan;
+use crate::rate::Watch;
 use crate::search::{Above, Effort, Searcher, Shot, Source};
 use crate::syntax::{settle_qp, tree_block, Sao, Tools};
 use std::sync::Arc;
@@ -210,7 +211,11 @@ pub fn code<P: Px>(
     let mut upper: Contexts = initial;
     let mut last_qp = slice.qp;
     let mut sum_qp = 0i64;
+    // where a picture must keep to a size, its rows are counted
+    let mut watch = plan.rows.clone().filter(|_| tools.adaptive_qp).map(Watch::new);
+    let (without, mut counter) = (Tools { sao: [false; 2], ..tools }, Counter::new(&initial));
     for row in 0..rows {
+        searcher.step = watch.as_mut().map_or(0, |w| w.next());
         let mut ctx = upper;
         searcher.last_qp = slice.qp;
         for col in 0..cols {
@@ -224,6 +229,16 @@ pub fn code<P: Px>(
         for i in row * cols..(row + 1) * cols {
             settle_qp(&tools, &out.info, &shop.codes[i], &mut last_qp, &mut shop.deltas[i]);
             sum_qp += shop.codes[i].cus.iter().map(|c| (c.qp as i64) << (2 * c.log2 as i64 - 6)).sum::<i64>();
+        }
+        if let Some(w) = &mut watch {
+            let mut bits = 0.0;
+            for i in row * cols..(row + 1) * cols {
+                counter.bits = 0;
+                let (x, y) = (i % cols * ctb, row * ctb);
+                tree_block(&mut counter, &without, &out.info, &shop.offsets, &shop.codes[i], &shop.deltas[i], x, y);
+                bits += crate::search::bits_of(&counter);
+            }
+            w.coded(bits);
         }
         if stream.deblock {
             filter.deblock(row, &shop.codes[row * cols..(row + 1) * cols].iter().collect::<Vec<_>>());

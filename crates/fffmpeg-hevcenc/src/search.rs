@@ -312,6 +312,8 @@ pub struct Searcher<'a, P: Px> {
     pub(crate) prices: Prices,
     /// Predictions, and samples that are kept while others are tried.
     pub(crate) pred: [Buf<P>; 4],
+    /// Added to all quantisers, to keep to a size.
+    pub step: i32,
     kept: Vec<Buf<P>>,
     residual: Box<[i16; 1024]>,
     coeffs: Box<Coeffs>,
@@ -331,6 +333,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             ctx: [0; CONTEXTS],
             code: Code::default(),
             last_qp: shot.slice_qp,
+            step: 0,
             group: (usize::MAX, 0),
             q: Quant::default(),
             tried: [false; 4],
@@ -376,7 +379,7 @@ impl<'a, P: Px> Searcher<'a, P> {
 
     fn quant(&self, x: usize, y: usize, log2: u32) -> Quant {
         let s = self.shot;
-        let wanted = s.wanted_qp(x, y, 1 << log2);
+        let wanted = s.wanted_qp(x, y, 1 << log2) + self.step as f32;
         let offset = 6 * (s.t.depth as i32 - 8);
         let sent = ((wanted + 0.5).floor() as i32).clamp(-offset, 51);
         let sent = if s.t.adaptive_qp { sent } else { s.slice_qp };

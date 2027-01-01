@@ -1,10 +1,12 @@
 //! `hevcenc IN.y4m OUT.hevc [key=value ...]`: codes a file with a fixed quantiser and prints what came
-//! out. `rec=FILE` writes what decoders should make of it.
+//! out; with `crf=N` or `kbps=N` with look-ahead and rate control. `rec=FILE` writes what decoders should make of it.
+use fffmpeg_hevcenc::config::{Buffer, Params, Rate};
 use fffmpeg_hevcenc::dsp::Px;
 use fffmpeg_hevcenc::engine::{Config, Engine, Fixed};
 use fffmpeg_hevcenc::frame::Tune;
 use fffmpeg_hevcenc::headers::{Stream, Vui};
-use fffmpeg_hevcenc::plan::View;
+use fffmpeg_hevcenc::plan::{Done, Planner, View};
+use fffmpeg_hevcenc::planner::Look;
 use fffmpeg_hevcenc::search::Effort;
 use std::io::{BufRead, Write};
 
@@ -33,7 +35,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let rate = field('F').unwrap();
     let (fps_n, fps_d) = rate.split_once(':').unwrap();
     let (fps_n, fps_d): (u32, u32) = (fps_n.parse().unwrap(), fps_d.parse().unwrap());
-    let of = Effort::MEDIUM;
+    let preset = num("preset", 5.0) as usize;
+    let of = fffmpeg_hevcenc::options::effort(preset);
     let mut worth = of.worth.map(|v| v as f64);
     set("worth", &mut worth);
     let worth = worth.map(|v| v as f32);
@@ -42,7 +45,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         merges: num("merges", of.merges as f64) as usize,
         halves: num("halves", of.halves as f64) as u32,
         quarters: num("quarters", of.quarters as f64) as u32,
-        intra: [num("intra", of.intra[0] as f64) as usize; 4],
+        intra: get("intra").map_or(of.intra, |v| [v.parse().unwrap(); 4]),
         chroma: num("chroma", of.chroma as f64) as usize,
         intra_inter: num("ii", of.intra_inter),
         intra_quarters: num("nxn", 1.0) > 0.0,
@@ -61,6 +64,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     };
     let mut tune = Tune::default();
     set("lambda", &mut tune.lambda);
+    let look = get("crf").is_some() || get("kbps").is_some();
     let stream = Stream {
         width: w,
         height: h,
@@ -81,9 +85,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         strong_smoothing: true,
         sign_hiding: num("sdh", 1.0) > 0.0,
         transform_skip: effort.plain,
-        weighted: false,
-        adaptive_qp: false,
-        qp_depth: 0,
+        weighted: look,
+        adaptive_qp: look,
+        qp_depth: if look { num("qg", 2.0) as u32 } else { 0 },
         chroma_qp: [num("cqp", 0.0) as i8; 2],
         deblock: num("deblock", 1.0) > 0.0,
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
@@ -95,9 +99,58 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     plan.layers = layers.map(|v| v as f32);
     plan.intra = num("iqp", plan.intra as f64) as f32;
     plan.refs = [num("refs", 2.0) as usize; 2];
+    let mut params = Params::preset(w, h, preset);
+    (params.fps, params.depth) = (fps_n as f64 / fps_d as f64, depth);
+    params.rate = match get("kbps") {
+        Some(v) => Rate::Average(v.parse::<f64>().unwrap() * 1000.0),
+        None => Rate::Crf(num("crf", 28.0) as f32),
+    };
+    if let Some(size) = get("bufsize") {
+        // kbit
+        let size = size.parse::<f64>().unwrap() * 1000.0;
+        params.buffer = Some(Buffer { size, rate: num("maxrate", 0.0) * 1000.0, start: num("init", 0.9) });
+    }
+    params.filler = num("filler", 0.0) > 0.0;
+    let real = |k: &str, to: &mut f32| *to = num(k, *to as f64) as f32;
+    real("crfo", &mut params.crf_offset);
+    real("iqp", &mut params.intra_qp);
+    real("aqs", &mut params.aq_strength);
+    real("tree", &mut params.tree_strength);
+    real("mid", &mut params.mid_cost);
+    real("join", &mut params.join_cost);
+    let mut list = params.layer_qp.map(|v| v as f64);
+    set("lqp", &mut list);
+    params.layer_qp = list.map(|v| v as f32);
+    let mut list = params.worth.map(|v| v as f64);
+    set("worth", &mut list);
+    params.worth = list.map(|v| v as f32);
+    (params.aq, params.tree) = (params.aq_strength > 0.0, params.tree_strength > 0.0);
+    params.group = num("group", params.group as f64) as usize;
+    params.adapt = num("adapt", params.adapt as u8 as f64) > 0.0;
+    params.past_b = num("pastb", 1.0) > 0.0;
+    params.refs = num("refs", params.refs as f64) as usize;
+    if get("brefs").is_some() {
+        params.b_refs = [num("brefs", 2.0) as usize; 2];
+    }
+    params.pictures = num("dpb", params.pictures as f64) as usize;
+    params.lookahead = num("la", params.lookahead as f64) as usize;
+    params.keyint = num("g", 250.0) as usize;
+    params.open_gop = num("open", 1.0) > 0.0;
+    params.weights = num("weights", 1.0) > 0.0;
+    let (only, mut alone) = (num("only", 0.0) > 0.0, Look::new(params.clone(), None));
+    let planner: Box<dyn Planner<P>> = if look { Box::new(Look::new(params, None)) } else { Box::new(plan) };
     let keep = get("rec");
-    let cfg = Config { stream, effort, tune, annexb: true, keep_output: keep.is_some() };
-    let mut e = Engine::<P>::new(cfg, Box::new(plan));
+    let cfg = Config {
+        stream,
+        effort,
+        tune,
+        annexb: true,
+        repeat: true,
+        delimiters: false,
+        messages: Vec::new(),
+        keep_output: keep.is_some(),
+    };
+    let mut e = Engine::<P>::new(cfg, planner);
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
     let mut rec = keep.map(|n| std::io::BufWriter::new(std::fs::File::create(n).unwrap()));
     let start = std::time::Instant::now();
@@ -148,6 +201,14 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         let (y, c) = v.split_at(w * h);
         let (u, v) = c.split_at(cw * ch);
         let view = View { planes: [y, u, v], stride: [w, cw, cw], width: w, height: h, shift: (1, 1), count: 3, depth };
+        if only {
+            // the look-ahead without an encoder, for its time
+            Planner::<P>::push(&mut alone, view, false);
+            while let Some(p) = Planner::<P>::next(&mut alone) {
+                let _ = Planner::<P>::done(&mut alone, Done { coding: p.coding, bits: 1000, ..Done::default() });
+            }
+            continue;
+        }
         e.push(view, false);
         drain(&mut e);
     }

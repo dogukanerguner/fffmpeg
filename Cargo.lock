@@ -558,6 +558,7 @@ dependencies = [
  "fffmpeg-h264",
  "fffmpeg-h264enc",
  "fffmpeg-hevc",
+ "fffmpeg-hevcenc",
  "fffmpeg-image",
  "fffmpeg-jpeg",
  "fffmpeg-matroska",
