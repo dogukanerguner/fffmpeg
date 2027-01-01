@@ -279,7 +279,7 @@ fn intra_modes() {
         for round in 0..60 {
             let log2 = 2 + round % 4;
             let n = 1usize << log2;
-            let a = r.samples::<P>(S * 40, depth, (round / 4) as usize % 4);
+            let a = r.samples::<P>(S * 50, depth, (round / 4) as usize % 4);
             let e = r.samples::<P>(258, depth, (round / 3) as usize % 4);
             let mut plain = Edges { left: [0; 129], top: [0; 129] };
             for i in 0..=2 * n {
@@ -292,6 +292,17 @@ fn intra_modes() {
             let (mut costs, modes) = ([0; 35], if round % 5 == 0 { r.next() as u64 } else { (1 << 35) - 1 });
             // SAFETY: the blocks are inside the buffers.
             unsafe { intra_costs(a[AT..].as_ptr(), S, &plain, &smooth, log2, modes, depth, &mut costs) };
+            if depth <= 10 {
+                use lanes::{angular_costs, plain::Plain};
+                let (p, angular) = (a[AT..].as_ptr(), modes & !3);
+                let mut by = [[0; 35]; 2];
+                // SAFETY: as above.
+                unsafe {
+                    angular_costs::<Plain<1>, Plain<1>, P>(p, S, &plain, &smooth, log2, angular, depth, &mut by[0]);
+                    angular_costs::<Plain<1>, Plain<2>, P>(p, S, &plain, &smooth, log2, angular, depth, &mut by[1]);
+                }
+                assert!(by[0][2..] == costs[2..] && by[1][2..] == costs[2..], "{n}, by lanes");
+            }
             for m in 0..35u8 {
                 let mut p = vec![P::default(); n * n];
                 let mut e = copy();
@@ -307,6 +318,7 @@ fn intra_modes() {
     }
     run::<u8>(8);
     run::<u16>(10);
+    run::<u16>(12);
 }
 
 /// The ways to predict agree with the formulas of the standard.
@@ -375,6 +387,9 @@ fn lanes_as_scalar() {
                 let satd = scalar::satd(p, S, q, S, w, h);
                 assert_eq!(lanes::satd::<One, One, P>(p, S, q, S, w, h), satd, "{w}x{h}");
                 assert_eq!(lanes::satd::<One, Two, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                if P::EIGHT && w % 16 == 0 && h % 8 == 0 {
+                    assert_eq!(lanes::satd8_bytes::<Two, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                }
                 for step in [1, S, S + 1, S - 1].map(|s| s as isize) {
                     let e = scalar::sao_edge(p, S, q, S, w, h, step);
                     assert_eq!(lanes::sao_edge::<One, P>(p, S, q, S, w, h, step), e);

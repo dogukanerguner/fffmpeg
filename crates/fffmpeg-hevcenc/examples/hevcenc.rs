@@ -96,6 +96,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let mut tune = Tune::default();
     set("lambda", &mut tune.lambda);
     tune.psy = [num("psy", 0.8) as f32, num("psyq", 2.5) as f32];
+    let mut noise = tune.noise.map(|v| v as f64);
+    set("noise", &mut noise);
+    tune.noise = noise.map(|v| v as f32);
     let mut by = tune.psy_by.map(|v| v as f64);
     set("psyby", &mut by);
     tune.psy_by = by.map(|v| v as f32);

@@ -84,11 +84,14 @@ pub struct Tune {
     /// How much texture counts: in the choice of units, and of levels; and of both by kind, as above.
     pub psy: [f32; 2],
     pub psy_by: [f32; 5],
+    /// What is as busy everywhere as this is noise, which cannot be predicted: from here less and less, and
+    /// from there on not at all counted as texture.
+    pub noise: [f32; 2],
 }
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5] }
+        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5], noise: [0.62, 0.7] }
     }
 }
 
@@ -341,6 +344,7 @@ impl<P: Px> Job<P> {
                 let e = self.effort.of_kind(self.kind());
                 [e, e.hurried()]
             },
+            noise: self.tune.noise,
             psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
         }
     }
@@ -489,9 +493,9 @@ impl<P: Px> Job<P> {
                 // SAFETY: the row is finished, and nobody else has it yet.
                 unsafe {
                     let (a, b) = (p.at(x, from), self.seen.planes[c].at(x, from));
-                    tail.sse[c] += match n % 2 {
+                    tail.sse[c] += match (n | rows) % 2 {
                         0 => dsp::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
-                        // (kernels take even widths)
+                        // (kernels take even sizes)
                         _ => dsp::scalar::sse(a, p.stride, b, self.seen.planes[c].stride, n, rows),
                     };
                 }

@@ -26,13 +26,27 @@ pub fn log2(x: f64) -> f64 {
 
 /// `2^x`, for `x` within +-1000.
 pub fn exp2(x: f64) -> f64 {
-    let n = x.clamp(-1000.0, 1000.0).round();
-    let t = (x.clamp(-1000.0, 1000.0) - n) * std::f64::consts::LN_2;
-    let mut sum = 1.0;
-    for k in (1..15).rev() {
-        sum = 1.0 + sum * t / k as f64;
-    }
-    sum * f64::from_bits(((n as i64 + 1023) as u64) << 52)
+    /// 1 / k!
+    const C: [f64; 15] = {
+        let mut c = [1.0; 15];
+        let (mut k, mut all) = (1, 1u64);
+        while k < 15 {
+            all *= k as u64;
+            c[k] = 1.0 / all as f64;
+            k += 1;
+        }
+        c
+    };
+    let x = x.clamp(-1000.0, 1000.0);
+    // (`round` is a call on x86 without SSE4.1)
+    let n = (x + if x < 0.0 { -0.5 } else { 0.5 }) as i64;
+    let t = (x - n as f64) * std::f64::consts::LN_2;
+    // (by pairs of pairs, so that additions need not wait for each other)
+    let (t2, t4) = (t * t, (t * t) * (t * t));
+    let four = |k: usize| (C[k] + C[k + 1] * t) + (C[k + 2] + C[k + 3] * t) * t2;
+    let high = four(8) + ((C[12] + C[13] * t) + C[14] * t2) * t4;
+    let sum = four(0) + (four(4) + high * t4) * t4;
+    sum * f64::from_bits(((n + 1023) as u64) << 52)
 }
 
 /// `x^y` for positive `x`.

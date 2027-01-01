@@ -176,16 +176,57 @@ pub(crate) struct Net {
     pub bias: f32,
 }
 
-impl Net {
+/// The same by weight and then by cell: all cells are worked out at once.
+struct Turned {
+    weights: [[f32; 12]; AFTER + 2],
+    bias: f32,
+}
+
+static TURNED: [[Option<Turned>; 4]; KINDS] = {
+    let mut all = [const { [const { None }; 4] }; KINDS];
+    let mut i = 0;
+    while i < 4 * KINDS {
+        if let Some(n) = &crate::nets::NETS[i / 4][i % 4] {
+            let mut weights = [[0.0; 12]; AFTER + 2];
+            let mut k = 0;
+            while k < 12 * (AFTER + 2) {
+                weights[k / 12][k % 12] = n.cells[k % 12][k / 12];
+                k += 1;
+            }
+            all[i / 4][i % 4] = Some(Turned { weights, bias: n.bias });
+        }
+        i += 1;
+    }
+    all
+};
+
+impl Turned {
     /// How likely it is.
     fn ask(&self, f: &[f32; AFTER]) -> f32 {
-        let mut sum = self.bias;
-        for c in &self.cells {
-            let v = c[AFTER] + c[..AFTER].iter().zip(f).map(|(a, b)| a * b).sum::<f32>();
-            sum += c[AFTER + 1] * if v > 0.0 { v } else { 0.05 * v };
-        }
+        let sum = add_up(self, f);
         1.0 / (1.0 + crate::fmath::exp2(-sum as f64 * std::f64::consts::LOG2_E) as f32)
     }
+}
+
+fn add_up(n: &Turned, f: &[f32; AFTER]) -> f32 {
+    crate::dsp::wider!(add_up_any(n: &Turned, f: &[f32; AFTER]) -> f32)
+}
+
+#[inline(always)]
+fn add_up_any(n: &Turned, f: &[f32; AFTER]) -> f32 {
+    // (the order of the additions is part of the result)
+    let mut cells = [0f32; 12];
+    for (w, f) in n.weights.iter().zip(f) {
+        for (v, w) in cells.iter_mut().zip(w) {
+            *v += w * f;
+        }
+    }
+    let mut sum = n.bias;
+    for ((v, first), w) in cells.iter().zip(&n.weights[AFTER]).zip(&n.weights[AFTER + 1]) {
+        let v = first + v;
+        sum += w * if v > 0.0 { v } else { 0.05 * v };
+    }
+    sum
 }
 
 /// How likely it is that a try of a unit of this size changes something.
@@ -193,5 +234,5 @@ pub(crate) fn ask(kind: usize, log2: u32, f: &[f32; AFTER]) -> f32 {
     if TRACE {
         return 1.0;
     }
-    crate::nets::NETS[kind][log2 as usize - 3].as_ref().map_or(1.0, |n| n.ask(f))
+    TURNED[kind][log2 as usize - 3].as_ref().map_or(1.0, |n| n.ask(f))
 }

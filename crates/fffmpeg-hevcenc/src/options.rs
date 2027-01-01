@@ -20,6 +20,8 @@ pub struct Asked {
     /// Start codes; or sizes, for containers that have the parameter sets in their headers.
     pub annexb: bool,
     pub lossless: bool,
+    /// Noise is texture as well.
+    pub keep_noise: bool,
     pub hash: Option<hash::Kind>,
     /// Tell decoders about the buffer, and when pictures leave it.
     pub hrd: bool,
@@ -609,6 +611,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         params: p,
         stream: s,
         effort,
+        keep_noise: tune == Some("grain"),
         psy,
     };
     if let Some(v) = opt(o, "profile") {

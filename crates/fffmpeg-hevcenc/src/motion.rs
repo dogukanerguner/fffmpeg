@@ -77,6 +77,7 @@ impl<P: Px> Searcher<'_, P> {
         let k = Counter::new(&self.ctx);
         let price = |ctx: usize, v: bool| k.cost(ctx, v) as f64 / BIT as f64;
         let small = pb.w + pb.h == 12;
+        let near = s.lists.around(&s.info.motion, pb);
         // what it costs to say which lists, and which reference
         let lists = |l: usize| match (s.lists.b, l, small) {
             (false, ..) => 0.0,
@@ -104,7 +105,7 @@ impl<P: Px> Searcher<'_, P> {
                 {
                     continue;
                 }
-                predicted[l][r] = s.lists.predict(&s.info.motion, pb, l, r);
+                predicted[l][r] = s.lists.predict(&near, pb, l, r);
                 let p = &predicted[l][r];
                 // the same picture in the other list
                 let twin = (0..s.lists.count[0]).find(|i| l == 1 && s.lists.refs[0][*i] == s.lists.refs[1][r]);
@@ -294,11 +295,28 @@ impl<P: Px> Searcher<'_, P> {
             }
         }
         // hexagons, then the eight neighbours
+        const CORNERS: [(i32, i32); 6] = [(-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2)];
+        let mut from = None;
         for _ in 0..self.effort.range / 2 {
             let (x, y) = (best.1, best.2);
-            let a = four([(x - 2, y), (x + 2, y), (x - 1, y - 2), (x + 1, y - 2)], &mut best);
-            let b = four([(x - 1, y + 2), (x + 1, y + 2), (x, y), (x, y)], &mut best);
-            if !a && !b {
+            let corner = |i: usize| (x + CORNERS[i % 6].0, y + CORNERS[i % 6].1);
+            match from {
+                // (the order matters among equals)
+                None => {
+                    four([corner(0), corner(3), corner(1), corner(2)], &mut best);
+                    four([corner(5), corner(4), (x, y), (x, y)], &mut best);
+                }
+                // the three ahead; those behind have been looked at from the last place
+                Some(i) => {
+                    let mut ahead = [i + 5, i, i + 1].map(|i| i % 6);
+                    ahead.sort_unstable_by_key(|i| [0, 2, 3, 1, 5, 4][*i]);
+                    let [a, b, c] = ahead.map(corner);
+                    four([a, b, c, (x, y)], &mut best);
+                }
+            }
+            let gone = (best.1 - x, best.2 - y);
+            from = CORNERS.iter().position(|c| *c == gone);
+            if from.is_none() {
                 break;
             }
         }
