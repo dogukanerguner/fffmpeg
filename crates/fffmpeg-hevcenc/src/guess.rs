@@ -1,13 +1,44 @@
-//! Guesses whether a coding unit will be split: before it is coded whole, and after. What is unlikely to
-//! win is not tried. Small networks, trained on what a full search decided.
+//! Guesses whether another way to code a unit can be better than the best one so far. What is unlikely to win
+//! is not tried. Small networks, trained on what a full search decided (feature `trace`).
 use crate::code::Cell;
 use crate::dsp::{self, Px};
 use crate::search::{Cand, Searcher};
 
 /// What is known before a unit is coded.
 pub const BEFORE: usize = 10;
-/// And what its best form adds.
+/// And what its best form so far adds.
 pub const AFTER: usize = BEFORE + 10;
+
+/// What may be worth it: a search for motion after merging, two parts, intra prediction, a split, and a split
+/// in pictures without inter prediction.
+pub const MOTION: usize = 0;
+pub const PARTS: usize = 1;
+pub const INTRA: usize = 2;
+pub const SPLIT: usize = 3;
+pub const SPLIT_INTRA: usize = 4;
+pub const KINDS: usize = 5;
+
+/// Everything is tried, and what came of it goes to the standard error output.
+pub const TRACE: bool = cfg!(feature = "trace");
+
+/// A question, for the trace.
+#[derive(Clone, Default)]
+pub(crate) struct Asked {
+    pub kind: usize,
+    pub log2: u32,
+    pub f: [f32; AFTER],
+    pub before: f64,
+}
+
+/// Writes down what came of a question: what the unit cost `before` (0: as it was when it was asked), and after.
+pub(crate) fn note(a: Asked, before: f64, after: f64) {
+    if TRACE {
+        let before = if before > 0.0 { before } else { a.before };
+        let area = (1u32 << (2 * a.log2)) as f64;
+        let text: Vec<String> = a.f.iter().map(|v| format!("{v:.3}")).collect();
+        eprintln!("T {} {} {:.5} {:.5} {}", a.kind, a.log2, before / area, after / area, text.join(" "));
+    }
+}
 
 fn log(v: f64) -> f32 {
     crate::fmath::log2(v + 1.0 / 64.0) as f32
@@ -111,30 +142,27 @@ impl<P: Px> Searcher<'_, P> {
 }
 
 /// One layer of cells: weights, a bias, and the weight of the cell in the result.
-pub struct Net<const N: usize> {
-    pub cells: [[f32; N]; 12],
+pub(crate) struct Net {
+    pub cells: [[f32; AFTER + 2]; 12],
     pub bias: f32,
 }
 
-impl<const N: usize> Net<N> {
+impl Net {
     /// How likely it is.
     fn ask(&self, f: &[f32; AFTER]) -> f32 {
         let mut sum = self.bias;
         for c in &self.cells {
-            let v = c[N - 2] + c[..N - 2].iter().zip(f).map(|(a, b)| a * b).sum::<f32>();
-            sum += c[N - 1] * if v > 0.0 { v } else { 0.05 * v };
+            let v = c[AFTER] + c[..AFTER].iter().zip(f).map(|(a, b)| a * b).sum::<f32>();
+            sum += c[AFTER + 1] * if v > 0.0 { v } else { 0.05 * v };
         }
         1.0 / (1.0 + crate::fmath::exp2(-sum as f64 * std::f64::consts::LOG2_E) as f32)
     }
 }
 
-/// How likely a split is, by the picture (with inter prediction?), log2 of the size, and whether the unit
-/// has been coded whole.
-pub fn split(f: &[f32; AFTER], (inter, log2, after): (bool, u32, bool)) -> f32 {
-    let (i, l) = (inter as usize, log2 as usize - 4);
-    if after {
-        crate::nets::AFTER_NETS[i][l].ask(f)
-    } else {
-        crate::nets::BEFORE_NETS[i][l].ask(f)
+/// How likely it is that a try of a unit of this size changes something.
+pub(crate) fn ask(kind: usize, log2: u32, f: &[f32; AFTER]) -> f32 {
+    if TRACE {
+        return 1.0;
     }
+    crate::nets::NETS[kind][log2 as usize - 3].as_ref().map_or(1.0, |n| n.ask(f))
 }

@@ -211,7 +211,9 @@ impl<P: Px> Searcher<'_, P> {
         // whole vectors that stay near the picture
         let low = (-REACH - pb.x + 1, -REACH - pb.y + 1);
         let high = (s.t.width as i32 + REACH - pb.x - pb.w - 1, s.t.height as i32 + REACH - pb.y - pb.h - 1);
-        let per = self.q.absolute;
+        // (every other row says enough of large blocks)
+        let sparse = (h >= s.effort.sparse) as usize;
+        let per = self.q.absolute * (1 << sparse) as f64;
         let price = |x: i32, y: i32| vector_bits(Mv::new(x * 4, y * 4), predicted).0;
         let inside = |x: i32, y: i32| x >= low.0 && y >= low.1 && x <= high.0 && y <= high.1;
         // (only what can win is looked at with the price of its vector)
@@ -219,7 +221,7 @@ impl<P: Px> Searcher<'_, P> {
             let at = at.map(|(x, y)| if inside(x, y) { (x, y) } else { (best.1, best.2) });
             let p = at.map(|(x, y)| plane.beyond(pb.x + x, pb.y + y));
             // SAFETY: blocks inside the picture and its border.
-            let sad = unsafe { dsp::sad_x4(org, src.stride, p, plane.stride, w, h) };
+            let sad = unsafe { dsp::sad_x4(org, src.stride << sparse, p, plane.stride << sparse, w, h >> sparse) };
             let mut better = false;
             for ((x, y), sad) in at.into_iter().zip(sad) {
                 let cost = sad as f64 * per;
@@ -239,7 +241,7 @@ impl<P: Px> Searcher<'_, P> {
             four(std::array::from_fn(|i| whole(&c[i.min(c.len() - 1)])), &mut best);
         }
         // a look around, for what moves otherwise than its neighbours
-        if best.0 > (w * h) as f64 * per * 1.5 {
+        if best.0 > (w * h >> sparse) as f64 * per * 1.5 {
             for d in [4, 8, 16, 32] {
                 if d > s.effort.range {
                     break;

@@ -246,7 +246,7 @@ impl Fixed {
             qp,
             group,
             interval,
-            layers: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            layers: [0.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             intra: -3.0,
             refs: [2, 2],
             state: State { anchor: -1, ..State::default() },

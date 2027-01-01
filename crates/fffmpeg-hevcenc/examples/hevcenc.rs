@@ -35,13 +35,17 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let rate = field('F').unwrap();
     let (fps_n, fps_d) = rate.split_once(':').unwrap();
     let (fps_n, fps_d): (u32, u32) = (fps_n.parse().unwrap(), fps_d.parse().unwrap());
-    let of = Effort::MEDIUM;
+    let preset = num("preset", 5.0) as usize;
+    let of = fffmpeg_hevcenc::options::effort(preset);
+    let mut worth = of.worth.map(|v| v as f64);
+    set("worth", &mut worth);
+    let worth = worth.map(|v| v as f32);
     let effort = Effort {
         max_merge: num("mm", of.max_merge as f64) as usize,
         merges: num("merges", of.merges as f64) as usize,
         halves: num("halves", of.halves as f64) as u32,
         quarters: num("quarters", of.quarters as f64) as u32,
-        intra: [num("intra", of.intra[0] as f64) as usize; 4],
+        intra: get("intra").map_or(of.intra, |v| [v.parse().unwrap(); 4]),
         chroma: num("chroma", of.chroma as f64) as usize,
         intra_inter: num("ii", of.intra_inter),
         intra_quarters: num("nxn", 1.0) > 0.0,
@@ -50,14 +54,12 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         near: num("near", of.near),
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
-        surely_split: num("sure", of.surely_split as f64) as f32,
-        maybe_split: num("maybe", of.maybe_split as f64) as f32,
+        worth,
+        sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
         range: num("range", of.range as f64) as i32,
         plain: num("plain", of.plain as u8 as f64) > 0.0,
-        early_skip: num("early", of.early_skip as u8 as f64) > 0.0,
-        skip_depth: num("skipdepth", of.skip_depth as f64) as u32,
     };
     let mut tune = Tune::default();
     set("lambda", &mut tune.lambda);
@@ -90,13 +92,13 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
     };
-    let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 8.0) as i64, num("g", 250.0) as i64);
+    let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 16.0) as i64, num("g", 250.0) as i64);
     let mut layers = plan.layers.map(|v| v as f64);
     set("layers", &mut layers);
     plan.layers = layers.map(|v| v as f32);
     plan.intra = num("iqp", plan.intra as f64) as f32;
     plan.refs = [num("refs", 2.0) as usize; 2];
-    let mut params = Params::new(w, h);
+    let mut params = Params::preset(w, h, preset);
     (params.fps, params.depth) = (fps_n as f64 / fps_d as f64, depth);
     params.rate = match get("kbps") {
         Some(v) => Rate::Average(v.parse::<f64>().unwrap() * 1000.0),
@@ -123,10 +125,12 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     params.worth = list.map(|v| v as f32);
     (params.aq, params.tree) = (params.aq_strength > 0.0, params.tree_strength > 0.0);
     params.group = num("group", params.group as f64) as usize;
-    params.adapt = num("adapt", 1.0) > 0.0;
+    params.adapt = num("adapt", params.adapt as u8 as f64) > 0.0;
     params.past_b = num("pastb", 1.0) > 0.0;
     params.refs = num("refs", params.refs as f64) as usize;
-    params.b_refs = [num("brefs", 2.0) as usize; 2];
+    if get("brefs").is_some() {
+        params.b_refs = [num("brefs", 2.0) as usize; 2];
+    }
     params.pictures = num("dpb", params.pictures as f64) as usize;
     params.lookahead = num("la", params.lookahead as f64) as usize;
     params.keyint = num("g", 250.0) as usize;

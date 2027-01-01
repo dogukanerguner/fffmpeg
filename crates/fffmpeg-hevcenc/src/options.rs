@@ -100,7 +100,7 @@ fn truth(v: &str) -> Option<bool> {
 const NO_EFFECT: &str = " allow-non-conformance analysis-load analysis-load-reuse-level analysis-reuse-file \
     analysis-reuse-level analysis-reuse-mode analysis-save analysis-save-reuse-level analyze-src-pics aq-motion asm \
     atc-sei b-adapt b-intra b-pyramid bframe-bias const-vbv constrained-intra copy-pic crf-max crf-min csv csv-log-level ctu-info \
-    cu-lossless cu-stats dhdr10-info dhdr10-opt dynamic-rd dynamic-refine early-skip-level eob eos fades fast-intra \
+    cu-lossless cu-stats dhdr10-info dhdr10-opt dynamic-rd dynamic-refine early-skip early-skip-level eob eos fades fast-intra \
     fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hash hrd hdr-opt hdr10-opt hevc-aq \
     high-tier hist-scenecut hist-threshold hme hme-range hme-search idr-recovery-sei info intra-refresh interlace \
     lambda-file limit-modes limit-refs limit-sao limit-tu log log-file log-file-level log-level log2-max-poc-lsb \
@@ -363,25 +363,25 @@ fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
 }
 
 /// How much is tried at a preset.
-fn effort(preset: usize) -> Effort {
+pub fn effort(preset: usize) -> Effort {
     let m = Effort::MEDIUM;
+    let n = preset.min(9);
     Effort {
-        max_merge: [2, 2, 2, 3, 3, 5, 5, 5, 5, 5][preset],
-        merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][preset],
-        halves: [7, 7, 7, 6, 5, 3, 3, 3, 3, 3][preset],
-        quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][preset],
-        intra: if preset < 3 {
-            [1, 1, 1, 1]
-        } else if preset < 7 {
-            m.intra
-        } else {
-            [5, 5, 4, 3]
+        max_merge: [2, 2, 2, 3, 3, 5, 5, 5, 5, 5][n],
+        merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][n],
+        tries: [1, 1, 1, 2, 2, 3, 4, 5, 6, 8][n],
+        halves: [7, 7, 7, 6, 5, 3, 3, 3, 3, 3][n],
+        quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][n],
+        intra: match n {
+            0..=2 => [1, 1, 1, 1],
+            3..=6 => m.intra,
+            _ => [5, 5, 4, 3],
         },
-        chroma: if preset < 3 { 1 } else { m.chroma },
-        intra_quarters: preset > 1,
-        both: if preset < 3 { 0 } else { m.both },
-        plain: preset == 9,
-        early_skip: preset < 8,
+        chroma: if n < 3 { 1 } else { m.chroma },
+        intra_quarters: n > 1,
+        both: if n < 3 { 0 } else { m.both },
+        worth: m.worth.map(|_| [0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.05, 0.03, 0.02, 0.0][n]),
+        plain: n == 9,
         ..m
     }
 }
@@ -735,7 +735,6 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "amp" => e.quarters = if truth() { 4 } else { 7 },
         "merange" => v.set(&mut e.range, |n| n.clamp(4.0, 1024.0) as i32),
         "max-merge" => v.set(&mut e.max_merge, |n| n.max(0.0) as usize),
-        "early-skip" => e.early_skip = truth(),
         "lossless" => a.lossless = truth(),
         "temporal-mvp" => s.temporal_mvp = truth(),
         "strong-intra-smoothing" => s.strong_smoothing = truth(),
