@@ -30,7 +30,7 @@ pub struct Params {
 
     pub rate: Rate,
     pub buffer: Option<Buffer>,
-    /// Limits of the quantiser.
+    /// Limits of the quantiser. Above 51 only the price of bits rises: levels become rarer.
     pub qmin: f32,
     pub qmax: f32,
     /// 1: constant quantiser, 0: constant size.
@@ -99,7 +99,7 @@ impl Params {
             rate: Rate::Crf(28.0),
             buffer: None,
             qmin: 0.0,
-            qmax: 51.0,
+            qmax: 69.0,
             qcomp: 0.6,
             intra_qp: -2.9,
             layer_qp: [1.5, 2.5, 3.5, 4.5],

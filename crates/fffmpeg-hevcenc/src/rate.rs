@@ -334,9 +334,6 @@ impl Control {
         let over = if b.size < b.rate / 4.0 { OVER_SHORT } else { OVER };
         let most = (ROOM * fill).max(1.0).min((over * last.bits).max(each).max(0.35 * fill));
         let least = if self.constant { (fill + each - b.size).min(0.98 * most).max(0.0) } else { 0.0 };
-        if last.bits < 0.2 * fill && last.bits > 1.5 * least {
-            return None;
-        }
         Some(Rows { lag: (costs.len() / 6).clamp(2, 4), expect, least, most })
     }
 
@@ -428,7 +425,7 @@ impl Watch {
             let step_for = |bits: f64| 6.0 / ROW_SLOPE * log2(rest / (bits - fixed).max(rest * 0.03));
             let (hi, lo) = (step_for(r.least).floor(), step_for(r.most).ceil());
             let last = self.step[y - 1];
-            (0.0f64.min(hi).max(lo) as i32).clamp(last - 2, last + 2).clamp(-8, 25)
+            (0.0f64.min(hi).max(lo) as i32).clamp(last - 2, last + 8).clamp(-8, 25)
         };
         self.step.push(step);
         step

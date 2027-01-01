@@ -5,7 +5,7 @@ use fffmpeg_hevcenc::dsp::Px;
 use fffmpeg_hevcenc::engine::{Config, Engine, Fixed};
 use fffmpeg_hevcenc::frame::Tune;
 use fffmpeg_hevcenc::headers::{Stream, Vui};
-use fffmpeg_hevcenc::plan::{Planner, View};
+use fffmpeg_hevcenc::plan::{Done, Planner, View};
 use fffmpeg_hevcenc::planner::Look;
 use fffmpeg_hevcenc::search::Effort;
 use std::io::{BufRead, Write};
@@ -132,6 +132,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     params.keyint = num("g", 250.0) as usize;
     params.open_gop = num("open", 1.0) > 0.0;
     params.weights = num("weights", 1.0) > 0.0;
+    let (only, mut alone) = (num("only", 0.0) > 0.0, Look::new(params.clone(), None));
     let planner: Box<dyn Planner<P>> = if look { Box::new(Look::new(params, None)) } else { Box::new(plan) };
     let keep = get("rec");
     let cfg = Config {
@@ -195,6 +196,14 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         let (y, c) = v.split_at(w * h);
         let (u, v) = c.split_at(cw * ch);
         let view = View { planes: [y, u, v], stride: [w, cw, cw], width: w, height: h, shift: (1, 1), count: 3, depth };
+        if only {
+            // the look-ahead without an encoder, for its time
+            Planner::<P>::push(&mut alone, view, false);
+            while let Some(p) = Planner::<P>::next(&mut alone) {
+                let _ = Planner::<P>::done(&mut alone, Done { coding: p.coding, bits: 1000, ..Done::default() });
+            }
+            continue;
+        }
         e.push(view, false);
         drain(&mut e);
     }

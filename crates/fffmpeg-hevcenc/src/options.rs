@@ -933,7 +933,7 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     if a.pass & 2 != 0 {
         must(matches!(p.rate, Rate::Average(_)) || a.pass & 1 != 0, "Constant rate-factor is incompatible with 2pass")?;
     }
-    (p.qmin, p.qmax) = (p.qmin.max(most_bits).min(51.0), p.qmax.min(51.0));
+    (p.qmin, p.qmax) = (p.qmin.max(most_bits).min(51.0), p.qmax.min(69.0));
     p.qmax = p.qmax.max(p.qmin);
     // (ours are tuned for the defaults of 1.4 and 1.3; others move them)
     let step = |ratio: f32, usual: f32| 6.0 * crate::fmath::log2((ratio / usual).clamp(0.01, 100.0) as f64) as f32;
