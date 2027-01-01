@@ -183,7 +183,7 @@ impl<P: Px> Job<P> {
             refs: [slice.refs[0].len(), slice.refs[1].len()],
             max_merge: slice.max_merge,
             mvd_l1_zero: slice.mvd_l1_zero,
-            chroma: stream.format != 0,
+            format: stream.format,
             depth: stream.depth,
             sao: if stream.sao { slice.sao } else { [false; 2] },
         };

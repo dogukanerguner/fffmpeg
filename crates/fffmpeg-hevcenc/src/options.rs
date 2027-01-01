@@ -358,13 +358,24 @@ struct Given {
 }
 
 /// The format and depth of samples, and whether there is an encoder for them.
-fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
+pub(crate) fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
     Ok(match f {
         None | Some(PixelFormat::Yuv420p) => (1, 8, (1, 1)),
         Some(PixelFormat::Yuv420p10le) => (1, 10, (1, 1)),
+        Some(PixelFormat::Yuv420p12le) => (1, 12, (1, 1)),
+        Some(PixelFormat::Yuv422p) => (2, 8, (1, 0)),
+        Some(PixelFormat::Yuv422p10le) => (2, 10, (1, 0)),
+        Some(PixelFormat::Yuv422p12le) => (2, 12, (1, 0)),
+        Some(PixelFormat::Yuv444p) => (3, 8, (0, 0)),
+        Some(PixelFormat::Yuv444p10le) => (3, 10, (0, 0)),
+        Some(PixelFormat::Yuv444p12le) => (3, 12, (0, 0)),
+        Some(PixelFormat::Gray8) => (0, 8, (0, 0)),
+        Some(PixelFormat::Gray10le) => (0, 10, (0, 0)),
+        Some(PixelFormat::Gray12le) => (0, 12, (0, 0)),
         Some(f) => {
             return Err(Error::unsupported(format!(
-                "libfffh265: pixel format {f} is not supported (only yuv420p and yuv420p10le); add -pix_fmt yuv420p"
+                "libfffh265: pixel format {f} is not supported (only planar YUV and gray of 8, 10 or 12 bits); \
+                 add -pix_fmt yuv420p"
             )))
         }
     })
@@ -420,18 +431,19 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     if width == 0 || height == 0 {
         return Err(bad("picture size is not set".into()));
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    let (format, depth, shift) = samples(cfg.params.pix_fmt)?;
+    let uneven = [width % (1 << shift.0) != 0, height % (1 << shift.1) != 0];
+    if uneven != [false, false] {
         // (ffmpeg looks at the size first)
         if width < 16 || height < 16 {
             return Err(bad(format!("Image size is too small ({width}x{height}).")));
         }
-        let side = if width % 2 != 0 { "width" } else { "height" };
+        let side = if uneven[0] { "width" } else { "height" };
         return Err(refused(format!("Picture {side} must be an integer multiple of the specified chroma subsampling")));
     }
     if width > 8192 || height > 8192 {
         return Err(Error::unsupported(format!("libfffh265: {width}x{height} is larger than 8192x8192")));
     }
-    let (format, depth, _) = samples(cfg.params.pix_fmt)?;
     let o = &cfg.options;
     let more = pairs(opt(o, "x265-params").unwrap_or(""))?;
 

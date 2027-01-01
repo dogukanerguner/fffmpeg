@@ -15,8 +15,10 @@ fn main() {
     let mut input = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&args[1]).unwrap());
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
-    if line.contains("p10") {
+    if line.contains("p10") || line.contains("mono10") {
         run::<u16>(&args, input, &line, 10)
+    } else if line.contains("p12") || line.contains("mono12") {
+        run::<u16>(&args, input, &line, 12)
     } else {
         run::<u8>(&args, input, &line, 8)
     }
@@ -35,6 +37,14 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let rate = field('F').unwrap();
     let (fps_n, fps_d) = rate.split_once(':').unwrap();
     let (fps_n, fps_d): (u32, u32) = (fps_n.parse().unwrap(), fps_d.parse().unwrap());
+    let space = field('C').unwrap_or_default();
+    let (format, shift) = match &space[..space.len().min(3)] {
+        "mon" => (0, (0, 0)),
+        "422" => (2, (1, 0)),
+        "444" => (3, (0, 0)),
+        _ => (1, (1, 1)),
+    };
+    let planes = if format == 0 { 1 } else { 3 };
     let preset = num("preset", 5.0) as usize;
     let of = fffmpeg_hevcenc::options::effort(preset);
     let mut worth = of.worth.map(|v| v as f64);
@@ -81,7 +91,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let stream = Stream {
         width: w,
         height: h,
-        format: 1,
+        format,
         depth,
         level: 0,
         high_tier: false,
@@ -195,9 +205,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
             next += 1;
             for (c, p) in pic.planes.planes.iter().enumerate() {
                 // (odd sizes cannot be told to decoders)
-                let sh = (c > 0) as usize;
-                for y in 0..h.next_multiple_of(2) >> sh {
-                    for v in unsafe { p.row(0, y, w.next_multiple_of(2) >> sh) } {
+                let (sx, sy) = if c > 0 { shift } else { (0, 0) };
+                for y in 0..h.next_multiple_of(1 << shift.1) >> sy {
+                    for v in unsafe { p.row(0, y, w.next_multiple_of(1 << shift.0) >> sx) } {
                         let v = v.get() as u16;
                         rec.as_mut().unwrap().write_all(&v.to_le_bytes()[..if depth > 8 { 2 } else { 1 }]).unwrap();
                     }
@@ -205,7 +215,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
             }
         }
     };
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (cw, ch) = if planes > 1 { (w.div_ceil(1 << shift.0), h.div_ceil(1 << shift.1)) } else { (0, 0) };
     let size = if depth > 8 { 2 } else { 1 };
     let mut raw = vec![0u8; (w * h + 2 * cw * ch) * size];
     let mut line = String::new();
@@ -221,7 +231,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         };
         let (y, c) = v.split_at(w * h);
         let (u, v) = c.split_at(cw * ch);
-        let view = View { planes: [y, u, v], stride: [w, cw, cw], width: w, height: h, shift: (1, 1), count: 3, depth };
+        let view = View { planes: [y, u, v], stride: [w, cw, cw], width: w, height: h, shift, count: planes, depth };
         if only {
             // the look-ahead without an encoder, for its time
             Planner::<P>::push(&mut alone, view, false);

@@ -39,7 +39,20 @@ use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         encoder: Some(make_encoder),
-        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Yuv420p10le],
+        pix_fmts: &[
+            PixelFormat::Yuv420p,
+            PixelFormat::Yuv422p,
+            PixelFormat::Yuv444p,
+            PixelFormat::Gray8,
+            PixelFormat::Yuv420p10le,
+            PixelFormat::Yuv422p10le,
+            PixelFormat::Yuv444p10le,
+            PixelFormat::Gray10le,
+            PixelFormat::Yuv420p12le,
+            PixelFormat::Yuv422p12le,
+            PixelFormat::Yuv444p12le,
+            PixelFormat::Gray12le,
+        ],
         priority: PRIORITY,
         ..CodecDesc::new(CodecId::Hevc, "libfffh265", "FFFmpeg native H.265 / HEVC encoder")
     });
