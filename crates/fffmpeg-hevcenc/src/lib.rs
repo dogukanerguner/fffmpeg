@@ -23,6 +23,7 @@ pub mod motion;
 pub mod mvpred;
 mod nets;
 pub mod options;
+mod par;
 pub mod pic;
 pub mod plan;
 pub mod planner;

@@ -2,6 +2,7 @@
 use crate::cabac::*;
 use crate::code::{Motion, Mv, Pu, NO_MERGE};
 use crate::dsp::{self, Px};
+use crate::frame::DOWN;
 use crate::mvpred::Pb;
 use crate::pic::REACH;
 use crate::search::{between, Searcher, STRIDE};
@@ -133,7 +134,7 @@ impl<P: Px> Searcher<'_, P> {
                         add(Mv { x: v[0], y: v[1] });
                     }
                 }
-                let mut f = self.uni(pb, l, r, p, &starts[..n]);
+                let mut f = self.uni(pb, l, r, p, &starts[..n], whole && depth <= s.effort.around);
                 f.bits += reference(l, r);
                 f.cost += reference(l, r) + lists(l);
                 rough[l][r] = Some(f);
@@ -202,7 +203,7 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Searches one reference in whole samples.
-    fn uni(&mut self, pb: &Pb, l: usize, r: usize, predicted: &[Mv; 2], starts: &[Mv]) -> Found {
+    fn uni(&mut self, pb: &Pb, l: usize, r: usize, predicted: &[Mv; 2], starts: &[Mv], around: bool) -> Found {
         let s = self.shot;
         let plane = &s.refs[l][r].planes.planes[0];
         let src = &s.src.planes[0];
@@ -210,7 +211,8 @@ impl<P: Px> Searcher<'_, P> {
         let (w, h) = (pb.w as usize, pb.h as usize);
         // whole vectors that stay near the picture
         let low = (-REACH - pb.x + 1, -REACH - pb.y + 1);
-        let high = (s.t.width as i32 + REACH - pb.x - pb.w - 1, s.t.height as i32 + REACH - pb.y - pb.h - 1);
+        let high =
+            (s.t.width as i32 + REACH - pb.x - pb.w - 1, (s.t.height as i32 + REACH - pb.y - pb.h - 1).min(DOWN));
         // (every other row says enough of large blocks)
         let sparse = (h >= s.effort.sparse) as usize;
         let per = self.q.absolute * (1 << sparse) as f64;
@@ -241,7 +243,7 @@ impl<P: Px> Searcher<'_, P> {
             four(std::array::from_fn(|i| whole(&c[i.min(c.len() - 1)])), &mut best);
         }
         // a look around, for what moves otherwise than its neighbours
-        if best.0 > (w * h >> sparse) as f64 * per * 1.5 {
+        if around && best.0 > (w * h >> sparse) as f64 * per * 1.5 {
             for d in [4, 8, 16, 32] {
                 if d > s.effort.range {
                     break;
@@ -283,7 +285,8 @@ impl<P: Px> Searcher<'_, P> {
         };
         let to = self.motion.block.as_mut_ptr();
         let low = ((-REACH - pb.x) * 4, (-REACH - pb.y) * 4);
-        let high = ((s.t.width as i32 + REACH - pb.x - pb.w) * 4, (s.t.height as i32 + REACH - pb.y - pb.h) * 4);
+        let high =
+            ((s.t.width as i32 + REACH - pb.x - pb.w) * 4, (s.t.height as i32 + REACH - pb.y - pb.h).min(DOWN) * 4);
         let cost = |x: i32, y: i32, exact: bool| {
             if x < low.0 || y < low.1 || x > high.0 || y > high.1 {
                 return f64::MAX;

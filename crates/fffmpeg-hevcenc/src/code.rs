@@ -10,9 +10,9 @@ unsafe impl<T: Send> Send for Shared<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send + Sync> Sync for Shared<T> {}
 
-impl<T: Copy> Shared<T> {
+impl<T: Clone> Shared<T> {
     pub fn new(n: usize, v: T) -> Shared<T> {
-        Shared((0..n).map(|_| UnsafeCell::new(v)).collect())
+        Shared((0..n).map(|_| UnsafeCell::new(v.clone())).collect())
     }
 }
 

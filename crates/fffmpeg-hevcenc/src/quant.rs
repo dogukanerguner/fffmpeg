@@ -418,6 +418,8 @@ fn hide_signs(
         let g = &p.greater1[if b.chroma { 17 } else { 9 }];
         (p.significant[at][1] - p.significant[at][0] + 1.0 + g[0], g[1] - g[0] + 0.5)
     });
+    // by level (3: and above), for one less and one more
+    let bits = [[0.0, new], [-new, two], [-two, 0.8], [-0.8, 0.8]];
     let mut behind = false;
     let mut total = 0.0;
     for i in (0..=last).rev() {
@@ -434,46 +436,50 @@ fn hide_signs(
             continue;
         }
         total -= 1.0;
-        let sum: u32 = (0..16).filter(|k| mask >> k & 1 != 0).map(|k| levels[place(k)].unsigned_abs() as u32).sum();
+        // the block with what its levels should have been, row by row
+        let (mut l, mut u) = ([0u16; 16], [0f32; 16]);
+        for r in 0..4 {
+            let row: &[i16; 4] = levels[at + r * n..].first_chunk().expect("four");
+            let from: &[i16; 4] = c[at + r * n..].first_chunk().expect("four");
+            for x in 0..4 {
+                l[r * 4 + x] = row[x].unsigned_abs();
+                u[r * 4 + x] = from[x].unsigned_abs() as f32 * to_steps;
+            }
+        }
+        let sum: u32 = l.iter().map(|l| *l as u32).sum();
         if (levels[place(low as usize)] < 0) as u32 == sum & 1 {
             continue;
         }
+        // one more or one less, whatever is nearer to what it should be (the other way is more than a
+        // step worse)
+        let mut cost = [0f32; 16];
+        let mut up = [false; 16];
+        for i in 0..16 {
+            let d = u[i] - l[i] as f32;
+            up[i] = l[i] == 0 || d > 0.0;
+            cost[i] = (1.0 - 2.0 * d.abs()) * weight;
+        }
+        for i in 0..16 {
+            cost[i] += bits[l[i].min(3) as usize][up[i] as usize];
+        }
         let mut best = (f32::MAX, 0, 0i16);
         for k in 0..=top {
-            let p = place(k as usize);
-            let l = levels[p].unsigned_abs();
-            let u = c[p].unsigned_abs() as f32 * to_steps;
-            {
-                // (the other way is more than a step worse)
-                let to = if l == 0 || u > l as f32 { l + 1 } else { l - 1 };
-                if to > 32000 {
-                    continue;
-                }
-                let d = |l: u16| (u - l as f32) * (u - l as f32);
-                let bits = match (l, to) {
-                    (0, _) => new,
-                    (1, 0) => -new,
-                    (1, _) => two,
-                    (2, 1) => -two,
-                    (a, b) if b > a => 0.8,
-                    _ => -0.8,
-                };
-                let cost = (d(to) - d(l)) * weight + bits;
-                if cost >= best.0 {
-                    continue;
-                }
-                // is the sign told right then?
-                let after = if to == 0 { mask & !(1 << k) } else { mask | 1 << k };
-                if after == 0 {
-                    continue;
-                }
-                let (low, high) = (after.trailing_zeros(), 31 - after.leading_zeros());
-                let negative = if low == k { c[p] < 0 } else { levels[place(low as usize)] < 0 };
-                if high - low > 3 && negative as u32 != (sum + 1) & 1 {
-                    continue;
-                }
-                best = (cost, p, if c[p] < 0 { -(to as i16) } else { to as i16 });
+            let i = inside[k as usize] as usize;
+            if cost[i] >= best.0 || l[i] > 32000 {
+                continue;
             }
+            // is the sign told right then?
+            let (p, to) = (place(k as usize), if up[i] { l[i] + 1 } else { l[i] - 1 });
+            let after = if to == 0 { mask & !(1 << k) } else { mask | 1 << k };
+            if after == 0 {
+                continue;
+            }
+            let (low, high) = (after.trailing_zeros(), 31 - after.leading_zeros());
+            let negative = if low == k { c[p] < 0 } else { levels[place(low as usize)] < 0 };
+            if high - low > 3 && negative as u32 != (sum + 1) & 1 {
+                continue;
+            }
+            best = (cost[i], p, if c[p] < 0 { -(to as i16) } else { to as i16 });
         }
         // (raising or lowering the largest is always possible)
         if best.0 < f32::MAX {

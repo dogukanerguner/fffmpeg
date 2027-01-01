@@ -55,6 +55,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
         worth,
+        divide_best: num("divbest", of.divide_best as u8 as f64) > 0.0,
+        around: num("around", of.around as f64) as usize,
         sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
@@ -151,6 +153,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         delimiters: false,
         messages: Vec::new(),
         keep_output: keep.is_some(),
+        threads: num("threads", 1.0) as usize,
     };
     let mut e = Engine::<P>::new(cfg, planner);
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());

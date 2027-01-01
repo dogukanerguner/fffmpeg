@@ -57,7 +57,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 
 impl<P: Px> H265Encoder<P> {
     fn new(cfg: &EncoderConfig, asked: Asked) -> Result<H265Encoder<P>> {
-        let Asked { params: p, stream, effort, .. } = asked;
+        let Asked { params: p, stream, effort, threads, .. } = asked;
         let format = cfg.params.pix_fmt.unwrap_or(PixelFormat::Yuv420p);
         let mut params = cfg.params.clone();
         params.codec_id = CodecId::Hevc;
@@ -108,6 +108,10 @@ impl<P: Px> H265Encoder<P> {
             delimiters: asked.aud,
             messages,
             keep_output: false,
+            threads: match threads {
+                0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(16),
+                n => n.min(64),
+            },
         };
         let engine = Engine::<P>::new(config, Box::new(Look::new(p, first.as_ref())));
         let s = &engine.cfg.stream;

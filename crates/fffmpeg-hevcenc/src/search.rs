@@ -78,6 +78,10 @@ pub struct Effort {
     pub worth: [f32; guess::KINDS],
     /// From this height on the search for motion looks at every other row.
     pub sparse: usize,
+    /// Only the best form of a unit is tried with smaller transforms.
+    pub divide_best: bool,
+    /// Motion far from what is expected is looked for down to this depth.
+    pub around: usize,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -100,9 +104,11 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        worth: [0.1; guess::KINDS],
+        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03],
         exact: false,
         sparse: 32,
+        around: 1,
+        divide_best: false,
         range: 57,
         plain: false,
     };
@@ -405,9 +411,19 @@ impl<'a, P: Px> Searcher<'a, P> {
         let mut asked = None;
         let (start, mark, group, last_qp) = (self.ctx, self.code.mark(), self.group, self.last_qp);
         let open = fits && log2 > 3;
-        self.tried[depth as usize] = fits;
-        let whole = if fits { self.unit(x, y, log2) } else { f64::MAX };
-        let split = open && self.worth(if t.inter { guess::SPLIT } else { guess::SPLIT_INTRA }, depth as usize);
+        let mut known = [0.0; guess::AFTER];
+        let mut coded = fits;
+        if open {
+            self.q = self.quant(x, y, log2);
+            known = self.known(x, y, log2);
+            if t.inter {
+                coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > self.shot.effort.worth[guess::WHOLE];
+            }
+        }
+        self.tried[depth as usize] = coded;
+        let whole = if coded { self.unit(x, y, log2) } else { f64::MAX };
+        let split = open && !coded
+            || open && self.worth(if t.inter { guess::SPLIT } else { guess::SPLIT_INTRA }, depth as usize);
         if split {
             asked = Some(self.asked.clone());
         }
@@ -426,6 +442,10 @@ impl<'a, P: Px> Searcher<'a, P> {
                 }
             }
             if let Some(f) = asked {
+                if t.inter {
+                    let asked = guess::Asked { kind: guess::WHOLE, log2, f: known, before: 0.0 };
+                    guess::note(asked, cost, whole);
+                }
                 guess::note(f, whole, cost);
             }
             if cost < whole {
@@ -649,6 +669,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         log2: u32,
         depth: u32,
         limit: f64,
+        divide: bool,
     ) -> (f64, u8) {
         let s = self.shot;
         let t = &s.t;
@@ -692,14 +713,14 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
         let whole = if must { f64::MAX } else { luma + chroma + split_flag[0] };
-        if must || may && some && log2 > 2 {
+        if must || divide && may && some && log2 > 2 {
             let h = 1usize << (log2 - 1);
             let most = whole.min(limit);
             let mut cost = split_flag[1] + if log2 == 3 { chroma } else { 0.0 };
             let mut cbf = 0;
             for i in 0..4 {
                 let (x, y) = (x + (i & 1) * h, y + (i >> 1) * h);
-                let (j, f) = self.inter_node(c, pred, x, y, log2 - 1, depth + 1, most - cost);
+                let (j, f) = self.inter_node(c, pred, x, y, log2 - 1, depth + 1, most - cost, divide);
                 cost += j;
                 cbf |= f;
                 if cost >= most {
@@ -791,12 +812,12 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Codes an inter unit, whose prediction is in `self.pred[p]`, with its residual.
-    /// Returns whether it has any.
-    fn with_residual(&mut self, cu: Cu, p: usize, depth: usize) -> bool {
+    /// `divide`: blocks are tried in quarters. Returns whether it has any.
+    fn with_residual(&mut self, cu: Cu, p: usize, depth: usize, divide: bool) -> bool {
         let limit = self.best[depth].as_ref().expect("a unit").cost;
         let mut c = self.take_trial(cu);
         let mut pred = std::mem::replace(&mut self.pred[p], Buf::nothing());
-        let (cost, chroma) = self.inter_node(&mut c, &mut pred, 0, 0, cu.log2 as u32, 0, limit);
+        let (cost, chroma) = self.inter_node(&mut c, &mut pred, 0, 0, cu.log2 as u32, 0, limit, divide);
         let coded = chroma != 0 || c.nodes.iter().any(|n| n.cbf & 1 != 0 && !n.split);
         c.cu.coded = coded;
         let merged = cu.part == Part::Whole && cu.pu[0].merge != NO_MERGE;
@@ -870,7 +891,7 @@ impl<P: Px> Searcher<'_, P> {
             self.predict(&merge[*index], &whole, 0, true, true);
             self.without_residual(cu, 0, depth);
             if i == 0 {
-                self.with_residual(cu, 0, depth);
+                self.with_residual(cu, 0, depth, !self.shot.effort.divide_best);
             } else {
                 list[count] = (*cost, cu);
                 count += 1;
@@ -894,6 +915,10 @@ impl<P: Px> Searcher<'_, P> {
         } else {
             self.try_nearest(&mut list[..count], depth);
         }
+        let best = self.best[depth].as_ref().expect("a unit").cu;
+        if effort.divide_best && best.coded && log2 < 6 && s.t.depth_inter > 0 {
+            self.try_inter(best, depth, true);
+        }
         if self.worth(guess::INTRA, depth) {
             let asked = self.asked.clone();
             self.intra_unit(x, y, log2, self.rough * effort.intra_inter);
@@ -909,7 +934,7 @@ impl<P: Px> Searcher<'_, P> {
             if *cost > self.rough * effort.near {
                 break;
             }
-            self.try_inter(*cu, depth);
+            self.try_inter(*cu, depth, !effort.divide_best);
         }
     }
 
@@ -1037,7 +1062,7 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Predicts a unit into `self.pred[0]` and codes it with its residual.
-    fn try_inter(&mut self, cu: Cu, depth: usize) -> bool {
+    fn try_inter(&mut self, cu: Cu, depth: usize, divide: bool) -> bool {
         let n = cu.size();
         let (units, count) = cu.part.units(n);
         for (i, (dx, dy, w, h)) in units.into_iter().enumerate().take(count) {
@@ -1054,7 +1079,7 @@ impl<P: Px> Searcher<'_, P> {
             };
             self.predict(&cu.pu[i].motion, &pb, 0, true, true);
         }
-        self.with_residual(cu, 0, depth)
+        self.with_residual(cu, 0, depth, divide)
     }
 
     /// Do the vectors lead to samples that there are?
@@ -1063,7 +1088,11 @@ impl<P: Px> Searcher<'_, P> {
         let t = &self.shot.t;
         let ok = |mv: Mv| {
             let (x, y) = (pb.x + (mv.x as i32 >> 2), pb.y + (mv.y as i32 >> 2));
-            x >= -REACH && y >= -REACH && x + pb.w <= t.width as i32 + REACH && y + pb.h <= t.height as i32 + REACH
+            (mv.y as i32) <= 4 * crate::frame::DOWN
+                && x >= -REACH
+                && y >= -REACH
+                && x + pb.w <= t.width as i32 + REACH
+                && y + pb.h <= t.height as i32 + REACH
         };
         ok(m.mv[0]) && ok(m.mv[1])
     }
