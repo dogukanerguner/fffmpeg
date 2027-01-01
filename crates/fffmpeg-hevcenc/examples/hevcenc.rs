@@ -1,6 +1,6 @@
 //! `hevcenc IN.y4m OUT.hevc [key=value ...]`: codes a file with a fixed quantiser and prints what came
 //! out; with `crf=N` or `kbps=N` with look-ahead and rate control. `rec=FILE` writes what decoders should make of it.
-use fffmpeg_hevcenc::config::{Params, Rate};
+use fffmpeg_hevcenc::config::{Buffer, Params, Rate};
 use fffmpeg_hevcenc::dsp::Px;
 use fffmpeg_hevcenc::engine::{Config, Engine, Fixed};
 use fffmpeg_hevcenc::frame::Tune;
@@ -96,6 +96,12 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         Some(v) => Rate::Average(v.parse::<f64>().unwrap() * 1000.0),
         None => Rate::Crf(num("crf", 28.0) as f32),
     };
+    if let Some(size) = get("bufsize") {
+        // kbit
+        let size = size.parse::<f64>().unwrap() * 1000.0;
+        params.buffer = Some(Buffer { size, rate: num("maxrate", 0.0) * 1000.0, start: num("init", 0.9) });
+    }
+    params.filler = num("filler", 0.0) > 0.0;
     let real = |k: &str, to: &mut f32| *to = num(k, *to as f64) as f32;
     real("crfo", &mut params.crf_offset);
     real("iqp", &mut params.intra_qp);

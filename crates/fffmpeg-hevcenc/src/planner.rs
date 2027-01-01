@@ -22,6 +22,8 @@ pub struct Look {
     pushed: i64,
     coding: u64,
     end: bool,
+    /// Bits in the buffer of a decoder before the next picture is taken out, for [`Params::filler`].
+    fill: f64,
 }
 
 impl Look {
@@ -36,6 +38,7 @@ impl Look {
             pushed: 0,
             coding: 0,
             end: false,
+            fill: p.buffer.map_or(0.0, |b| b.size * b.start),
             p,
         }
     }
@@ -174,8 +177,13 @@ impl<P: Px> Planner<P> for Look {
         Some(self.plan(next))
     }
 
-    fn done(&mut self, done: Done) {
+    fn done(&mut self, done: Done) -> usize {
         self.done.push_back(done);
+        let (Some(b), true) = (self.p.buffer, self.p.filler) else { return 0 };
+        // (here sizes come as soon as they are known)
+        let after = self.fill - done.bits as f64 + b.rate / self.p.fps;
+        self.fill = after.min(b.size);
+        ((after - b.size) / 8.0).max(0.0).ceil() as usize
     }
 
     fn limits(&self) -> Limits {

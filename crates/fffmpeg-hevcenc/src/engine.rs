@@ -1,5 +1,5 @@
 //! Pictures in, packets out: the order of coding, the references that are kept, and the headers.
-use crate::bits::{append, nal};
+use crate::bits::{append, filler, nal};
 use crate::dsp::Px;
 use crate::frame::{code, Picture, Tune, Workshop};
 use crate::headers::{Slice, SliceType, Stream, Weights};
@@ -130,7 +130,11 @@ impl<P: Px> Engine<P> {
         if plan.kind.key() {
             self.last_key = plan.display;
         }
-        self.planner.done(Done { coding: plan.coding, bits: data.len() as u64 * 8, sse: coded.sse, qp: coded.qp });
+        let bits = data.len() as u64 * 8;
+        let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });
+        if fill > 0 {
+            append(&mut data, &filler(fill), annexb);
+        }
         self.out.push_back(Packet {
             data,
             display: plan.display,
@@ -356,7 +360,9 @@ impl<P: Px> Planner<P> for Fixed {
         self.state.ready.pop_front()
     }
 
-    fn done(&mut self, _: Done) {}
+    fn done(&mut self, _: Done) -> usize {
+        0
+    }
 
     fn limits(&self) -> crate::plan::Limits {
         let layers = self.group.ilog2() as usize;

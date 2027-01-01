@@ -86,6 +86,7 @@ pub mod nal {
     pub const SPS: u8 = 33;
     pub const PPS: u8 = 34;
     pub const AUD: u8 = 35;
+    pub const FD: u8 = 38;
     pub const SEI: u8 = 39;
     pub const SEI_SUFFIX: u8 = 40;
 }
@@ -113,6 +114,14 @@ pub fn nal_unit(kind: u8, temporal_id: u8, rbsp: &[u8]) -> Vec<u8> {
     if rbsp.last() == Some(&0) {
         out.push(3);
     }
+    out
+}
+
+/// Filler data that takes `bytes`, with what goes before it in the stream.
+pub fn filler(bytes: usize) -> Vec<u8> {
+    let mut out = vec![0xff; bytes.saturating_sub(4).max(3)];
+    (out[0], out[1]) = (nal::FD << 1, 1);
+    *out.last_mut().unwrap() = 0x80;
     out
 }
 
