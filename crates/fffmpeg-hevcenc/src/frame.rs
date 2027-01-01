@@ -80,11 +80,14 @@ impl<P: Px> Workshop<P> {
 pub struct Tune {
     /// lambda = `lambda[kind] * 2^((qp - 12) / 3)`, for intra pictures, anchors and the layers above.
     pub lambda: [f64; 5],
+    /// How much texture counts: in the choice of units, and of levels; and of both by kind, as above.
+    pub psy: [f32; 2],
+    pub psy_by: [f32; 5],
 }
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: [0.57, 0.57, 0.57, 0.57, 0.57] }
+        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5] }
     }
 }
 
@@ -149,14 +152,15 @@ pub struct Job<P: Px> {
 }
 
 impl<P: Px> Job<P> {
-    /// `refs`: the pictures of the lists in `slice`.
+    /// `refs`: the pictures of the lists in `slice`. The last picture of `room` is where the new one is made;
+    /// what it holds does not matter.
     pub fn new(
         stream: Arc<Stream>,
         slice: Slice,
         plan: Plan,
         seen: Arc<Planes<P>>,
         refs: [Vec<Arc<Picture<P>>>; 2],
-        shop: Workshop<P>,
+        (shop, mut out): (Workshop<P>, Picture<P>),
         effort: Effort,
         tune: Tune,
     ) -> Job<P> {
@@ -179,11 +183,11 @@ impl<P: Px> Job<P> {
             refs: [slice.refs[0].len(), slice.refs[1].len()],
             max_merge: slice.max_merge,
             mvd_l1_zero: slice.mvd_l1_zero,
-            chroma: stream.format != 0,
+            format: stream.format,
             depth: stream.depth,
             sao: if stream.sao { slice.sao } else { [false; 2] },
         };
-        let mut out = Picture::new(&stream);
+        out.finished = AtomicUsize::new(0);
         out.display = plan.display;
         out.refs = [0, 1].map(|l| std::array::from_fn(|i| slice.refs[l].get(i).copied().unwrap_or(0)));
         (out.poc, out.intra) = (slice.poc, !tools.inter);
@@ -257,8 +261,16 @@ impl<P: Px> Job<P> {
         self.shop.offsets.h
     }
 
+    fn kind(&self) -> usize {
+        if self.tools.inter {
+            1 + (self.plan.layer as usize).min(3)
+        } else {
+            0
+        }
+    }
+
     fn lambda(&self) -> f64 {
-        let kind = if !self.tools.inter { 0 } else { 1 + (self.plan.layer as usize).min(3) };
+        let kind = self.kind();
         let qp = self.plan.qp as f64;
         self.tune.lambda[kind] * crate::fmath::exp2((qp - 12.0) / 3.0) * 4f64.powi(self.stream.depth as i32 - 8)
     }
@@ -316,6 +328,7 @@ impl<P: Px> Job<P> {
             offsets: &plan.offsets,
             lambda: self.lambda(),
             effort: self.effort,
+            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
         }
     }
 

@@ -4,7 +4,7 @@ use crate::dsp::Px;
 use crate::engine::{Config, Engine};
 use crate::frame::Tune;
 use crate::headers::sei;
-use crate::options::{parse, Asked};
+use crate::options::{parse, samples, Asked};
 use crate::plan::View;
 use crate::planner::Look;
 use crate::rate::First;
@@ -57,13 +57,18 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 
 impl<P: Px> H265Encoder<P> {
     fn new(cfg: &EncoderConfig, asked: Asked) -> Result<H265Encoder<P>> {
+        let psy = asked.texture();
         let Asked { params: p, stream, effort, threads, .. } = asked;
         let format = cfg.params.pix_fmt.unwrap_or(PixelFormat::Yuv420p);
         let mut params = cfg.params.clone();
         params.codec_id = CodecId::Hevc;
         params.codec_tag = 0;
         params.pix_fmt = Some(format);
-        params.profile = Some(if stream.depth > 8 { 2 } else { 1 });
+        params.profile = Some(match (stream.format, stream.depth) {
+            (1, 8) => 1,
+            (1, 9 | 10) => 2,
+            _ => 4,
+        });
         params.bit_rate = match p.rate {
             Rate::Average(b) => b as u64,
             _ => 0,
@@ -102,7 +107,7 @@ impl<P: Px> H265Encoder<P> {
         let config = Config {
             stream,
             effort,
-            tune: Tune::default(),
+            tune: Tune { psy, ..Tune::default() },
             annexb: asked.annexb,
             repeat: asked.repeat,
             delimiters: asked.aud,
@@ -151,22 +156,24 @@ impl<P: Px> H265Encoder<P> {
                 v.width, v.height
             )));
         }
-        if v.planes.len() < 3 {
+        let (format, _, shift) = samples(Some(self.format))?;
+        let count = if format == 0 { 1 } else { 3 };
+        if v.planes.len() < count {
             return Err(Error::invalid("libfffh265: video frame has too few planes"));
         }
-        for (i, (p, to)) in v.planes.iter().zip(&mut self.samples).enumerate() {
-            let c = (i > 0) as usize;
-            load(p, (w + c) >> c, (h + c) >> c, to, self.depth)?;
+        for (i, (p, to)) in v.planes.iter().zip(&mut self.samples).take(count).enumerate() {
+            let (sx, sy) = if i > 0 { shift } else { (0, 0) };
+            load(p, w.div_ceil(1 << sx), h.div_ceil(1 << sy), to, self.depth)?;
         }
-        let cw = w.div_ceil(2);
+        let cw = w.div_ceil(1 << shift.0);
         let [y, cb, cr] = &self.samples;
         let view = View {
             planes: [&y[..], &cb[..], &cr[..]],
             stride: [w, cw, cw],
             width: w,
             height: h,
-            shift: (1, 1),
-            count: 3,
+            shift,
+            count,
             depth: self.depth,
         };
         self.engine.push(view, key);

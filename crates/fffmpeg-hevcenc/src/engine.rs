@@ -60,6 +60,9 @@ pub struct Engine<P: Px> {
     flow: Option<Flow>,
     stream: Arc<Stream>,
     shops: Vec<Workshop<P>>,
+    /// Pictures that nothing needs any more, or soon.
+    old: Vec<Arc<Picture<P>>>,
+    old_sources: Vec<Arc<Planes<P>>>,
     /// The display number of the last picture where decoding can start.
     last_key: i64,
     pub out: VecDeque<Packet>,
@@ -87,6 +90,8 @@ impl<P: Px> Engine<P> {
             flow,
             stream,
             shops: Vec::new(),
+            old: Vec::new(),
+            old_sources: Vec::new(),
             last_key: 0,
             out: VecDeque::new(),
             output: Vec::new(),
@@ -96,7 +101,8 @@ impl<P: Px> Engine<P> {
     pub fn push(&mut self, view: View<P>, key: bool) {
         let s = &self.cfg.stream;
         let (w, h) = s.coded();
-        let mut p = Planes::new(w, h, s.planes(), s.sub(1), steady::ROOM);
+        let old = free(&mut self.old_sources);
+        let mut p = old.unwrap_or_else(|| Planes::new(w, h, s.planes(), s.sub(1), steady::ROOM));
         p.load(&view);
         self.waiting.insert(self.pushed, Arc::new(p));
         self.pushed += 1;
@@ -137,7 +143,7 @@ impl<P: Px> Engine<P> {
         let near: Vec<_> = near.filter_map(|d| Some((d, self.waiting.get(&(plan.display + d))?.clone()))).collect();
         self.started.insert(plan.display);
         while self.started.remove(&self.open) {
-            self.waiting.remove(&(self.open - steady::SIDE));
+            self.old_sources.extend(self.waiting.remove(&(self.open - steady::SIDE)));
             self.open += 1;
         }
         let slice = self.slice(&plan);
@@ -160,8 +166,12 @@ impl<P: Px> Engine<P> {
         }
         let shop = self.shops.pop().unwrap_or_else(|| Workshop::new(&self.stream));
         let kept: Vec<i64> = slice.kept.iter().map(|k| k.0 as i64 + plan.base).collect();
-        let job = Job::new(self.stream.clone(), slice, plan, seen.clone(), refs, shop, self.cfg.effort, self.cfg.tune);
-        self.kept.retain(|p| kept.contains(&p.display));
+        let out = free(&mut self.old).unwrap_or_else(|| Picture::new(&self.stream));
+        let (effort, tune) = (self.cfg.effort, self.cfg.tune);
+        let job = Job::new(self.stream.clone(), slice, plan, seen.clone(), refs, (shop, out), effort, tune);
+        let (still, gone) = self.kept.drain(..).partition(|p| kept.contains(&p.display));
+        self.kept = still;
+        self.old.extend::<Vec<_>>(gone);
         if job.plan.reference {
             self.kept.push(job.out.clone());
         }
@@ -211,6 +221,8 @@ impl<P: Px> Engine<P> {
         append(&mut data, &coded.unit, annexb);
         if self.cfg.keep_output {
             self.output.push((plan.display, out));
+        } else if !plan.reference {
+            self.old.push(out);
         }
         let bits = data.len() as u64 * 8;
         let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });
@@ -288,6 +300,12 @@ impl<P: Px> Engine<P> {
 fn rank(p: &Plan) -> i64 {
     let ahead = [8, 4, 2].get(p.layer as usize).copied().unwrap_or(0);
     ((p.coding as i64 - ahead) << 32) + p.coding as i64
+}
+
+/// Takes something out that nobody else has.
+fn free<T>(from: &mut Vec<Arc<T>>) -> Option<T> {
+    let i = from.iter().position(|p| Arc::strong_count(p) == 1)?;
+    Arc::into_inner(from.swap_remove(i))
 }
 
 /// The numbers of the pictures that are kept while this one is coded, and whether it refers to them.

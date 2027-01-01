@@ -184,7 +184,7 @@ pub struct Cu {
     pub luma: [u8; 4],
     pub sent: [u8; 4],
     /// The mode of chroma, and how it is sent: 0 to 3, or 4 for that of luma.
-    pub chroma: u8,
+    pub chroma: [u8; 4],
     pub chroma_sent: u8,
     /// How many nodes of transform trees are its, and how many levels.
     pub nodes: u16,
@@ -205,7 +205,7 @@ impl Cu {
             pu: [Pu::NONE; 2],
             luma: [1; 4],
             sent: [0; 4],
-            chroma: 1,
+            chroma: [1; 4],
             chroma_sent: 4,
             nodes: 0,
             levels: 0,
@@ -218,16 +218,17 @@ impl Cu {
 }
 
 /// A node of a transform tree. They come in the order of the syntax, the parent before its children.
-/// Blocks of 4x4 have no chroma: that is their parent's.
+/// Blocks of 4x4 have no chroma: that is their parent's. (Not with 4:4:4, where chroma is as luma.)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Node {
     pub split: bool,
-    /// Which planes have levels here or, in chroma, below: a bit each.
+    /// Which planes have levels here or, in chroma, below: a bit each. Chroma of 4:2:2 has two blocks; the
+    /// lower ones have bits 3 and 4.
     pub cbf: u8,
     /// Which are without a transform.
     pub plain: u8,
     /// Where the levels are, relative to the first of the coding unit.
-    pub at: [u32; 3],
+    pub at: [u32; 5],
 }
 
 /// What is decided for some area in coding order.
