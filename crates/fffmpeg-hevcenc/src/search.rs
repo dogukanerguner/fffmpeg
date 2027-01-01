@@ -104,7 +104,7 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03, 0.3],
+        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03, 0.6],
         exact: false,
         sparse: 32,
         around: 1,
@@ -893,32 +893,30 @@ impl<P: Px> Searcher<'_, P> {
             list[count] = (*cost, cu);
             count += 1;
         }
-        // (from here on the questions are about a unit that is merged and has no residual)
+        let done = count.min(1);
+        // (here the unit is merged and has no residual)
         if count > 0 && !self.worth(guess::CODED, depth) {
             return;
         }
         let first = self.asked.clone();
+        if count > 0 {
+            self.try_inter(list[0].1, depth, !effort.divide_best);
+        }
         if count == 0 || self.worth(guess::MOTION, depth) {
-            let mut asked = self.asked.clone();
-            if guess::TRACE {
-                self.try_inter(list[0].1, depth, true);
-                asked.before = self.cost(depth);
-            }
+            let asked = self.asked.clone();
             let (pu, cost) = self.find_motion(&whole, depth, &merge);
             self.rough = self.rough.min(cost);
             if !ranked.iter().take(effort.merges).any(|(c, i)| *c < f64::MAX && merge[*i] == pu.motion) {
                 (list[count].0, list[count].1.pu[0]) = (cost, pu);
                 count += 1;
             }
-            self.try_nearest(&mut list[..count], depth);
+            self.try_nearest(&mut list[done..count], depth);
             guess::note(asked, 0.0, self.cost(depth));
             if log2 >= effort.halves && self.worth(guess::PARTS, depth) {
                 let asked = self.asked.clone();
                 self.parts(cu, depth);
                 guess::note(asked, 0.0, self.cost(depth));
             }
-        } else {
-            self.try_inter(list[0].1, depth, !effort.divide_best);
         }
         guess::note(first, 0.0, self.cost(depth));
         let best = self.best[depth].as_ref().expect("a unit").cu;

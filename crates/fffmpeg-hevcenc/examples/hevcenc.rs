@@ -38,7 +38,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let preset = num("preset", 5.0) as usize;
     let of = fffmpeg_hevcenc::options::effort(preset);
     let mut worth = of.worth.map(|v| v as f64);
-    set("worth", &mut worth);
+    set("ask", &mut worth);
     let worth = worth.map(|v| v as f32);
     let effort = Effort {
         max_merge: num("mm", of.max_merge as f64) as usize,
