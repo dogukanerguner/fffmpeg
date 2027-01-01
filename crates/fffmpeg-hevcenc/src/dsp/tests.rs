@@ -292,6 +292,17 @@ fn intra_modes() {
             let (mut costs, modes) = ([0; 35], if round % 5 == 0 { r.next() as u64 } else { (1 << 35) - 1 });
             // SAFETY: the blocks are inside the buffers.
             unsafe { intra_costs(a[AT..].as_ptr(), S, &plain, &smooth, log2, modes, depth, &mut costs) };
+            if depth <= 10 {
+                use lanes::{angular_costs, plain::Plain};
+                let (p, angular) = (a[AT..].as_ptr(), modes & !3);
+                let mut by = [[0; 35]; 2];
+                // SAFETY: as above.
+                unsafe {
+                    angular_costs::<Plain<1>, Plain<1>, P>(p, S, &plain, &smooth, log2, angular, depth, &mut by[0]);
+                    angular_costs::<Plain<1>, Plain<2>, P>(p, S, &plain, &smooth, log2, angular, depth, &mut by[1]);
+                }
+                assert!(by[0][2..] == costs[2..] && by[1][2..] == costs[2..], "{n}, by lanes");
+            }
             for m in 0..35u8 {
                 let mut p = vec![P::default(); n * n];
                 let mut e = copy();
@@ -307,6 +318,7 @@ fn intra_modes() {
     }
     run::<u8>(8);
     run::<u16>(10);
+    run::<u16>(12);
 }
 
 /// The ways to predict agree with the formulas of the standard.

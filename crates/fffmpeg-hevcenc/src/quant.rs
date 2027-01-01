@@ -192,6 +192,20 @@ impl Work {
 /// Levels by rate and distortion. `c`: the coefficients. Returns how many levels are not 0, and what the
 /// block costs in bits with what its errors are worth, against one without levels.
 pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32, work: &mut Work) -> (u32, f32) {
+    dsp::wider!(
+        choose_any(
+            c: &[i16],
+            levels: &mut [i16],
+            b: &Block,
+            prices: &Prices,
+            lambda: f32,
+            work: &mut Work,
+        ) -> (u32, f32)
+    )
+}
+
+#[inline(always)]
+fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32, work: &mut Work) -> (u32, f32) {
     let n = 1usize << b.log2;
     let (c, levels) = (&c[..n * n], &mut levels[..n * n]);
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);

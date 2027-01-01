@@ -456,10 +456,12 @@ impl<P: Px> Job<P> {
             let (sx, sy) = stream.sub(c);
             let (w, h) = (stream.width.div_ceil(1 << sx), stream.height.div_ceil(1 << sy));
             let (from, to) = (row * ctb >> sy, ((row + 1) * ctb >> sy).min(p.h));
-            for y in from..to.min(h) {
-                // SAFETY: the row is finished, and nobody else has it yet.
-                let (a, b) = unsafe { (p.row(0, y, w), self.seen.planes[c].row(0, y, w)) };
-                tail.sse[c] += a.iter().zip(b).map(|(a, b)| (a.get() - b.get()).pow(2) as u64).sum::<u64>();
+            let (seen, h) = (&self.seen.planes[c], to.min(h).saturating_sub(from));
+            // (the kernel wants blocks of up to 64, and even sizes)
+            for x in (0..w).step_by(64) {
+                let n = (w - x).min(64);
+                // SAFETY: the rows are finished, and nobody else has them yet.
+                tail.sse[c] += unsafe { errors(p.at(x, from), p.stride, seen.at(x, from), seen.stride, n, h) };
             }
             // SAFETY: as above.
             unsafe { p.extend(from, to) };
@@ -485,6 +487,18 @@ impl<P: Px> Task for Job<P> {
         while self.search(nudge) {
             self.follow(nudge);
         }
+    }
+}
+
+/// [`dsp::sse`] for any size.
+unsafe fn errors<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u64 {
+    let (w2, h2) = (w & !1, h & !1);
+    // SAFETY: by the caller.
+    unsafe {
+        let one = |x: usize, y: usize| ((*a.add(y * sa + x)).get() - (*b.add(y * sb + x)).get()).pow(2) as u64;
+        let mut sum = if w2 > 0 && h2 > 0 { dsp::sse(a, sa, b, sb, w2, h2) } else { 0 };
+        sum += (w2..w).map(|x| (0..h).map(|y| one(x, y)).sum::<u64>()).sum::<u64>();
+        sum + (h2..h).map(|y| (0..w2).map(|x| one(x, y)).sum::<u64>()).sum::<u64>()
     }
 }
 

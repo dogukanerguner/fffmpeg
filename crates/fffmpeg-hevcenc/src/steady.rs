@@ -29,13 +29,62 @@ impl Tiny {
         data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, out)| {
             // SAFETY: inside, and nobody writes to a source picture.
             let rows: [&[P]; 4] = std::array::from_fn(|i| unsafe { p.row(0, y * 4 + i, w * 4) });
-            for (x, o) in out.iter_mut().enumerate() {
-                let sum: i32 = rows.iter().flat_map(|r| &r[x * 4..x * 4 + 4]).map(|v| v.get()).sum();
-                *o = ((sum + 8) >> (4 + depth - 8)).min(255) as u8;
-            }
+            quarter(rows, out, depth);
         });
         Tiny { data, w, h }
     }
+}
+
+fn quarter<P: Px>(rows: [&[P]; 4], out: &mut [u8], depth: u32) {
+    #[inline(always)]
+    fn any<P: Px>(rows: [&[P]; 4], out: &mut [u8], depth: u32) {
+        let [a, b, c, d] = rows.map(|r| r.as_chunks::<4>().0);
+        for ((((a, b), c), d), o) in a.iter().zip(b).zip(c).zip(d).zip(out) {
+            let mut sum = 8;
+            for i in 0..4 {
+                sum += a[i].get() + b[i].get() + c[i].get() + d[i].get();
+            }
+            *o = (sum >> (4 + depth - 8)).min(255) as u8;
+        }
+    }
+    dsp::wider!(any::<P>(rows: [&[P]; 4], out: &mut [u8], depth: u32))
+}
+
+/// A row as the mean of itself and of others with their weights, each sample by how much it differs: beyond
+/// `1 / sqrt(scale)` it does not count.
+#[inline(always)]
+fn mix_any<P: Px>(from: &[P], others: &[[P; N * N]], r: usize, weights: &[f32], scale: f32, to: &mut [P]) {
+    let w = from.len().min(N);
+    // (whole rows, whatever their length, are faster; `all` is at least 1)
+    let mut own = [0i32; N];
+    own.iter_mut().zip(from).for_each(|(s, v)| *s = v.get());
+    let (mut sum, mut all) = (own.map(|v| v as f32), [1f32; N]);
+    for (b, weight) in others.iter().zip(weights).filter(|w| *w.1 > 0.0) {
+        let b: &[P; N] = b[r * N..].first_chunk().expect("a row");
+        for k in 0..N {
+            let (v, d) = (b[k].get() as f32, (b[k].get() - own[k]) as f32);
+            let q = (1.0 - d * d * scale).max(0.0);
+            let m = weight * (q * q) * (q * q);
+            sum[k] += m * v;
+            all[k] += m;
+        }
+    }
+    let mut out = [0i32; N];
+    for k in 0..N {
+        out[k] = (sum[k] / all[k] + 0.5) as i32;
+    }
+    to[..w].iter_mut().zip(out).for_each(|(t, v)| *t = P::new(v));
+}
+
+fn mix<P: Px>(from: &[P], others: &[[P; N * N]], r: usize, weights: &[f32], scale: f32, to: &mut [P]) {
+    dsp::wider!(mix_any::<P>(
+        from: &[P],
+        others: &[[P; N * N]],
+        r: usize,
+        weights: &[f32],
+        scale: f32,
+        to: &mut [P],
+    ))
 }
 
 type Mv = [i32; 2];
@@ -223,21 +272,7 @@ pub fn steady<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], qp: f32, str
                 for r in 0..h {
                     // SAFETY: rows of blocks are each thread's own.
                     let (from, to) = unsafe { (p.row(x, y + r, w), out.planes[c].row_mut(x, y + r, w)) };
-                    let (mut sum, mut all) = ([0f32; N], [1f32; N]);
-                    sum.iter_mut().zip(from).for_each(|(s, v)| *s = v.get() as f32);
-                    for (b, weight) in blocks.iter().zip(&weights).filter(|w| *w.1 > 0.0) {
-                        let b = &b[r * N..r * N + N];
-                        for k in 0..w {
-                            let (v, d) = (b[k].get() as f32, (b[k].get() - from[k].get()) as f32);
-                            let q = (1.0 - d * d * scale).max(0.0);
-                            let m = weight * (q * q) * (q * q);
-                            sum[k] += m * v;
-                            all[k] += m;
-                        }
-                    }
-                    for k in 0..w {
-                        to[k] = P::new((sum[k] / all[k] + 0.5) as i32);
-                    }
+                    mix(from, &blocks, r, &weights, scale, to);
                 }
             }
         }

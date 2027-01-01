@@ -28,6 +28,34 @@ use scalar as best;
 #[cfg(target_arch = "x86_64")]
 use x86 as best;
 
+/// Calls a function, `name(argument: type, ...) -> result` (of samples `P`, if any: `name::<P>`), that has
+/// been compiled again for processors with AVX2. It has to be `#[inline(always)]`.
+macro_rules! wider {
+    ($f:ident $(::<$p:ident>)? ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)?) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+            fn wide$(<$p: crate::dsp::Px>)?($($a: $t),*) $(-> $r)? {
+                $f$(::<$p>)?($($a),*)
+            }
+            if crate::dsp::wide() {
+                // SAFETY: the processor has these instructions.
+                return unsafe { wide($($a),*) };
+            }
+        }
+        $f$(::<$p>)?($($a),*)
+    }};
+}
+pub(crate) use wider;
+
+/// Has the processor what [`wider`] asks for?
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn wide() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx2") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("popcnt")
+}
+
 /// A sample of 8 bits, or of up to 12 in 16.
 pub trait Px: Pixel {
     /// It has 8 bits.
@@ -147,9 +175,29 @@ pub unsafe fn add<P: Px>(
 /// Copies a block.
 #[inline]
 pub unsafe fn copy<P: Px>(a: *const P, sa: usize, d: *mut P, sd: usize, w: usize, h: usize) {
-    for y in 0..h {
-        // SAFETY: by the caller.
-        unsafe { std::ptr::copy(a.add(y * sa), d.add(y * sd), w) };
+    // (the same number of samples in every row, which are too few for a call)
+    #[inline(always)]
+    unsafe fn go<P: Px, const N: usize>(a: *const P, sa: usize, d: *mut P, sd: usize, w: usize, h: usize) {
+        for y in 0..h {
+            for x in (0..w).step_by(N) {
+                // SAFETY: by the caller.
+                unsafe {
+                    d.add(y * sd + x)
+                        .cast::<[P; N]>()
+                        .write_unaligned(a.add(y * sa + x).cast::<[P; N]>().read_unaligned())
+                };
+            }
+        }
+    }
+    // SAFETY: by the caller.
+    unsafe {
+        match w.trailing_zeros() {
+            0 => go::<P, 1>(a, sa, d, sd, w, h),
+            1 => go::<P, 2>(a, sa, d, sd, w, h),
+            2 => go::<P, 4>(a, sa, d, sd, w, h),
+            3 => go::<P, 8>(a, sa, d, sd, w, h),
+            _ => go::<P, 16>(a, sa, d, sd, w, h),
+        }
     }
 }
 
@@ -339,6 +387,12 @@ pub unsafe fn intra_costs<P: Px>(
         // SAFETY: by the caller.
         unsafe { neon::angular_costs(a, sa, plain, smooth, log2, modes, depth, costs) };
         modes & 3
+    };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: by the caller.
+    let modes = match unsafe { x86::angular_costs(a, sa, plain, smooth, log2, modes, depth, costs) } {
+        true => modes & 3,
+        false => modes,
     };
     let mut p = [P::default(); 1024];
     for m in (0..35u8).filter(|m| modes >> m & 1 != 0) {
