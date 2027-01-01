@@ -251,11 +251,19 @@ impl Decider {
         self.place(n, if n == most { last } else { Kind::P })
     }
 
+    fn between(&self, left: i32, right: i32, out: &mut Vec<Place>) {
+        if self.p.pyramid {
+            pyramid(left, right, 1, out);
+        } else {
+            out.extend((left + 1..right).map(|at| Place { at, left, right, layer: 1, reference: false }));
+        }
+    }
+
     /// Takes `n` pictures from the queue as a group whose last one is of this kind.
     fn place(&mut self, n: usize, kind: Kind) -> Vec<Placed> {
         let last = n as i32 - 1;
         let mut places = vec![Place { at: last, left: -1, right: -1, layer: 0, reference: true }];
-        pyramid(-1, last, 1, &mut places);
+        self.between(-1, last, &mut places);
         if n > 1 {
             self.run = n;
         }
@@ -387,7 +395,7 @@ impl Decider {
         for w in anchors.windows(2).rev() {
             let (l, r) = (w[0] as i32, w[1] as i32);
             let mut group = vec![Place { at: r, left: l, right: l, layer: 0, reference: true }];
-            pyramid(l, r, 1, &mut group);
+            self.between(l, r, &mut group);
             let all = self.flow(&group, taken, false);
             taken = all.1;
         }

@@ -69,6 +69,8 @@ pub struct Params {
     pub open_gop: bool,
     /// Pictures in a group at the most: B pictures in a row, and an anchor. 1 to 16.
     pub group: usize,
+    /// Pictures inside a group refer to each other.
+    pub pyramid: bool,
     /// Groups are shorter where that is better.
     pub adapt: bool,
     /// Weight of the cost of a B picture, and how much more a longer group may cost.
@@ -117,6 +119,7 @@ impl Params {
             scenecut: 40.0,
             open_gop: true,
             group: 8,
+            pyramid: true,
             adapt: true,
             mid_cost: 0.6,
             join_cost: 1.0,
@@ -125,6 +128,20 @@ impl Params {
             b_refs: [2, 2],
             pictures: 6,
             weights: true,
+        }
+    }
+
+    /// The defaults of a preset, 0 to 9.
+    pub fn preset(width: usize, height: usize, preset: usize) -> Params {
+        let n = preset.min(9);
+        Params {
+            preset: n,
+            lookahead: [8, 12, 20, 24, 28, 32, 40, 48, 60, 60][n],
+            sparse: n < 2,
+            adapt: n > 0,
+            refs: [1, 2, 2, 2, 3, 3, 4, 4, 4, 5][n],
+            b_refs: [[1, 1], [1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [2, 2], [3, 2], [3, 2]][n],
+            ..Params::new(width, height)
         }
     }
 

@@ -19,6 +19,7 @@ pub mod headers;
 pub mod look;
 pub mod motion;
 pub mod mvpred;
+pub mod options;
 pub mod pic;
 pub mod plan;
 pub mod planner;
