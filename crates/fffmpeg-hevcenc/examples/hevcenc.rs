@@ -110,9 +110,10 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
             let (_, pic) = e.output.swap_remove(i);
             next += 1;
             for (c, p) in pic.planes.planes.iter().enumerate() {
+                // (odd sizes cannot be told to decoders)
                 let sh = (c > 0) as usize;
-                for y in 0..(h + sh) >> sh {
-                    for v in unsafe { p.row(0, y, (w + sh) >> sh) } {
+                for y in 0..h.next_multiple_of(2) >> sh {
+                    for v in unsafe { p.row(0, y, w.next_multiple_of(2) >> sh) } {
                         let v = v.get() as u16;
                         rec.as_mut().unwrap().write_all(&v.to_le_bytes()[..if depth > 8 { 2 } else { 1 }]).unwrap();
                     }

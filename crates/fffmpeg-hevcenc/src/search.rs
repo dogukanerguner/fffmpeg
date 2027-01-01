@@ -575,7 +575,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             error = b.error;
         }
         // (a block of 8x8 that is split still has its chroma whole)
-        if !must && log2 > 2 && s.planes() > 1 {
+        if (!must || log2 == 3) && log2 > 2 && s.planes() > 1 {
             for p in 1..3 {
                 let flag = [chroma_flag(false), chroma_flag(true)];
                 let source = self.source(p, cx / 2, cy / 2);
