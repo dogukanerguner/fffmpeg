@@ -13,7 +13,7 @@ use crate::rate::Watch;
 use crate::search::{Above, Effort, Searcher, Shot, Source};
 use crate::syntax::{settle_qp, tree_block, Sao, Tools};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A finished picture, which others may be predicted from.
 pub struct Picture<P> {
@@ -125,8 +125,8 @@ pub struct Job<P: Px> {
     stream: Arc<Stream>,
     slice: Slice,
     pub plan: Plan,
-    /// What is coded.
-    src: Arc<Planes<P>>,
+    /// What is coded, as soon as it is known.
+    src: OnceLock<Arc<Planes<P>>>,
     /// What came in, for the errors.
     seen: Arc<Planes<P>>,
     refs: [Vec<Arc<Picture<P>>>; 2],
@@ -154,7 +154,7 @@ impl<P: Px> Job<P> {
         stream: Arc<Stream>,
         slice: Slice,
         plan: Plan,
-        [src, seen]: [Arc<Planes<P>>; 2],
+        seen: Arc<Planes<P>>,
         refs: [Vec<Arc<Picture<P>>>; 2],
         shop: Workshop<P>,
         effort: Effort,
@@ -223,7 +223,7 @@ impl<P: Px> Job<P> {
             stream,
             slice,
             plan,
-            src,
+            src: OnceLock::new(),
             seen,
             refs,
             shop,
@@ -232,6 +232,15 @@ impl<P: Px> Job<P> {
             tune,
             tools,
         }
+    }
+
+    /// Gives the picture to be coded: what came in, or that with less noise. Nothing begins before.
+    pub fn provide(&self, src: Arc<Planes<P>>) {
+        let _ = self.src.set(src);
+    }
+
+    fn source(&self) -> &Planes<P> {
+        self.src.get().expect("a picture to code")
     }
 
     pub fn finished(&self) -> bool {
@@ -296,7 +305,7 @@ impl<P: Px> Job<P> {
             t: self.tools,
             format: stream.format,
             chroma_qp: [0, 1].map(|c| stream.chroma_qp[c] as i32 + slice.chroma_qp[c] as i32),
-            src: &self.src,
+            src: self.source(),
             rec: &self.shop.rec,
             above: &self.shop.above,
             info: &self.out.info,
@@ -314,6 +323,7 @@ impl<P: Px> Job<P> {
     fn may(&self, y: usize) -> bool {
         let need = (y + 1 + LEAD).min(self.rows());
         y < self.known.load(Ordering::Acquire)
+            && self.src.get().is_some()
             && self.refs.iter().flatten().all(|r| r.finished.load(Ordering::Acquire) >= need)
     }
 
@@ -405,7 +415,7 @@ impl<P: Px> Job<P> {
             edges: &shop.edges,
             rec: &shop.rec,
             out: &out.planes,
-            src: &self.src,
+            src: self.source(),
             refs: out.refs,
             beta: 2 * stream.deblock_offsets.0 as i32,
             tc: 2 * stream.deblock_offsets.1 as i32,

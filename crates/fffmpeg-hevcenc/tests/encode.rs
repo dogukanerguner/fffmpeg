@@ -259,6 +259,19 @@ fn two_passes() {
     assert_eq!(decode(&c).len(), 100);
 }
 
+/// The look-ahead, the filter of anchors and the control of the rate do not see how many threads there are.
+#[test]
+fn threads() {
+    for o in [&[("crf", "28")][..], &[("b", "400k")], &[("crf", "24"), ("maxrate", "300k"), ("bufsize", "300k")]] {
+        let run = |n| {
+            let c = encode(YUV, (352, 288), 50, &[o, &[("preset", "3"), ("threads", n)]].concat());
+            c.packets.iter().map(|p| p.data.to_vec()).collect::<Vec<_>>()
+        };
+        let one = run("1");
+        assert!(["2", "7"].iter().all(|n| run(n) == one), "{o:?}");
+    }
+}
+
 /// Bit for bit what ffmpeg decodes, where there is one.
 #[test]
 fn ffmpeg_agrees() {
