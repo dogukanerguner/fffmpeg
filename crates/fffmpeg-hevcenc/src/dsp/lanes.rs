@@ -125,7 +125,32 @@ pub unsafe fn satd8<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: us
 /// `(sum + 1) >> 1` of each lane, added up.
 #[inline(always)]
 unsafe fn halves<V: Lanes>(s: V) -> u32 {
-    unsafe { (total(s).add32(V::int(1)).down32(1).sum32() / 4) as u32 }
+    unsafe { (halves4(s).sum32() / 4) as u32 }
+}
+
+/// `(sum + 1) >> 1` of each lane, in all four places.
+#[inline(always)]
+unsafe fn halves4<V: Lanes>(s: V) -> V {
+    unsafe { total(s).add32(V::int(1)).down32(1) }
+}
+
+/// What [`satd8`] gives for all blocks of `w` x `h` samples of 8 bits; there is only one sum at the end.
+#[inline(always)]
+pub unsafe fn satd8_bytes<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
+    unsafe {
+        let mut sum = V::all(0);
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(V::WIDTH) {
+                let (a, b) = (a.add(y * sa + x), b.add(y * sb + x));
+                let mut r = [V::all(0); 8];
+                for (y, r) in r.iter_mut().enumerate() {
+                    *r = V::load(a.add(y * sa)).sub(V::load(b.add(y * sb)));
+                }
+                sum = sum.add32(halves4(across(down(r))));
+            }
+        }
+        (sum.sum32() / 4) as u32
+    }
 }
 
 /// The sum of the four numbers of each lane, in all four places.

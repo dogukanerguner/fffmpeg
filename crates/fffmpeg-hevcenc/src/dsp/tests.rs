@@ -387,6 +387,9 @@ fn lanes_as_scalar() {
                 let satd = scalar::satd(p, S, q, S, w, h);
                 assert_eq!(lanes::satd::<One, One, P>(p, S, q, S, w, h), satd, "{w}x{h}");
                 assert_eq!(lanes::satd::<One, Two, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                if P::EIGHT && w % 16 == 0 && h % 8 == 0 {
+                    assert_eq!(lanes::satd8_bytes::<Two, P>(p, S, q, S, w, h), satd, "{w}x{h}");
+                }
                 for step in [1, S, S + 1, S - 1].map(|s| s as isize) {
                     let e = scalar::sao_edge(p, S, q, S, w, h, step);
                     assert_eq!(lanes::sao_edge::<One, P>(p, S, q, S, w, h, step), e);

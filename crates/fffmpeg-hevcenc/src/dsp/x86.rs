@@ -534,7 +534,10 @@ unsafe fn satd_by<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usiz
     let (w8, h8, w4, h4) = (w & !7, h & !7, w & !3, h & !3);
     let mut sum = 0;
     unsafe {
-        for y in (0..h8).step_by(8) {
+        if P::EIGHT && w >= 16 {
+            sum += lanes::satd8_bytes::<Two, P>(a, sa, b, sb, w & !15, h8);
+        }
+        for y in (0..if P::EIGHT { 0 } else { h8 }).step_by(8) {
             for x in (0..w & !15).step_by(16) {
                 sum += lanes::satd8::<Two, P>(a.add(y * sa + x), sa, b.add(y * sb + x), sb);
             }
