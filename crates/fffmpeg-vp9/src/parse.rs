@@ -660,7 +660,7 @@ impl TileParser<'_, '_, '_> {
                 unsafe { std::slice::from_raw_parts_mut(self.f.above.nonzero[plane].ptr().add(e.x4), e.w4.max(step)) };
             let mut left = [0u8; 16];
             let y0 = e.y4 & 15 >> e.sub_y;
-            left[..e.h4].copy_from_slice(&self.left.nonzero[plane][y0..][..e.h4]);
+            copy_few(&self.left.nonzero[plane][y0..][..e.h4], &mut left);
             let quant = self.f.quant[b.segment as usize][(plane > 0) as usize];
             for y in (0..e.inside.1).step_by(step) {
                 for x in (0..e.inside.0).step_by(step) {
@@ -689,7 +689,7 @@ impl TileParser<'_, '_, '_> {
             if e.inside.1 < e.h4 {
                 left[e.inside.1..e.h4].fill(0);
             }
-            self.left.nonzero[plane][y0..][..e.h4].copy_from_slice(&left[..e.h4]);
+            copy_few(&left[..e.h4], &mut self.left.nonzero[plane][y0..]);
         }
         any
     }
@@ -839,6 +839,23 @@ unsafe fn fill(at: *mut u8, n: usize, v: u8) {
             16 => at.cast::<[u8; 16]>().write([v; 16]),
             _ => at.write_bytes(v, n),
         }
+    }
+}
+
+/// Copies 1, 2, 4, 8 or 16 bytes to the start of a slice.
+#[inline(always)]
+fn copy_few(from: &[u8], to: &mut [u8]) {
+    fn n<const N: usize>(from: &[u8], to: &mut [u8]) {
+        if let (Some(f), Some(t)) = (from.first_chunk::<N>(), to.first_chunk_mut::<N>()) {
+            *t = *f;
+        }
+    }
+    match from.len() {
+        1 => n::<1>(from, to),
+        2 => n::<2>(from, to),
+        4 => n::<4>(from, to),
+        8 => n::<8>(from, to),
+        _ => n::<16>(from, to),
     }
 }
 

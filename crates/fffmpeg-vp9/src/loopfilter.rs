@@ -84,7 +84,9 @@ impl Edges {
                     let tx = tx(b) as usize;
                     let size = tx.min(2);
                     let inside = w.min(grid.cols - col - c);
-                    e.levels[r][c..c + inside].fill(level);
+                    // (eight levels as one number; they are 0 before)
+                    let levels = (u64::MAX >> (64 - 8 * inside) & level as u64 * 0x0101010101010101) << (8 * c);
+                    e.levels[r] = (u64::from_le_bytes(e.levels[r]) | levels).to_le_bytes();
                     // edges of transform blocks
                     let every = if b.is_inter() && b.skip { 0 } else { [0xffffu32, 0x5555, 0x1111, 0x0101][tx] };
                     let span = ((1u32 << (2 * inside)) - 1) << (2 * c);
