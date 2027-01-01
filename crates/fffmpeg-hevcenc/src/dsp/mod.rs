@@ -9,23 +9,29 @@
 //! written are the caller's alone. Output may be the same block as an input, not one that overlaps it.
 //!
 //! [`scalar`] says what is computed; the versions for processors do the same, bit for bit.
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod scalar;
 #[cfg(test)]
 mod tests;
 
 use fffmpeg_hevc::kernels::{interpolate, inverse, reach, Shape, Target};
 pub use fffmpeg_hevc::kernels::{Block, Coeffs, Edges, Pixel, Residual, Transform, Weighting, NO_BLOCK, ROW};
+#[cfg(target_arch = "aarch64")]
+use neon as best;
+#[cfg(not(target_arch = "aarch64"))]
+use scalar as best;
 
 /// A sample of 8 bits, or of up to 12 in 16.
 pub trait Px: Pixel {
     /// It has 8 bits.
-    const BYTES: bool;
+    const EIGHT: bool;
 }
 impl Px for u8 {
-    const BYTES: bool = true;
+    const EIGHT: bool = true;
 }
 impl Px for u16 {
-    const BYTES: bool = false;
+    const EIGHT: bool = false;
 }
 
 // ---- differences
@@ -34,21 +40,21 @@ impl Px for u16 {
 #[inline]
 pub unsafe fn sad<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: by the caller.
-    unsafe { scalar::sad(a, sa, b, sb, w, h) }
+    unsafe { best::sad(a, sa, b, sb, w, h) }
 }
 
 /// [`sad`] of `a` and each of four others.
 #[inline]
 pub unsafe fn sad_x4<P: Px>(a: *const P, sa: usize, b: [*const P; 4], sb: usize, w: usize, h: usize) -> [u32; 4] {
     // SAFETY: by the caller.
-    unsafe { scalar::sad_x4(a, sa, b, sb, w, h) }
+    unsafe { best::sad_x4(a, sa, b, sb, w, h) }
 }
 
 /// [`sad`] of `a` and the rounded mean of two others.
 #[inline]
 pub unsafe fn sad_mean<P: Px>(a: *const P, sa: usize, b: [*const P; 2], sb: [usize; 2], w: usize, h: usize) -> u32 {
     // SAFETY: by the caller.
-    unsafe { scalar::sad_mean(a, sa, b, sb, w, h) }
+    unsafe { best::sad_mean(a, sa, b, sb, w, h) }
 }
 
 /// Sum of absolute values of the Hadamard transforms of the difference, by 8x8 samples; by 4x4 where
@@ -56,21 +62,21 @@ pub unsafe fn sad_mean<P: Px>(a: *const P, sa: usize, b: [*const P; 2], sb: [usi
 #[inline]
 pub unsafe fn satd<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: by the caller.
-    unsafe { scalar::satd(a, sa, b, sb, w, h) }
+    unsafe { best::satd(a, sa, b, sb, w, h) }
 }
 
 /// Sum of squared differences.
 #[inline]
 pub unsafe fn sse<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u64 {
     // SAFETY: by the caller.
-    unsafe { scalar::sse(a, sa, b, sb, w, h) }
+    unsafe { best::sse(a, sa, b, sb, w, h) }
 }
 
 /// Sum of squared differences of coefficients or residual samples.
 #[inline]
 pub fn sse_i16(a: &[i16], b: &[i16]) -> u64 {
     assert!(a.len() == b.len() && a.len() % 16 == 0);
-    scalar::sse_i16(a, b)
+    best::sse_i16(a, b)
 }
 
 /// Sum of the samples and of their squares. The variance times the number of samples n is
@@ -78,7 +84,7 @@ pub fn sse_i16(a: &[i16], b: &[i16]) -> u64 {
 #[inline]
 pub unsafe fn moments<P: Px>(a: *const P, sa: usize, w: usize, h: usize) -> (u32, u64) {
     // SAFETY: by the caller.
-    unsafe { scalar::moments(a, sa, w, h) }
+    unsafe { best::moments(a, sa, w, h) }
 }
 
 /// How much there is to see in a block (sides: multiples of 8): the sum of its Hadamard transforms of
@@ -86,7 +92,7 @@ pub unsafe fn moments<P: Px>(a: *const P, sa: usize, w: usize, h: usize) -> (u32
 #[inline]
 pub unsafe fn texture<P: Px>(a: *const P, sa: usize, w: usize, h: usize) -> u32 {
     // SAFETY: by the caller.
-    unsafe { scalar::texture(a, sa, w, h) }
+    unsafe { best::texture(a, sa, w, h) }
 }
 
 /// The psycho-visual difference: that of the [`texture`] of both, 8x8 by 8x8. What is blurred counts,
@@ -94,7 +100,7 @@ pub unsafe fn texture<P: Px>(a: *const P, sa: usize, w: usize, h: usize) -> u32 
 #[inline]
 pub unsafe fn psy<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: by the caller.
-    unsafe { scalar::psy(a, sa, b, sb, w, h) }
+    unsafe { best::psy(a, sa, b, sb, w, h) }
 }
 
 // ---- samples
@@ -112,7 +118,7 @@ pub unsafe fn residual<P: Px>(
     h: usize,
 ) {
     // SAFETY: by the caller.
-    unsafe { scalar::residual(a, sa, b, sb, out, so, w, h) }
+    unsafe { best::residual(a, sa, b, sb, out, so, w, h) }
 }
 
 /// Prediction `p` and residual `r` to samples `d`, limited to the depth.
@@ -129,7 +135,7 @@ pub unsafe fn add<P: Px>(
     depth: u32,
 ) {
     // SAFETY: by the caller.
-    unsafe { scalar::add(p, sp, r, sr, d, sd, w, h, depth) }
+    unsafe { best::add(p, sp, r, sr, d, sd, w, h, depth) }
 }
 
 /// Copies a block.
@@ -145,7 +151,7 @@ pub unsafe fn copy<P: Px>(a: *const P, sa: usize, d: *mut P, sd: usize, w: usize
 #[inline]
 pub unsafe fn mean<P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, d: *mut P, sd: usize, w: usize, h: usize) {
     // SAFETY: by the caller.
-    unsafe { scalar::mean(a, sa, b, sb, d, sd, w, h) }
+    unsafe { best::mean(a, sa, b, sb, d, sd, w, h) }
 }
 
 /// `2 a - b`, limited to the depth: what the second of two predictions should be if `b` is the first.
@@ -163,14 +169,14 @@ pub unsafe fn twice_less<P: Px>(
     depth: u32,
 ) {
     // SAFETY: by the caller.
-    unsafe { scalar::twice_less(a, sa, b, sb, d, sd, w, h, depth) }
+    unsafe { best::twice_less(a, sa, b, sb, d, sd, w, h, depth) }
 }
 
 /// Two rows at half the size, in 8 bits: `out.len()` samples from twice as many of each.
 #[inline]
 pub unsafe fn halve<P: Px>(a: *const P, sa: usize, out: &mut [u8], depth: u32) {
     // SAFETY: by the caller.
-    unsafe { scalar::halve(a, sa, out, depth) }
+    unsafe { best::halve(a, sa, out, depth) }
 }
 
 // ---- motion compensation
@@ -322,6 +328,12 @@ pub unsafe fn intra_costs<P: Px>(
     costs: &mut [u32; 35],
 ) {
     let n = 1 << log2;
+    #[cfg(target_arch = "aarch64")]
+    let modes = {
+        // SAFETY: by the caller.
+        unsafe { neon::angular_costs(a, sa, plain, smooth, log2, modes, depth, costs) };
+        modes & 3
+    };
     let mut p = [P::default(); 1024];
     for m in (0..35u8).filter(|m| modes >> m & 1 != 0) {
         // SAFETY: by the caller; the prediction is as large as the block.
@@ -339,14 +351,14 @@ pub unsafe fn intra_costs<P: Px>(
 pub fn dct(r: &[i16], stride: usize, out: &mut [i16], log2: u32, depth: u32) {
     let n = 1usize << log2;
     assert!((2..=5).contains(&log2) && r.len() >= (n - 1) * stride + n && out.len() >= n * n && stride >= n);
-    scalar::dct(r, stride, out, log2, depth)
+    best::dct(r, stride, out, log2, depth)
 }
 
 /// The transform of 4x4 luma intra blocks.
 #[inline]
 pub fn dst(r: &[i16], stride: usize, out: &mut [i16], depth: u32) {
     assert!(r.len() >= 3 * stride + 4 && out.len() >= 16 && stride >= 4);
-    scalar::dst(r, stride, out, depth)
+    best::dst(r, stride, out, depth)
 }
 
 /// Coefficients to residual samples, in place and tightly packed, exactly as a decoder does.
@@ -382,7 +394,7 @@ pub const fn quant_shift(qp: i32, log2: u32, depth: u32) -> u32 {
 #[inline]
 pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) -> u32 {
     assert!(c.len() == level.len() && c.len() % 16 == 0 && (0..=32767).contains(&scale) && shift < 31);
-    scalar::quantise(c, level, scale, add, shift)
+    best::quantise(c, level, scale, add, shift)
 }
 
 /// The coefficients a decoder makes of levels (a multiple of 16), for blocks of `1 << log2` without a
@@ -392,7 +404,7 @@ pub fn dequantise(level: &[i16], c: &mut [i16], qp: i32, log2: u32, depth: u32) 
     assert!(c.len() == level.len() && c.len() % 16 == 0 && (0..=3 + 6 * depth as i32).contains(&qp));
     // (the factor of 16 of a flat scaling list is in the shift)
     let shift = depth as i32 + log2 as i32 - 9 - qp / 6;
-    scalar::dequantise(level, c, LEVEL_SCALE[qp as usize % 6], shift)
+    best::dequantise(level, c, LEVEL_SCALE[qp as usize % 6], shift)
 }
 
 // ---- sample adaptive offset
@@ -425,7 +437,7 @@ pub unsafe fn sao_edge<P: Px>(
     step: isize,
 ) -> Edge {
     // SAFETY: by the caller.
-    unsafe { scalar::sao_edge(rec, sr, org, so, w, h, step) }
+    unsafe { best::sao_edge(rec, sr, org, so, w, h, step) }
 }
 
 /// Statistics of band offset.

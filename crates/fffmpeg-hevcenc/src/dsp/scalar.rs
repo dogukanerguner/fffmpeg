@@ -551,15 +551,17 @@ pub unsafe fn sao_band<P: Px>(
     h: usize,
     depth: u32,
 ) -> Band {
-    let mut e = Band { sum: [0; 32], count: [0; 32] };
+    // (number and sum in one: the sum is within 2^24. Four tables in turn, as neighbours are mostly of
+    // the same band and each addition would wait for the one before it)
+    let mut all = [[0i64; 32]; 4];
     for y in 0..h {
         for x in 0..w {
             // SAFETY: by the caller.
             let (v, o) = unsafe { ((*rec.add(y * sr + x)).wide(), (*org.add(y * so + x)).wide()) };
-            let k = (v >> (depth - 5)) as usize & 31;
-            e.sum[k] += (o - v) as i32;
-            e.count[k] += 1;
+            all[x & 3][(v >> (depth - 5)) as usize & 31] += (1 << 32) + (o - v) as i64;
         }
     }
-    e
+    let all: [i64; 32] = std::array::from_fn(|i| all.iter().map(|t| t[i]).sum());
+    let count = all.map(|v| ((v + (1 << 31)) >> 32) as u32);
+    Band { sum: all.map(|v| v as i32), count }
 }
