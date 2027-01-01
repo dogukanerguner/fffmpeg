@@ -327,7 +327,10 @@ impl<P: Px> Job<P> {
             qp: plan.qp,
             offsets: &plan.offsets,
             lambda: self.lambda(),
-            effort: self.effort,
+            efforts: {
+                let e = self.effort.of_kind(self.kind());
+                [e, e.hurried()]
+            },
             psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
         }
     }

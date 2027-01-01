@@ -50,6 +50,11 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let mut worth = of.worth.map(|v| v as f64);
     set("ask", &mut worth);
     let worth = worth.map(|v| v as f32);
+    let mut by = of.worth_by.map(|v| v as f64);
+    set("askby", &mut by);
+    let worth_by = by.map(|v| v as f32);
+    let mut lost = of.lost;
+    set("lost", &mut lost);
     let effort = Effort {
         max_merge: num("mm", of.max_merge as f64) as usize,
         merges: num("merges", of.merges as f64) as usize,
@@ -62,18 +67,25 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         chroma: num("chroma", of.chroma as f64) as usize,
         intra_inter: num("ii", of.intra_inter),
         intra_quarters: num("nxn", of.intra_quarters as u8 as f64) > 0.0,
+        quarters_near: num("qn", of.quarters_near),
+        both_near: num("bn", of.both_near),
+        pair_near: num("pn", of.pair_near),
+        heavy: num("heavy", of.heavy),
         both: num("both", of.both as f64) as usize,
         tries: num("tries", of.tries as f64) as usize,
         near: num("near", of.near),
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
         worth,
+        worth_by,
+        lost,
         divide_best: num("divbest", of.divide_best as u8 as f64) > 0.0,
         around: num("around", of.around as f64) as usize,
         stripes: num("stripes", of.stripes as f64) as usize,
         corners: num("corners", of.corners as u8 as f64) > 0.0,
         brief: num("brief", of.brief as u8 as f64) > 0.0,
         bent: num("bent", of.bent as u8 as f64) > 0.0,
+        plain_halves: num("ph", of.plain_halves as f64) as usize,
         same_lists: num("lists", of.same_lists as u8 as f64) > 0.0,
         sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
