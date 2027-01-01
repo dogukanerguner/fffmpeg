@@ -838,6 +838,7 @@ name = "fffmpeg-videotoolbox"
 version = "1.5.0"
 dependencies = [
  "fffmpeg-core",
+ "fffmpeg-hevc",
 ]
 
 [[package]]

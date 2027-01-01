@@ -558,6 +558,11 @@ impl Sps {
         Ok(s)
     }
 
+    /// Whether the planes are G, B and R (`matrix_coeffs` 0 in 4:4:4).
+    pub fn is_rgb(&self) -> bool {
+        self.chroma_format_idc == 3 && self.colour.is_some_and(|c| c.2 == 0)
+    }
+
     /// How many planes there are to decode.
     #[inline]
     pub fn planes(&self) -> usize {

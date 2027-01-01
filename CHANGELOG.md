@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- macOS: H.265 files **without colour** (`gray`, 8 and 10 bits) were decoded by the hardware into `yuv420p`: levels could be off, and the last row of odd heights was wrong. They go to our own decoder now, which gives ffmpeg's pictures.
+- macOS: **RGB** in H.265 (`gbrp`) was decoded by the hardware as `yuv444p`, with wrong colours after a conversion. It goes to our own decoder too.
+- Gray and RGB H.265 converted to YUV got full-range samples where ffmpeg gives limited range.
+
 ## 1.5.0 — 2027-01-01
 
 - **VP9 decoding is faster**: with several threads columns of tiles and pictures are decoded side by side, the coefficients included. Three 1080p streams of libvpx-vp9 take 0.37 to 0.59 times the elapsed time of 1.4.0 with all
