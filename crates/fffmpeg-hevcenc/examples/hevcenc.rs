@@ -48,7 +48,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         intra: get("intra").map_or(of.intra, |v| [v.parse().unwrap(); 4]),
         chroma: num("chroma", of.chroma as f64) as usize,
         intra_inter: num("ii", of.intra_inter),
-        intra_quarters: num("nxn", 1.0) > 0.0,
+        intra_quarters: num("nxn", of.intra_quarters as u8 as f64) > 0.0,
         both: num("both", of.both as f64) as usize,
         tries: num("tries", of.tries as f64) as usize,
         near: num("near", of.near),
@@ -127,9 +127,12 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     set("lqp", &mut list);
     params.layer_qp = list.map(|v| v as f32);
     let mut list = params.worth.map(|v| v as f64);
-    set("worth", &mut list);
+    set("lworth", &mut list);
     params.worth = list.map(|v| v as f32);
     (params.aq, params.tree) = (params.aq_strength > 0.0, params.tree_strength > 0.0);
+    let mut list = params.aq_sides.map(|v| v as f64);
+    set("sides", &mut list);
+    params.aq_sides = list.map(|v| v as f32);
     let mut list = params.steady.map(|v| v as f64);
     set("steady", &mut list);
     params.steady = list.map(|v| v as f32);

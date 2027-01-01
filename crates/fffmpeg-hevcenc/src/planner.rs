@@ -67,7 +67,9 @@ impl Look {
                     _ => 0.0,
                 };
                 let smooth = if b { look::smooth(e) * SMOOTH_B } else { 0.0 };
-                q = (look::adapted(e) + smooth - finer) * self.p.aq_strength;
+                let a = look::adapted(e);
+                let a = a * self.p.aq_sides[(a > 0.0) as usize];
+                q = (a + smooth - finer) * self.p.aq_strength;
             }
             q + d.tree.get(i).copied().unwrap_or(0.0)
         };
