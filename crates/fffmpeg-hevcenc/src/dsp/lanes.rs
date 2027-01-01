@@ -1,8 +1,8 @@
 //! Kernels that compilers do not find vectors for, written once for registers made of one or two lanes
 //! of eight 16-bit words. Nothing crosses from one lane to the other, as AVX2 wants it: two lanes are two
 //! blocks side by side. Tests run them with lanes in plain code, on every processor.
-use super::{scalar, Edge, Px};
-use fffmpeg_hevc::kernels::DCT;
+use super::{scalar, smoothed, Edge, Px};
+use fffmpeg_hevc::kernels::{Edges, DCT};
 
 /// SAFETY of all methods: the processor has the instructions, and pointers lead to as much as is read or
 /// written.
@@ -39,6 +39,11 @@ pub trait Lanes: Copy {
     /// 32 bits to 16, limited: those of `self`, then of `b`, by lane.
     unsafe fn pack(self, b: Self) -> Self;
     unsafe fn sum32(self) -> i32;
+    /// `(a * b + 0x4000) >> 15`.
+    unsafe fn part(self, b: Self) -> Self;
+    /// Each lane from a pointer of its own, or each half of them.
+    unsafe fn each(p: &[*const i16]) -> Self;
+    unsafe fn each4(p: &[*const i16]) -> Self;
 }
 
 #[inline(always)]
@@ -90,25 +95,62 @@ unsafe fn large<V: Lanes>(r: &[V; 8]) -> bool {
     }
 }
 
-/// Blocks of 8x8 side by side, one by lane. (Each is rounded by itself, which sums of both cannot be.)
+/// The sum for blocks of differences of 8x8, one by lane; none if they are too large for 16 bits, which
+/// those of 8 bits cannot be. (Each is rounded by itself, which sums of both cannot be.)
 #[inline(always)]
-unsafe fn satd8<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: usize) -> u32 {
+pub unsafe fn satd_of<V: Lanes>(r: [V; 8], eight: bool) -> Option<u32> {
+    unsafe {
+        if !eight && large(&r) {
+            return None;
+        }
+        Some(halves(across(down(r))))
+    }
+}
+
+/// Blocks of 8x8 side by side, one by lane.
+#[inline(always)]
+pub unsafe fn satd8<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: usize) -> u32 {
     unsafe {
         let mut r = [V::all(0); 8];
         for (y, r) in r.iter_mut().enumerate() {
             *r = V::load(a.add(y * sa)).sub(V::load(b.add(y * sb)));
         }
-        if !P::EIGHT && large(&r) {
-            return (0..V::WIDTH).step_by(8).map(|x| scalar::satd8(a.add(x), sa, b.add(x), sb)).sum();
+        match satd_of(r, P::EIGHT) {
+            Some(s) => s,
+            None => (0..V::WIDTH).step_by(8).map(|x| scalar::satd8(a.add(x), sa, b.add(x), sb)).sum(),
         }
-        halves(across(down(r)))
     }
 }
 
 /// `(sum + 1) >> 1` of each lane, added up.
 #[inline(always)]
 unsafe fn halves<V: Lanes>(s: V) -> u32 {
-    unsafe { (total(s).add32(V::int(1)).down32(1).sum32() / 4) as u32 }
+    unsafe { (halves4(s).sum32() / 4) as u32 }
+}
+
+/// `(sum + 1) >> 1` of each lane, in all four places.
+#[inline(always)]
+unsafe fn halves4<V: Lanes>(s: V) -> V {
+    unsafe { total(s).add32(V::int(1)).down32(1) }
+}
+
+/// What [`satd8`] gives for all blocks of `w` x `h` samples of 8 bits; there is only one sum at the end.
+#[inline(always)]
+pub unsafe fn satd8_bytes<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: usize, w: usize, h: usize) -> u32 {
+    unsafe {
+        let mut sum = V::all(0);
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(V::WIDTH) {
+                let (a, b) = (a.add(y * sa + x), b.add(y * sb + x));
+                let mut r = [V::all(0); 8];
+                for (y, r) in r.iter_mut().enumerate() {
+                    *r = V::load(a.add(y * sa)).sub(V::load(b.add(y * sb)));
+                }
+                sum = sum.add32(halves4(across(down(r))));
+            }
+        }
+        (sum.sum32() / 4) as u32
+    }
 }
 
 /// The sum of the four numbers of each lane, in all four places.
@@ -204,6 +246,215 @@ pub unsafe fn psy<V: Lanes, P: Px>(a: *const P, sa: usize, b: *const P, sb: usiz
         }
     }
     sum
+}
+
+// ---- intra prediction
+
+const ANGLE: [i32; 35] = [
+    0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5,
+    9, 13, 17, 21, 26, 32,
+];
+const INVERSE_ANGLE: [i32; 15] =
+    [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096];
+/// 32ths for [`Lanes::part`].
+static PARTS: [[i16; 8]; 32] = {
+    let mut t = [[0; 8]; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = [(i as i16) << 10; 8];
+        i += 1;
+    }
+    t
+};
+
+/// Room before the corner in a line of samples.
+const ZERO: usize = 40;
+type Line = [i16; ZERO + 80];
+
+/// A mode as rows: each lies between the samples that begin at a place and those one behind them.
+struct Rows {
+    from: [*const i16; 32],
+    part: [usize; 32],
+    /// The samples around the block, if this mode changes them, or whole rows.
+    line: [i16; 16 * 32],
+}
+
+/// The costs of the modes from 2 on, for samples of up to 10 bits: as vertical ones, those of the others
+/// with the block turned round. Small blocks for several modes at once.
+#[inline(always)]
+pub unsafe fn angular_costs<O: Lanes, V: Lanes, P: Px>(
+    a: *const P,
+    sa: usize,
+    plain: &Edges,
+    smooth: &Edges,
+    log2: u32,
+    modes: u64,
+    depth: u32,
+    costs: &mut [u32; 35],
+) {
+    let n = 1usize << log2;
+    let max = (1 << depth) - 1;
+    // the block and the same turned round
+    let mut blocks = std::mem::MaybeUninit::<[[i16; 1024]; 2]>::uninit();
+    let blocks: [*mut i16; 2] = [blocks.as_mut_ptr().cast(), unsafe { blocks.as_mut_ptr().cast::<i16>().add(1024) }];
+    // SAFETY: the block by the caller; the others have room for it.
+    unsafe {
+        if n == 4 {
+            for (y, x) in (0..16).map(|i| (i / 4, i % 4)) {
+                let v = (*a.add(y * sa + x)).wide();
+                *blocks[0].add(y * 4 + x) = v;
+                *blocks[1].add(x * 4 + y) = v;
+            }
+        } else {
+            for (by, bx) in (0..n * n / 64).map(|i| (i / (n / 8) * 8, i % (n / 8) * 8)) {
+                let mut r = [O::all(0); 8];
+                for (y, r) in r.iter_mut().enumerate() {
+                    *r = O::load(a.add((by + y) * sa + bx));
+                    r.store(blocks[0].add((by + y) * n + bx), 0);
+                }
+                for (i, v) in turn(r).into_iter().enumerate() {
+                    v.store(blocks[1].add((bx + i) * n + by), 0);
+                }
+            }
+        }
+    }
+    let line = |e: &[u16; 129]| {
+        let mut l: Line = [0; ZERO + 80];
+        for (l, e) in l[ZERO..].iter_mut().zip(&e[..=2 * n]) {
+            *l = *e as i16;
+        }
+        l
+    };
+    // left and top samples, as they are and smoothed
+    let lines = [line(&plain.left), line(&plain.top), line(&smooth.left), line(&smooth.top)];
+    // SAFETY: any bits are numbers, and pointers are only followed after they have been set.
+    let mut rows = std::mem::MaybeUninit::<[Rows; 4]>::uninit();
+    let rows = unsafe { &mut *rows.as_mut_ptr() };
+    let at_once = (V::WIDTH / n).max(1);
+    let mut list = (2..35usize).filter(|m| modes >> m & 1 != 0);
+    loop {
+        let (mut which, mut count) = ([0; 4], 0);
+        for m in list.by_ref().take(at_once) {
+            which[count] = m;
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        for (i, r) in rows[..at_once].iter_mut().enumerate() {
+            // (places that are left over do the last mode again)
+            let m = which[i.min(count - 1)];
+            which[i] = m;
+            let vertical = m >= 18;
+            let s = smoothed(log2, m as u8);
+            let l = &lines[s as usize * 2 + vertical as usize];
+            let e = if s { smooth } else { plain };
+            let side = if vertical { &e.left } else { &e.top };
+            let angle = ANGLE[m];
+            if angle == 0 && n < 32 {
+                // the first sample of each row is smoothed
+                for j in 0..n {
+                    let to = &mut r.line[j * 32..][..17];
+                    to.copy_from_slice(&l[ZERO + 1..][..17]);
+                    let v = l[ZERO + 1] as i32 + ((side[j + 1] as i32 - side[0] as i32) >> 1);
+                    to[0] = v.clamp(0, max) as i16;
+                    (r.from[j], r.part[j]) = (to.as_ptr(), 0);
+                }
+                continue;
+            }
+            let base = if angle < 0 {
+                r.line[ZERO..ZERO + 48].copy_from_slice(&l[ZERO..ZERO + 48]);
+                let inverse = INVERSE_ANGLE[m - 11];
+                for x in (n as i32 * angle) >> 5..0 {
+                    r.line[(ZERO as i32 + x) as usize] = side[((x * inverse + 128) >> 8) as usize] as i16;
+                }
+                r.line.as_ptr()
+            } else {
+                l.as_ptr()
+            };
+            for j in 0..n {
+                let at = (j as i32 + 1) * angle;
+                // (from `n` before the corner to `n + 1` behind it, which lines have room for)
+                r.from[j] = base.wrapping_offset(ZERO as isize + 1 + (at >> 5) as isize);
+                r.part[j] = (at & 31) as usize;
+            }
+        }
+        let block = |i: usize| blocks[(which[i] < 18) as usize].cast_const();
+        // SAFETY: rows end at most 16 samples behind what was written, in lines and blocks.
+        unsafe {
+            let between = |p: V, q: V, f: V| p.add(q.sub(p).part(f));
+            if n >= 16 {
+                let (b, r) = (block(0), &rows[0]);
+                let mut sum = 0;
+                for (y, x) in (0..n / 8).flat_map(|y| (0..n / V::WIDTH).map(move |x| (y * 8, x * V::WIDTH))) {
+                    let mut d = [V::all(0); 8];
+                    for (i, d) in d.iter_mut().enumerate() {
+                        let p = r.from[y + i].add(x);
+                        let f = V::all((r.part[y + i] as i16) << 10);
+                        *d = V::words(b.add((y + i) * n + x)).sub(between(V::words(p), V::words(p.add(1)), f));
+                    }
+                    sum += satd_of(d, true).unwrap_or(0);
+                }
+                costs[which[0]] = sum;
+                continue;
+            }
+            let mut d = [V::all(0); 8];
+            for (j, d) in d[..n].iter_mut().enumerate() {
+                let mut ps = [[std::ptr::null(); 4]; 4];
+                for i in 0..at_once {
+                    let (r, p) = (&rows[i], rows[i].from[j]);
+                    (ps[0][i], ps[1][i]) = (p, p.add(1));
+                    (ps[2][i], ps[3][i]) = (PARTS[r.part[j]].as_ptr(), block(i).add(j * n));
+                }
+                let [p, q, f, b] = if n == 8 { ps.map(|p| V::each(&p)) } else { ps.map(|p| V::each4(&p)) };
+                *d = b.sub(between(p, q, f));
+            }
+            let mut s = [0i32; 8];
+            let to = s.as_mut_ptr().cast::<i16>();
+            if n == 8 {
+                let v = total(across(down(d))).add32(V::int(1)).down32(1);
+                v.store(to, 8);
+                for i in 0..at_once {
+                    costs[which[i]] = s[4 * i] as u32;
+                }
+            } else {
+                satd4([d[0], d[1], d[2], d[3]]).store(to, 8);
+                for i in 0..at_once {
+                    costs[which[i]] = (s[2 * i] + s[2 * i + 1]) as u32;
+                }
+            }
+        }
+    }
+}
+
+/// Blocks of differences of 4x4, two by lane: the cost of each in two parts. For up to 12 bits.
+#[inline(always)]
+unsafe fn satd4<V: Lanes>(r: [V; 4]) -> V {
+    unsafe {
+        let ((a, c), (b, d)) = (cross(r[0], r[2]), cross(r[1], r[3]));
+        let ((a, b), (c, d)) = (cross(a, b), cross(c, d));
+        across4(a, b).add32(across4(c, d)).down32(1)
+    }
+}
+
+/// The sum of absolute values after the transform of two rows of each block.
+#[inline(always)]
+unsafe fn across4<V: Lanes>(a: V, b: V) -> V {
+    unsafe {
+        let (l, h) = a.zip2(b);
+        let (a, b) = l.zip4(h);
+        let (a, b) = cross(a, b);
+        twice_larger(a).add32(twice_larger(b))
+    }
+}
+
+/// |a + b| + |a - b| of pairs of words, which is |a| + |b| + ||a| - |b||.
+#[inline(always)]
+unsafe fn twice_larger<V: Lanes>(v: V) -> V {
+    unsafe {
+        let v = v.abs();
+        v.dot(V::all(1)).add32(v.dot(V::pairs(1, -1)).apart32(V::all(0)))
+    }
 }
 
 /// Turns blocks of 8x8 words round their diagonals, one by lane.
@@ -487,6 +738,15 @@ pub mod plain {
         }
         unsafe fn sum32(self) -> i32 {
             self.0.iter().flat_map(|l| longs(*l)).fold(0, i32::wrapping_add)
+        }
+        unsafe fn part(self, b: Self) -> Self {
+            self.word(b, |a, b| ((a as i32 * b as i32 + 0x4000) >> 15) as i16)
+        }
+        unsafe fn each(p: &[*const i16]) -> Self {
+            Plain(std::array::from_fn(|l| unsafe { p[l].cast::<[i16; 8]>().read_unaligned() }))
+        }
+        unsafe fn each4(p: &[*const i16]) -> Self {
+            Plain(std::array::from_fn(|l| std::array::from_fn(|i| unsafe { *p[2 * l + i / 4].add(i % 4) })))
         }
     }
 }

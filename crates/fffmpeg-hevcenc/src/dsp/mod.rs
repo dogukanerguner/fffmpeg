@@ -28,6 +28,34 @@ use scalar as best;
 #[cfg(target_arch = "x86_64")]
 use x86 as best;
 
+/// Calls a function, `name(argument: type, ...) -> result` (of samples `P`, if any: `name::<P>`), that has
+/// been compiled again for processors with AVX2. It has to be `#[inline(always)]`.
+macro_rules! wider {
+    ($f:ident $(::<$p:ident>)? ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)?) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+            fn wide$(<$p: crate::dsp::Px>)?($($a: $t),*) $(-> $r)? {
+                $f$(::<$p>)?($($a),*)
+            }
+            if crate::dsp::wide() {
+                // SAFETY: the processor has these instructions.
+                return unsafe { wide($($a),*) };
+            }
+        }
+        $f$(::<$p>)?($($a),*)
+    }};
+}
+pub(crate) use wider;
+
+/// Has the processor what [`wider`] asks for?
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn wide() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx2") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("popcnt")
+}
+
 /// A sample of 8 bits, or of up to 12 in 16.
 pub trait Px: Pixel {
     /// It has 8 bits.
@@ -147,9 +175,29 @@ pub unsafe fn add<P: Px>(
 /// Copies a block.
 #[inline]
 pub unsafe fn copy<P: Px>(a: *const P, sa: usize, d: *mut P, sd: usize, w: usize, h: usize) {
-    for y in 0..h {
-        // SAFETY: by the caller.
-        unsafe { std::ptr::copy(a.add(y * sa), d.add(y * sd), w) };
+    // (the same number of samples in every row, which are too few for a call)
+    #[inline(always)]
+    unsafe fn go<P: Px, const N: usize>(a: *const P, sa: usize, d: *mut P, sd: usize, w: usize, h: usize) {
+        for y in 0..h {
+            for x in (0..w).step_by(N) {
+                // SAFETY: by the caller.
+                unsafe {
+                    d.add(y * sd + x)
+                        .cast::<[P; N]>()
+                        .write_unaligned(a.add(y * sa + x).cast::<[P; N]>().read_unaligned())
+                };
+            }
+        }
+    }
+    // SAFETY: by the caller.
+    unsafe {
+        match w.trailing_zeros() {
+            0 => go::<P, 1>(a, sa, d, sd, w, h),
+            1 => go::<P, 2>(a, sa, d, sd, w, h),
+            2 => go::<P, 4>(a, sa, d, sd, w, h),
+            3 => go::<P, 8>(a, sa, d, sd, w, h),
+            _ => go::<P, 16>(a, sa, d, sd, w, h),
+        }
     }
 }
 
@@ -220,6 +268,10 @@ pub unsafe fn halves<P: Px>(src: *const P, stride: usize, w: usize, h: usize, de
         if P::EIGHT && w % 16 == 0 {
             return neon::halves(src.cast(), stride, w, h, d.map(|d| d.cast()), sd);
         }
+        #[cfg(target_arch = "x86_64")]
+        if P::EIGHT && w % 16 == 0 && std::arch::is_x86_feature_detected!("avx2") {
+            return x86::halves(src.cast(), stride, w, h, d.map(|d| d.cast()), sd);
+        }
         for (part, d) in [(2, 0), (0, 2), (2, 2)].into_iter().zip(d) {
             mc(src, stride, part, false, w, h, depth, d, sd);
         }
@@ -279,16 +331,19 @@ unsafe fn go<P: Px>(
     // (what processors without kernels of their own need)
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut spare = NO_BLOCK;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let mut spare = std::mem::MaybeUninit::<Block>::uninit();
+    // (to clear it takes longer than most blocks)
     #[cfg(target_arch = "x86_64")]
-    let mut spare = NO_BLOCK;
-    // SAFETY: the samples by the caller; nothing is read from the spare block that was not written (on
-    // arm64 it is not touched), and any bits are numbers.
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        spare.write(NO_BLOCK);
+    }
+    // SAFETY: the samples by the caller; nothing is read from the spare block that was not written (with
+    // kernels for the processor it is not touched), and any bits are numbers.
     unsafe {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let spare = &mut *spare.as_mut_ptr();
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let spare = &mut spare;
         let src = std::slice::from_raw_parts(src.sub(lead * stride + lead), reach(s, chroma));
         interpolate(src, s, part, chroma, depth, spare, to)
@@ -357,6 +412,12 @@ pub unsafe fn intra_costs<P: Px>(
         unsafe { neon::angular_costs(a, sa, plain, smooth, log2, modes, depth, costs) };
         modes & 3
     };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: by the caller.
+    let modes = match unsafe { x86::angular_costs(a, sa, plain, smooth, log2, modes, depth, costs) } {
+        true => modes & 3,
+        false => modes,
+    };
     let mut p = [P::default(); 1024];
     for m in (0..35u8).filter(|m| modes >> m & 1 != 0) {
         // SAFETY: by the caller; the prediction is as large as the block.
@@ -420,6 +481,47 @@ pub fn quantise(c: &[i16], level: &mut [i16], scale: i32, add: i32, shift: u32) 
     best::quantise(c, level, scale, add, shift)
 }
 
+/// The levels of a block of 4x4 at `at` in rows of `stride`, row by row, and a bit for each that is not 0.
+#[inline(always)]
+pub fn four_by_four(levels: &[i16], at: usize, stride: usize) -> ([i16; 16], u32) {
+    let l = &levels[at..at + 3 * stride + 4];
+    let rows: [&[i16; 4]; 4] = [0, 1, 2, 3].map(|r| l[r * stride..].first_chunk().expect("four"));
+    let mut v = [0i16; 16];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86-64, and the rows have four words each.
+    unsafe {
+        use std::arch::x86_64::*;
+        let two = |a: &[i16; 4], b: &[i16; 4]| {
+            _mm_unpacklo_epi64(_mm_loadl_epi64(a.as_ptr().cast()), _mm_loadl_epi64(b.as_ptr().cast()))
+        };
+        let (a, b) = (two(rows[0], rows[1]), two(rows[2], rows[3]));
+        _mm_storeu_si128(v.as_mut_ptr().cast(), a);
+        _mm_storeu_si128(v.as_mut_ptr().add(8).cast(), b);
+        let none = _mm_cmpeq_epi8(_mm_packs_epi16(a, b), _mm_setzero_si128());
+        (v, !_mm_movemask_epi8(none) as u32 & 0xffff)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of arm64, and the rows have four words each.
+    unsafe {
+        use std::arch::aarch64::*;
+        const BITS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let two = |a: &[i16; 4], b: &[i16; 4]| vcombine_s16(vld1_s16(a.as_ptr()), vld1_s16(b.as_ptr()));
+        let (a, b) = (two(rows[0], rows[1]), two(rows[2], rows[3]));
+        vst1q_s16(v.as_mut_ptr(), a);
+        vst1q_s16(v.as_mut_ptr().add(8), b);
+        let bits = vld1q_u16(BITS.as_ptr());
+        let some = |v| vaddvq_u16(vandq_u16(vtstq_s16(v, v), bits)) as u32;
+        (v, some(a) | some(b) << 8)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        for (v, r) in v.chunks_mut(4).zip(rows) {
+            v.copy_from_slice(r);
+        }
+        (v, v.iter().enumerate().fold(0, |m, (i, v)| m | ((*v != 0) as u32) << i))
+    }
+}
+
 /// The coefficients a decoder makes of levels (a multiple of 16), for blocks of `1 << log2` without a
 /// scaling list. `qp`: as for [`quant_shift`].
 #[inline]
@@ -475,5 +577,20 @@ pub unsafe fn sao_band<P: Px>(
     depth: u32,
 ) -> Band {
     // SAFETY: by the caller.
-    unsafe { scalar::sao_band(rec, sr, org, so, w, h, depth) }
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if P::EIGHT && w >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let mut b = x86::sao_band(rec.cast(), sr, org.cast(), so, w & !31, h);
+            if w % 32 != 0 {
+                let x = w & !31;
+                let more = scalar::sao_band(rec.add(x), sr, org.add(x), so, w - x, h, depth);
+                for i in 0..32 {
+                    b.sum[i] += more.sum[i];
+                    b.count[i] += more.count[i];
+                }
+            }
+            return b;
+        }
+        scalar::sao_band(rec, sr, org, so, w, h, depth)
+    }
 }

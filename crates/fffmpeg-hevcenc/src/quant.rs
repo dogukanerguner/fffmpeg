@@ -104,7 +104,7 @@ pub fn plain(c: &[i16], levels: &mut [i16], b: &Block, round: i32, lambda: f32) 
         let mut last = 0;
         for i in 0..side * side / 16 {
             let at = blocks[i].1 as usize * 4 * side + blocks[i].0 as usize * 4;
-            masks[i] = mask_of(levels, at, side, &SCANS.inside[b.scan]);
+            masks[i] = mask_of(levels, at, side, b.scan);
             if masks[i] != 0 {
                 last = i;
             }
@@ -195,6 +195,20 @@ impl Work {
 /// Levels by rate and distortion. `c`: the coefficients. Returns how many levels are not 0, and what the
 /// block costs in bits with what its errors are worth, against one without levels.
 pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32, work: &mut Work) -> (u32, f32) {
+    dsp::wider!(
+        choose_any(
+            c: &[i16],
+            levels: &mut [i16],
+            b: &Block,
+            prices: &Prices,
+            lambda: f32,
+            work: &mut Work,
+        ) -> (u32, f32)
+    )
+}
+
+#[inline(always)]
+fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32, work: &mut Work) -> (u32, f32) {
     let n = 1usize << b.log2;
     let (c, levels) = (&c[..n * n], &mut levels[..n * n]);
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);
@@ -223,7 +237,7 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         let near = (coded[by] >> (bx + 1) & 1 | (coded[by + 1] >> bx & 1) << 1) as usize;
         (nears[i], masks[i]) = (near as u8, 0);
         let sub = &prices.sub_block[(near != 0) as usize + 2 * uv];
-        let mut mask = mask_of(levels, at, n, inside);
+        let mut mask = mask_of(levels, at, n, b.scan);
         if mask == 0 && i > 0 {
             (flags[i], block_cost[i]) = (sub[0], sub[0]);
             continue;
@@ -386,24 +400,37 @@ fn empty(levels: &[i16], at: usize, n: usize) -> bool {
 
 /// A bit for every level of a block of 4x4 that is not 0, in the order of the scan.
 #[inline(always)]
-fn mask_of(levels: &[i16], at: usize, n: usize, inside: &[u8; 16]) -> u16 {
-    if empty(levels, at, n) {
-        return 0;
-    }
-    let mut some = 0u16;
-    for r in 0..4 {
-        let v: &[i16; 4] = levels[at + r * n..].first_chunk().expect("four");
-        for (i, v) in v.iter().enumerate() {
-            some |= ((*v != 0) as u16) << (r * 4 + i);
-        }
-    }
-    inside.iter().enumerate().fold(0, |m, (k, p)| m | (some >> p & 1) << k)
+fn mask_of(levels: &[i16], at: usize, n: usize, scan: usize) -> u16 {
+    SCANS.ordered(scan, dsp::four_by_four(levels, at, n).1) as u16
 }
 
 /// Makes the sum of the levels of each block of 4x4 tell the sign of its first one, where that is hidden
 /// (7.4.9.11): one level of it is changed where that costs least. Returns what it costs, less the bits of the
 /// signs.
 fn hide_signs(
+    c: &[i16],
+    levels: &mut [i16],
+    b: &Block,
+    lambda: f32,
+    prices: Option<&Prices>,
+    masks: &[u16; 64],
+    last: usize,
+) -> f32 {
+    dsp::wider!(
+        hide_any(
+            c: &[i16],
+            levels: &mut [i16],
+            b: &Block,
+            lambda: f32,
+            prices: Option<&Prices>,
+            masks: &[u16; 64],
+            last: usize,
+        ) -> f32
+    )
+}
+
+#[inline(always)]
+fn hide_any(
     c: &[i16],
     levels: &mut [i16],
     b: &Block,

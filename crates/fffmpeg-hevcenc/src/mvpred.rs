@@ -73,7 +73,7 @@ impl Lists<'_> {
 
     /// The motion at the places that candidates come from: below left, left; above right, above,
     /// above left.
-    fn around(&self, g: &Grid<Motion>, pb: &Pb) -> [Motion; 5] {
+    pub fn around(&self, g: &Grid<Motion>, pb: &Pb) -> [Motion; 5] {
         let (left, top) = (pb.x - 1, pb.y - 1);
         [(left, pb.y + pb.h), (left, pb.y + pb.h - 1), (pb.x + pb.w, top), (pb.x + pb.w - 1, top), (left, top)]
             .map(|(x, y)| self.near(g, pb, x, y))
@@ -151,8 +151,8 @@ impl Lists<'_> {
         list
     }
 
-    /// The two predictions of a vector to reference `idx` of list `l`.
-    pub fn predict(&self, g: &Grid<Motion>, pb: &Pb, l: usize, idx: usize) -> [Mv; 2] {
+    /// The two predictions of a vector to reference `idx` of list `l`. `all`: what is [`Lists::around`] it.
+    pub fn predict(&self, all: &[Motion; 5], pb: &Pb, l: usize, idx: usize) -> [Mv; 2] {
         let target = self.refs[l][idx];
         // a vector to the very picture
         let exact = |m: &Motion| {
@@ -168,7 +168,6 @@ impl Lists<'_> {
                 Some(scale(m.mv[k], self.poc - self.refs[k][r], self.poc - target))
             })
         };
-        let all = self.around(g, pb);
         let (left, above) = all.split_at(2);
         let have_left = left[0].exists() || left[1].exists();
         let mut a = left.iter().find_map(exact);

@@ -69,8 +69,14 @@ pub struct Effort {
     pub intra_inter: f64,
     /// Intra units of 8x8 in four.
     pub intra_quarters: bool,
+    /// But only where one mode for all of it costs less than this many times the best.
+    pub quarters_near: f64,
     /// Rounds of improving both vectors of a block.
     pub both: usize,
+    /// But only where they cost less than this many times one vector.
+    pub both_near: f64,
+    /// And both are only looked at where the worse one costs less than this many times the better one.
+    pub pair_near: f64,
     /// Parts of units only search the references of the whole; and references are searched in parts of
     /// samples if their cost is below this many times the best.
     pub same_refs: bool,
@@ -79,10 +85,18 @@ pub struct Effort {
     pub same_lists: bool,
     /// Quarters of samples are looked at where halves say that they may be better.
     pub bent: bool,
+    /// Halves of samples are compared by plain differences, from this height on.
+    pub plain_halves: usize,
     /// Quarters of samples with the exact filters.
     pub exact: bool,
     /// What is only tried if it is likelier than this to be better, by what it is (see [`guess`]).
     pub worth: [f32; guess::KINDS],
+    /// How much better the odds have to be than `worth` says, by kind: intra pictures, anchors, layers.
+    pub worth_by: [f32; 5],
+    /// Units whose cost is above this many times the best one's before all is known are given up.
+    pub lost: [f64; 2],
+    /// Units that cost more bits a sample than this are `hurried`.
+    pub heavy: f64,
     /// From this height on the search for motion looks at every other row.
     pub sparse: usize,
     /// Only the best form of a unit is tried with smaller transforms.
@@ -101,6 +115,15 @@ pub struct Effort {
     pub plain: bool,
 }
 
+/// The likelihood at which the odds are `by` times those at `p`. (None is below 0: all is tried.)
+fn harder(p: f32, by: f32) -> f32 {
+    if p <= 0.0 {
+        return p;
+    }
+    let odds = p / (1.0 - p) * by;
+    odds / (1.0 + odds)
+}
+
 impl Effort {
     pub const MEDIUM: Effort = Effort {
         max_merge: 5,
@@ -114,12 +137,19 @@ impl Effort {
         chroma: 2,
         intra_inter: 1.2,
         intra_quarters: true,
+        quarters_near: 1.0,
         both: 1,
+        both_near: 1.1,
+        pair_near: 9.0,
         same_refs: true,
         same_lists: false,
-        bent: true,
+        bent: false,
+        plain_halves: 128,
         finer_refs: 1.1,
         worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7, 0.1],
+        worth_by: [1.0; 5],
+        lost: [1.0, 99.0],
+        heavy: 0.0,
         exact: false,
         sparse: 32,
         around: 1,
@@ -130,6 +160,23 @@ impl Effort {
         range: 57,
         plain: false,
     };
+
+    /// For units of which much is to be coded: they take most of the time, and lose least by less of it.
+    pub fn hurried(self) -> Effort {
+        let by = [1.0, 3.35, 2.25, 1.5, 1.0, 1.7, 1.0, 2.25];
+        Effort {
+            worth: std::array::from_fn(|i| harder(self.worth[i], by[i])),
+            same_lists: true,
+            intra: self.intra.map(|n| n.min(2)),
+            ..self
+        }
+    }
+
+    /// What is right for a kind of picture (see `worth_by`).
+    pub fn of_kind(mut self, kind: usize) -> Effort {
+        self.worth = self.worth.map(|p| harder(p, self.worth_by[kind]));
+        self
+    }
 }
 
 /// A reference picture with its weights.
@@ -245,9 +292,12 @@ pub struct Shot<'a, P> {
     pub offsets: &'a [f32],
     /// Lambda at `qp`.
     pub lambda: f64,
-    pub effort: Effort,
+    /// How hard to look, usually and where much is to be coded.
+    pub efforts: [Effort; 2],
     /// What lost texture costs in bits: by the unit of `absolute`, and by step of a coefficient.
     pub psy: [f32; 2],
+    /// What is so even that it is noise: a little, and only that.
+    pub noise: [f32; 2],
 }
 
 impl<P: Px> Shot<'_, P> {
@@ -339,6 +389,8 @@ struct Coded {
 
 pub struct Searcher<'a, P: Px> {
     pub shot: &'a Shot<'a, P>,
+    /// That of the unit.
+    pub(crate) effort: &'a Effort,
     /// The contexts where the search is.
     pub ctx: Contexts,
     pub code: Code,
@@ -381,6 +433,7 @@ impl<'a, P: Px> Searcher<'a, P> {
     pub fn new(shot: &'a Shot<'a, P>) -> Searcher<'a, P> {
         Searcher {
             shot,
+            effort: &shot.efforts[0],
             ctx: [0; CONTEXTS],
             code: Code::default(),
             last_qp: shot.slice_qp,
@@ -445,27 +498,23 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
             // SAFETY: inside the picture.
             let rows: [&[P]; 16] = std::array::from_fn(|i| unsafe { s.src.planes[0].row(x, y + i, 16) });
-            // differences of neighbours by 4x4
-            let mut busy = [0i32; 16];
-            for (i, rows) in rows.chunks_exact(4).enumerate() {
-                for (j, busy) in busy[i * 4..i * 4 + 4].iter_mut().enumerate() {
-                    for r in 0..4 {
-                        let row = &rows[r][j * 4..j * 4 + 4];
-                        let down = &rows[if r < 3 { r + 1 } else { 2 }][j * 4..j * 4 + 4];
-                        for k in 0..4 {
-                            let right = row[if k < 3 { k + 1 } else { 2 }].get();
-                            *busy += (row[k].get() - right).abs() + (row[k].get() - down[k].get()).abs();
-                        }
-                    }
+            let busy = busy(&rows.map(|r| r.first_chunk().expect("16")));
+            // the calmest four of them
+            let mut low = [i32::MAX; 4];
+            for v in busy {
+                let mut v = v;
+                for l in &mut low {
+                    (*l, v) = ((*l).min(v), (*l).max(v));
                 }
             }
-            busy.sort_unstable();
             let all = busy.iter().sum::<i32>() as f32;
             // (noise of less than a step says nothing)
             let few = 256.0 * (1 << (s.t.depth - 8)) as f32;
-            let calm = busy[..4].iter().sum::<i32>() as f32 * 4.0;
+            let calm = low.iter().sum::<i32>() as f32 * 4.0;
             if all > few {
-                *out = ((calm / all - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0);
+                let even = calm / all;
+                let noise = ((even - s.noise[0]) / (s.noise[1] - s.noise[0])).clamp(0.0, 1.0);
+                *out = ((even - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0) * (1.0 - noise);
             }
         }
     }
@@ -517,7 +566,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             self.q = self.quant(x, y, log2);
             known = self.known(x, y, log2);
             if t.inter {
-                coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > self.shot.effort.worth[guess::WHOLE];
+                coded = guess::TRACE || guess::ask(guess::WHOLE, log2, &known) > self.effort.worth[guess::WHOLE];
             }
         }
         self.tried[depth as usize] = coded;
@@ -566,7 +615,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         if guess::TRACE {
             self.asked = guess::Asked { kind, log2, f, before: best.cost };
         }
-        guess::ask(kind, log2, &f) > self.shot.effort.worth[kind]
+        guess::ask(kind, log2, &f) > self.effort.worth[kind]
     }
 
     /// The best unit of this depth becomes part of the code.
@@ -651,6 +700,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.grain = self.grain_of(x, y, log2);
         self.prices = Prices::new(&self.ctx);
         self.known = self.known(x, y, log2);
+        self.effort = &s.efforts[0];
         self.best[depth].as_mut().expect("a unit").cost = f64::MAX;
         if s.t.inter {
             self.inter_unit(x, y, log2);
@@ -728,7 +778,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         if count > 0 && cost < best.cost {
             best = Coded { some: true, plain: false, cost, count };
         }
-        if t.transform_skip && log2 == 2 && self.shot.effort.plain {
+        if t.transform_skip && log2 == 2 && self.effort.plain {
             let up = 13 - depth;
             for i in 0..16 {
                 self.coeffs[i] = self.residual[i] << up;
@@ -831,6 +881,9 @@ impl<'a, P: Px> Searcher<'a, P> {
                 c.levels.extend_from_slice(&self.levels[..1 << (2 * log2)]);
             }
             (luma, some, count) = (b.cost, b.some, b.count);
+            if depth == 0 && luma > limit * self.effort.lost[0] && !guess::TRACE {
+                return (f64::MAX, 0);
+            }
         }
         let mut chroma = 0.0;
         // (a block of 8x8 that is split still has its chroma whole, but for 4:4:4)
@@ -867,7 +920,7 @@ impl<'a, P: Px> Searcher<'a, P> {
                 sse as f64 * self.q.error[0]
             });
             let f = self.of_block(c, whole, zero, count, log2);
-            divide = guess::ask(guess::DIVIDE, log2, &f) > s.effort.worth[guess::DIVIDE];
+            divide = guess::ask(guess::DIVIDE, log2, &f) > self.effort.worth[guess::DIVIDE];
             asked = Some(guess::Asked { kind: guess::DIVIDE, log2, f, before: whole });
         }
         if must || divide {
@@ -931,6 +984,38 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
     }
+}
+
+/// The differences of neighbours inside each of the blocks of 4x4 of one of 16x16.
+fn busy<P: Px>(rows: &[&[P; 16]; 16]) -> [i32; 16] {
+    dsp::wider!(busy_any::<P>(rows: &[&[P; 16]; 16]) -> [i32; 16])
+}
+
+#[inline(always)]
+fn busy_any<P: Px>(rows: &[&[P; 16]; 16]) -> [i32; 16] {
+    let mut v = [[0i16; 16]; 16];
+    for (v, r) in v.iter_mut().zip(rows) {
+        for (v, r) in v.iter_mut().zip(*r) {
+            *v = r.get() as i16;
+        }
+    }
+    let mut busy = [0i32; 16];
+    for (i, busy) in busy.chunks_exact_mut(4).enumerate() {
+        // (four differences of two neighbours with 12 bits fit)
+        let mut sum = [0i16; 16];
+        for r in 0..4 {
+            let (row, down) = (&v[i * 4 + r], &v[i * 4 + if r < 3 { r + 1 } else { 2 }]);
+            for k in 0..16 {
+                // (the last has its neighbour on the left)
+                let right = row[if k % 4 < 3 { k + 1 } else { k - 1 }];
+                sum[k] += (row[k] - right).abs() + (row[k] - down[k]).abs();
+            }
+        }
+        for (busy, s) in busy.iter_mut().zip(sum.as_chunks::<4>().0) {
+            *busy = s.iter().map(|s| *s as u16 as i32).sum();
+        }
+    }
+    busy
 }
 
 /// Which chroma planes have levels, of the flags of a node.
@@ -1039,7 +1124,7 @@ impl<P: Px> Searcher<'_, P> {
 
     fn inter_unit(&mut self, x: usize, y: usize, log2: u32) {
         let s = self.shot;
-        let effort = &s.effort;
+        let effort = self.effort;
         let (n, depth) = (1usize << log2, (s.t.log2_ctb - log2) as usize);
         let cu = Cu::new(x, y, log2, self.q.sent);
         let whole = Pb {
@@ -1074,6 +1159,10 @@ impl<P: Px> Searcher<'_, P> {
             count += 1;
         }
         let done = count.min(1);
+        if count > 0 && self.cost(depth) > self.effort.heavy * (n * n) as f64 {
+            self.effort = &s.efforts[1];
+        }
+        let effort = self.effort;
         // (here the unit is merged and has no residual)
         if count > 0 && !self.worth(guess::CODED, depth) {
             return;
@@ -1117,7 +1206,7 @@ impl<P: Px> Searcher<'_, P> {
 
     /// Codes the units whose rough costs are near the best.
     fn try_nearest(&mut self, list: &mut [(f64, Cu)], depth: usize) {
-        let effort = &self.shot.effort;
+        let effort = self.effort;
         list.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("numbers"));
         for (cost, cu) in list.iter().take(effort.tries) {
             if *cost > self.rough * effort.near {
@@ -1129,7 +1218,7 @@ impl<P: Px> Searcher<'_, P> {
 
     /// Tries a unit in two parts.
     fn parts(&mut self, cu: Cu, depth: usize) {
-        let effort = &self.shot.effort;
+        let effort = self.effort;
         let log2 = cu.log2 as u32;
         let mut list = [(f64::MAX, cu); 4];
         let mut count = 0;
@@ -1210,7 +1299,7 @@ impl<P: Px> Searcher<'_, P> {
                 dsp::mean(at[0].0, at[0].1, at[1].0, at[1].1, to, STRIDE, w, h);
                 at[0] = (to, STRIDE);
             }
-            rough_satd(src, stride, at[0].0, at[0].1, w, h, s.effort.stripes) as f64 * self.q.absolute
+            rough_satd(src, stride, at[0].0, at[0].1, w, h, self.effort.stripes) as f64 * self.q.absolute
         }
     }
 
@@ -1686,7 +1775,7 @@ impl<P: Px> Searcher<'_, P> {
         cu.intra = true;
         let likely = likely_modes(s.info, x, y, s.t.log2_ctb);
         let size = log2.min(5);
-        let count = s.effort.intra[size as usize - 2].min(8);
+        let count = self.effort.intra[size as usize - 2].min(8);
         let large = if log2 > 5 { 4.0 } else { 1.0 };
         let (modes, rough) = self.rank_modes(x, y, size, &likely, count);
         if limit == f64::MAX {
@@ -1699,6 +1788,7 @@ impl<P: Px> Searcher<'_, P> {
         let mode_bits = |m: u8| if sent_mode(m, &likely) < 3 { 2.0 } else { 6.0 };
         let mut c = self.take_trial(cu);
         let mut best = (f64::MAX, modes[0]);
+        let most = if guess::TRACE { f64::MAX } else { self.cost(depth) * self.effort.lost[1] };
         if count > 1 {
             for m in &modes[..count] {
                 c.restart(cu);
@@ -1706,14 +1796,22 @@ impl<P: Px> Searcher<'_, P> {
                 if cost < best.0 {
                     best = (cost, *m);
                 }
+                if best.0 > most {
+                    break;
+                }
             }
+        }
+        if best.0 < f64::MAX && best.0 > most {
+            self.trial = Some(c);
+            return;
         }
         c.restart(cu);
         c.cu.luma = [best.1; 4];
         c.cu.sent = [sent_mode(best.1, &likely); 4];
         let cost = self.intra_node(&mut c, x, y, log2, 0, best.1, true, true);
+        let near = guess::TRACE || cost < self.cost(depth) * self.effort.quarters_near;
         self.finish_intra(c, cost, depth);
-        if log2 == 3 && s.effort.intra_quarters {
+        if log2 == 3 && self.effort.intra_quarters && near {
             self.intra_quarters(cu, depth);
         }
     }
@@ -1751,7 +1849,7 @@ impl<P: Px> Searcher<'_, P> {
             let sent = if format == 3 && c.cu.part == Part::Quarters { 4.0 } else { 1.0 };
             // the modes by their rough costs
             let size = (log2 - sx).min(5);
-            let count = s.effort.chroma.clamp(1, 5);
+            let count = self.effort.chroma.clamp(1, 5);
             let mut ranked: [(f64, u8); 5] = std::array::from_fn(|i| (0.0, i as u8));
             if count < 5 {
                 let e = [1, 2].map(|p| self.around(p, x, y, size));
@@ -1806,7 +1904,7 @@ impl<P: Px> Searcher<'_, P> {
         for i in 0..4 {
             let (x, y) = (cu.x as usize + (i & 1) * 4, cu.y as usize + (i >> 1) * 4);
             let likely = likely_modes(s.info, x, y, s.t.log2_ctb);
-            let count = s.effort.intra[0].min(8);
+            let count = self.effort.intra[0].min(8);
             let (modes, _) = self.rank_modes(x, y, 2, &likely, count);
             let mut best = (f64::MAX, modes[0]);
             let mark = (c.nodes.len(), c.levels.len());

@@ -20,6 +20,8 @@ pub struct Asked {
     /// Start codes; or sizes, for containers that have the parameter sets in their headers.
     pub annexb: bool,
     pub lossless: bool,
+    /// Noise is texture as well.
+    pub keep_noise: bool,
     pub hash: Option<hash::Kind>,
     /// Tell decoders about the buffer, and when pictures leave it.
     pub hrd: bool,
@@ -423,6 +425,9 @@ pub fn effort(preset: usize) -> Effort {
             odds / (1.0 + odds)
         }),
         plain: n == 9,
+        heavy: if slow { f64::MAX } else { m.heavy },
+        quarters_near: if slow { 1.5 } else { m.quarters_near },
+        both_near: if slow { 1.3 } else { m.both_near },
         stripes: if n < 4 { 32 } else { 128 },
         corners: n > 2,
         ..m
@@ -606,6 +611,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         params: p,
         stream: s,
         effort,
+        keep_noise: tune == Some("grain"),
         psy,
     };
     if let Some(v) = opt(o, "profile") {
@@ -1043,6 +1049,7 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
         // (when something is worth a try was learned from coding with loss)
         a.effort.worth = [-1.0; crate::guess::KINDS];
         (a.effort.near, a.effort.intra_inter) = (1.3, f64::MAX);
+        (a.effort.heavy, a.effort.quarters_near) = (f64::MAX, 9.0);
     }
     if let Some(b) = p.buffer.filter(|_| a.hrd && s.vui.timing.is_some()) {
         s.vui.hrd = Some(Hrd::new(b.rate, b.size));
