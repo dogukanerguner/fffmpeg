@@ -20,7 +20,9 @@ pub const SPLIT_INTRA: usize = 4;
 pub const WHOLE: usize = 5;
 /// Anything but merging without a residual.
 pub const CODED: usize = 6;
-pub const KINDS: usize = 7;
+/// Four transforms in place of one, in inter units.
+pub const DIVIDE: usize = 7;
+pub const KINDS: usize = 8;
 
 /// Everything is tried, and what came of it goes to the standard error output.
 pub const TRACE: bool = cfg!(feature = "trace");
@@ -142,6 +144,28 @@ impl<P: Px> Searcher<'_, P> {
         }
         g[8] = most as f32 / (sum as f32 + 1.0);
         g[9] = c.nodes.first().is_some_and(|n| n.split) as u8 as f32;
+    }
+}
+
+impl<P: Px> Searcher<'_, P> {
+    /// What is known of a block that was coded with one transform: what it costs, with chroma, where its
+    /// errors were without levels, and the unit that it belongs to.
+    pub(crate) fn of_block(&self, c: &Cand<P>, whole: f64, zero: [f64; 4], count: u32, log2: u32) -> [f32; AFTER] {
+        let mut f = self.known;
+        let area = (1u32 << (2 * log2)) as f64;
+        let sum = zero.iter().sum::<f64>();
+        let g = &mut f[BEFORE..];
+        g[0] = log(whole / area);
+        g[1] = log(sum / area);
+        g[2] = (zero.iter().copied().fold(0.0, f64::max) / (sum + 1e-9)) as f32;
+        g[3] = (zero.iter().copied().fold(f64::MAX, f64::min) / (sum + 1e-9)) as f32;
+        g[4] = log(count as f64);
+        g[5] = log(count as f64 / area);
+        g[6] = (c.cu.pu[0].merge != crate::code::NO_MERGE) as u8 as f32;
+        g[7] = (c.cu.part != crate::code::Part::Whole) as u8 as f32;
+        g[8] = (whole / (sum + 1.0)) as f32;
+        g[9] = c.cu.log2 as f32;
+        f
     }
 }
 

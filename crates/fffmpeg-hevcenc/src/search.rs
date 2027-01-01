@@ -119,7 +119,7 @@ impl Effort {
         same_lists: false,
         bent: true,
         finer_refs: 1.1,
-        worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7],
+        worth: [0.7, 0.85, 0.8, 0.4, 0.15, 0.03, 0.7, 0.1],
         exact: false,
         sparse: 32,
         around: 1,
@@ -333,6 +333,8 @@ struct Coded {
     some: bool,
     plain: bool,
     cost: f64,
+    /// Levels that are not 0.
+    count: u32,
 }
 
 pub struct Searcher<'a, P: Px> {
@@ -351,7 +353,7 @@ pub struct Searcher<'a, P: Px> {
     pub(crate) tried: [bool; 4],
     rough: f64,
     /// What is known of the unit, and the last question.
-    known: [f32; guess::AFTER],
+    pub(crate) known: [f32; guess::AFTER],
     asked: guess::Asked,
     work: Box<quant::Work>,
     trial: Option<Box<Cand<P>>>,
@@ -460,7 +462,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             busy.sort_unstable();
             let all = busy.iter().sum::<i32>() as f32;
             // (noise of less than a step says nothing)
-            let few = 512.0 * (1 << (s.t.depth - 8)) as f32;
+            let few = 256.0 * (1 << (s.t.depth - 8)) as f32;
             let calm = busy[..4].iter().sum::<i32>() as f32 * 4.0;
             if all > few {
                 *out = ((calm / all - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0);
@@ -698,7 +700,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         let b = Block { log2, chroma: c > 0, scan, qp: self.q.qp[c], depth, hide: t.sign_hiding, keep };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
-        let mut best = Coded { some: false, plain: false, cost: zero + flag[0] };
+        let mut best = Coded { some: false, plain: false, cost: zero + flag[0], count: 0 };
         // (a level costs more than that)
         if zero + flag[0] - flag[1] < 4.0 {
             return best;
@@ -719,7 +721,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         );
         let cost = zero + flag[1] + cost as f64;
         if count > 0 && cost < best.cost {
-            best = Coded { some: true, plain: false, cost };
+            best = Coded { some: true, plain: false, cost, count };
         }
         if t.transform_skip && log2 == 2 && self.shot.effort.plain {
             let up = 13 - depth;
@@ -736,7 +738,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             );
             let cost = zero + flag[1] + cost as f64;
             if count > 0 && cost < best.cost {
-                best = Coded { some: true, plain: true, cost };
+                best = Coded { some: true, plain: true, cost, count };
                 self.levels[..16].copy_from_slice(&self.other[..16]);
             }
         }
@@ -783,7 +785,7 @@ impl<'a, P: Px> Searcher<'a, P> {
             [false, true].map(|v| self.price(SPLIT_TRANSFORM + 5 - log2 as usize, v))
         };
         let mut node = Node::default();
-        let (mut luma, mut some) = (0.0, false);
+        let (mut luma, mut some, mut count) = (0.0, false, 0);
         if !must {
             let (source, flag) = (self.source(0, cx, cy), self.flag(0, depth));
             // SAFETY: blocks inside the picture and the buffers.
@@ -792,7 +794,7 @@ impl<'a, P: Px> Searcher<'a, P> {
                 (node.cbf, node.plain, node.at[0]) = (1, b.plain as u8, c.levels.len() as u32);
                 c.levels.extend_from_slice(&self.levels[..1 << (2 * log2)]);
             }
-            (luma, some) = (b.cost, b.some);
+            (luma, some, count) = (b.cost, b.some, b.count);
         }
         let mut chroma = 0.0;
         // (a block of 8x8 that is split still has its chroma whole)
@@ -812,14 +814,29 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
         let whole = if must { f64::MAX } else { luma + chroma + split_flag[0] };
-        if must || divide && may && some && log2 > 2 {
-            let h = 1usize << (log2 - 1);
-            let most = whole.min(limit);
+        let again = divide;
+        let mut divide = divide && may && some && log2 > 2;
+        let h = 1usize << (log2 - 1);
+        let mut asked = None;
+        if divide && !must {
+            let (src, stride) = self.source(0, cx, cy);
+            let zero = [(0, 0), (h, 0), (0, h), (h, h)].map(|(dx, dy)| {
+                // SAFETY: as above.
+                let sse =
+                    unsafe { dsp::sse(src.add(dy * stride + dx), stride, pred.at(0, x + dx, y + dy), STRIDE, h, h) };
+                sse as f64 * self.q.error[0]
+            });
+            let f = self.of_block(c, whole, zero, count, log2);
+            divide = guess::ask(guess::DIVIDE, log2, &f) > s.effort.worth[guess::DIVIDE];
+            asked = Some(guess::Asked { kind: guess::DIVIDE, log2, f, before: whole });
+        }
+        if must || divide {
+            let most = if guess::TRACE { f64::MAX } else { whole.min(limit) };
             let mut cost = split_flag[1] + if log2 == 3 { chroma } else { 0.0 };
             let mut cbf = 0;
             for i in 0..4 {
                 let (x, y) = (x + (i & 1) * h, y + (i >> 1) * h);
-                let (j, f) = self.inter_node(c, pred, x, y, log2 - 1, depth + 1, most - cost, divide);
+                let (j, f) = self.inter_node(c, pred, x, y, log2 - 1, depth + 1, most - cost, again);
                 cost += j;
                 cbf |= f;
                 if cost >= most {
@@ -830,6 +847,9 @@ impl<'a, P: Px> Searcher<'a, P> {
                 cbf = node.cbf & 6;
             } else if s.planes() > 1 {
                 cost += (1..3).map(|p| self.flag(p, depth)[(cbf >> p & 1) as usize]).sum::<f64>();
+            }
+            if let Some(a) = asked {
+                guess::note(a, 0.0, cost);
             }
             if cost < whole {
                 // (the levels of the whole block stay behind unused)

@@ -98,7 +98,9 @@ impl<P: Px> Searcher<'_, P> {
         for l in 0..1 + s.lists.b as usize {
             for r in 0..s.lists.count[l] {
                 // (parts take the references of the whole)
-                if !whole && (s.effort.same_refs && self.motion.taken[depth][l] as usize != r || only.is_some_and(|o| o != l)) {
+                if !whole
+                    && (s.effort.same_refs && self.motion.taken[depth][l] as usize != r || only.is_some_and(|o| o != l))
+                {
                     continue;
                 }
                 predicted[l][r] = s.lists.predict(&s.info.motion, pb, l, r);
