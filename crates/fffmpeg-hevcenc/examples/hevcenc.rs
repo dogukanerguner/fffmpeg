@@ -46,6 +46,8 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         intra_inter: num("ii", of.intra_inter),
         intra_quarters: num("nxn", 1.0) > 0.0,
         both: num("both", of.both as f64) as usize,
+        same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
+        finer_refs: num("finer", of.finer_refs),
         range: num("range", of.range as f64) as i32,
         plain: num("plain", of.plain as u8 as f64) > 0.0,
         early_skip: num("early", of.early_skip as u8 as f64) > 0.0,

@@ -55,6 +55,10 @@ pub struct Effort {
     pub intra_quarters: bool,
     /// Rounds of improving both vectors of a block.
     pub both: usize,
+    /// Parts of units only search the references of the whole; and references are searched in parts of
+    /// samples if their cost is below this many times the best.
+    pub same_refs: bool,
+    pub finer_refs: f64,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -76,6 +80,8 @@ impl Effort {
         intra_inter: 1.2,
         intra_quarters: true,
         both: 1,
+        same_refs: true,
+        finer_refs: 1.1,
         range: 57,
         plain: false,
         early_skip: true,
@@ -207,8 +213,7 @@ impl<P: Px> Cand<P> {
 struct Coded {
     some: bool,
     plain: bool,
-    error: f64,
-    bits: f64,
+    cost: f64,
 }
 
 pub struct Searcher<'a, P: Px> {
@@ -439,19 +444,29 @@ impl<'a, P: Px> Searcher<'a, P> {
         (p.at(x, y), p.stride)
     }
 
-    /// Codes the difference of `src` and `pred`: levels to `self.levels`, samples to `rec`. `k` has the
-    /// contexts, which it changes. `flag`: what it costs to say that there are no levels, or some.
-    /// `intra`: an intra block, which may have another transform.
+    /// What a bin costs at the start of the unit.
+    #[inline(always)]
+    fn price(&self, ctx: usize, v: bool) -> f64 {
+        (costs()[(self.ctx[ctx] as usize * 2 + v as usize) & 255] >> 8) as f64 * (1.0 / BIT as f64)
+    }
+
+    /// The price of the flag that says whether there are levels.
+    #[inline(always)]
+    fn flag(&self, c: usize, depth: u32) -> [f64; 2] {
+        let ctx = if c == 0 { CBF_LUMA + (depth == 0) as usize } else { CBF_CHROMA + depth as usize };
+        [self.price(ctx, false), self.price(ctx, true)]
+    }
+
+    /// Chooses the levels for the difference of `src` and `pred`; they are in `self.levels`. `flag`: what
+    /// it costs to say that there are none, or some. `special`: a block with the transform for intra.
     unsafe fn block(
         &mut self,
         c: usize,
         log2: u32,
         scan: usize,
-        intra: bool,
+        special: bool,
         src: (*const P, usize),
         pred: (*const P, usize),
-        rec: (*mut P, usize),
-        k: &mut Counter,
         flag: [f64; 2],
     ) -> Coded {
         let t = &self.shot.t;
@@ -460,199 +475,162 @@ impl<'a, P: Px> Searcher<'a, P> {
         let b = Block { log2, chroma: c > 0, scan, qp: self.q.qp[c], depth, hide: t.sign_hiding };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
-        let none = Coded { some: false, plain: false, error: zero, bits: flag[0] };
-        unsafe { dsp::copy(pred.0, pred.1, rec.0, rec.1, n, n) };
-        // (nothing can be won with less than the flag and a level)
-        if zero <= 1.0 {
-            return none;
+        let mut best = Coded { some: false, plain: false, cost: zero + flag[0] };
+        // (a level costs more than that)
+        if zero + flag[0] - flag[1] < 4.0 {
+            return best;
         }
         unsafe { dsp::residual(src.0, src.1, pred.0, pred.1, self.residual.as_mut_ptr(), n, n, n) };
-        let special = intra && log2 == 2 && c == 0;
         if special {
             dsp::dst(&self.residual[..], n, &mut self.coeffs[..], depth);
         } else {
             dsp::dct(&self.residual[..], n, &mut self.coeffs[..], log2, depth);
         }
-        let kind = if special { Transform::Dst } else { Transform::Dct };
-        let mut best = none;
-        let after = k.ctx;
-        let start = (k.ctx, k.bits);
-        let mut ctx = after;
-        for plain in [false, true] {
-            if plain && !(t.transform_skip && log2 == 2 && self.shot.effort.plain) {
-                break;
+        let (count, cost) =
+            quant::choose(&self.coeffs[..n * n], &mut self.levels[..n * n], &b, &self.prices, self.q.lambda[c]);
+        let cost = zero + flag[1] + cost as f64;
+        if count > 0 && cost < best.cost {
+            best = Coded { some: true, plain: false, cost };
+        }
+        if t.transform_skip && log2 == 2 && self.shot.effort.plain {
+            let up = 13 - depth;
+            for i in 0..16 {
+                self.coeffs[i] = self.residual[i] << up;
             }
-            if plain {
-                let up = 13 - depth;
-                for i in 0..16 {
-                    self.coeffs[i] = self.residual[i] << up;
-                }
-            }
-            let to = if plain { &mut self.other } else { &mut self.levels };
-            let count = quant::choose(&self.coeffs[..n * n], &mut to[..n * n], &b, &self.prices, self.q.lambda[c]);
-            if count == 0 {
-                continue;
-            }
-            (k.ctx, k.bits) = (start.0, 0);
-            let transform = t.transform_skip.then_some(plain);
-            syntax::residual(k, &to[..n * n], log2, c > 0, scan, transform, t.sign_hiding);
-            let bits = bits_of(k) + flag[1];
-            if bits >= best.error + best.bits {
-                continue;
-            }
-            let reach = reach(&to[..n * n], n);
-            dsp::dequantise(&to[..n * n], &mut self.coeffs[..n * n], b.qp, log2, depth);
-            let kind = if plain { Transform::Skip } else { kind };
-            let error = unsafe {
-                // (what came of a transform that turned out worse is still in `rec`)
-                let to = if plain { self.kept[5].at(0, 0, 0) } else { rec.0 };
-                let stride = if plain { STRIDE } else { rec.1 };
-                dsp::copy(pred.0, pred.1, to, stride, n, n);
-                dsp::undo_add(to, stride, &mut self.coeffs, Residual { log2, kind, reach }, depth);
-                dsp::sse(src.0, src.1, to, stride, n, n) as f64 * self.q.error[c]
-            };
-            if error + bits < best.error + best.bits {
-                best = Coded { some: true, plain, error, bits };
-                ctx = k.ctx;
-                if plain {
-                    unsafe { dsp::copy(self.kept[5].at(0, 0, 0), STRIDE, rec.0, rec.1, n, n) };
-                    self.levels[..16].copy_from_slice(&self.other[..16]);
-                }
-            } else if !best.some {
-                unsafe { dsp::copy(pred.0, pred.1, rec.0, rec.1, n, n) };
+            let (count, cost) =
+                quant::choose(&self.coeffs[..16], &mut self.other[..16], &b, &self.prices, self.q.lambda[c]);
+            let cost = zero + flag[1] + cost as f64;
+            if count > 0 && cost < best.cost {
+                best = Coded { some: true, plain: true, cost };
+                self.levels[..16].copy_from_slice(&self.other[..16]);
             }
         }
-        (k.ctx, k.bits) = (ctx, start.1);
         best
     }
 
-    /// A node of the transform tree of an inter unit at (`x`, `y`) in it. `pred` and `rec` have the
-    /// whole unit. Appends nodes and levels to `c`; returns the cost, and where chroma has levels.
+    /// Adds what levels say to a prediction that is in place.
+    unsafe fn rebuild(&mut self, c: usize, log2: u32, special: bool, plain: bool, levels: &[i16], to: (*mut P, usize)) {
+        let (size, depth) = (1usize << (2 * log2), self.shot.t.depth);
+        let reach = reach(&levels[..size], 1 << log2);
+        dsp::dequantise(&levels[..size], &mut self.coeffs[..size], self.q.qp[c], log2, depth);
+        let kind = match (plain, special) {
+            (true, _) => Transform::Skip,
+            (_, true) => Transform::Dst,
+            _ => Transform::Dct,
+        };
+        // SAFETY: by the caller.
+        unsafe { dsp::undo_add(to.0, to.1, &mut self.coeffs, Residual { log2, kind, reach }, depth) };
+    }
+
+    /// Decides a node of the transform tree of an inter unit at (`x`, `y`) in it, which `pred` predicts.
+    /// Appends nodes and levels to `c`; returns the cost, and where chroma has levels.
     fn inter_node(
         &mut self,
         c: &mut Cand<P>,
         pred: &mut Buf<P>,
-        k: &mut Counter,
         x: usize,
         y: usize,
         log2: u32,
         depth: u32,
+        limit: f64,
     ) -> (f64, u8) {
         let s = self.shot;
         let t = &s.t;
         let (cx, cy) = (c.cu.x as usize + x, c.cu.y as usize + y);
         let at = c.nodes.len();
         c.nodes.push(Node::default());
-        let start = k.clone();
         let must = syntax::must_split(t, &c.cu, log2, depth);
         let may = syntax::may_split(t, &c.cu, log2, depth);
-        let split_flag = |v: bool| {
-            if must || !may {
-                0.0
-            } else {
-                start.cost(SPLIT_TRANSFORM + 5 - log2 as usize, v) as f64 / BIT as f64
-            }
+        let split_flag = if must || !may {
+            [0.0; 2]
+        } else {
+            [false, true].map(|v| self.price(SPLIT_TRANSFORM + 5 - log2 as usize, v))
         };
-        let chroma_flag = |v: bool| start.cost(CBF_CHROMA + depth as usize, v) as f64 / BIT as f64;
         let mut node = Node::default();
-        let mut luma = (0.0, false);
-        let (mut chroma_cost, mut error, mut chroma_error) = (0.0, 0.0, 0.0);
+        let (mut luma, mut some) = (0.0, false);
         if !must {
-            let flag = [false, true].map(|v| k.cost(CBF_LUMA + (depth == 0) as usize, v) as f64 / BIT as f64);
-            let source = self.source(0, cx, cy);
+            let (source, flag) = (self.source(0, cx, cy), self.flag(0, depth));
             // SAFETY: blocks inside the picture and the buffers.
-            let b = unsafe {
-                let (p, r) = ((pred.at(0, x, y) as *const P, STRIDE), (c.rec.at(0, x, y), STRIDE));
-                self.block(0, log2, 0, false, source, p, r, k, flag)
-            };
+            let b = unsafe { self.block(0, log2, 0, false, source, (pred.at(0, x, y) as *const P, STRIDE), flag) };
             if b.some {
-                node.cbf |= 1;
-                node.plain |= b.plain as u8;
-                node.at[0] = c.levels.len() as u32;
+                (node.cbf, node.plain, node.at[0]) = (1, b.plain as u8, c.levels.len() as u32);
                 c.levels.extend_from_slice(&self.levels[..1 << (2 * log2)]);
             }
-            luma = (b.error + b.bits, b.some);
-            error = b.error;
+            (luma, some) = (b.cost, b.some);
         }
+        let mut chroma = 0.0;
         // (a block of 8x8 that is split still has its chroma whole)
         if (!must || log2 == 3) && log2 > 2 && s.planes() > 1 {
             for p in 1..3 {
-                let flag = [chroma_flag(false), chroma_flag(true)];
-                let source = self.source(p, cx / 2, cy / 2);
+                let (source, flag) = (self.source(p, cx / 2, cy / 2), self.flag(p, depth));
+                let from = (pred.at(p, x / 2, y / 2) as *const P, STRIDE);
                 // SAFETY: as above.
-                let b = unsafe {
-                    let (p_, r) = ((pred.at(p, x / 2, y / 2) as *const P, STRIDE), (c.rec.at(p, x / 2, y / 2), STRIDE));
-                    self.block(p, log2 - 1, 0, false, source, p_, r, k, flag)
-                };
+                let b = unsafe { self.block(p, log2 - 1, 0, false, source, from, flag) };
                 if b.some {
                     node.cbf |= 1 << p;
                     node.plain |= (b.plain as u8) << p;
                     node.at[p] = c.levels.len() as u32;
                     c.levels.extend_from_slice(&self.levels[..1 << (2 * log2 - 2)]);
                 }
-                chroma_cost += b.error + b.bits;
-                chroma_error += b.error;
+                chroma += b.cost;
             }
         }
-        let whole = if must { f64::MAX } else { luma.0 + chroma_cost + split_flag(false) };
-        if must || may && luma.1 && log2 > 2 {
-            let after = k.clone();
-            let n = 1usize << log2;
-            let level = depth as usize;
-            if !must {
-                for p in 0..s.planes() {
-                    let sh = (p > 0) as usize;
-                    // SAFETY: inside the buffers.
-                    unsafe {
-                        let to = self.kept[level].at(p, 0, 0);
-                        dsp::copy(c.rec.at(p, x >> sh, y >> sh), STRIDE, to, STRIDE, n >> sh, n >> sh);
-                    }
-                }
-            }
-            *k = start.clone();
-            let (error_before, h) = (c.error, n / 2);
-            let mut cost = split_flag(true);
+        let whole = if must { f64::MAX } else { luma + chroma + split_flag[0] };
+        if must || may && some && log2 > 2 {
+            let h = 1usize << (log2 - 1);
+            let most = whole.min(limit);
+            let mut cost = split_flag[1] + if log2 == 3 { chroma } else { 0.0 };
             let mut cbf = 0;
             for i in 0..4 {
-                let (j, f) = self.inter_node(c, pred, k, x + (i & 1) * h, y + (i >> 1) * h, log2 - 1, depth + 1);
+                let (x, y) = (x + (i & 1) * h, y + (i >> 1) * h);
+                let (j, f) = self.inter_node(c, pred, x, y, log2 - 1, depth + 1, most - cost);
                 cost += j;
                 cbf |= f;
-                if cost >= whole {
+                if cost >= most {
                     break;
                 }
             }
-            if s.planes() > 1 {
-                if log2 == 3 {
-                    (cost, cbf) = (cost + chroma_cost, node.cbf & 6);
-                } else {
-                    cost += (1..3).map(|p| chroma_flag(cbf >> p & 1 != 0)).sum::<f64>();
-                }
+            if log2 == 3 {
+                cbf = node.cbf & 6;
+            } else if s.planes() > 1 {
+                cost += (1..3).map(|p| self.flag(p, depth)[(cbf >> p & 1) as usize]).sum::<f64>();
             }
             if cost < whole {
-                let parent = &mut c.nodes[at];
                 // (the levels of the whole block stay behind unused)
+                let parent = &mut c.nodes[at];
                 *parent = Node { split: true, cbf, ..Node::default() };
                 if log2 == 3 {
                     (parent.plain, parent.at) = (node.plain & 6, node.at);
-                    c.error += chroma_error;
                 }
                 return (cost, cbf);
             }
-            c.error = error_before;
             c.nodes.truncate(at + 1);
-            *k = after;
-            for p in 0..s.planes() {
-                let sh = (p > 0) as usize;
-                // SAFETY: inside the buffers.
-                unsafe {
-                    let from = self.kept[level].at(p, 0, 0);
-                    dsp::copy(from, STRIDE, c.rec.at(p, x >> sh, y >> sh), STRIDE, n >> sh, n >> sh);
-                }
-            }
         }
         c.nodes[at] = node;
-        c.error += error + chroma_error;
         (whole, node.cbf & 6)
+    }
+
+    /// Adds the residual of an inter unit to its samples in `c.rec`, from node `at` on.
+    fn add_residual(&mut self, c: &mut Cand<P>, at: &mut usize, x: usize, y: usize, log2: u32) {
+        let node = c.nodes[*at];
+        *at += 1;
+        for p in 0..self.shot.planes() {
+            if node.cbf >> p & 1 != 0 && (!node.split || p > 0 && log2 == 3) {
+                let sh = (p > 0) as u32;
+                let to = (c.rec.at(p, x >> sh, y >> sh), STRIDE);
+                // SAFETY: inside the buffer.
+                unsafe {
+                    let levels = &c.levels[node.at[p] as usize..];
+                    self.rebuild(p, log2 - sh, false, node.plain >> p & 1 != 0, levels, to)
+                };
+            }
+        }
+        if node.split {
+            let h = 1usize << (log2 - 1);
+            for i in 0..4 {
+                self.add_residual(c, at, x + (i & 1) * h, y + (i >> 1) * h, log2 - 1);
+            }
+        }
     }
 }
 
@@ -697,22 +675,39 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Codes an inter unit, whose prediction is in `self.pred[p]`, with its residual.
+    /// Returns whether it has any.
     fn with_residual(&mut self, cu: Cu, p: usize, depth: usize) -> bool {
+        let limit = self.best[depth].as_ref().expect("a unit").cost;
         let mut c = self.take_trial(cu);
         let mut pred = std::mem::replace(&mut self.pred[p], Buf::nothing());
-        let mut k = Counter::new(&self.ctx);
-        let (_, chroma) = self.inter_node(&mut c, &mut pred, &mut k, 0, 0, cu.log2 as u32, 0);
-        c.cu.coded = chroma != 0 || c.nodes.iter().any(|n| n.cbf & 1 != 0 && !n.split);
-        if !c.cu.coded {
-            c.nodes.clear();
-            if cu.part == Part::Whole && cu.pu[0].merge != NO_MERGE {
-                // (that is a skipped unit)
-                (self.trial, self.pred[p]) = (Some(c), pred);
-                return false;
+        let (cost, chroma) = self.inter_node(&mut c, &mut pred, 0, 0, cu.log2 as u32, 0, limit);
+        let coded = chroma != 0 || c.nodes.iter().any(|n| n.cbf & 1 != 0 && !n.split);
+        c.cu.coded = coded;
+        let merged = cu.part == Part::Whole && cu.pu[0].merge != NO_MERGE;
+        // (merged without a residual is skipped)
+        if cost < limit && (coded || !merged) {
+            let (x, y, n) = (cu.x as usize, cu.y as usize, cu.size());
+            self.take_prediction(&mut c, &mut pred, n);
+            if coded {
+                self.add_residual(&mut c, &mut 0, 0, 0, cu.log2 as u32);
+            } else {
+                c.nodes.clear();
             }
+            c.error = self.error_of(&mut c.rec, x, y, n);
+            self.compare(depth, c);
+        } else {
+            self.trial = Some(c);
         }
         self.pred[p] = pred;
-        self.compare(depth, c)
+        coded
+    }
+
+    fn take_prediction(&self, c: &mut Cand<P>, pred: &mut Buf<P>, n: usize) {
+        for i in 0..self.shot.planes() {
+            let (sx, sy) = self.shot.sub(i);
+            // SAFETY: inside the buffers.
+            unsafe { dsp::copy(pred.at(i, 0, 0), STRIDE, c.rec.at(i, 0, 0), STRIDE, n >> sx, n >> sy) };
+        }
     }
 
     /// An inter unit without a residual.
@@ -722,11 +717,7 @@ impl<P: Px> Searcher<'_, P> {
         let (x, y, n) = (cu.x as usize, cu.y as usize, cu.size());
         let mut pred = std::mem::replace(&mut self.pred[p], Buf::nothing());
         c.error = self.error_of(&mut pred, x, y, n);
-        for i in 0..self.shot.planes() {
-            let (sx, sy) = self.shot.sub(i);
-            // SAFETY: inside the buffers.
-            unsafe { dsp::copy(pred.at(i, 0, 0), STRIDE, c.rec.at(i, 0, 0), STRIDE, n >> sx, n >> sy) };
-        }
+        self.take_prediction(&mut c, &mut pred, n);
         self.pred[p] = pred;
         self.compare(depth, c)
     }
@@ -1074,68 +1065,67 @@ impl<P: Px> Searcher<'_, P> {
         (best, costs[order[0]])
     }
 
-    /// Codes a luma block of an intra unit with its tree; samples go to the picture. Returns the cost.
+    /// Codes a luma block of an intra unit with its tree and returns the cost. Samples go to the picture;
+    /// not if only the cost is asked for (`divide` and `keep` are false).
     fn intra_node(
         &mut self,
         c: &mut Cand<P>,
-        k: &mut Counter,
         x: usize,
         y: usize,
         log2: u32,
         depth: u32,
         mode: u8,
         divide: bool,
+        keep: bool,
     ) -> f64 {
         let s = self.shot;
         let t = &s.t;
         let at = c.nodes.len();
         c.nodes.push(Node::default());
-        let start = k.clone();
         let must = syntax::must_split(t, &c.cu, log2, depth);
         let may = syntax::may_split(t, &c.cu, log2, depth);
-        let split_flag = |v: bool| {
-            if must || !may {
-                0.0
-            } else {
-                start.cost(SPLIT_TRANSFORM + 5 - log2 as usize, v) as f64 / BIT as f64
-            }
+        let split_flag = if must || !may {
+            [0.0; 2]
+        } else {
+            [false, true].map(|v| self.price(SPLIT_TRANSFORM + 5 - log2 as usize, v))
         };
         let n = 1usize << log2;
         let plane = &s.rec.planes[0];
         let to = (plane.at(x, y), plane.stride);
         let mut node = Node::default();
-        let (mut whole, mut error) = (f64::MAX, 0.0);
+        let mut whole = f64::MAX;
         if !must {
             let mut e = self.around(0, x, y, log2);
             e.smooth(log2, mode, t.strong_smoothing, t.depth);
-            let flag = [false, true].map(|v| k.cost(CBF_LUMA + (depth == 0) as usize, v) as f64 / BIT as f64);
-            let source = self.source(0, x, y);
+            let (source, flag) = (self.source(0, x, y), self.flag(0, depth));
             let pred = self.pred[3].at(0, 0, 0);
+            let scan = syntax::scan_of(mode, log2, false);
             // SAFETY: blocks inside the picture and the buffers.
             let b = unsafe {
                 dsp::intra(pred, STRIDE, &e, log2, mode, n < 32, t.depth);
-                self.block(0, log2, syntax::scan_of(mode, log2, false), true, source, (pred, STRIDE), to, k, flag)
+                self.block(0, log2, scan, log2 == 2, source, (pred, STRIDE), flag)
             };
             if b.some {
                 (node.cbf, node.plain, node.at[0]) = (1, b.plain as u8, c.levels.len() as u32);
                 c.levels.extend_from_slice(&self.levels[..n * n]);
             }
-            error = b.error;
-            whole = b.error + b.bits + split_flag(false);
+            whole = b.cost + split_flag[0];
+            if keep || divide {
+                // SAFETY: as above.
+                unsafe { self.put(0, log2, log2 == 2, &node, c, (pred, STRIDE), to) };
+            }
         }
         if must || divide && may && node.cbf != 0 {
-            let after = k.clone();
-            let keep = self.kept[depth as usize].at(0, 0, 0);
+            let kept = self.kept[depth as usize].at(0, 0, 0);
             if !must {
                 // SAFETY: inside the picture and the buffer.
-                unsafe { dsp::copy(to.0, to.1, keep, STRIDE, n, n) };
+                unsafe { dsp::copy(to.0, to.1, kept, STRIDE, n, n) };
             }
-            *k = start.clone();
-            let (before, h) = (c.error, n / 2);
-            let mut cost = split_flag(true);
+            let h = n / 2;
+            let mut cost = split_flag[1];
             for i in 0..4 {
                 let (x, y) = (x + (i & 1) * h, y + (i >> 1) * h);
-                cost += self.intra_node(c, k, x, y, log2 - 1, depth + 1, mode, divide);
+                cost += self.intra_node(c, x, y, log2 - 1, depth + 1, mode, divide, true);
                 if cost >= whole {
                     break;
                 }
@@ -1144,44 +1134,61 @@ impl<P: Px> Searcher<'_, P> {
                 c.nodes[at].split = true;
                 return cost;
             }
-            c.error = before;
             c.nodes.truncate(at + 1);
-            *k = after;
             // SAFETY: as above.
-            unsafe { dsp::copy(keep, STRIDE, to.0, to.1, n, n) };
+            unsafe { dsp::copy(kept, STRIDE, to.0, to.1, n, n) };
         }
         c.nodes[at] = node;
-        c.error += error;
         whole
     }
 
-    /// Codes both chroma planes of an intra unit whose luma tree is there. Returns the cost.
+    /// Writes a block of an intra unit into the picture: the prediction and what its levels add.
+    unsafe fn put(
+        &mut self,
+        p: usize,
+        log2: u32,
+        special: bool,
+        node: &Node,
+        c: &Cand<P>,
+        pred: (*const P, usize),
+        to: (*mut P, usize),
+    ) {
+        // SAFETY: by the caller.
+        unsafe {
+            dsp::copy(pred.0, pred.1, to.0, to.1, 1 << log2, 1 << log2);
+            if node.cbf >> p & 1 != 0 {
+                self.rebuild(p, log2, special, node.plain >> p & 1 != 0, &c.levels[node.at[p] as usize..], to);
+            }
+        }
+    }
+
+    /// Codes both chroma planes of an intra unit whose luma tree is there. Returns the cost, and which
+    /// planes have levels. `keep`: the samples go to the picture, as they do where blocks are divided.
     fn intra_chroma(
         &mut self,
         c: &mut Cand<P>,
-        k: &mut Counter,
         at: &mut usize,
         x: usize,
         y: usize,
         log2: u32,
         depth: u32,
         mode: u8,
+        keep: bool,
     ) -> (f64, u8) {
         let s = self.shot;
         let node = *at;
         *at += 1;
         let mut cost = 0.0;
         let mut cbf = 0;
-        let flag = [false, true].map(|v| k.cost(CBF_CHROMA + depth as usize, v) as f64 / BIT as f64);
         if c.nodes[node].split && log2 > 3 {
             let h = 1usize << (log2 - 1);
             for i in 0..4 {
                 let (x, y) = (x + (i & 1) * h, y + (i >> 1) * h);
-                let (j, f) = self.intra_chroma(c, k, at, x, y, log2 - 1, depth + 1, mode);
+                let (j, f) = self.intra_chroma(c, at, x, y, log2 - 1, depth + 1, mode, true);
                 cost += j;
                 cbf |= f;
             }
-            cost += (1..3).map(|p| flag[(cbf >> p & 1) as usize]).sum::<f64>();
+            cost += (1..3).map(|p| self.flag(p, depth)[(cbf >> p & 1) as usize]).sum::<f64>();
             c.nodes[node].cbf = c.nodes[node].cbf & 1 | cbf;
             return (cost, cbf);
         }
@@ -1193,25 +1200,29 @@ impl<P: Px> Searcher<'_, P> {
             let e = self.around(p, x, y, log2);
             let plane = &s.rec.planes[p];
             let to = (plane.at(x / 2, y / 2), plane.stride);
-            let source = self.source(p, x / 2, y / 2);
+            let (source, flag) = (self.source(p, x / 2, y / 2), self.flag(p, depth));
             let pred = self.pred[3].at(p, 0, 0);
             // SAFETY: blocks inside the picture and the buffers.
             let b = unsafe {
                 dsp::intra(pred, STRIDE, &e, log2, mode, false, s.t.depth);
-                self.block(p, log2, syntax::scan_of(mode, log2, true), true, source, (pred, STRIDE), to, k, flag)
+                self.block(p, log2, syntax::scan_of(mode, log2, true), false, source, (pred, STRIDE), flag)
             };
-            let node = &mut c.nodes[node];
-            node.cbf &= !(1 << p);
-            node.plain &= !(1 << p);
+            let n = &mut c.nodes[node];
+            n.cbf &= !(1 << p);
+            n.plain &= !(1 << p);
             if b.some {
                 cbf |= 1 << p;
-                node.cbf |= 1 << p;
-                node.plain |= (b.plain as u8) << p;
-                node.at[p] = c.levels.len() as u32;
+                n.cbf |= 1 << p;
+                n.plain |= (b.plain as u8) << p;
+                n.at[p] = c.levels.len() as u32;
                 c.levels.extend_from_slice(&self.levels[..1 << (2 * log2)]);
             }
-            cost += b.error + b.bits;
-            c.error += b.error;
+            if keep {
+                let n = *n;
+                // SAFETY: as above.
+                unsafe { self.put(p, log2, false, &n, c, (pred, STRIDE), to) };
+            }
+            cost += b.cost;
         }
         (cost, cbf)
     }
@@ -1236,8 +1247,7 @@ impl<P: Px> Searcher<'_, P> {
         if count > 1 {
             for m in &modes[..count] {
                 c.restart(cu);
-                let mut k = Counter::new(&self.ctx);
-                let cost = self.intra_node(&mut c, &mut k, x, y, log2, 0, *m, false) + mode_bits(*m);
+                let cost = self.intra_node(&mut c, x, y, log2, 0, *m, false, false) + mode_bits(*m);
                 if cost < best.0 {
                     best = (cost, *m);
                 }
@@ -1246,17 +1256,20 @@ impl<P: Px> Searcher<'_, P> {
         c.restart(cu);
         c.cu.luma = [best.1; 4];
         c.cu.sent = [sent_mode(best.1, &likely); 4];
-        let mut k = Counter::new(&self.ctx);
-        self.intra_node(&mut c, &mut k, x, y, log2, 0, best.1, true);
-        self.finish_intra(c, k, depth);
+        let cost = self.intra_node(&mut c, x, y, log2, 0, best.1, true, true);
+        self.finish_intra(c, cost, depth);
         if log2 == 3 && s.effort.intra_quarters {
             self.intra_quarters(cu, depth);
         }
     }
 
-    /// Chroma of an intra unit, and the comparison with the best one.
-    fn finish_intra(&mut self, mut c: Box<Cand<P>>, k: Counter, depth: usize) {
+    /// Chroma of an intra unit, and the comparison with the best one. `luma`: the cost so far.
+    fn finish_intra(&mut self, mut c: Box<Cand<P>>, luma: f64, depth: usize) {
         let s = self.shot;
+        if luma >= self.best[depth].as_ref().expect("a unit").cost {
+            self.trial = Some(c);
+            return;
+        }
         let (x, y, n) = (c.cu.x as usize, c.cu.y as usize, c.cu.size());
         let log2 = c.cu.log2 as u32;
         if s.planes() > 1 {
@@ -1270,8 +1283,9 @@ impl<P: Px> Searcher<'_, P> {
             };
             // the modes by their rough costs
             let size = (log2 - 1).min(5);
-            let mut ranked = [(0.0, 4u8); 5];
-            if s.effort.chroma < 5 {
+            let count = s.effort.chroma.clamp(1, 5);
+            let mut ranked: [(f64, u8); 5] = std::array::from_fn(|i| (0.0, i as u8));
+            if count < 5 {
                 let e = [1, 2].map(|p| self.around(p, x, y, size));
                 for i in 0..5u8 {
                     let mut sum = 0;
@@ -1288,29 +1302,19 @@ impl<P: Px> Searcher<'_, P> {
                     ranked[i as usize] = (sum as f64 * self.q.absolute + bits, i);
                 }
                 ranked.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
-            } else {
-                ranked = std::array::from_fn(|i| (0.0, i as u8));
             }
-            let (levels, error) = (c.levels.len(), c.error);
+            let levels = c.levels.len();
             let mut best = (f64::MAX, ranked[0].1);
-            let count = s.effort.chroma.clamp(1, 5);
-            let mut last = 255;
             for (_, i) in &ranked[..if count == 1 { 0 } else { count }] {
                 c.levels.truncate(levels);
-                c.error = error;
-                let mut k = k.clone();
-                let bits = k.cost(INTRA_CHROMA, *i != 4) as f64 / BIT as f64 + if *i != 4 { 2.0 } else { 0.0 };
-                let cost = bits + self.intra_chroma(&mut c, &mut k, &mut 0, x, y, log2, 0, mode_of(*i)).0;
-                last = *i;
+                let bits = self.price(INTRA_CHROMA, *i != 4) + if *i != 4 { 2.0 } else { 0.0 };
+                let cost = bits + self.intra_chroma(&mut c, &mut 0, x, y, log2, 0, mode_of(*i), false).0;
                 if cost < best.0 {
                     best = (cost, *i);
                 }
             }
-            if last != best.1 {
-                c.levels.truncate(levels);
-                c.error = error;
-                self.intra_chroma(&mut c, &mut k.clone(), &mut 0, x, y, log2, 0, mode_of(best.1));
-            }
+            c.levels.truncate(levels);
+            self.intra_chroma(&mut c, &mut 0, x, y, log2, 0, mode_of(best.1), true);
             (c.cu.chroma, c.cu.chroma_sent) = (mode_of(best.1), best.1);
         }
         c.cu.coded = c.nodes.iter().any(|n| n.cbf != 0);
@@ -1319,6 +1323,7 @@ impl<P: Px> Searcher<'_, P> {
             // SAFETY: inside the picture.
             unsafe { dsp::copy(p.at(x >> sx, y >> sy), p.stride, c.rec.at(i, 0, 0), STRIDE, n >> sx, n >> sy) };
         }
+        c.error = self.error_of(&mut c.rec, x, y, n);
         self.compare(depth, c);
     }
 
@@ -1328,7 +1333,6 @@ impl<P: Px> Searcher<'_, P> {
         cu.part = Part::Quarters;
         let mut c = self.take_trial(cu);
         c.nodes.push(Node { split: true, ..Node::default() });
-        let mut k = Counter::new(&self.ctx);
         let limit = self.best[depth].as_ref().expect("a unit").cost;
         let mut sum = 0.0;
         for i in 0..4 {
@@ -1337,34 +1341,26 @@ impl<P: Px> Searcher<'_, P> {
             let count = s.effort.intra[0].min(8);
             let (modes, _) = self.rank_modes(x, y, 2, &likely, count);
             let mut best = (f64::MAX, modes[0]);
-            let mark = (c.nodes.len(), c.levels.len(), c.error, k.clone());
-            let mut last = 255;
+            let mark = (c.nodes.len(), c.levels.len());
             for m in &modes[..count] {
-                (c.error, k) = (mark.2, mark.3.clone());
+                let bits = if sent_mode(*m, &likely) < 3 { 2.0 } else { 6.0 };
+                let cost = self.intra_node(&mut c, x, y, 2, 1, *m, false, false) + bits;
                 c.nodes.truncate(mark.0);
                 c.levels.truncate(mark.1);
-                let bits = if sent_mode(*m, &likely) < 3 { 2.0 } else { 6.0 };
-                let cost = self.intra_node(&mut c, &mut k, x, y, 2, 1, *m, false) + bits;
-                last = *m;
                 if cost < best.0 {
                     best = (cost, *m);
                 }
-            }
-            if last != best.1 {
-                (c.error, k) = (mark.2, mark.3.clone());
-                c.nodes.truncate(mark.0);
-                c.levels.truncate(mark.1);
-                self.intra_node(&mut c, &mut k, x, y, 2, 1, best.1, false);
             }
             sum += best.0;
             if sum >= limit {
                 self.trial = Some(c);
                 return;
             }
+            self.intra_node(&mut c, x, y, 2, 1, best.1, false, true);
             c.cu.luma[i] = best.1;
             c.cu.sent[i] = sent_mode(best.1, &likely);
             s.info.mode.set(x / 4, y / 4, best.1);
         }
-        self.finish_intra(c, k, depth);
+        self.finish_intra(c, sum, depth);
     }
 }
