@@ -310,16 +310,19 @@ unsafe fn go<P: Px>(
     // (what processors without kernels of their own need)
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let mut spare = NO_BLOCK;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let mut spare = std::mem::MaybeUninit::<Block>::uninit();
+    // (to clear it takes longer than most blocks)
     #[cfg(target_arch = "x86_64")]
-    let mut spare = NO_BLOCK;
-    // SAFETY: the samples by the caller; nothing is read from the spare block that was not written (on
-    // arm64 it is not touched), and any bits are numbers.
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        spare.write(NO_BLOCK);
+    }
+    // SAFETY: the samples by the caller; nothing is read from the spare block that was not written (with
+    // kernels for the processor it is not touched), and any bits are numbers.
     unsafe {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let spare = &mut *spare.as_mut_ptr();
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let spare = &mut spare;
         let src = std::slice::from_raw_parts(src.sub(lead * stride + lead), reach(s, chroma));
         interpolate(src, s, part, chroma, depth, spare, to)
