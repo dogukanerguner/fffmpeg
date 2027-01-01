@@ -723,6 +723,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fffmpeg-hevcenc"
+version = "1.5.0"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-hevc",
+]
+
+[[package]]
 name = "fffmpeg-image"
 version = "1.5.0"
 dependencies = [

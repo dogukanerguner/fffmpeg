@@ -310,7 +310,7 @@ pub fn fetch<P: Pixel>(
 /// Interpolate for the fractional position `part`; `src` begins as many samples to the left
 /// and above as the filters take in.
 #[inline]
-fn predict<P: Pixel>(
+pub fn predict<P: Pixel>(
     src: &[P],
     s: Shape,
     part: (usize, usize),

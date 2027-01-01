@@ -15,6 +15,7 @@ mod filter;
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 mod inter;
 mod intra;
+pub mod kernels;
 mod mvpred;
 mod pic;
 pub mod ps;

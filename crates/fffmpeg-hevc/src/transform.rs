@@ -188,7 +188,7 @@ fn only_dc(c: i16, bit_depth: u32) -> i16 {
 
 /// Transform the coefficients of a block (rows of `1 << log2`) to residual samples.
 #[inline(always)]
-fn transform(c: &mut Coeffs, r: Residual, bit_depth: u32) {
+pub fn transform(c: &mut Coeffs, r: Residual, bit_depth: u32) {
     let n = 1usize << r.log2;
     let shift = 20 - bit_depth;
     let (c, tmp) = c.split_at_mut(1024);
