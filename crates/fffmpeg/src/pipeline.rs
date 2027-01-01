@@ -823,7 +823,9 @@ fn find_encoder(
 fn holds_back(encoder: &str, preset: Option<&str>) -> bool {
     match encoder {
         "h264_videotoolbox" | "hevc_videotoolbox" => true,
-        "libx264" | "libx265" | "libfffh264" => !matches!(preset, Some("ultrafast" | "superfast" | "0" | "1")),
+        "libx264" | "libx265" | "libfffh264" | "libfffh265" => {
+            !matches!(preset, Some("ultrafast" | "superfast" | "0" | "1"))
+        }
         "libsvtav1" => preset.is_none_or(|p| p.parse::<u32>().is_ok_and(|p| p <= 10)),
         _ => false,
     }

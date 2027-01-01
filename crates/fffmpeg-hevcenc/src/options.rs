@@ -1,7 +1,9 @@
 //! The options of the encoder: the names, meanings and errors they have with ffmpeg's `libx265`, those of
 //! `-x265-params` included. (Found out by running it.)
 use crate::config::{Buffer, Params, Rate};
+use crate::headers::sei::Mastering;
 use crate::headers::{Stream, Vui};
+use crate::search::Effort;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::pixfmt::{ColorMatrix, ColorRange};
 use fffmpeg_core::{EncoderConfig, Error, Options, PixelFormat, Rational, Result};
@@ -9,61 +11,26 @@ use fffmpeg_core::{EncoderConfig, Error, Options, PixelFormat, Rational, Result}
 pub const PRESETS: [&str; 10] =
     ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
 
-/// The display that a film was made with: primaries (green, blue, red), white point and luminance as
-/// in the SEI message.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mastering {
-    pub primaries: [[u16; 2]; 3],
-    pub white: [u16; 2],
-    /// Most and least.
-    pub luminance: [u32; 2],
-}
-
-/// What the presets say about the search for blocks, where it is overruled.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Wishes {
-    pub merges: Option<usize>,
-    /// Halves, and quarters at a side, of inter units.
-    pub halves: Option<bool>,
-    pub quarters: Option<bool>,
-    pub early_skip: Option<bool>,
-    pub range: Option<i32>,
-    /// No block smaller than this log2.
-    pub min_block: Option<u32>,
-    pub max_transform: Option<u32>,
-    /// Intra prediction in B pictures.
-    pub b_intra: Option<bool>,
-    pub constrained_intra: bool,
-    /// Strength of the preference for texture over smoothness: in decisions and in quantisation.
-    pub psy: Option<f32>,
-    pub psy_quant: Option<f32>,
-    pub lossless: bool,
-}
-
 #[derive(Clone, Debug)]
 pub struct Asked {
     pub params: Params,
     pub stream: Stream,
-    pub wishes: Wishes,
+    pub effort: Effort,
     /// Start codes; or sizes, for containers that have the parameter sets in their headers.
     pub annexb: bool,
+    pub lossless: bool,
     /// Parameter sets before every key picture.
     pub repeat: bool,
     /// Access unit delimiters.
     pub aud: bool,
-    /// Tell about the buffer of the decoder in the stream.
-    pub hrd: bool,
-    /// Hash of every picture: 1 MD5, 2 CRC, 3 checksum.
-    pub hash: u8,
     pub mastering: Option<Mastering>,
     /// Most light of a sample, and most of a picture in the mean.
     pub light: Option<(u16, u16)>,
     /// Transfer for decoders that only know what the VUI says otherwise.
     pub preferred_transfer: Option<u8>,
-    /// Forced key pictures are IDR.
-    pub forced_idr: bool,
-    pub closed_captions: bool,
-    pub user_data: bool,
+    /// How much texture is preferred to smoothness, in decisions and in quantisation, if it was said.
+    /// (Nothing uses it yet.)
+    pub psy: [Option<f32>; 2],
     /// Bit 0: write statistics, bit 1: read them.
     pub pass: u8,
     pub stats: String,
@@ -122,9 +89,9 @@ fn truth(v: &str) -> Option<bool> {
 /// Parameters of x265 that ask for a way of working or for something that is not here.
 const NO_EFFECT: &str = " allow-non-conformance analysis-load analysis-load-reuse-level analysis-reuse-file \
     analysis-reuse-level analysis-reuse-mode analysis-save analysis-save-reuse-level analyze-src-pics aq-motion asm \
-    atc-sei b-adapt b-pyramid bframe-bias const-vbv copy-pic crf-max crf-min csv csv-log-level ctu-info \
+    atc-sei b-adapt b-intra b-pyramid bframe-bias const-vbv constrained-intra copy-pic crf-max crf-min csv csv-log-level ctu-info \
     cu-lossless cu-stats dhdr10-info dhdr10-opt dynamic-rd dynamic-refine early-skip-level eob eos fades fast-intra \
-    fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hash hdr-opt hdr10-opt hevc-aq \
+    fgs field film-grain force-flush frame-dup frame-threads gop-lookahead hash hrd hdr-opt hdr10-opt hevc-aq \
     high-tier hist-scenecut hist-threshold hme hme-range hme-search idr-recovery-sei info intra-refresh interlace \
     lambda-file limit-modes limit-refs limit-sao limit-tu log log-file log-file-level log-level log2-max-poc-lsb \
     lookahead-slices lookahead-threads lowpass-dct max-ausize-factor mcstf me max-luma min-luma \
@@ -288,11 +255,12 @@ fn mastering(text: &str) -> Option<Mastering> {
     };
     let points = [pair("G")?, pair("B")?, pair("R")?, pair("WP")?];
     let luminance = pair("L")?;
-    let small = |p: [u32; 2]| Some([p[0].try_into().ok()?, p[1].try_into().ok()?]);
+    let small = |p: [u32; 2]| Some((p[0].try_into().ok()?, p[1].try_into().ok()?));
     Some(Mastering {
         primaries: [small(points[0])?, small(points[1])?, small(points[2])?],
         white: small(points[3])?,
-        luminance,
+        max: luminance[0],
+        min: luminance[1],
     })
 }
 
@@ -366,6 +334,30 @@ fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
     })
 }
 
+/// How much is tried at a preset.
+fn effort(preset: usize) -> Effort {
+    let m = Effort::MEDIUM;
+    Effort {
+        max_merge: [2, 2, 2, 3, 3, 5, 5, 5, 5, 5][preset],
+        merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][preset],
+        halves: [7, 7, 7, 6, 5, 3, 3, 3, 3, 3][preset],
+        quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][preset],
+        intra: if preset < 3 {
+            [1, 1, 1, 1]
+        } else if preset < 7 {
+            m.intra
+        } else {
+            [5, 5, 4, 3]
+        },
+        chroma: if preset < 3 { 1 } else { m.chroma },
+        intra_quarters: preset > 1,
+        both: if preset < 3 { 0 } else { m.both },
+        plain: preset == 9,
+        early_skip: preset < 8,
+        ..m
+    }
+}
+
 /// Everything from the options of ffmpeg and of x265.
 pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     let (width, height) = (cfg.params.width, cfg.params.height);
@@ -400,7 +392,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         Rational::new(25, 1)
     };
     let mut p = Params { fps: fps.as_f64(), depth, ..Params::preset(width, height, level) };
-    let mut w = Wishes::default();
+    let effort = effort(level);
+    let mut psy = None;
     let mut g = Given {
         crf: None,
         qp: None,
@@ -456,19 +449,19 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     match tune {
         None | Some("film") if tune.is_none() => {}
         Some("psnr") => {
-            (w.psy, p.aq) = (Some(0.0), false);
+            (psy, p.aq) = (Some(0.0), false);
         }
-        Some("ssim") => w.psy = Some(0.0),
+        Some("ssim") => psy = Some(0.0),
         Some("grain") => {
             // (every picture as good as the next: grain that comes and goes is seen)
-            (w.psy, s.sao) = (Some(4.0), false);
+            (psy, s.sao) = (Some(4.0), false);
             (g.ip, g.pb, p.tree) = (1.1, 1.0, false);
             p.aq = false;
         }
         Some("fastdecode" | "fast-decode") => (s.deblock, s.sao, p.weights) = (false, false, false),
         Some("zerolatency" | "zero-latency") => zero_latency = true,
         Some("animation") => {
-            (w.psy, p.aq_strength, s.deblock_offsets) = (Some(0.4), 0.4, (1, 1));
+            (psy, p.aq_strength, s.deblock_offsets) = (Some(0.4), 0.4, (1, 1));
             g.bframes = g.bframes.max(6);
         }
         _ => return Err(unknown()),
@@ -508,18 +501,18 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
             *to = v as f32;
         }
     }
+    // (key pictures that are asked for are always IDR)
+    for name in ["forced-idr", "a53cc", "udu_sei"] {
+        flag(o, name)?;
+    }
     let mut asked = Asked {
         annexb: !cfg.global_header,
         repeat: !cfg.global_header,
+        lossless: false,
         aud: false,
-        hrd: false,
-        hash: 0,
         mastering: None,
         light: None,
         preferred_transfer: None,
-        forced_idr: flag(o, "forced-idr")?.unwrap_or(false),
-        closed_captions: flag(o, "a53cc")?.unwrap_or(false),
-        user_data: flag(o, "udu_sei")?.unwrap_or(false),
         pass: num(o, "pass")?.unwrap_or(0.0) as u8 & 3,
         stats: opt(o, "x265-stats").or(opt(o, "stats")).unwrap_or("x265_2pass.log").to_string(),
         threads: match opt(o, "threads") {
@@ -528,7 +521,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         },
         params: p,
         stream: s,
-        wishes: w,
+        effort,
+        psy: [psy, None],
     };
     if let Some(v) = opt(o, "profile") {
         profile(v, &mut asked.params, format, depth)?;
@@ -610,7 +604,7 @@ fn vui(cfg: &EncoderConfig, fps: Rational) -> Vui {
 /// One of `-x265-params`.
 fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
     let v = Value(key, value);
-    let (p, s, w) = (&mut a.params, &mut a.stream, &mut a.wishes);
+    let (p, s, e) = (&mut a.params, &mut a.stream, &mut a.effort);
     // `no-name` is the opposite of `name`
     let (key, on) = match key.strip_prefix("no-") {
         Some(k) if !v.truth() => (k, Some(true)),
@@ -675,22 +669,20 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "cbqpoffs" => v.set(&mut s.chroma_qp[0], |n| n as i8),
         "crqpoffs" => v.set(&mut s.chroma_qp[1], |n| n as i8),
         "weightp" => (p.weights, s.weighted) = (truth(), truth()),
-        "psy-rd" if on == Some(false) => w.psy = Some(0.0),
-        "psy-rd" => v.set(&mut w.psy, |n| Some(n as f32)),
-        "psy-rdoq" => v.set(&mut w.psy_quant, |n| Some(n as f32)),
+        "psy-rd" if on == Some(false) => a.psy[0] = Some(0.0),
+        "psy-rd" => v.set(&mut a.psy[0], |n| Some(n as f32)),
+        "psy-rdoq" => v.set(&mut a.psy[1], |n| Some(n as f32)),
         "ctu" => v.set(&mut g.ctu, |n| n as u32),
         "min-cu-size" => v.set(&mut g.min_cu, |n| n as u32),
         "max-tu-size" => v.set(&mut g.max_tu, |n| n as u32),
         "tu-intra-depth" => v.set(&mut s.depth_intra, |n| n as u32),
         "tu-inter-depth" => v.set(&mut s.depth_inter, |n| n as u32),
-        "rect" => w.halves = Some(truth()),
-        "amp" => w.quarters = Some(truth()),
-        "merange" => v.set(&mut w.range, |n| Some(n as i32)),
-        "max-merge" => v.set(&mut w.merges, |n| Some(n.max(0.0) as usize)),
-        "early-skip" => w.early_skip = Some(truth()),
-        "b-intra" => w.b_intra = Some(truth()),
-        "constrained-intra" => w.constrained_intra = truth(),
-        "lossless" => w.lossless = truth(),
+        "rect" => e.halves = if truth() { 3 } else { 7 },
+        "amp" => e.quarters = if truth() { 4 } else { 7 },
+        "merange" => v.set(&mut e.range, |n| n.clamp(4.0, 1024.0) as i32),
+        "max-merge" => v.set(&mut e.max_merge, |n| n.max(0.0) as usize),
+        "early-skip" => e.early_skip = truth(),
+        "lossless" => a.lossless = truth(),
         "temporal-mvp" => s.temporal_mvp = truth(),
         "strong-intra-smoothing" => s.strong_smoothing = truth(),
         "signhide" => s.sign_hiding = truth(),
@@ -710,10 +702,8 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
             }
         }
         "aud" => a.aud = truth(),
-        "hrd" => a.hrd = truth(),
         "repeat-headers" => a.repeat = truth(),
         "annexb" => a.annexb = truth(),
-        "hash" => v.set(&mut a.hash, |n| n.clamp(0.0, 3.0) as u8),
         "level" | "level-idc" => {
             // (4.1 or 41)
             v.set(&mut g.level, |n| if value.contains('.') { (n * 10.0).round() as u32 } else { n as u32 });
@@ -801,7 +791,7 @@ fn truth_word(v: &str) -> Option<bool> {
 
 /// Checks what x265 checks when it is opened, and puts the rest where it belongs.
 fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
-    let (p, s, w) = (&mut a.params, &mut a.stream, &mut a.wishes);
+    let (p, s, psy) = (&mut a.params, &mut a.stream, a.psy);
     let must = |ok: bool, what: &str| if ok { Ok(()) } else { Err(refused(what.into())) };
     let most_bits = -6.0 * (s.depth as f32 - 8.0);
 
@@ -824,9 +814,9 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     must(g.aq_mode <= 4, "Aq-Mode is out of range")?;
     must((0.0..=3.0).contains(&p.aq_strength), "Aq-Strength is out of range")?;
     must((0.5..=1.0).contains(&p.qcomp), "qCompress must be between 0.5 and 1.0")?;
-    must(w.psy.is_none_or(|v| (0.0..=5.0).contains(&v)), "Psy-rd strength must be between 0 and 5.0")?;
-    must(w.psy_quant.is_none_or(|v| (0.0..=50.0).contains(&v)), "Psy-rdoq strength must be between 0 and 50.0")?;
-    must(w.merges.is_none_or(|v| (1..=5).contains(&v)), "MaxNumMergeCand must be between 1 and 5.")?;
+    must(psy[0].is_none_or(|v| (0.0..=5.0).contains(&v)), "Psy-rd strength must be between 0 and 5.0")?;
+    must(psy[1].is_none_or(|v| (0.0..=50.0).contains(&v)), "Psy-rdoq strength must be between 0 and 50.0")?;
+    must((1..=5).contains(&a.effort.max_merge), "MaxNumMergeCand must be between 1 and 5.")?;
     must(p.scenecut >= 0.0, "scenecutThreshold must be greater than 0")?;
     for (c, v) in [("Cb", s.chroma_qp[0]), ("Cr", s.chroma_qp[1])] {
         must((-12..=12).contains(&v), &format!("Chroma {c} QP Offset must be between -12 and 12"))?;
@@ -880,9 +870,6 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     } else if g.bufsize > 0.0 && !constant {
         warn_once("[libfffh265] VBV bufsize set but maxrate unspecified, ignored".into());
     }
-    if p.buffer.is_none() && std::mem::take(&mut a.hrd) {
-        warn_once("[libfffh265] NAL HRD parameters require VBV parameters, ignored".into());
-    }
     p.filler = g.filler && p.buffer.is_some();
     if constant {
         (p.aq, p.tree) = (false, false);
@@ -920,8 +907,12 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
 
     // ---- blocks
     s.log2_ctb = g.ctu.ilog2();
-    w.min_block = (g.min_cu > 8).then(|| g.min_cu.ilog2());
-    w.max_transform = (g.max_tu < 32).then(|| g.max_tu.ilog2().max(2));
+    // (`min-cu-size` and `max-tu-size` only spare x265 work)
+    a.effort.merges = a.effort.merges.min(a.effort.max_merge);
+    s.amp &= a.effort.quarters < 7;
+    if a.lossless {
+        return Err(Error::unsupported("libfffh265: lossless coding is not supported"));
+    }
     // (areas with a quantiser of their own: our default is finer than x265's)
     let area = g.qg.unwrap_or(16).clamp(8, g.ctu).ilog2();
     (s.adaptive_qp, s.qp_depth) = (p.aq || p.tree || p.buffer.is_some(), s.log2_ctb - area);
@@ -1058,7 +1049,7 @@ mod tests {
         )
         .unwrap();
         let m = a.mastering.unwrap();
-        assert_eq!((m.primaries[0], m.white, m.luminance), ([13250, 34500], [15635, 16450], [10000000, 1]));
+        assert_eq!((m.primaries[0], m.white, m.max, m.min), ((13250, 34500), (15635, 16450), 10000000, 1));
         assert_eq!(a.light, Some((1000, 400)));
         assert!(ask(&[]).unwrap().annexb);
     }

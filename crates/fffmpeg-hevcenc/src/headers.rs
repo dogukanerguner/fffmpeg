@@ -572,6 +572,17 @@ impl Slice {
     }
 }
 
+/// The access unit delimiter in front of a picture of this kind.
+pub fn delimiter(kind: SliceType) -> Vec<u8> {
+    let types = match kind {
+        SliceType::I => 0,
+        SliceType::P => 1,
+        SliceType::B => 2,
+    };
+    // three bits, and the one that ends it
+    nal_unit(nal::AUD, 0, &[types << 5 | 0x10])
+}
+
 /// Supplementary messages.
 pub mod sei {
     use super::*;
@@ -611,6 +622,11 @@ pub mod sei {
         p.extend_from_slice(&m.max.to_be_bytes());
         p.extend_from_slice(&m.min.to_be_bytes());
         message(137, &p)
+    }
+
+    /// The transfer function for displays that know it, where the VUI names one for those that do not.
+    pub fn preferred_transfer(code: u8) -> Vec<u8> {
+        message(147, &[code])
     }
 
     /// Brightest sample and brightest mean of a picture.

@@ -120,7 +120,16 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     params.weights = num("weights", 1.0) > 0.0;
     let planner: Box<dyn Planner<P>> = if look { Box::new(Look::new(params, None)) } else { Box::new(plan) };
     let keep = get("rec");
-    let cfg = Config { stream, effort, tune, annexb: true, keep_output: keep.is_some() };
+    let cfg = Config {
+        stream,
+        effort,
+        tune,
+        annexb: true,
+        repeat: true,
+        delimiters: false,
+        messages: Vec::new(),
+        keep_output: keep.is_some(),
+    };
     let mut e = Engine::<P>::new(cfg, planner);
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
     let mut rec = keep.map(|n| std::io::BufWriter::new(std::fs::File::create(n).unwrap()));

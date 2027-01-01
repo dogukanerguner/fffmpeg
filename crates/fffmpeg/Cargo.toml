@@ -51,6 +51,7 @@ fffmpeg-vp9 = { path = "../fffmpeg-vp9", version = "1.5.0", optional = true }
 fffmpeg-vp9enc = { path = "../fffmpeg-vp9enc", version = "1.5.0", optional = true }
 fffmpeg-hevc = { path = "../fffmpeg-hevc", version = "1.5.0", optional = true }
 fffmpeg-h264enc = { path = "../fffmpeg-h264enc", version = "1.5.0", optional = true }
+fffmpeg-hevcenc = { path = "../fffmpeg-hevcenc", version = "1.5.0", optional = true }
 fffmpeg-mpeg12 = { path = "../fffmpeg-mpeg12", version = "1.5.0", optional = true }
 fffmpeg-ffv1 = { path = "../fffmpeg-ffv1", version = "1.5.0", optional = true }
 fffmpeg-prores = { path = "../fffmpeg-prores", version = "1.5.0", optional = true }
@@ -111,6 +112,8 @@ vp9 = ["dep:fffmpeg-vp9"]
 vp9enc = ["dep:fffmpeg-vp9enc"]
 # The native H.264 encoder (`libfffh264`).
 h264enc = ["dep:fffmpeg-h264enc"]
+# The native H.265 encoder (`libfffh265`); not in the default build yet.
+hevcenc = ["dep:fffmpeg-hevcenc"]
 codecs-audio = ["dep:fffmpeg-codecs-audio"]
 codecs-video = ["dep:fffmpeg-codecs-video"]
 # SVT-AV1 through the system SvtAv1Enc library (a no-op when the library is not installed).

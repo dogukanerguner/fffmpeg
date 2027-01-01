@@ -77,10 +77,23 @@ impl Stats {
 
     /// The weight that gives `r` the mean and contrast of this one.
     pub fn weight(&self, r: &Stats) -> Option<Weight> {
+        self.weight_up_to(r, [7; 2])
+    }
+
+    /// The same for several references. They have their denominators in common.
+    pub fn weights(&self, refs: &[Option<&Stats>]) -> Vec<Option<Weight>> {
+        let all = |most| refs.iter().map(|r| r.and_then(|r| self.weight_up_to(r, most))).collect::<Vec<_>>();
+        let most = all([7; 2]).iter().flatten().fold([7; 2], |m: [u8; 2], w| [0, 1].map(|i| m[i].min(w.shift[i])));
+        let out = all(most);
+        debug_assert!(out.iter().flatten().all(|w| w.shift == most));
+        out
+    }
+
+    fn weight_up_to(&self, r: &Stats, most: [u8; 2]) -> Option<Weight> {
         // a scale is coded as its difference to 1, in 8 bits
         let fine = |s: f64| (0..=7u8).rev().find(|d| ((s - 1.0) * (1 << d) as f64).abs() <= 127.0).unwrap_or(0);
         let scale = [0, 1, 2].map(|c| self.scale(r, c));
-        let shift = [fine(scale[0]), fine(scale[1]).min(fine(scale[2]))];
+        let shift = [fine(scale[0]).min(most[0]), fine(scale[1]).min(fine(scale[2])).min(most[1])];
         let mut w = Weight { shift, scale: [0; 3], offset: [0; 3] };
         let mut plain = true;
         for c in 0..3 {
@@ -759,6 +772,13 @@ mod tests {
         assert!((w.scale[0] as f64 / (1 << w.shift[0]) as f64 - 0.75).abs() < 0.02, "{w:?}");
         assert!((w.offset[0] as f64 - 10.0).abs() <= 3.0, "{w:?}");
         assert!(a.stats.weight(&a.stats).is_none());
+        // a much darker and a slightly darker reference
+        let of = |mean: f64, var: f64| Stats { mean: [mean, 128.0, 128.0], var: [var, 20.0, 20.0] };
+        let (cur, near, far) = (of(120.0, 900.0), of(110.0, 800.0), of(40.0, 100.0));
+        let w = cur.weights(&[Some(&near), None, Some(&far)]);
+        let (n, f) = (w[0].unwrap(), w[2].unwrap());
+        assert!(n.shift == f.shift && w[1].is_none() && f.shift[0] == 5, "{w:?}");
+        assert!([n, f].iter().all(|w| (-128..=127).contains(&(w.scale[0] - (1 << w.shift[0])))));
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod cabac;
 pub mod code;
 pub mod config;
 pub mod dsp;
+mod encoder;
 pub mod engine;
 pub mod filter;
 pub mod fmath;
@@ -27,3 +28,18 @@ pub mod quant;
 pub mod rate;
 pub mod search;
 pub mod syntax;
+
+pub use encoder::{make_encoder, H265Encoder};
+use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
+
+pub fn register(reg: &mut Registry) {
+    reg.add_codec(CodecDesc {
+        encoder: Some(make_encoder),
+        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Yuv420p10le],
+        priority: PRIORITY,
+        ..CodecDesc::new(CodecId::Hevc, "libfffh265", "FFFmpeg native H.265 / HEVC encoder")
+    });
+}
+
+/// Above the encoders of the hardware (10), which are used when they are named, as with H.264.
+pub const PRIORITY: i32 = 15;

@@ -14,8 +14,14 @@ pub struct Config {
     pub stream: Stream,
     pub effort: Effort,
     pub tune: Tune,
-    /// Start codes, and parameter sets before every key picture; or sizes, and none of them.
+    /// Start codes, or sizes.
     pub annexb: bool,
+    /// Parameter sets before every key picture.
+    pub repeat: bool,
+    /// Access unit delimiters.
+    pub delimiters: bool,
+    /// NAL units to go before key pictures, behind the parameter sets.
+    pub messages: Vec<Vec<u8>>,
     /// Keep what decoders will have, for checks.
     pub keep_output: bool,
 }
@@ -29,6 +35,7 @@ pub struct Packet {
     pub coding: u64,
     pub key: bool,
     pub kind: Kind,
+    pub layer: u8,
     pub qp: f32,
     pub sse: [u64; 3],
 }
@@ -101,12 +108,17 @@ impl<P: Px> Engine<P> {
         out.display = plan.display;
         let coded = code(stream, &slice, plan, &src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
         let mut data = Vec::with_capacity(coded.unit.len() + 200);
-        if self.cfg.annexb && plan.kind.key() {
-            for s in stream.parameter_sets() {
-                append(&mut data, &s, true);
+        let annexb = self.cfg.annexb;
+        if self.cfg.delimiters {
+            append(&mut data, &crate::headers::delimiter(slice.kind), annexb);
+        }
+        if plan.kind.key() {
+            let sets = self.cfg.repeat.then(|| stream.parameter_sets());
+            for s in sets.iter().flatten().chain(&self.cfg.messages) {
+                append(&mut data, s, annexb);
             }
         }
-        append(&mut data, &coded.unit, self.cfg.annexb);
+        append(&mut data, &coded.unit, annexb);
         let out = Arc::new(out);
         self.kept.retain(|p| slice.kept.iter().any(|k| k.0 as i64 + plan.base == p.display));
         if plan.reference {
@@ -125,6 +137,7 @@ impl<P: Px> Engine<P> {
             coding: plan.coding,
             key: plan.kind.key(),
             kind: plan.kind,
+            layer: plan.layer,
             qp: coded.qp,
             sse: coded.sse,
         });

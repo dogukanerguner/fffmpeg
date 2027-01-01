@@ -81,10 +81,12 @@ impl Look {
         let qp = self.control.decide((coding, s.display), d.kind, d.layer, d.cost, d.ahead.as_ref()) as f32;
         let layer_qp = if d.layer > 0 { self.p.layer_qp[d.layer as usize - 1] } else { 0.0 };
         let weighted = d.est.as_ref().is_some_and(|e| e.weighted) && self.p.weights;
+        let stats: Vec<_> = d.refs.iter().flatten().map(|r| self.stats.get(r).filter(|_| weighted)).collect();
+        let weights = s.stats.weights(&stats);
         let refs = [0, 1].map(|l: usize| {
             let of = |(i, r): (usize, &i64)| Ref {
                 display: *r,
-                weight: self.stats.get(r).filter(|_| weighted).and_then(|r| s.stats.weight(r)),
+                weight: weights[l * d.refs[0].len() + i],
                 vectors: match &d.est {
                     // (an anchor that is a B picture has the same references in both lists)
                     Some(e) if i == 0 => {

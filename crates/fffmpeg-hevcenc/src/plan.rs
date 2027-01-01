@@ -50,7 +50,7 @@ impl Kind {
 /// Offsets are on the scale of 8 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Weight {
-    /// log2 of the denominators of luma and chroma.
+    /// log2 of the denominators of luma and chroma: the same for all references of a picture.
     pub shift: [u8; 2],
     pub scale: [i16; 3],
     pub offset: [i16; 3],
