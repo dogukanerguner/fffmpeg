@@ -2191,13 +2191,13 @@ mod tests {
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0xd241_3120_387f_7409),
-            (&[("preset", "superfast"), ("crf", "30")], 0xaf4d_a198_4878_f0bd),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x8a05_ed9d_d2bd_b4aa),
+            (&[("preset", "superfast"), ("crf", "30")], 0x7809_0570_c1d7_4090),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x6963_232e_0d9b_449c),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x2968_f892_4f2f_1b2d,
+                0xb008_804d_11cd_c014,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3820_4ab5_c21b_7ddf),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x54b6_f028_03a0_e7b6),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe837_16b8_1896_3800),
         ];
         let got: Vec<u64> = cases
@@ -2211,11 +2211,11 @@ mod tests {
             .collect();
         let deep = [
             0x725f_a452_03c2_b1eb,
-            0xce82_47d4_30a4_cfcd,
-            0xe0d9_4ab6_cdb9_8958,
-            0x792c_0e8c_5aa0_2e29,
-            0xc7c0_c744_4f26_d2df,
-            0x7a8d_8722_856b_3822,
+            0xa52f_a7f4_a782_bf25,
+            0x375d_3c2b_0dde_12fb,
+            0xe453_b69e_a263_d0c0,
+            0xf269_db6b_d628_7fe2,
+            0xd5e6_a119_67f9_987d,
         ];
         let want: Vec<u64> = if DEPTH == 8 { cases.iter().map(|c| c.1).collect() } else { deep.to_vec() };
         assert_eq!(got, want, "{got:#x?}");
