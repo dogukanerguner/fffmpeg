@@ -5,7 +5,7 @@
 //! it follow from the middle outwards, each predicted from both sides. A picture that was coded
 //! ahead of its time is shown later by a frame of one byte.
 use crate::frame::{Coder, Plan};
-use crate::look::{Link, Look, Small};
+use crate::look::{Link, Look};
 use crate::pic::Pic;
 use crate::rate::Rate;
 use crate::search::Effort;
@@ -358,7 +358,7 @@ impl<P: Pixel> Engine<P> {
         // SAFETY: nobody uses the picture yet.
         unsafe { pic.extend() };
         let number = self.first + self.queue.len() as u64;
-        self.look.add(number, Arc::new(Small::new(&pic, self.cfg.bit_depth)));
+        self.look.add(number, pic.clone(), self.cfg.bit_depth, self.cfg.threads);
         self.queue.push_back(Source { pic, force_key, beside });
         while self.queue.len() > self.cfg.lag.max(1) {
             self.next();

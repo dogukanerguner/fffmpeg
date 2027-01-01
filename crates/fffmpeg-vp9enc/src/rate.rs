@@ -81,7 +81,7 @@ impl Rate {
 
     /// Cost of a picture as the look-ahead sees it: predicted, and from itself.
     pub fn cost(look: &mut Look, l: &Link) -> Cost {
-        let intra: f64 = look.small.get(&l.number).map_or(0.0, |s| s.intra.iter().map(|v| *v as f64).sum());
+        let intra: f64 = look.intra(l.number).map_or(0.0, |s| s.iter().map(|v| *v as f64).sum());
         Cost { intra, inter: look.inter_cost(l).unwrap_or(intra), key: l.from[0].is_none() }
     }
 
