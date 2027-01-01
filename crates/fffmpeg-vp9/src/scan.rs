@@ -7,10 +7,12 @@ pub struct Entry {
     pub pos: u16,
     /// Positions of the two neighbours.
     pub near: [u16; 2],
+    /// Six times the band, where its contexts begin.
+    pub band: u16,
 }
 
 const fn build<const N: usize>(scan: &[u16; N], n: usize, kind: usize) -> [Entry; N] {
-    let mut out = [Entry { pos: 0, near: [0, 0] }; N];
+    let mut out = [Entry { pos: 0, near: [0, 0], band: 0 }; N];
     let mut c = 0;
     while c < N {
         let pos = scan[c] as usize;
@@ -30,7 +32,7 @@ const fn build<const N: usize>(scan: &[u16; N], n: usize, kind: usize) -> [Entry
         } else {
             [(i * n + j - 1) as u16; 2]
         };
-        out[c] = Entry { pos: pos as u16, near };
+        out[c] = Entry { pos: pos as u16, near, band: 6 * band(if n == 4 { 0 } else { 1 }, c) as u16 };
         c += 1;
     }
     out
@@ -56,7 +58,7 @@ pub static BAND_4X4: [u8; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5]
 pub static BAND_LARGE: [u8; 21] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
 #[inline(always)]
-pub fn band(tx: usize, c: usize) -> usize {
+pub const fn band(tx: usize, c: usize) -> usize {
     if tx == 0 {
         BAND_4X4[c & 15] as usize
     } else if c < 21 {

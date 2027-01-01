@@ -102,35 +102,67 @@ pub unsafe fn convolve<P: Pixel>(
     // SAFETY (all of it): by the caller.
     unsafe {
         match (across, down) {
-            (false, false) if average => {
-                for j in 0..h {
-                    let from = std::slice::from_raw_parts(src.add(j * stride), w);
-                    let to = std::slice::from_raw_parts_mut(dst.add(j * dst_stride), w);
-                    for (t, f) in to.iter_mut().zip(from) {
-                        *t = P::new((t.int() + f.int() + 1) >> 1);
+            (false, false) => {
+                // (the usual widths have a length the compiler knows)
+                match w {
+                    4 => copy::<P, 4>(src, stride, dst, dst_stride, h, average),
+                    8 => copy::<P, 8>(src, stride, dst, dst_stride, h, average),
+                    _ if w % 16 == 0 => {
+                        for i in (0..w).step_by(16) {
+                            copy::<P, 16>(src.add(i), stride, dst.add(i), dst_stride, h, average);
+                        }
+                    }
+                    _ => {
+                        for i in 0..w {
+                            copy::<P, 1>(src.add(i), stride, dst.add(i), dst_stride, h, average);
+                        }
                     }
                 }
             }
-            (false, false) => {
-                for j in 0..h {
-                    std::ptr::copy_nonoverlapping(src.add(j * stride), dst.add(j * dst_stride), w);
-                }
-            }
-            (true, false) => filter::<P>(src.sub(3), stride, 1, dst, dst_stride, w, h, fx, average, max),
-            (false, true) => filter::<P>(src.sub(3 * stride), stride, stride, dst, dst_stride, w, h, fy, average, max),
+            (true, false) => P::across(src.sub(3), stride, dst, dst_stride, w, h, fx, average, max),
+            (false, true) => P::down(src.sub(3 * stride), stride, dst, dst_stride, w, h, fy, average, max),
             _ => {
                 let mut tmp = std::mem::MaybeUninit::<[P; 64 * (64 + 7)]>::uninit();
                 let tmp: *mut P = tmp.as_mut_ptr().cast();
-                filter::<P>(src.sub(3 * stride + 3), stride, 1, tmp, 64, w, h + 7, fx, false, max);
-                filter::<P>(tmp, 64, 64, dst, dst_stride, w, h, fy, average, max);
+                P::across(src.sub(3 * stride + 3), stride, tmp, 64, w, h + 7, fx, false, max);
+                P::down(tmp, 64, dst, dst_stride, w, h, fy, average, max);
             }
         }
     }
 }
 
-/// One pass: eight samples `step` apart make one.
+/// `N` columns as they are, or averaged with what is there.
 #[inline(always)]
-unsafe fn filter<P: Pixel>(
+unsafe fn copy<P: Pixel, const N: usize>(
+    src: *const P,
+    stride: usize,
+    dst: *mut P,
+    dst_stride: usize,
+    h: usize,
+    average: bool,
+) {
+    for j in 0..h {
+        // SAFETY: by the caller.
+        unsafe {
+            let mut v = *src.add(j * stride).cast::<[P; N]>();
+            let to = dst.add(j * dst_stride).cast::<[P; N]>();
+            if average {
+                let there = *to;
+                for i in 0..N {
+                    v[i] = P::new((v[i].int() + there[i].int() + 1) >> 1);
+                }
+            }
+            *to = v;
+        }
+    }
+}
+
+/// One pass: eight samples `step` apart make one.
+///
+/// # Safety
+/// The samples are there, and those written are the caller's alone.
+#[inline(always)]
+pub unsafe fn filter<P: Pixel>(
     src: *const P,
     stride: usize,
     step: usize,

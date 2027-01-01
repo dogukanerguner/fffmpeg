@@ -30,11 +30,101 @@ pub struct Target<P> {
     pub sub: (u8, u8),
 }
 
-/// An edge between two blocks, or within one.
-#[derive(Clone, Copy)]
-struct Edge {
-    /// 0: 4 samples of each side count, 1: 8, 2: 16.
-    size: u8,
+/// The edges of one plane of a superblock. Cells are 8 by 8 samples of the plane.
+struct Edges {
+    /// Vertical ones: by size (0: 4 samples of each side count, 1: 8, 2: 16) and row of cells, a
+    /// bit for every 4 samples across.
+    down: [[u16; 8]; 3],
+    /// Horizontal ones: by size and row of 4 samples, a bit for every cell across.
+    across: [[u8; 16]; 3],
+    /// Levels of the blocks to the right of or below the edges.
+    levels: [[u8; 8]; 8],
+}
+
+impl Edges {
+    fn new() -> Edges {
+        Edges { down: [[0; 8]; 3], across: [[0; 16]; 3], levels: [[0; 8]; 8] }
+    }
+
+    /// Steps 7 to 15 of 8.8.2 for a plane that is not subsampled, a row of a block at a time.
+    unsafe fn full(
+        grid: &Grid,
+        tx: impl Fn(&Block) -> u8,
+        level: impl Fn(&Block) -> u8,
+        row: usize,
+        col: usize,
+    ) -> Edges {
+        let mut e = Edges::new();
+        for r in 0..8.min(grid.rows - row) {
+            let mut c = 0;
+            while c < 8 && col + c < grid.cols {
+                // SAFETY: inside the grid, which is complete.
+                let b = unsafe { grid.at(row + r, col + c) };
+                let w = W8[b.size as usize] as usize;
+                let level = level(b);
+                if level > 0 {
+                    let tx = tx(b) as usize;
+                    let size = tx.min(2);
+                    let inside = w.min(grid.cols - col - c);
+                    e.levels[r][c..c + inside].fill(level);
+                    // edges of transform blocks
+                    let every = if b.is_inter() && b.skip { 0 } else { [0xffffu32, 0x5555, 0x1111, 0x0101][tx] };
+                    let span = ((1u32 << (2 * inside)) - 1) << (2 * c);
+                    let mut bits = (every & span | 1 << (2 * c)) as u16;
+                    if col + c == 0 {
+                        bits &= !1;
+                    }
+                    // (small transforms: every 32 samples the filter is longer)
+                    let longer = if tx == 0 { bits & 0x0101 } else { 0 };
+                    e.down[1][r] |= longer;
+                    e.down[size][r] |= bits & !longer;
+                    let span = (((1u32 << inside) - 1) << c) as u8;
+                    let starts = (row + r) & (H8[b.size as usize] as usize - 1) == 0;
+                    if (starts || every >> (2 * r) & 1 != 0) && row + r > 0 {
+                        e.across[if tx == 0 && r % 4 == 0 { 1 } else { size }][2 * r] |= span;
+                    }
+                    if every & 2 != 0 {
+                        e.across[0][2 * r + 1] |= span;
+                    }
+                }
+                c += w;
+            }
+        }
+        e
+    }
+
+    /// The same for any subsampling.
+    unsafe fn sub(
+        grid: &Grid,
+        level: impl Fn(&Block) -> u8,
+        (sx, sy): (usize, usize),
+        row: usize,
+        col: usize,
+    ) -> Edges {
+        let mut e = Edges::new();
+        for (i, r) in (row..(row + 8).min(grid.rows)).step_by(1 << sy).enumerate() {
+            for (j, c) in (col..(col + 8).min(grid.cols)).step_by(1 << sx).enumerate() {
+                // SAFETY: inside the grid, which is complete.
+                let b = unsafe { grid.at(r, c) };
+                let level = level(b);
+                if level == 0 {
+                    continue;
+                }
+                e.levels[i][j] = level;
+                // the last column, half a chroma block
+                let odd = sx == 1 && c + 1 == grid.cols;
+                for half in 0..2 {
+                    if let Some(size) = vertical(grid, b, sx, c, 2 * j + half) {
+                        e.down[size][i] |= 1 << (2 * j + half);
+                    }
+                    if let Some(size) = horizontal(grid, b, sy, r, 2 * i + half, odd) {
+                        e.across[size][2 * i + half] |= 1 << j;
+                    }
+                }
+            }
+        }
+        e
+    }
 }
 
 /// Filters a superblock: first the vertical edges of a plane, then the horizontal ones.
@@ -51,46 +141,68 @@ pub unsafe fn superblock<P: Pixel>(
     row: usize,
     col: usize,
 ) {
-    for (plane, t) in planes.iter().enumerate() {
-        let (sx, sy) = (t.sub.0 as usize, t.sub.1 as usize);
-        let depth = h.format.bit_depth;
-        let rows = row..(row + 8).min(grid.rows);
-        let cols = col..(col + 8).min(grid.cols);
-        for pass in 0..2 {
-            for r in rows.clone().step_by(1 << sy) {
-                for c in cols.clone().step_by(1 << sx) {
-                    // SAFETY: inside the grid, which is complete.
-                    let b = unsafe { grid.at(r, c) };
-                    let level = level(b);
-                    if level == 0 {
-                        continue;
-                    }
-                    // SAFETY: inside the picture.
-                    let at = unsafe { t.data.add((r * 8 >> sy) * t.stride + (c * 8 >> sx)) };
-                    for half in 0..2 {
-                        let e = if pass == 0 {
-                            vertical(grid, b, plane, sx, c, (c - col) * 2 / (1 << sx) + half)
-                        } else {
-                            // the last column, half a chroma block
-                            let odd = sx == 1 && c + 1 == grid.cols;
-                            horizontal(grid, b, plane, sy, r, (r - row) * 2 / (1 << sy) + half, odd)
-                        };
-                        let Some(e) = e else { continue };
-                        // SAFETY: by the caller.
-                        unsafe {
-                            // (always eight samples along the edge: the planes go on behind the picture)
-                            if pass == 0 {
-                                filter::<P, true>(at.add(half * 4), t.stride, e.size, limits.of(level), depth);
-                            } else {
-                                filter::<P, false>(
-                                    at.add(half * 4 * t.stride),
-                                    t.stride,
-                                    e.size,
-                                    limits.of(level),
-                                    depth,
-                                );
-                            }
+    let depth = h.format.bit_depth;
+    // SAFETY (all of it): by the caller.
+    unsafe {
+        let mut edges = Edges::new();
+        for (plane, t) in planes.iter().enumerate() {
+            let (sx, sy) = (t.sub.0 as usize, t.sub.1 as usize);
+            // (both chroma planes have the same)
+            match (plane, sx + sy) {
+                (0, _) => edges = Edges::full(grid, |b| b.tx, &level, row, col),
+                (1, 0) => edges = Edges::full(grid, |b| b.uv_tx, &level, row, col),
+                (1, _) => edges = Edges::sub(grid, &level, (sx, sy), row, col),
+                _ => {}
+            }
+            let at = t.data.add((row * 8 >> sy) * t.stride + (col * 8 >> sx));
+            edges_of(&edges, limits, at, t.stride, depth);
+        }
+    }
+}
+
+/// # Safety
+/// As for [`superblock`].
+unsafe fn edges_of<P: Pixel>(e: &Edges, limits: &Limits, at: *mut P, stride: usize, depth: u8) {
+    // SAFETY (all of it): by the caller. (Always eight samples along an edge: the planes go on
+    // behind the picture.)
+    unsafe {
+        for r in (0..8).step_by(2) {
+            let of = |r: usize| [e.down[0][r], e.down[1][r], e.down[2][r]];
+            let (a, b) = (of(r), of(r + 1));
+            let mut left = a[0] | a[1] | a[2] | b[0] | b[1] | b[2];
+            while left != 0 {
+                let x = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let at = at.add(r * 8 * stride + x * 4);
+                let size = |m: [u16; 3]| (0..3).find(|s| m[*s] >> x & 1 != 0);
+                let (la, lb) = (limits.of(e.levels[r][x / 2]), limits.of(e.levels[r + 1][x / 2]));
+                match (size(a), size(b)) {
+                    (Some(a), Some(b)) if a == b => P::edge::<true, true>(at, stride, a as u8, [la, lb], depth),
+                    (a, b) => {
+                        if let Some(a) = a {
+                            P::edge::<true, false>(at, stride, a as u8, [la, la], depth);
                         }
+                        if let Some(b) = b {
+                            P::edge::<true, false>(at.add(8 * stride), stride, b as u8, [lb, lb], depth);
+                        }
+                    }
+                }
+            }
+        }
+        for y in 0..16 {
+            for size in 0..3 {
+                let mut left = e.across[size][y];
+                while left != 0 {
+                    let x = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let at = at.add(y * 4 * stride + x * 8);
+                    let l = limits.of(e.levels[y / 2][x]);
+                    if x < 7 && left >> (x + 1) & 1 != 0 {
+                        left &= left - 1;
+                        let l = [l, limits.of(e.levels[y / 2][x + 1])];
+                        P::edge::<false, true>(at, stride, size as u8, l, depth);
+                    } else {
+                        P::edge::<false, false>(at, stride, size as u8, [l, l], depth);
                     }
                 }
             }
@@ -106,9 +218,9 @@ impl Limits {
 }
 
 /// Steps 7 to 15 of 8.8.2 for the vertical edge `edge` (in 4 samples from the superblock on) of the
-/// block at column `c`.
+/// block at column `c`, in chroma planes.
 #[inline]
-fn vertical(g: &Grid, b: &Block, plane: usize, sx: usize, c: usize, edge: usize) -> Option<Edge> {
+fn vertical(g: &Grid, b: &Block, sx: usize, c: usize, edge: usize) -> Option<usize> {
     let half = edge & 1;
     if c == 0 && half == 0 {
         return None;
@@ -119,12 +231,12 @@ fn vertical(g: &Grid, b: &Block, plane: usize, sx: usize, c: usize, edge: usize)
         return None;
     }
     let size = if sx == 1 { b.size.max(BLOCK_16X16) } else { b.size };
-    let block_edge = (sx == 1 || half == 0) && x % W8[size as usize] as usize == 0;
-    find(b, plane, edge, block_edge, true, sx == 1 && x + 1 == g.cols)
+    let block_edge = (sx == 1 || half == 0) && x & (W8[size as usize] as usize - 1) == 0;
+    find(b, edge, block_edge, true, sx == 1 && x + 1 == g.cols)
 }
 
 #[inline]
-fn horizontal(g: &Grid, b: &Block, plane: usize, sy: usize, r: usize, edge: usize, odd: bool) -> Option<Edge> {
+fn horizontal(g: &Grid, b: &Block, sy: usize, r: usize, edge: usize, odd: bool) -> Option<usize> {
     let half = edge & 1;
     if r == 0 && half == 0 {
         return None;
@@ -134,19 +246,20 @@ fn horizontal(g: &Grid, b: &Block, plane: usize, sy: usize, r: usize, edge: usiz
         return None;
     }
     let size = if sy == 1 { b.size.max(BLOCK_16X16) } else { b.size };
-    let block_edge = (sy == 1 || half == 0) && y % H8[size as usize] as usize == 0;
-    find(b, plane, edge, block_edge, !(odd && half == 1), sy == 1 && y + 1 == g.rows)
+    let block_edge = (sy == 1 || half == 0) && y & (H8[size as usize] as usize - 1) == 0;
+    find(b, edge, block_edge, !(odd && half == 1), sy == 1 && y + 1 == g.rows)
 }
 
+/// The size of an edge, if it is one.
 #[inline]
-fn find(b: &Block, plane: usize, edge: usize, block_edge: bool, tx_edge: bool, last: bool) -> Option<Edge> {
-    let tx = if plane > 0 { b.uv_tx } else { b.tx };
-    let tx_edge = tx_edge && edge % (1 << tx) == 0;
+fn find(b: &Block, edge: usize, block_edge: bool, tx_edge: bool, last: bool) -> Option<usize> {
+    let tx = b.uv_tx as usize;
+    let tx_edge = tx_edge && edge & ((1 << tx) - 1) == 0;
     if !block_edge && !(tx_edge && (!b.is_inter() || !b.skip)) {
         return None;
     }
     let base = if tx == 0 && edge % 8 == 0 { 1 } else { tx.min(2) };
-    Some(Edge { size: if last && base == 2 { 1 } else { base } })
+    Some(if last && base == 2 { 1 } else { base })
 }
 
 type V = [i16; 8];
@@ -228,7 +341,7 @@ unsafe fn store<P: Pixel>(at: *mut P, v: &V) {
 ///
 /// # Safety
 /// The samples up to 8 (size 2) or 4 on both sides are the caller's alone.
-unsafe fn filter<P: Pixel, const VERTICAL: bool>(
+pub unsafe fn filter<P: Pixel, const VERTICAL: bool>(
     at: *mut P,
     stride: usize,
     size: u8,
