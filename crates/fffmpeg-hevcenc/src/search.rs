@@ -419,7 +419,8 @@ impl<'a, P: Px> Searcher<'a, P> {
         }
         self.tried[depth as usize] = coded;
         let whole = if coded { self.unit(x, y, log2) } else { f64::MAX };
-        let split = open && !coded || open && self.worth(if t.inter { guess::SPLIT } else { guess::SPLIT_INTRA }, depth as usize);
+        let split = open && !coded
+            || open && self.worth(if t.inter { guess::SPLIT } else { guess::SPLIT_INTRA }, depth as usize);
         if split {
             asked = Some(self.asked.clone());
         }
@@ -1084,7 +1085,11 @@ impl<P: Px> Searcher<'_, P> {
         let t = &self.shot.t;
         let ok = |mv: Mv| {
             let (x, y) = (pb.x + (mv.x as i32 >> 2), pb.y + (mv.y as i32 >> 2));
-            x >= -REACH && y >= -REACH && x + pb.w <= t.width as i32 + REACH && y + pb.h <= t.height as i32 + REACH
+            (mv.y as i32) <= 4 * crate::frame::DOWN
+                && x >= -REACH
+                && y >= -REACH
+                && x + pb.w <= t.width as i32 + REACH
+                && y + pb.h <= t.height as i32 + REACH
         };
         ok(m.mv[0]) && ok(m.mv[1])
     }

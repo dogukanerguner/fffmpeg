@@ -1,8 +1,9 @@
 //! Pictures in, packets out: the order of coding, the references that are kept, and the headers.
 use crate::bits::{append, filler, nal};
 use crate::dsp::Px;
-use crate::frame::{code, Picture, Tune, Workshop};
+use crate::frame::{Job, Picture, Tune, Workshop};
 use crate::headers::{Slice, SliceType, Stream, Weights};
+use crate::par::{Flow, Task};
 use crate::pic::Planes;
 use crate::plan::{Done, Kind, Plan, Planner, View};
 use crate::search::Effort;
@@ -24,6 +25,8 @@ pub struct Config {
     pub messages: Vec<Vec<u8>>,
     /// Keep what decoders will have, for checks.
     pub keep_output: bool,
+    /// The stream does not depend on it.
+    pub threads: usize,
 }
 
 /// An access unit.
@@ -47,7 +50,11 @@ pub struct Engine<P: Px> {
     waiting: HashMap<i64, Planes<P>>,
     pushed: i64,
     kept: Vec<Arc<Picture<P>>>,
-    shop: Workshop<P>,
+    /// Pictures under way in coding order, with what comes before their slices.
+    jobs: VecDeque<(Arc<Job<P>>, Vec<u8>)>,
+    flow: Option<Flow>,
+    stream: Arc<Stream>,
+    shops: Vec<Workshop<P>>,
     /// The display number of the last picture where decoding can start.
     last_key: i64,
     pub out: VecDeque<Packet>,
@@ -59,14 +66,19 @@ impl<P: Px> Engine<P> {
     pub fn new(mut cfg: Config, planner: Box<dyn Planner<P>>) -> Engine<P> {
         let limits = planner.limits();
         (cfg.stream.pictures, cfg.stream.reorder) = (limits.pictures, limits.reorder);
-        let shop = Workshop::new(&cfg.stream);
+        // (without threads one does all the work)
+        let flow = (cfg.threads > 1).then(|| Flow::new(cfg.threads).ok()).flatten();
+        let stream = Arc::new(cfg.stream.clone());
         Engine {
             cfg,
             planner,
             waiting: HashMap::new(),
             pushed: 0,
             kept: Vec::new(),
-            shop,
+            jobs: VecDeque::new(),
+            flow,
+            stream,
+            shops: Vec::new(),
             last_key: 0,
             out: VecDeque::new(),
             output: Vec::new(),
@@ -87,48 +99,84 @@ impl<P: Px> Engine<P> {
     pub fn finish(&mut self) {
         self.planner.finish();
         self.run();
-    }
-
-    fn run(&mut self) {
-        while let Some(plan) = self.planner.next() {
-            self.picture(&plan);
+        while !self.jobs.is_empty() {
+            self.retire();
         }
     }
 
-    fn picture(&mut self, plan: &Plan) {
+    fn run(&mut self) {
+        let most = self.flow.as_ref().map_or(1, |f| f.threads() + 2);
+        loop {
+            while self.jobs.front().is_some_and(|j| j.0.finished()) {
+                self.retire();
+            }
+            let needed = self.planner.needs();
+            while self.jobs.len() >= most
+                || self.jobs.front().is_some_and(|j| needed.is_some_and(|n| j.0.plan.coding <= n))
+            {
+                self.retire();
+            }
+            let Some(plan) = self.planner.next() else { return };
+            self.start(plan);
+        }
+    }
+
+    fn start(&mut self, plan: Plan) {
         let src = self.waiting.remove(&plan.display).expect("a picture that was pushed");
-        let stream = &self.cfg.stream;
-        let slice = self.slice(plan);
+        let slice = self.slice(&plan);
         let find = |poc: &i32| {
             let display = *poc as i64 + plan.base;
             self.kept.iter().find(|p| p.display == display).expect("a reference that was kept").clone()
         };
         let refs = [0, 1].map(|l| slice.refs[l].iter().map(find).collect::<Vec<_>>());
-        let mut out = Picture::new(stream);
-        out.display = plan.display;
-        let coded = code(stream, &slice, plan, &src, &refs, &mut self.shop, &mut out, &self.cfg.effort, &self.cfg.tune);
-        let mut data = Vec::with_capacity(coded.unit.len() + 200);
         let annexb = self.cfg.annexb;
+        let mut data = Vec::new();
         if self.cfg.delimiters {
             append(&mut data, &crate::headers::delimiter(slice.kind), annexb);
         }
         if plan.kind.key() {
-            let sets = self.cfg.repeat.then(|| stream.parameter_sets());
+            let sets = self.cfg.repeat.then(|| self.stream.parameter_sets());
             for s in sets.iter().flatten().chain(&self.cfg.messages) {
                 append(&mut data, s, annexb);
             }
+            self.last_key = plan.display;
         }
+        let shop = self.shops.pop().unwrap_or_else(|| Workshop::new(&self.stream));
+        let kept: Vec<i64> = slice.kept.iter().map(|k| k.0 as i64 + plan.base).collect();
+        let job = Job::new(self.stream.clone(), slice, plan, src, refs, shop, self.cfg.effort, self.cfg.tune);
+        self.kept.retain(|p| kept.contains(&p.display));
+        if job.plan.reference {
+            self.kept.push(job.out.clone());
+        }
+        let job = Arc::new(job);
+        match &self.flow {
+            Some(f) => f.add(job.clone()),
+            None => job.work(true, &|| ()),
+        }
+        self.jobs.push_back((job, data));
+    }
+
+    /// Waits for the oldest picture under way, and hands it out.
+    fn retire(&mut self) {
+        let Some((mut job, mut data)) = self.jobs.pop_front() else { return };
+        if let Some(f) = &self.flow {
+            f.wait(&|| job.finished());
+            f.retire();
+        }
+        // (a thread that looked for work may still hold it for a moment)
+        let job = loop {
+            match Arc::try_unwrap(job) {
+                Ok(j) => break j,
+                Err(j) => job = j,
+            }
+            std::thread::yield_now();
+        };
+        let annexb = self.cfg.annexb;
+        let (coded, plan, out, shop) = job.take();
+        self.shops.push(shop);
         append(&mut data, &coded.unit, annexb);
-        let out = Arc::new(out);
-        self.kept.retain(|p| slice.kept.iter().any(|k| k.0 as i64 + plan.base == p.display));
-        if plan.reference {
-            self.kept.push(out.clone());
-        }
         if self.cfg.keep_output {
             self.output.push((plan.display, out));
-        }
-        if plan.kind.key() {
-            self.last_key = plan.display;
         }
         let bits = data.len() as u64 * 8;
         let fill = self.planner.done(Done { coding: plan.coding, bits, sse: coded.sse, qp: coded.qp });

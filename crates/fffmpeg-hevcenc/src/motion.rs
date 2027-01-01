@@ -2,6 +2,7 @@
 use crate::cabac::*;
 use crate::code::{Motion, Mv, Pu, NO_MERGE};
 use crate::dsp::{self, Px};
+use crate::frame::DOWN;
 use crate::mvpred::Pb;
 use crate::pic::REACH;
 use crate::search::{between, Searcher, STRIDE};
@@ -210,7 +211,8 @@ impl<P: Px> Searcher<'_, P> {
         let (w, h) = (pb.w as usize, pb.h as usize);
         // whole vectors that stay near the picture
         let low = (-REACH - pb.x + 1, -REACH - pb.y + 1);
-        let high = (s.t.width as i32 + REACH - pb.x - pb.w - 1, s.t.height as i32 + REACH - pb.y - pb.h - 1);
+        let high =
+            (s.t.width as i32 + REACH - pb.x - pb.w - 1, (s.t.height as i32 + REACH - pb.y - pb.h - 1).min(DOWN));
         // (every other row says enough of large blocks)
         let sparse = (h >= s.effort.sparse) as usize;
         let per = self.q.absolute * (1 << sparse) as f64;
@@ -283,7 +285,8 @@ impl<P: Px> Searcher<'_, P> {
         };
         let to = self.motion.block.as_mut_ptr();
         let low = ((-REACH - pb.x) * 4, (-REACH - pb.y) * 4);
-        let high = ((s.t.width as i32 + REACH - pb.x - pb.w) * 4, (s.t.height as i32 + REACH - pb.y - pb.h) * 4);
+        let high =
+            ((s.t.width as i32 + REACH - pb.x - pb.w) * 4, (s.t.height as i32 + REACH - pb.y - pb.h).min(DOWN) * 4);
         let cost = |x: i32, y: i32, exact: bool| {
             if x < low.0 || y < low.1 || x > high.0 || y > high.1 {
                 return f64::MAX;

@@ -149,6 +149,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         delimiters: false,
         messages: Vec::new(),
         keep_output: keep.is_some(),
+        threads: num("threads", 1.0) as usize,
     };
     let mut e = Engine::<P>::new(cfg, planner);
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
