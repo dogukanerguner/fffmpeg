@@ -80,6 +80,8 @@ pub struct Effort {
     pub sparse: usize,
     /// Only the best form of a unit is tried with smaller transforms.
     pub divide_best: bool,
+    /// Motion far from what is expected is looked for down to this depth.
+    pub around: usize,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
@@ -105,6 +107,7 @@ impl Effort {
         worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03],
         exact: false,
         sparse: 32,
+        around: 1,
         divide_best: false,
         range: 57,
         plain: false,

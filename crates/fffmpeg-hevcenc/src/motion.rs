@@ -134,7 +134,7 @@ impl<P: Px> Searcher<'_, P> {
                         add(Mv { x: v[0], y: v[1] });
                     }
                 }
-                let mut f = self.uni(pb, l, r, p, &starts[..n]);
+                let mut f = self.uni(pb, l, r, p, &starts[..n], whole && depth <= s.effort.around);
                 f.bits += reference(l, r);
                 f.cost += reference(l, r) + lists(l);
                 rough[l][r] = Some(f);
@@ -203,7 +203,7 @@ impl<P: Px> Searcher<'_, P> {
     }
 
     /// Searches one reference in whole samples.
-    fn uni(&mut self, pb: &Pb, l: usize, r: usize, predicted: &[Mv; 2], starts: &[Mv]) -> Found {
+    fn uni(&mut self, pb: &Pb, l: usize, r: usize, predicted: &[Mv; 2], starts: &[Mv], around: bool) -> Found {
         let s = self.shot;
         let plane = &s.refs[l][r].planes.planes[0];
         let src = &s.src.planes[0];
@@ -243,7 +243,7 @@ impl<P: Px> Searcher<'_, P> {
             four(std::array::from_fn(|i| whole(&c[i.min(c.len() - 1)])), &mut best);
         }
         // a look around, for what moves otherwise than its neighbours
-        if best.0 > (w * h >> sparse) as f64 * per * 1.5 {
+        if around && best.0 > (w * h >> sparse) as f64 * per * 1.5 {
             for d in [4, 8, 16, 32] {
                 if d > s.effort.range {
                     break;
