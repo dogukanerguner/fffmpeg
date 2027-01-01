@@ -1029,6 +1029,7 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
 
     // ---- blocks
     s.log2_ctb = g.ctu.ilog2();
+    p.ctb = g.ctu as usize;
     // (`min-cu-size` and `max-tu-size` only spare x265 work)
     a.effort.merges = a.effort.merges.min(a.effort.max_merge);
     s.amp &= a.effort.quarters < 7;

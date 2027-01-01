@@ -129,8 +129,10 @@ impl<P: Px> Engine<P> {
     }
 
     fn run(&mut self) {
-        // (an anchor can begin before all pictures of the group before it are done; more gain nothing)
-        let most = self.flow.as_ref().map_or(1, |f| f.threads() + 6);
+        // (an anchor can begin before all pictures of the group before it are done; more gain nothing, and
+        // large ones have enough rows for all threads and take memory)
+        let more = if self.stream.width * self.stream.height > 1920 * 1088 { 0 } else { 6 };
+        let most = self.flow.as_ref().map_or(1, |f| f.threads() + more);
         loop {
             while self.jobs.front().is_some_and(|j| j.0.finished()) {
                 self.retire();

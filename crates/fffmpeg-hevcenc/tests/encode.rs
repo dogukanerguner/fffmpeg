@@ -279,6 +279,21 @@ fn rates() {
     assert_eq!(decode(&c).len(), 100);
 }
 
+/// A buffer with every size of tree blocks.
+#[test]
+fn buffer_at_every_preset() {
+    let buffer = [("crf", "20"), ("maxrate", "300k"), ("bufsize", "200k")];
+    for more in [("preset", "ultrafast"), ("preset", "superfast"), ("x265-params", "ctu=16"), ("preset", "slow")] {
+        let c = encode(YUV, (256, 200), 30, &[&buffer[..], &[more]].concat());
+        let mut fill = 0.9 * 2e5;
+        for (i, p) in c.packets.iter().enumerate() {
+            fill -= p.data.len() as f64 * 8.0;
+            assert!(fill >= 0.0, "{more:?}, picture {i}: {fill}");
+            fill = (fill + 3e5 / 25.0).min(2e5);
+        }
+    }
+}
+
 #[test]
 fn two_passes() {
     let file = std::env::temp_dir().join(format!("libfffh265-{}.log", std::process::id()));
