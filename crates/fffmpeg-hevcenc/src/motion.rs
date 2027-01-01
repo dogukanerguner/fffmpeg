@@ -4,7 +4,7 @@ use crate::code::{Motion, Mv, Pu, NO_MERGE};
 use crate::dsp::{self, Px};
 use crate::mvpred::Pb;
 use crate::pic::REACH;
-use crate::search::{Searcher, STRIDE};
+use crate::search::{between, Searcher, STRIDE};
 use crate::syntax::mvd_bins;
 
 /// What the search keeps.
@@ -273,42 +273,44 @@ impl<P: Px> Searcher<'_, P> {
     fn refine(&mut self, pb: &Pb, l: usize, r: usize, from: Mv, predicted: &[Mv; 2], target: Option<()>) -> (Mv, f64) {
         let s = self.shot;
         let (w, h) = (pb.w as usize, pb.h as usize);
-        let plane = &s.refs[l][r].planes.planes[0];
+        let source = &s.refs[l][r];
         let src = &s.src.planes[0];
         let (org, stride, per) = match target {
             None => (src.at(pb.x as usize, pb.y as usize) as *const P, src.stride, self.q.absolute),
             Some(()) => (self.motion.target.as_ptr(), STRIDE, self.q.absolute * 0.5),
         };
         let to = self.motion.block.as_mut_ptr();
-        let depth = s.t.depth;
         let low = ((-REACH - pb.x) * 4, (-REACH - pb.y) * 4);
         let high = ((s.t.width as i32 + REACH - pb.x - pb.w) * 4, (s.t.height as i32 + REACH - pb.y - pb.h) * 4);
-        let cost = |x: i32, y: i32| {
+        let cost = |x: i32, y: i32, exact: bool| {
             if x < low.0 || y < low.1 || x > high.0 || y > high.1 {
                 return f64::MAX;
             }
-            let p = plane.beyond(pb.x + (x >> 2), pb.y + (y >> 2));
-            let part = ((x & 3) as usize, (y & 3) as usize);
             // SAFETY: blocks inside the picture and its border, and buffers for the largest.
             let satd = unsafe {
-                if part == (0, 0) {
-                    dsp::satd(org, stride, p, plane.stride, w, h)
+                let (p, from) = if exact && (x | y) & 1 != 0 {
+                    let plane = &source.planes.planes[0];
+                    let p = plane.beyond(pb.x + (x >> 2), pb.y + (y >> 2));
+                    let part = ((x & 3) as usize, (y & 3) as usize);
+                    dsp::mc(p, plane.stride, part, false, w, h, s.t.depth, to, STRIDE);
+                    (to as *const P, STRIDE)
                 } else {
-                    dsp::mc(p, plane.stride, part, false, w, h, depth, to, STRIDE);
-                    dsp::satd(org, stride, to, STRIDE, w, h)
-                }
+                    between(source, pb.x * 4 + x, pb.y * 4 + y, w, h, to)
+                };
+                dsp::satd(org, stride, p, from, w, h)
             };
             satd as f64 * per + vector_bits(Mv::new(x, y), predicted).0
         };
         let (mut x, mut y) = (from.x as i32, from.y as i32);
-        let mut best = cost(x, y);
+        let exact = s.effort.exact;
+        let mut best = cost(x, y, exact);
         for step in [2, 1] {
             let (cx, cy) = (x, y);
-            let around = [(-step, 0), (step, 0), (0, -step), (0, step)].map(|(dx, dy)| cost(cx + dx, cy + dy));
+            let around = [(-step, 0), (step, 0), (0, -step), (0, step)].map(|(dx, dy)| cost(cx + dx, cy + dy, exact));
             // the corner between the better ones
             let dx = if around[0] < around[1] { -step } else { step };
             let dy = if around[2] < around[3] { -step } else { step };
-            let corner = cost(cx + dx, cy + dy);
+            let corner = cost(cx + dx, cy + dy, exact);
             for (c, px, py) in [
                 (around[0].min(around[1]), cx + dx, cy),
                 (around[2].min(around[3]), cx, cy + dy),
@@ -329,8 +331,7 @@ impl<P: Px> Searcher<'_, P> {
         let (dx, dy) = ((pb.x - pb.cx) as usize, (pb.y - pb.cy) as usize);
         let motion = |p: &[Found; 2]| Motion { mv: [p[0].mv, p[1].mv], refs: [p[0].idx as i8, p[1].idx as i8] };
         let mut pair = from;
-        self.predict(&motion(&pair), pb, 1, true, false);
-        let mut best = self.rough(pb, 1) + pair[0].bits + pair[1].bits + lists;
+        let mut best = self.rough_of(&motion(&pair), pb) + pair[0].bits + pair[1].bits + lists;
         for round in 0..s.effort.both {
             // the worse one first
             let l = if round % 2 == 0 {
@@ -356,8 +357,7 @@ impl<P: Px> Searcher<'_, P> {
             let (bits, which) = vector_bits(mv, p);
             let refs = pair[l].bits - vector_bits(pair[l].mv, p).0;
             (next[l].mv, next[l].bits, next[l].which) = (mv, bits + refs, which);
-            self.predict(&motion(&next), pb, 1, true, false);
-            let cost = self.rough(pb, 1) + next[0].bits + next[1].bits + lists;
+            let cost = self.rough_of(&motion(&next), pb) + next[0].bits + next[1].bits + lists;
             if cost >= best {
                 break;
             }
