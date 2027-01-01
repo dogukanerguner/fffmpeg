@@ -102,7 +102,7 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        worth: [0.6, 0.8, 0.5, 0.15, 0.15, 0.0],
+        worth: [0.5, 0.7, 0.5, 0.15, 0.15, 0.03],
         exact: false,
         sparse: 32,
         divide_best: false,

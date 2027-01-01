@@ -380,7 +380,11 @@ pub fn effort(preset: usize) -> Effort {
         chroma: if n < 3 { 1 } else { m.chroma },
         intra_quarters: n > 1,
         both: if n < 3 { 0 } else { m.both },
-        worth: m.worth.map(|_| [0.5, 0.4, 0.3, 0.2, 0.15, 0.1, 0.05, 0.03, 0.02, 0.0][n]),
+        worth: m.worth.map(|p| {
+            // (the odds have to be better by so much)
+            let odds = p / (1.0 - p) * [16.0, 10.0, 6.0, 3.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
+            odds / (1.0 + odds)
+        }),
         plain: n == 9,
         ..m
     }

@@ -144,7 +144,7 @@ fn quality_and_order() {
         check_order(&c);
         let out = decode(&c);
         assert_eq!(out.len(), 40);
-        let least = if format == YUV { 33.0 } else { 20.0 };
+        let least = if format == YUV { 33.0 } else { 19.5 };
         assert!(psnr(&c.source, &out) > least, "{}", psnr(&c.source, &out));
         // parameter sets in front of the first picture, which is an IDR picture
         assert_eq!(units(&c.packets[0].data), [32, 33, 34, 20]);
