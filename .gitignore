@@ -4,3 +4,4 @@
 .DS_Store
 /samples/tmp
 __pycache__/
+ffmpeg2pass-*.log*

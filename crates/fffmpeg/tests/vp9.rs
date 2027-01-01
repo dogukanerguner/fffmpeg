@@ -169,7 +169,7 @@ fn exit_status_of_wrong_values() {
     ] {
         let status = Command::new(FFFMPEG)
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=d=0.1:s=160x96", "-c:v", "libvpx-vp9", option, value])
-            .args(["-f", "webm", "-y", "/dev/null"])
+            .args(["-f", "null", "-"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
