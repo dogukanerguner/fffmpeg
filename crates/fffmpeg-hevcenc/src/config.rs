@@ -152,7 +152,8 @@ impl Params {
             // (at the same CRF the presets of x265 are not equally good; the last three are not compared)
             crf_offset: [8.5, 5.8, 4.9, 5.2, 4.5, 4.6, 3.0, 3.0, 3.0, 3.0][n],
             refs: [1, 2, 2, 3, 3, 3, 4, 4, 4, 5][n],
-            b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [2, 2], [2, 2], [3, 2], [3, 2]][n],
+            b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [3, 3], [3, 3], [3, 3], [4, 3]][n],
+            steady: [if n > 5 { 1.5 } else { 1.0 }, 0.0, 0.0],
             ..Params::new(width, height)
         }
     }

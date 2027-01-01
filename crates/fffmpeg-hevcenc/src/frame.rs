@@ -91,7 +91,7 @@ pub struct Tune {
 
 impl Default for Tune {
     fn default() -> Tune {
-        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 1.0, 0.5, 0.5], noise: [0.62, 0.7] }
+        Tune { lambda: [0.57; 5], psy: [0.0; 2], psy_by: [1.0, 1.5, 0.7, 0.4, 0.4], noise: [0.62, 0.7] }
     }
 }
 
