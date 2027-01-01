@@ -146,6 +146,8 @@ pub struct Params {
     pub b8x8: bool,
     /// 0 off, 1 final encode, 2 everywhere.
     pub trellis: u8,
+    /// Without it, still for noise, which is all residual.
+    pub trellis_noise: bool,
     /// Search partitions only around the vectors found for the macroblock.
     pub part_quick: bool,
     /// Half-sample refinement by SAD.
@@ -713,7 +715,8 @@ impl Params {
             qmin: -qp_bd,
             qmax: 51,
             ip_factor: 1.4,
-            pb_factor: 1.3,
+            // (measured: with the slower presets it costs camera clips more than it gains)
+            pb_factor: if pi < 5 { 1.35 } else { 1.3 },
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
@@ -745,6 +748,7 @@ impl Params {
             i8x8: true,
             b8x8: pi >= 2,
             trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
+            trellis_noise: pi == 2 || pi == 3,
             part_min: match pi {
                 0 => [400, 24],
                 1 => [600, 24],
@@ -770,11 +774,11 @@ impl Params {
             // Without psychovisual tuning small residuals count for what they are.
             skip_bias: if !psy && pi >= 3 { 26 } else { 16 },
             skip_bits: match pi {
-                0..=2 => 0,
-                3 => 80,
+                0 | 1 => 0,
+                2 => 80,
                 _ => 40,
             },
-            skip_gain: if psy { 16 } else { 32 },
+            skip_gain: 32,
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
@@ -921,6 +925,7 @@ impl Params {
         }
         if let Some(v) = num::<u8>(o, &["trellis"])? {
             p.trellis = v.min(2);
+            p.trellis_noise = false;
         }
         if let Some(v) = flag(o, &["8x8dct"])? {
             p.t8x8 = v;

@@ -67,6 +67,8 @@ pub struct Est {
     pub global: [i16; 2],
     /// The luma weight the picture was predicted with.
     pub weight: Option<weight::Weight>,
+    /// Towards the picture before: it does not look like that one, see [`differs`].
+    pub other: bool,
 }
 
 #[inline(always)]
@@ -156,15 +158,32 @@ impl LowRes {
             }
         }
         if aq {
-            // Coarser where the picture is busy, finer where it is flat (values measured).
-            for e in energy.iter_mut() {
-                *e = (0.8 * (*e - 6.4)).clamp(-12.0, 8.0);
-            }
+            energy.iter_mut().for_each(|e| *e = aq_offset(*e));
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
         LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse, stats }
     }
+}
+
+/// Where macroblocks have nothing but a gradient or the dither of one, a single step up and down
+/// (`log2(variance + 1)`).
+const FLAT: f32 = 1.9;
+/// Slope and zero of [`aq_offset`].
+const AQ: [f32; 2] = [0.8, 6.4];
+
+/// QP offset of a macroblock at strength 1 by its energy, `log2(variance + 1)`: coarser where the
+/// picture is busy, finer where it is flat, but no finer than at `FLAT`: dither costs more bits than
+/// it is worth (values measured).
+fn aq_offset(energy: f32) -> f32 {
+    (AQ[0] * (energy.max(FLAT) - AQ[1])).clamp(-12.0, 8.0)
+}
+
+/// How much of a macroblock with this [`aq_offset`] is faint texture (paper, soft light), from 0
+/// to 1. That is lost at the QP of its variance, and structural similarity with it.
+pub fn faint(offset: f32) -> f32 {
+    let energy = offset / AQ[0] + AQ[1];
+    (energy - FLAT).clamp(0.0, 1.0) * (4.7 - energy).clamp(0.0, 1.0)
 }
 
 /// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.
@@ -384,6 +403,27 @@ fn global_motion(cur: &LowRes, r: &Plane, est: &Est) -> Option<[i16; 2]> {
 /// [`estimate_p`] towards the picture before, with a search for motion that is out of
 /// reach of the block search when the result is poor.
 pub fn estimate_adjacent(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
+    let est = estimate_global(pool, cur, prev, prev_est);
+    Est { other: est.cost * 2 > cur.intra_sum && differs(&cur.plane, &prev.plane, cur.mb_w, cur.mb_h), ..est }
+}
+
+/// Has the mean of a good part of the macroblocks changed? Noise that is new in every picture makes
+/// prediction from another picture look as bad as at a scene cut, but the means stay.
+fn differs(a: &Plane, b: &Plane, mb_w: usize, mb_h: usize) -> bool {
+    let sum = |p: &Plane, x: usize, y: usize| -> i32 {
+        // SAFETY: the rows are inside the plane.
+        let row = |k: usize| unsafe {
+            std::slice::from_raw_parts(p.at(x as isize * 8, (y * 8 + k) as isize) as *const u8, 8)
+        };
+        (0..8).flat_map(row).map(|&v| v as i32).sum()
+    };
+    let changed =
+        (0..mb_w * mb_h).filter(|i| (sum(a, i % mb_w, i / mb_w) - sum(b, i % mb_w, i / mb_w)).abs() > 96).count();
+    changed as f32 > (mb_w * mb_h) as f32 * 0.1
+}
+
+/// [`estimate_adjacent`] without the comparison of the means.
+fn estimate_global(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
     let (est, weighted) = estimate_weighted(pool, cur, prev, prev_est.map(|a| (a, [1, 0])));
     let prev = weighted.as_ref().unwrap_or(&prev.plane);
     match global_motion(cur, prev, &est) {
@@ -609,6 +649,7 @@ pub fn estimate(
         mb_cost,
         mode,
         weight: None,
+        other: false,
         global: hint
             .map_or([0; 2], |(h, scale)| [0, 1].map(|k| (h.global[k] as i32 * scale[0]).clamp(-2000, 2000) as i16)),
         mv: [(0..n).map(|i| mv_s[0].get(i)).collect(), (0..n).map(|i| mv_s[1].get(i)).collect()],
@@ -669,5 +710,40 @@ pub fn propagate(f: &Flow, mut out: [Option<&mut [f32]>; 2], mb_w: usize, mb_h: 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane of flat blocks of this brightness with noise of up to `noise` either way.
+    fn noisy(level: u8, noise: i32, seed: u32) -> Plane {
+        let p = Plane::new(64, 48, LPAD);
+        let mut r = seed;
+        for (x, y) in (0..48).flat_map(|y| (0..64).map(move |x| (x, y))) {
+            r = r.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let v = level as i32 + (r >> 16) as i32 % (2 * noise + 1) - noise;
+            // SAFETY: the sample is inside the plane, which nothing else refers to.
+            unsafe { *p.at(x, y) = v as u8 };
+        }
+        p
+    }
+
+    #[test]
+    fn new_noise_is_not_a_new_scene() {
+        let a = noisy(60, 4, 1);
+        assert!(!differs(&a, &noisy(60, 4, 77), 8, 6));
+        assert!(differs(&a, &noisy(70, 4, 77), 8, 6));
+    }
+
+    #[test]
+    fn faint_texture_is_between_flat_and_busy() {
+        let faint_at = |variance: f64| faint(aq_offset(crate::fmath::log2(variance + 1.0) as f32));
+        assert!([0.0, 1.0, 200.0].into_iter().all(|v| faint_at(v) < 1e-5));
+        assert!([8.0, 10.0].into_iter().all(|v| faint_at(v) == 1.0));
+        // No finer than where dither ends.
+        assert_eq!(aq_offset(0.0), aq_offset(1.5));
+        assert!(aq_offset(3.0) < aq_offset(6.0));
     }
 }

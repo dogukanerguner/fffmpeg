@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **libfffh264 on graphics** (titles, gradients, rendered films): 3 to 4 % fewer bits at equal SSIM with `veryfast` and `faster`, 1 to 2 % with `medium` and `slow` (mean of 33 clips, CRF 15–31), PSNR 0.5 to 3 % better.
+  Camera clips: within 0.5 % by PSNR, 0.1 to 0.7 % better by SSIM (12 clips of four scenes). Processor instructions: within 2 % in the mean.
+  Noise no longer starts a new scene (a film with grain had 8 intra pictures in 120, now 2, as from libx264); faint texture that stays on screen, such as paper, gets finer quantisers;
+  the dither of gradients no finer ones than it is worth; `veryfast` and `faster` weigh the coefficients of noise. Streams differ from those of 1.2.0 from `superfast` on. What remains: [command line](docs/COMMAND-LINE.md).
+
 ## 1.3.0 — 2027-01-01
 
 - **Apple ProRes in software, on every platform**: a decoder and the encoders `prores_ks`, `prores` and `prores_aw`, written from SMPTE RDD 36, for all profiles from
