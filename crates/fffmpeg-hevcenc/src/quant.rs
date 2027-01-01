@@ -166,9 +166,32 @@ impl Run {
     }
 }
 
+/// What [`choose`] remembers of a block, by its blocks of 4x4.
+pub struct Work {
+    /// What they cost, against nothing but zeros that cost nothing; and their flags.
+    block_cost: [f32; 64],
+    flags: [f32; 64],
+    /// Of each level: its cost with all that belongs to it, and that of its significance.
+    costs: [[[f32; 2]; 16]; 64],
+    masks: [u16; 64],
+    nears: [u8; 64],
+}
+
+impl Work {
+    pub fn new() -> Box<Work> {
+        Box::new(Work {
+            block_cost: [0.0; 64],
+            flags: [0.0; 64],
+            costs: [[[0.0; 2]; 16]; 64],
+            masks: [0; 64],
+            nears: [0; 64],
+        })
+    }
+}
+
 /// Levels by rate and distortion. `c`: the coefficients. Returns how many levels are not 0, and what the
 /// block costs in bits with what its errors are worth, against one without levels.
-pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32) -> (u32, f32) {
+pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda: f32, work: &mut Work) -> (u32, f32) {
     let n = 1usize << b.log2;
     let (c, levels) = (&c[..n * n], &mut levels[..n * n]);
     let shift = dsp::quant_shift(b.qp, b.log2, b.depth);
@@ -188,20 +211,14 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
     while empty(levels, corner(last), n) {
         last -= 1;
     }
-    // what the blocks of 4x4 cost, against nothing but zeros that cost nothing; and their flags
-    let mut block_cost = [0f32; 64];
-    let mut flags = [0f32; 64];
-    // of each level: its cost with all that belongs to it, and that of its significance
-    let mut costs = [[[0f32; 2]; 16]; 64];
-    let mut masks = [0u16; 64];
-    let mut nears = [0u8; 64];
+    let Work { block_cost, flags, costs, masks, nears } = work;
     let mut coded = [0u8; 9];
     let mut state = 1usize;
     for i in (0..=last).rev() {
         let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);
         let at = corner(i);
         let near = (coded[by] >> (bx + 1) & 1 | (coded[by + 1] >> bx & 1) << 1) as usize;
-        nears[i] = near as u8;
+        (nears[i], masks[i]) = (near as u8, 0);
         let sub = &prices.sub_block[(near != 0) as usize + 2 * uv];
         let mut mask = mask_of(levels, at, n, inside);
         if mask == 0 && i > 0 {
@@ -242,7 +259,9 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
             let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight;
             let one = |l: u32| gain(l) + run.price(l, g1, g2);
             let (mut best, mut l) = (one(most), most);
-            if most > 1 {
+            // (one less is worse by this much, and a smaller level saves only a few bits)
+            let more = u - most as f32 + 1.0;
+            if most > 1 && (2.0 * more - 1.0) * weight < 6.0 {
                 let less = one(most - 1);
                 if less < best {
                     (best, l) = (less, most - 1);
@@ -345,7 +364,7 @@ pub fn choose(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         }
     }
     if b.hide && count > 1 {
-        best += hide_signs(c, levels, b, lambda, Some(prices), &masks, end);
+        best += hide_signs(c, levels, b, lambda, Some(prices), masks, end);
         // (a level may have come or gone; all that matters is whether there is one)
     }
     (count, best)
@@ -424,11 +443,9 @@ fn hide_signs(
             let p = place(k as usize);
             let l = levels[p].unsigned_abs();
             let u = c[p].unsigned_abs() as f32 * to_steps;
-            for up in [true, false] {
-                if !up && l == 0 {
-                    continue;
-                }
-                let to = if up { l + 1 } else { l - 1 };
+            {
+                // (the other way is more than a step worse)
+                let to = if l == 0 || u > l as f32 { l + 1 } else { l - 1 };
                 if to > 32000 {
                     continue;
                 }

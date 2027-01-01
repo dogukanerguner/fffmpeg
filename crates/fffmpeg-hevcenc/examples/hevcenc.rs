@@ -34,6 +34,9 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     let (fps_n, fps_d) = rate.split_once(':').unwrap();
     let (fps_n, fps_d): (u32, u32) = (fps_n.parse().unwrap(), fps_d.parse().unwrap());
     let of = Effort::MEDIUM;
+    let mut worth = of.worth.map(|v| v as f64);
+    set("worth", &mut worth);
+    let worth = worth.map(|v| v as f32);
     let effort = Effort {
         max_merge: num("mm", of.max_merge as f64) as usize,
         merges: num("merges", of.merges as f64) as usize,
@@ -48,14 +51,12 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         near: num("near", of.near),
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
-        surely_split: num("sure", of.surely_split as f64) as f32,
-        maybe_split: num("maybe", of.maybe_split as f64) as f32,
+        worth,
+        sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),
         range: num("range", of.range as f64) as i32,
         plain: num("plain", of.plain as u8 as f64) > 0.0,
-        early_skip: num("early", of.early_skip as u8 as f64) > 0.0,
-        skip_depth: num("skipdepth", of.skip_depth as f64) as u32,
     };
     let mut tune = Tune::default();
     set("lambda", &mut tune.lambda);
@@ -87,7 +88,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
     };
-    let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 8.0) as i64, num("g", 250.0) as i64);
+    let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 16.0) as i64, num("g", 250.0) as i64);
     let mut layers = plan.layers.map(|v| v as f64);
     set("layers", &mut layers);
     plan.layers = layers.map(|v| v as f32);

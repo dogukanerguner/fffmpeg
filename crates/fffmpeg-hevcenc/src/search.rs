@@ -74,18 +74,14 @@ pub struct Effort {
     pub finer_refs: f64,
     /// Quarters of samples with the exact filters.
     pub exact: bool,
-    /// Units are not coded whole if a split is likelier than this, and not split if it is less likely
-    /// than that.
-    pub surely_split: f32,
-    pub maybe_split: f32,
+    /// What is only tried if it is likelier than this to be better, by what it is (see [`guess`]).
+    pub worth: [f32; guess::KINDS],
+    /// From this height on the search for motion looks at every other row.
+    pub sparse: usize,
     /// Integer steps at most.
     pub range: i32,
     /// Blocks of 4x4 are tried without a transform.
     pub plain: bool,
-    /// No search for motion where a merged block has no residual.
-    pub early_skip: bool,
-    /// No split of a unit that is skipped, from this log2 down.
-    pub skip_depth: u32,
 }
 
 impl Effort {
@@ -104,13 +100,11 @@ impl Effort {
         both: 1,
         same_refs: true,
         finer_refs: 1.1,
-        surely_split: 1.0,
-        maybe_split: 0.1,
+        worth: [0.1; guess::KINDS],
         exact: false,
+        sparse: 32,
         range: 57,
         plain: false,
-        early_skip: true,
-        skip_depth: 0,
     };
 }
 
@@ -307,6 +301,10 @@ pub struct Searcher<'a, P: Px> {
     /// Whether the units around the present one were coded whole, by depth; the best rough cost.
     pub(crate) tried: [bool; 4],
     rough: f64,
+    /// What is known of the unit, and the last question.
+    known: [f32; guess::AFTER],
+    asked: guess::Asked,
+    work: Box<quant::Work>,
     trial: Option<Box<Cand<P>>>,
     pub(crate) prices: Prices,
     /// Predictions, and samples that are kept while others are tried.
@@ -334,6 +332,9 @@ impl<'a, P: Px> Searcher<'a, P> {
             q: Quant::default(),
             tried: [false; 4],
             rough: 0.0,
+            known: [0.0; guess::AFTER],
+            asked: guess::Asked::default(),
+            work: quant::Work::new(),
             best: (0..4).map(|_| Some(Cand::new())).collect(),
             trial: Some(Cand::new()),
             prices: Prices::new(&[0; CONTEXTS]),
@@ -398,24 +399,15 @@ impl<'a, P: Px> Searcher<'a, P> {
         let n = 1usize << log2;
         let depth = t.log2_ctb - log2;
         let fits = x + n <= t.width && y + n <= t.height;
+        let mut asked = None;
         let (start, mark, group, last_qp) = (self.ctx, self.code.mark(), self.group, self.last_qp);
         let open = fits && log2 > 3;
-        let mut known = [0.0; guess::AFTER];
-        if open {
-            self.q = self.quant(x, y, log2);
-            known = self.known(x, y, log2);
+        self.tried[depth as usize] = fits;
+        let whole = if fits { self.unit(x, y, log2) } else { f64::MAX };
+        let split = open && self.worth(if t.inter { guess::SPLIT } else { guess::SPLIT_INTRA }, depth as usize);
+        if split {
+            asked = Some(self.asked.clone());
         }
-        let model = |after: bool| (t.inter, log2, after);
-        let coded = fits && !(open && guess::split(&known, model(false)) > self.shot.effort.surely_split);
-        self.tried[depth as usize] = coded;
-        let whole = if coded { self.unit(x, y, log2) } else { f64::MAX };
-        let split = open && {
-            if coded {
-                let best = self.best[depth as usize].as_ref().expect("a unit");
-                self.learn(&mut known, best, self.rough);
-            }
-            !coded || self.worth_splitting(log2) && guess::split(&known, model(true)) > self.shot.effort.maybe_split
-        };
         if log2 > 3 && !fits || split {
             let (deeper, _) = syntax::beside(self.shot.info, x, y, depth);
             let mut k = Counter::new(&start);
@@ -426,11 +418,13 @@ impl<'a, P: Px> Searcher<'a, P> {
             let mut cost = bits_of(&k);
             let h = n / 2;
             for (dx, dy) in [(0, 0), (h, 0), (0, h), (h, h)] {
-                if x + dx < t.width && y + dy < t.height && cost < whole {
+                if x + dx < t.width && y + dy < t.height && (cost < whole || guess::TRACE) {
                     cost += self.tree(x + dx, y + dy, log2 - 1);
                 }
             }
-            //TRACE
+            if let Some(f) = asked {
+                guess::note(f, whole, cost);
+            }
             if cost < whole {
                 return cost;
             }
@@ -440,9 +434,16 @@ impl<'a, P: Px> Searcher<'a, P> {
         whole
     }
 
-    fn worth_splitting(&self, log2: u32) -> bool {
-        let best = self.best[(self.shot.t.log2_ctb - log2) as usize].as_ref().expect("a unit");
-        !(best.cu.skip && log2 <= self.shot.effort.skip_depth)
+    /// Is it worth trying to improve the best unit so far of a depth in this way?
+    fn worth(&mut self, kind: usize, depth: usize) -> bool {
+        let best = self.best[depth].as_ref().expect("a unit");
+        let log2 = best.cu.log2 as u32;
+        let mut f = self.known;
+        self.learn(&mut f, best, self.rough);
+        if guess::TRACE {
+            self.asked = guess::Asked { kind, log2, f, before: best.cost };
+        }
+        guess::ask(kind, log2, &f) > self.shot.effort.worth[kind]
     }
 
     /// The best unit of this depth becomes part of the code.
@@ -525,6 +526,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         let depth = (s.t.log2_ctb - log2) as usize;
         self.q = self.quant(x, y, log2);
         self.prices = Prices::new(&self.ctx);
+        self.known = self.known(x, y, log2);
         self.best[depth].as_mut().expect("a unit").cost = f64::MAX;
         if s.t.inter {
             self.inter_unit(x, y, log2);
@@ -585,8 +587,14 @@ impl<'a, P: Px> Searcher<'a, P> {
         } else {
             dsp::dct(&self.residual[..], n, &mut self.coeffs[..], log2, depth);
         }
-        let (count, cost) =
-            quant::choose(&self.coeffs[..n * n], &mut self.levels[..n * n], &b, &self.prices, self.q.lambda[c]);
+        let (count, cost) = quant::choose(
+            &self.coeffs[..n * n],
+            &mut self.levels[..n * n],
+            &b,
+            &self.prices,
+            self.q.lambda[c],
+            &mut self.work,
+        );
         let cost = zero + flag[1] + cost as f64;
         if count > 0 && cost < best.cost {
             best = Coded { some: true, plain: false, cost };
@@ -596,8 +604,14 @@ impl<'a, P: Px> Searcher<'a, P> {
             for i in 0..16 {
                 self.coeffs[i] = self.residual[i] << up;
             }
-            let (count, cost) =
-                quant::choose(&self.coeffs[..16], &mut self.other[..16], &b, &self.prices, self.q.lambda[c]);
+            let (count, cost) = quant::choose(
+                &self.coeffs[..16],
+                &mut self.other[..16],
+                &b,
+                &self.prices,
+                self.q.lambda[c],
+                &mut self.work,
+            );
             let cost = zero + flag[1] + cost as f64;
             if count > 0 && cost < best.cost {
                 best = Coded { some: true, plain: true, cost };
@@ -840,7 +854,7 @@ impl<P: Px> Searcher<'_, P> {
         // the motion of the neighbours
         let merge = s.lists.merge(&s.info.motion, &whole);
         let ranked = self.rank_merges(&merge, &whole);
-        let mut nothing_left = false;
+        self.rough = ranked[0].0;
         // what is still to be coded, by rough cost
         let mut list = [(f64::MAX, cu); 8];
         let mut count = 0;
@@ -853,62 +867,81 @@ impl<P: Px> Searcher<'_, P> {
             self.predict(&merge[*index], &whole, 0, true, true);
             self.without_residual(cu, 0, depth);
             if i == 0 {
-                nothing_left = !self.with_residual(cu, 0, depth);
+                self.with_residual(cu, 0, depth);
             } else {
                 list[count] = (*cost, cu);
                 count += 1;
             }
         }
-        let mut rough = ranked[0].0;
-        self.rough = rough;
-        if nothing_left && effort.early_skip && self.best[depth].as_ref().expect("a unit").cu.skip {
-            return;
-        }
-        let (pu, cost) = self.find_motion(&whole, depth, &merge);
-        if !ranked.iter().take(effort.merges).any(|(c, i)| *c < f64::MAX && merge[*i] == pu.motion) {
-            (list[count].0, list[count].1.pu[0]) = (cost, pu);
-            count += 1;
-        }
-        rough = rough.min(cost);
-        let skipped = self.best[depth].as_ref().expect("a unit").cu.skip;
-        if log2 >= effort.halves && !skipped {
-            let mut best = (rough * effort.parts, Part::Whole);
-            for part in [Part::Rows, Part::Columns] {
-                let (cost, cu) = self.divided(cu, part, depth, best.0);
-                if cost < best.0 {
-                    best = (cost, part);
-                    list[count] = (cost, cu);
-                    count += 1;
-                }
+        if self.worth(guess::MOTION, depth) {
+            let asked = self.asked.clone();
+            let (pu, cost) = self.find_motion(&whole, depth, &merge);
+            self.rough = self.rough.min(cost);
+            if !ranked.iter().take(effort.merges).any(|(c, i)| *c < f64::MAX && merge[*i] == pu.motion) {
+                (list[count].0, list[count].1.pu[0]) = (cost, pu);
+                count += 1;
             }
-            if log2 >= effort.quarters && s.t.amp && log2 > 3 {
-                let more: &[Part] = match best.1 {
-                    Part::Rows => &[Part::RowsUp, Part::RowsDown],
-                    Part::Columns => &[Part::ColumnsLeft, Part::ColumnsRight],
-                    _ => &[],
-                };
-                for part in more {
-                    let (cost, cu) = self.divided(cu, *part, depth, best.0);
-                    if cost < best.0 {
-                        best.0 = cost;
-                        list[count] = (cost, cu);
-                        count += 1;
-                    }
-                }
+            self.try_nearest(&mut list[..count], depth);
+            guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
+            if log2 >= effort.halves && self.worth(guess::PARTS, depth) {
+                let asked = self.asked.clone();
+                self.parts(cu, depth);
+                guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
             }
-            rough = rough.min(best.0);
+        } else {
+            self.try_nearest(&mut list[..count], depth);
         }
-        self.rough = rough;
-        list[..count].sort_by(|a, b| a.0.partial_cmp(&b.0).expect("numbers"));
-        for (cost, cu) in list.iter().take(count.min(effort.tries)) {
-            if *cost > rough * effort.near {
+        if self.worth(guess::INTRA, depth) {
+            let asked = self.asked.clone();
+            self.intra_unit(x, y, log2, self.rough * effort.intra_inter);
+            guess::note(asked, 0.0, self.best[depth].as_ref().expect("a unit").cost);
+        }
+    }
+
+    /// Codes the units whose rough costs are near the best.
+    fn try_nearest(&mut self, list: &mut [(f64, Cu)], depth: usize) {
+        let effort = &self.shot.effort;
+        list.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("numbers"));
+        for (cost, cu) in list.iter().take(effort.tries) {
+            if *cost > self.rough * effort.near {
                 break;
             }
             self.try_inter(*cu, depth);
         }
-        if self.best[depth].as_ref().expect("a unit").cu.coded {
-            self.intra_unit(x, y, log2, rough * effort.intra_inter);
+    }
+
+    /// Tries a unit in two parts.
+    fn parts(&mut self, cu: Cu, depth: usize) {
+        let effort = &self.shot.effort;
+        let log2 = cu.log2 as u32;
+        let mut list = [(f64::MAX, cu); 4];
+        let mut count = 0;
+        let mut best = (self.rough * effort.parts, Part::Whole);
+        for part in [Part::Rows, Part::Columns] {
+            let (cost, cu) = self.divided(cu, part, depth, best.0);
+            if cost < best.0 {
+                best = (cost, part);
+                list[count] = (cost, cu);
+                count += 1;
+            }
         }
+        if log2 >= effort.quarters && self.shot.t.amp && log2 > 3 {
+            let more: &[Part] = match best.1 {
+                Part::Rows => &[Part::RowsUp, Part::RowsDown],
+                Part::Columns => &[Part::ColumnsLeft, Part::ColumnsRight],
+                _ => &[],
+            };
+            for part in more {
+                let (cost, cu) = self.divided(cu, *part, depth, best.0);
+                if cost < best.0 {
+                    best.0 = cost;
+                    list[count] = (cost, cu);
+                    count += 1;
+                }
+            }
+        }
+        self.rough = self.rough.min(best.0);
+        self.try_nearest(&mut list[..count], depth);
     }
 
     /// Merge candidates by their rough cost.

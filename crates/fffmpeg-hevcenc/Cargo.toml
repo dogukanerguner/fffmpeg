@@ -12,3 +12,7 @@ fffmpeg-h264 = { path = "../fffmpeg-h264", version = "1.5.0" }
 # prediction, interpolation and inverse transforms, which both have to do alike
 fffmpeg-hevc = { path = "../fffmpeg-hevc", version = "1.5.0" }
 rayon.workspace = true
+
+[features]
+# what the networks that save time are trained on goes to the standard error output
+trace = []
