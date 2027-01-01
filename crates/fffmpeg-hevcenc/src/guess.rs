@@ -16,7 +16,9 @@ pub const PARTS: usize = 1;
 pub const INTRA: usize = 2;
 pub const SPLIT: usize = 3;
 pub const SPLIT_INTRA: usize = 4;
-pub const KINDS: usize = 5;
+/// A unit as it is, if it may be split instead.
+pub const WHOLE: usize = 5;
+pub const KINDS: usize = 6;
 
 /// Everything is tried, and what came of it goes to the standard error output.
 pub const TRACE: bool = cfg!(feature = "trace");

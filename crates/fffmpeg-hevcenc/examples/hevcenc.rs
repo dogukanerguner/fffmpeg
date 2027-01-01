@@ -52,6 +52,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
         worth,
+        divide_best: num("divbest", of.divide_best as u8 as f64) > 0.0,
         sparse: num("sparse", of.sparse as f64) as usize,
         same_refs: num("same", of.same_refs as u8 as f64) > 0.0,
         finer_refs: num("finer", of.finer_refs),

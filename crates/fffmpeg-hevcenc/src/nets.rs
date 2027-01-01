@@ -4,7 +4,7 @@ use crate::guess::Net;
 
 /// By what is asked and log2 of the size - 3.
 #[rustfmt::skip]
-pub(crate) static NETS: [[Option<Net>; 4]; 5] = [
+pub(crate) static NETS: [[Option<Net>; 4]; 6] = [
     [
         Some(Net {
             cells: [
@@ -323,4 +323,5 @@ pub(crate) static NETS: [[Option<Net>; 4]; 5] = [
             bias: 0.4534,
         }),
     ],
+    [None, None, None, None],
 ];
