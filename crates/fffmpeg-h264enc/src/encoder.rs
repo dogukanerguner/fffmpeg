@@ -280,7 +280,8 @@ fn frame_enc<'a>(p: &'a Params, dsp: Dsp, j: &'a Job, contexts: &'a Contexts) ->
         rows: j.rows.as_ref(),
         bare: j.bare,
         qp_mb: &j.qp_mb,
-        aq: if p.aq_strength > 0.0 { j.inp.low.as_ref().map(|l| &l.aq[..]) } else { None },
+        // (there are none with a constant quantiser)
+        aq: j.inp.low.as_ref().map(|l| &l.aq[..]).filter(|a| p.aq_strength > 0.0 && !a.is_empty()),
         dsp,
         qt: quant_tables(),
         hint: [

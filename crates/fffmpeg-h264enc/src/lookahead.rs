@@ -712,3 +712,38 @@ pub fn propagate(f: &Flow, mut out: [Option<&mut [f32]>; 2], mb_w: usize, mb_h: 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane of flat blocks of this brightness with noise of up to `noise` either way.
+    fn noisy(level: u8, noise: i32, seed: u32) -> Plane {
+        let p = Plane::new(64, 48, LPAD);
+        let mut r = seed;
+        for (x, y) in (0..48).flat_map(|y| (0..64).map(move |x| (x, y))) {
+            r = r.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let v = level as i32 + (r >> 16) as i32 % (2 * noise + 1) - noise;
+            // SAFETY: the sample is inside the plane, which nothing else refers to.
+            unsafe { *p.at(x, y) = v as u8 };
+        }
+        p
+    }
+
+    #[test]
+    fn new_noise_is_not_a_new_scene() {
+        let a = noisy(60, 4, 1);
+        assert!(!differs(&a, &noisy(60, 4, 77), 8, 6));
+        assert!(differs(&a, &noisy(70, 4, 77), 8, 6));
+    }
+
+    #[test]
+    fn faint_texture_is_between_flat_and_busy() {
+        let faint_at = |variance: f64| faint(aq_offset(crate::fmath::log2(variance + 1.0) as f32));
+        assert!([0.0, 1.0, 200.0].into_iter().all(|v| faint_at(v) < 1e-5));
+        assert!([8.0, 10.0].into_iter().all(|v| faint_at(v) == 1.0));
+        // No finer than where dither ends.
+        assert_eq!(aq_offset(0.0), aq_offset(1.5));
+        assert!(aq_offset(3.0) < aq_offset(6.0));
+    }
+}
