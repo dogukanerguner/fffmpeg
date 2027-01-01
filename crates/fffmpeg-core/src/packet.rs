@@ -38,6 +38,9 @@ pub struct Packet {
     /// Needed to decode what follows, but not to be shown: a frame in front of (or behind)
     /// the part of the track that an MP4 edit list plays.
     pub discard: bool,
+    /// A second coded picture beside `data`: the alpha of VP8 and VP9 in Matroska and WebM
+    /// (the `BlockAdditional` with the identifier 1).
+    pub alpha: Option<Vec<u8>>,
 }
 
 impl Packet {

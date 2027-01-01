@@ -572,6 +572,8 @@ dependencies = [
  "fffmpeg-vfilters",
  "fffmpeg-vfx",
  "fffmpeg-videotoolbox",
+ "fffmpeg-vp9",
+ "fffmpeg-vp9enc",
  "fffmpeg-x264",
  "mimalloc",
  "nix",
@@ -845,6 +847,23 @@ dependencies = [
  "fffmpeg-aac",
  "fffmpeg-audio",
  "fffmpeg-core",
+]
+
+[[package]]
+name = "fffmpeg-vp9"
+version = "1.3.0"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-formats",
+ "fffmpeg-matroska",
+]
+
+[[package]]
+name = "fffmpeg-vp9enc"
+version = "1.3.0"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-vp9",
 ]
 
 [[package]]

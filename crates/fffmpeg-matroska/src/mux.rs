@@ -329,6 +329,10 @@ impl MatroskaMuxer {
                     // unknown, which is not the same as square
                     ebml::put_uint(b, id::DISPLAY_UNIT, 4);
                 }
+                if par.pix_fmt.is_some_and(|f| f.name() == "yuva420p") || st.metadata.get_ci("alpha_mode") == Some("1")
+                {
+                    ebml::put_uint(b, id::ALPHA_MODE, 1);
+                }
                 // The rotation of the picture is counter-clockwise in -180..=180 here; a mirrored
                 // one is seen from behind, where the direction is the other one.
                 let turn = Orientation::of(&st.metadata);
@@ -850,8 +854,16 @@ impl MatroskaMuxer {
         if is_sub && dur > 0 {
             group_dur = Some(dur as u64);
         }
-        let grouped = is_sub || group_dur.is_some() || discard_ns.is_some();
+        let grouped = is_sub || group_dur.is_some() || discard_ns.is_some() || pkt.alpha.is_some();
         if grouped {
+            if let Some(alpha) = &pkt.alpha {
+                ebml::put_master(&mut tail, id::BLOCK_ADDITIONS, |b| {
+                    ebml::put_master(b, id::BLOCK_MORE, |b| {
+                        ebml::put_uint(b, id::BLOCK_ADD_ID, 1);
+                        ebml::put_binary(b, id::BLOCK_ADDITIONAL, alpha);
+                    });
+                });
+            }
             if let Some(d) = group_dur {
                 ebml::put_uint(&mut tail, id::BLOCK_DURATION, d);
             }

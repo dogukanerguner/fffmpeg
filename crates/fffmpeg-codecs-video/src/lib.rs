@@ -18,7 +18,7 @@
 //! OpenH264 and, on aarch64, the NEON assembly of rav1e / rav1d). On x86 the assembly
 //! of rav1e / rav1d needs `nasm`: the `asm` feature, on by default in the `fffmpeg` crate.
 //!
-//! There is no VP8 / VP9 encoder: no pure-Rust one exists and libvpx is not wanted.
+//! There is no VP8 encoder. VP9 has its own crates, `fffmpeg-vp9` and `fffmpeg-vp9enc`.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(unsafe_code)]
 #[cfg(feature = "asm")]

@@ -5,4 +5,3 @@ cli-h-encoder  # the encoder describes itself as libfffh264
 r4-enc-tb-vfr  # libfffh264 puts the B pictures of this clip in another decode order than libx264
 rc-r-with-vfr  # the message names libfffh264
 web-hevc  # HEVC is only encoded by hardware, which the build of this check leaves out
-web-mp4-from-webm  # the build of this check has no VP9 decoder

@@ -1375,9 +1375,9 @@ fn build_plan(
                         say(format!("{c} Error selecting an encoder"), false);
                         Error::not_found("encoder")
                     })?;
-                    // A different encoder answering to x264's / x265's name gives other output
+                    // A different encoder answering to the name of x264, x265 or libvpx gives other output
                     // and takes other options: never silently.
-                    if matches!(name, "libx264" | "libx264rgb" | "libx265") && enc.name != name {
+                    if matches!(name, "libx264" | "libx264rgb" | "libx265" | "libvpx-vp9") && enc.name != name {
                         log_warn!(
                             "Encoder '{name}' is not in this build: encoding {} with '{}' instead.",
                             enc.id.name(),

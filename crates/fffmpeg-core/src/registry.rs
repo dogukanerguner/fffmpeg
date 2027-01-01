@@ -236,6 +236,9 @@ impl Registry {
         if let Some(c) = self.codecs.iter().find(|c| c.encoder.is_some() && c.name == name) {
             return Some(c);
         }
+        if let Some(c) = self.codecs.iter().find(|c| c.encoder.is_some() && served_by(name) == Some(c.name)) {
+            return Some(c);
+        }
         let id = CodecId::from_alias(name)?;
         // The name of a software library (`libx264`, `libx265`, ...) asks for a software
         // encoder with that library's kind of options (`-crf`, `-preset`): a hardware codec is
@@ -255,6 +258,9 @@ impl Registry {
     }
     pub fn decoder_by_name(&self, name: &str) -> Option<&CodecDesc> {
         if let Some(c) = self.codecs.iter().find(|c| c.decoder.is_some() && c.name == name) {
+            return Some(c);
+        }
+        if let Some(c) = self.codecs.iter().find(|c| c.decoder.is_some() && served_by(name) == Some(c.name)) {
             return Some(c);
         }
         // The name of a library (`libdav1d`) asks for a decoder in software, as in ffmpeg, whose
@@ -292,6 +298,12 @@ impl Registry {
         let opts = parse_filter_args(args, desc.positional);
         (desc.make)(&opts)
     }
+}
+
+/// The codec that answers to the name of a library because it takes the options of that library
+/// and does with alpha what it does.
+fn served_by(name: &str) -> Option<&'static str> {
+    (name == "libvpx-vp9").then_some("libfffvp9")
 }
 
 /// Parse filter arguments: `:` separated, `key=value` or positional.

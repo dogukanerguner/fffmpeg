@@ -717,3 +717,61 @@ other, so that more threads help less than at a constant quality.
 
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
+
+#### VP9 encoding (`libfffvp9`)
+
+FFFmpeg has its own VP9 encoder, written in Rust from the public specification of the format (no C, no code of another encoder). It is
+the default for VP9 and WebM. `-c:v libvpx-vp9` selects it as well, with a line in the log that says so, and it takes the options of that library:
+
+```sh
+fffmpeg -i in.mov -c:v libvpx-vp9 -crf 30 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 -pix_fmt yuv420p -c:a libopus out.webm
+fffmpeg -i in.mov -c:v libvpx-vp9 -crf 30 -b:v 0 -pix_fmt yuva420p out.webm      # with transparency
+fffmpeg -c:v libvpx-vp9 -i out.webm out.mov                                       # and read back with it, as in ffmpeg
+```
+
+* **Quality and rate:** `-crf` (0–63) with `-b:v 0`, `-b:v` alone, both (the bit rate, but not finer than the CRF), `-lossless 1`; CRF 32 if nothing is said, as in ffmpeg.
+  `-pass 1` / `-pass 2` with a bit rate: in nine trials of 2 to 6 seconds the second pass was within 2.4 % of the rate wherever the encoder could go that low; one pass missed it by up to 23 %
+  on clips that short. The statistics file is the encoder's own, and the first pass takes about as long as `-cpu-used 4`.
+* **Time:** `-deadline best | good | realtime`, `-cpu-used` 0 to 5 (higher values are like 5), `-threads`. The stream does not depend on the number of threads. `-row-mt` changes nothing: rows always run side by side.
+* **Structure:** `-g`, `-auto-alt-ref 0` (no hidden pictures), `-lag-in-frames` (up to 25), `-tile-columns`, `-tile-rows`, `-error-resilient`, `-sharpness`, `-force_key_frames`.
+* **Formats:** `yuv420p`, `yuva420p`, `yuv420p10le`. Other formats need `-pix_fmt`.
+* **Without effect**, with a warning: `-maxrate` / `-minrate` / `-bufsize`, `-qmin` / `-qmax`, `-aq-mode`, `-tune`, `-tune-content`, `-arnr-…`, `-frame-parallel`,
+  `-static-thresh`, `-noise-sensitivity` and a few more.
+
+Against libvpx-vp9 in ffmpeg 8.1.2 with the options of the first line above at CRF 20, 30, 40 and 50, both with one thread: five clips of 60 pictures in 1280x720, four from cameras and one of motion graphics, on an
+Apple M5. Bits at equal quality (BD-rate; PSNR is that of the three planes as (6Y+U+V)/8, SSIM that of the luma), and processor time:
+
+| Clip | bits, PSNR | bits, SSIM | bits, U / V alone | processor time |
+|---|---|---|---|---|
+| crowd | −20.6 % | −23.5 % | −23 / −22 % | 0.92× |
+| rush hour | −16.7 % | −24.0 % | −20 / −22 % | 1.23× |
+| ducks | −35.8 % | −34.5 % | −41 / −37 % | 0.92× |
+| four people | −21.7 % | −20.0 % | −25 / −23 % | 0.65× |
+| motion graphics | −32.8 % | −37.9 % | −29 / −34 % | 0.76× |
+| mean | **−25.5 %** | **−28.0 %** | −27 / −27 % | **0.89×** |
+
+Six clips that the encoder was not tuned on: −20.5 % and −23.2 % on average, the worst −6.7 % and −7.8 %. Drawn graphics gain nothing: a title with turning shapes +2.5 % and −1.7 %,
+`testsrc2` +3.7 % and +12.8 %. At `-cpu-used 4`, both encoders: −25.6 % and −28.0 %. That is one pass of libvpx, as the command has it;
+against its two passes the mean is −13.4 % and −10.2 %, and the motion graphics clip needs 3 % more bits by SSIM.
+
+With `-auto-alt-ref 0` no picture is coded ahead of its time, and the gain is smaller: −9.1 % and −9.9 % on the five clips, in about the same processor time.
+
+Transparent video (`-pix_fmt yuva420p -auto-alt-ref 0`), with the size of the whole file, colours and transparency; the last column is the quality of the transparency alone, as its own PSNR:
+
+| Clip | bits, PSNR of the colours | bits, PSNR of the transparency |
+|---|---|---|
+| graphics under a moving soft circle | +2.8 % | −25.9 % |
+| a title with turning shapes | −2.0 % | −8.7 % |
+| people, cut out by brightness | −10.8 % | +1.7 % |
+| traffic under a turning soft wipe | −10.6 % | −30.2 % |
+| `testsrc2` under a still ramp | −0.8 % | −35.4 % |
+| mean | **−4.3 %** | **−19.7 %** |
+
+Four more that were not tuned on: −4.3 % and −17.7 %, the worst +3.8 %. By SSIM of the colours the circle and `testsrc2` need 6 % more than with libvpx, and one of those four 8 %. Transparency that takes little beside the
+colours is coded finer than the CRF says, because it costs next to nothing. It starts anew wherever the colours do, so that a player can enter there; that takes some bytes that libvpx does not spend.
+
+The elapsed time with all ten cores of a busy machine, the whole command at CRF 30 and 1080p, best of four: 0.94 times ffmpeg's for the motion graphics and the crowd, but 1.40 for the rush hour, whose
+processor time is the same: the work is not spread as well as libvpx spreads it.
+
+Sixty pictures are little, and no one has
+judged the pictures by eye. On x86-64 the encoder has only been compiled, not run; it has no vector code of its own there and will be slower than these numbers.

@@ -108,7 +108,7 @@ Feature groups of the `fffmpeg` crate:
 | `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 and libx264 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
 | `asm` | ✓ | The x86-64 assembly of rav1e and rav1d; needs `nasm` there, nothing on other processors |
-| `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
+| `vpx-experimental` | – | A software VP8 decoder, and a VP9 one that the native decoder goes before. Off by default: the two backing crates are very new and have not been audited |
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
