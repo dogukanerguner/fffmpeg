@@ -240,11 +240,16 @@ impl FrameDecoder {
             Arc::make_mut(&mut contexts)[context] = probs.clone();
         }
         self.start_pool();
-        // (columns of tiles side by side, and if the next frame waits for the probabilities, reading first)
+        // Columns of tiles side by side; if the next frame waits for the probabilities, reading first. Where
+        // there is little to read, pictures side by side wait less for each other than the parts of one.
+        let much = data.len() > h.width * h.height / 64;
         let (parts, ahead) = match &self.pool {
-            Some(p) => (tile_cols.min(p.size()), adaptation.is_some()),
+            Some(_) if adaptation.is_some() => (tile_cols, true),
+            Some(_) if much => (tile_cols, false),
+            Some(p) => (if p.size() < 8 { 1 } else { 2 }, false),
             None => (1, false),
         };
+        let parts = parts.min(tile_cols).min(self.threads);
         let verdict = Arc::<Verdict>::default();
         let segments = (h.seg.enabled && h.seg.update_map).then(|| Arc::new(Segments::new(cols * rows)));
         let grid = self.grid(cols, rows);
