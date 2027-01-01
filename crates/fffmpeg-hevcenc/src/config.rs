@@ -49,6 +49,8 @@ pub struct Params {
     /// Adaptive quantisation by what a block looks like.
     pub aq: bool,
     pub aq_strength: f32,
+    /// Of that: how much finer flat blocks are, and how much coarser busy ones.
+    pub aq_sides: [f32; 2],
     /// How much finer blocks of a gradient are at least, and more than that.
     pub calm_qp: Option<[f32; 2]>,
     /// What is predicted from is quantised finer.
@@ -111,6 +113,7 @@ impl Params {
             under_way: 0,
             aq: true,
             aq_strength: 1.0,
+            aq_sides: [0.8, 0.5],
             calm_qp: Some([1.2, 0.0]),
             tree: true,
             tree_strength: 1.0,
@@ -143,8 +146,10 @@ impl Params {
             lookahead: [8, 12, 20, 24, 28, 32, 40, 48, 60, 60][n],
             sparse: n < 2,
             adapt: n > 0,
-            refs: [1, 2, 2, 2, 3, 3, 4, 4, 4, 5][n],
-            b_refs: [[1, 1], [1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [2, 2], [3, 2], [3, 2]][n],
+            // (at the same CRF the presets of x265 are not equally good; the last three are not compared)
+            crf_offset: [9.0, 6.5, 5.2, 5.5, 4.5, 4.6, 2.6, 2.6, 2.6, 2.6][n],
+            refs: [1, 2, 2, 3, 3, 3, 4, 4, 4, 5][n],
+            b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [2, 2], [2, 2], [3, 2], [3, 2]][n],
             ..Params::new(width, height)
         }
     }

@@ -366,23 +366,37 @@ fn samples(f: Option<PixelFormat>) -> Result<(u8, u32, (u32, u32))> {
 pub fn effort(preset: usize) -> Effort {
     let m = Effort::MEDIUM;
     let n = preset.min(9);
+    // (from `slow` on more of the same search gains next to nothing: other things are tried instead)
+    let slow = n > 5;
     Effort {
-        max_merge: [2, 2, 2, 3, 3, 5, 5, 5, 5, 5][n],
+        max_merge: [2, 2, 3, 3, 3, 5, 5, 5, 5, 5][n],
         merges: [1, 1, 1, 1, 2, 2, 3, 3, 4, 5][n],
-        tries: [1, 1, 1, 2, 2, 3, 4, 5, 6, 8][n],
-        halves: [7, 7, 7, 6, 5, 3, 3, 3, 3, 3][n],
+        tries: [1, 1, 2, 2, 2, 3, 4, 5, 6, 8][n],
+        halves: [7, 7, 6, 5, 5, 3, 3, 3, 3, 3][n],
         quarters: [7, 7, 7, 7, 7, 4, 4, 4, 4, 4][n],
         intra: match n {
-            0..=2 => [1, 1, 1, 1],
-            3..=6 => m.intra,
+            0 | 1 => [1, 1, 1, 1],
+            2..=6 => m.intra,
             _ => [5, 5, 4, 3],
         },
-        chroma: if n < 3 { 1 } else { m.chroma },
-        intra_quarters: n > 1,
-        both: if n < 3 { 0 } else { m.both },
+        chroma: match n {
+            0 | 1 => 1,
+            2..=5 => m.chroma,
+            _ => 5,
+        },
+        intra_quarters: n > 0,
+        intra_inter: if slow { 2.0 } else { m.intra_inter },
+        near: if slow { 1.3 } else { m.near },
+        both: match n {
+            0 | 1 => 0,
+            2..=5 => m.both,
+            _ => 3,
+        },
+        same_refs: !slow && m.same_refs,
+        finer_refs: if slow { 1.3 } else { m.finer_refs },
         worth: m.worth.map(|p| {
             // (the odds have to be better by so much)
-            let odds = p / (1.0 - p) * [16.0, 10.0, 6.0, 3.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
+            let odds = p / (1.0 - p) * [16.0, 6.0, 3.5, 2.5, 2.0, 1.0, 0.5, 0.25, 0.1, 0.0][n];
             odds / (1.0 + odds)
         }),
         plain: n == 9,
