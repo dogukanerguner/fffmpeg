@@ -233,7 +233,7 @@ footer p+p{margin-top:.8rem}
         <button role="tab" aria-selected="false" data-c="irm https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.ps1 | iex">Windows</button>
       </div>
       <div class="cmd"><code id="cmd">curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh</code><button class="copy" id="copy">Copy</button></div>
-      <p class="fine">Version 1.4.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
+      <p class="fine">Version 1.5.0. The installer checks the SHA-256 sum, puts <code>fffmpeg</code> and <code>fffprobe</code> in <code>~/.local/bin</code> and asks for no administrator rights.</p>
     </div>
   </div>
 </header>
@@ -310,7 +310,7 @@ footer p+p{margin-top:.8rem}
     <h2>What is on the reel.</h2>
     <div class="strip" id="strip">
       <div class="frame"><span class="n">01 containers</span><h3>Reads and writes the usual files</h3><p>MP4 and MOV, Matroska and WebM, MPEG-TS, MXF, AVI, FLV, Ogg, WAV, FLAC, MP3, image sequences, GIF, subtitles.</p></div>
-      <div class="frame"><span class="n">02 H.264</span><h3>Decoder and encoder written here</h3><p>The decoder gives ffmpeg's pictures bit for bit. The encoder, <code>libfffh264</code>, needs 3 to 32 % fewer bits than libx264 at the same preset, but on one motion graphics clip 9 % more by SSIM (12 % fewer by PSNR).</p></div>
+      <div class="frame"><span class="n">02 H.264</span><h3>Decoder and encoder written here</h3><p>The decoder gives ffmpeg's pictures bit for bit. The encoder, <code>libfffh264</code>, needs 3 to 32 % fewer bits than libx264 at the same preset. Six clips of titles, colour bars, gradients and rendered films: 18 % fewer with <code>medium</code>. Circular gradients that turn need more.</p></div>
       <div class="frame"><span class="n">03 H.265</span><h3>All 147 conformance streams</h3><p>4:0:0 to 4:4:4 with 8, 10 and 12 bits, and HEIC photos. Decoding only.</p></div>
       <div class="frame"><span class="n">04 older video</span><h3>MPEG-2, MPEG-4 part 2, FFV1</h3><p>Xvid and DivX files decode to the same pictures as ffmpeg. MPEG-2 and FFV1 go both ways.</p></div>
       <div class="frame"><span class="n">05 audio</span><h3>AAC, AC-3, FLAC, ALAC, Opus</h3><p>Plus E-AC-3, HE-AAC, WavPack, Vorbis, MP3 and PCM. Audio jobs run 2.4 to 3.0 times as fast as in ffmpeg.</p></div>
@@ -357,11 +357,13 @@ footer p+p{margin-top:.8rem}
       <li>H.265 decoding on some x86-64 processors.</li>
       <li>Xvid-style MPEG-4 decoding on x86-64.</li>
       <li><code>superfast</code> H.264 encoding on x86-64.</li>
+      <li>VP9 decoding: 0.6 to 1.05 times ffmpeg's elapsed time on all cores, 0.97 to 1.08 times with one thread.</li>
       <li>WebM with transparency, in size and quality.</li>
       <li>Jobs where both tools drive the same encoder.</li>
     </ul></div>
     <div class="col b rv"><h3>Behind</h3><ul>
-      <li>VP9 decoding: 1.4 to 2.3 times the processor time on three 1080p clips.</li>
+      <li>VP9 decoding on all cores takes up to 1.4 times the processor time.</li>
+      <li>H.264 encoding of circular gradients that turn, and of faint dithered backgrounds.</li>
       <li>Nearly lossless ProRes 4444: up to 0.6 dB less PSNR.</li>
       <li><code>ultrafast</code> H.264 on x86-64 takes 1.4 to 1.6 times as long as libx264, for about a third fewer bits.</li>
       <li>AAC encoding of castanets and drums.</li>
@@ -372,7 +374,7 @@ footer p+p{margin-top:.8rem}
       <li>A software H.265 encoder.</li>
       <li>An MPEG-4 part 2 encoder.</li>
       <li>WMV and WMA decoding.</li>
-      <li>About 1.5 % of 4609 checked command lines differ from ffmpeg.</li>
+      <li>About 1.5 % of 4612 checked command lines differ from ffmpeg.</li>
     </ul></div>
   </div>
   <p class="note">The complete list is in <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md">Known limitations</a>.</p>
@@ -386,9 +388,9 @@ footer p+p{margin-top:.8rem}
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/COMMAND-LINE.md"><b>Command line</b><span>Options, the native H.264 encoder and its measurements, streaming outputs.</span><i>COMMAND-LINE.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/PERFORMANCE.md"><b>Benchmarks</b><span>What was measured, the closest jobs, and results by processor.</span><i>PERFORMANCE.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/LIMITATIONS.md"><b>Known limitations</b><span>Everything known not to work or to differ from ffmpeg.</span><i>LIMITATIONS.md</i></a>
-    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/TESTING.md"><b>Testing</b><span>The test suite and the corpus of 4609 command lines compared with ffmpeg.</span><i>TESTING.md</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/TESTING.md"><b>Testing</b><span>The test suite and the corpus of 4612 command lines compared with ffmpeg.</span><i>TESTING.md</i></a>
     <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/CHANGELOG.md"><b>Changelog</b><span>What changed in each version.</span><i>CHANGELOG.md</i></a>
-    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.4.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
+    <a href="https://github.com/dogukanerguner/fffmpeg/releases/latest"><b>Download 1.5.0</b><span>Prebuilt binaries for macOS, Linux and Windows, with checksums.</span><i>releases</i></a>
   </div>
 </section>
 

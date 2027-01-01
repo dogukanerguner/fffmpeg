@@ -64,7 +64,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 **Missing**
 
 * No software H.265 encoder (macOS has the hardware one), no MPEG-4 part 2 encoder, no WMV or WMA decoder, and the rest of
-  [Known limitations](docs/LIMITATIONS.md). Roughly 1.5 % of the [command-line corpus](docs/TESTING.md#command-line-compatibility-corpus) differs from ffmpeg (4540 of 4609 rows pass).
+  [Known limitations](docs/LIMITATIONS.md). Roughly 1.5 % of the [command-line corpus](docs/TESTING.md#command-line-compatibility-corpus) differs from ffmpeg (4547 of 4612 rows pass).
 * Never tried: Low-Latency HLS in Safari and Apple's players, live ingest of YouTube, Twitch and Facebook (no account was used), real cameras,
   HTTP/2, multicast across routers or on Windows. SRTP exists for `srtp://`, not inside `rtsp://`.
 * After 0.8.0 no container image is pushed to a registry; `packaging/docker` builds it.
