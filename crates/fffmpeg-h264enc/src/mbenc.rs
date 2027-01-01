@@ -10,7 +10,7 @@ use crate::config::Params;
 use crate::state::*;
 use crate::syntax::{categories, write_mb_cabac, CabacMbState};
 use fffmpeg_h264::intra::{edge4, edge8};
-use fffmpeg_h264::tables::{BLK_XY, CHROMA422_DC_SCAN, ZIGZAG4, ZIGZAG8};
+use fffmpeg_h264::tables::{ALPHA, BETA, BLK_XY, CHROMA422_DC_SCAN, ZIGZAG4, ZIGZAG8};
 use std::sync::Mutex;
 
 pub const SLICE_P: u8 = 0;
@@ -369,8 +369,15 @@ pub struct MbEnc<'a> {
     pub(crate) rdoq: bool,
     /// Faint texture that no other picture predicts: noise.
     pub(crate) noise: bool,
+    /// Faint texture or none in a P or B picture, and not even dither.
+    pub(crate) soft: bool,
+    pub(crate) smooth: bool,
+    /// A macroblock that would be skipped but for small errors: only whole ones are worth a try.
+    pub(crate) light: bool,
     /// High contrast: hard edges, most often.
     pub(crate) edges: bool,
+    /// What [`Self::deblock_harm`] has found for the macroblock.
+    harm: Option<u32>,
     pub(crate) tmp: Al<[Px; 1024]>,
     /// The last column of a refresh: nothing may depend on the one to the right of it.
     last_fresh: bool,
@@ -410,7 +417,11 @@ impl<'a> MbEnc<'a> {
             lambda2: 1,
             rd: f.p.rd,
             noise: false,
+            soft: false,
+            smooth: false,
+            light: false,
             edges: false,
+            harm: None,
             rdoq: f.p.trellis > 1 || (f.p.trellis == 1 && f.p.rd_level < 2),
             tmp: Al([0; 1024]),
             last_fresh: false,
@@ -433,6 +444,57 @@ impl<'a> MbEnc<'a> {
             n_intra: 0,
             n_skip: 0,
         }
+    }
+
+    /// The squared error that the deblocking filter adds if the macroblock is intra coded. The filter
+    /// for the boundary of such a macroblock takes the third sample from the boundary for part of
+    /// what is smoothed if the first three are alike, whatever the fourth is: of a hard edge
+    /// just there an eighth or more of the contrast is lost. (Estimated from the source, at every fourth
+    /// sample of the boundary.)
+    pub(crate) fn deblock_harm(&mut self) -> u32 {
+        if let Some(h) = self.harm {
+            return h;
+        }
+        let (f, mb_w) = (self.f, self.f.st.g.mb_w);
+        let mut sum = 0;
+        let sides = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)];
+        for (dx, dy) in sides {
+            let (x, y) = (self.mbx as isize + dx, self.mby as isize + dy);
+            if !f.p.deblock || x < 0 || y < 0 || x >= mb_w as isize || y >= f.st.g.mb_h as isize {
+                continue;
+            }
+            let qp = (self.qp as i32 + f.qp_mb[y as usize * mb_w + x as usize] as i32 + 1) / 2 - QP_BD;
+            let alpha = (ALPHA[(qp + f.p.deblock_alpha * 2).clamp(0, 51) as usize] as i32) << MORE;
+            let beta = (BETA[(qp + f.p.deblock_beta * 2).clamp(0, 51) as usize] as i32) << MORE;
+            if alpha == 0 || beta == 0 {
+                continue;
+            }
+            let ss = self.ss as isize;
+            let (out, along) = (dx + dy * ss, if dx != 0 { ss } else { 1 });
+            // The sample next to the boundary on this side of it.
+            let first = if dx + dy > 0 { 15 * out } else { 0 };
+            for k in [2, 6, 10, 14] {
+                // SAFETY: four samples to either side of a boundary between macroblocks of the picture.
+                let at = |n: isize| unsafe { *self.src[0].offset(first + k * along + n * out) as i32 };
+                // (Hardly ever is there anything to see.)
+                if (at(-3) - at(-2)).abs().max((at(4) - at(3)).abs()) < 16 << MORE {
+                    continue;
+                }
+                // (`p`: outwards from the boundary, which is between 0 and 1.)
+                for (p0, step) in [(0, -1), (1, 1)] {
+                    let [p0, p1, p2, p3, q0] = [p0, p0 + step, p0 + 2 * step, p0 + 3 * step, p0 - step].map(at);
+                    let strong = (p0 - q0).abs() < (alpha >> 2) + (2 << MORE)
+                        && (p1 - p0).abs() < beta
+                        && (p2 - p0).abs() < beta;
+                    let e = (2 * (p3 - p2) + p1 + p0 + q0 - 3 * p2 + 4) >> 3;
+                    if strong && e.abs() >= 4 << MORE {
+                        sum += 4 * (e * e) as u32;
+                    }
+                }
+            }
+        }
+        self.harm = Some(sum);
+        sum
     }
 
     #[inline(always)]
@@ -647,10 +709,14 @@ impl<'a> MbEnc<'a> {
         self.noise = f.slice_type != SLICE_I
             && f.aq.is_some_and(|a| a[mbi] < -1.4)
             && f.look.is_some_and(|(inter, intra)| inter[mbi] as u32 * 100 > intra[mbi] as u32 * 88);
+        self.soft = f.slice_type != SLICE_I && f.aq.is_some_and(|a| a[mbi] < -1.4);
+        self.smooth = self.soft && f.aq.is_some_and(|a| crate::lookahead::smooth(a[mbi]) > 0.0);
         self.edges = f.slice_type == SLICE_I && f.aq.is_some_and(|a| a[mbi] > 0.5);
         if f.p.trellis_noise {
             self.rdoq = self.noise;
         }
+        self.harm = None;
+        self.light = false;
         let md = self.md();
         md.qp = self.qp;
         md.t8x8 = false;
@@ -704,7 +770,7 @@ impl<'a> MbEnc<'a> {
         let whole = self.f.slice_type != SLICE_I && (!p.i4_inter || p.quick_intra && c16 <= self.lambda * 300);
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
-            if self.f.bare > 0 {
+            if self.f.bare > 0 || self.light {
                 break;
             }
             if class == I8X8 {
@@ -795,7 +861,7 @@ impl<'a> MbEnc<'a> {
         let mut best = (I16X16, c16, first);
         for class in [I8X8, I4X4] {
             let has = if class == I8X8 { p.i8x8 && !self.last_fresh } else { p.i4x4 };
-            if !has || self.f.bare > 0 || only.is_some_and(|o| o != class) {
+            if !has || self.f.bare > 0 || self.light || only.is_some_and(|o| o != class) {
                 continue;
             }
             let kept = best.0 != I16X16;

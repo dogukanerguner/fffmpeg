@@ -201,6 +201,10 @@ pub struct Params {
     /// Without a residual the macroblock is skipped if its error is worth less than so many bits
     /// (0: whatever it is), ...
     pub skip_bits: u32,
+    /// ... and so many in a macroblock without texture, where errors show and add up, ...
+    pub soft_bits: u32,
+    /// Range of the search for these, if they are smooth (0: the usual search).
+    pub soft_range: i32,
     /// ... or if another vector for all of it does not lower the SATD by one part in so many (0:
     /// it is decided like any other macroblock).
     pub skip_gain: u32,
@@ -739,6 +743,12 @@ impl Params {
                 2 => 80,
                 _ => 40,
             },
+            soft_bits: match pi {
+                0..=2 => 80,
+                3 => 25,
+                _ => 10,
+            },
+            soft_range: if pi >= 4 { 32 } else { 0 },
             skip_gain: 32,
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],

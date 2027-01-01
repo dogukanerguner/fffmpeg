@@ -417,6 +417,9 @@ pub struct H264Encoder {
 /// Weight of the QP the reference pictures' macroblocks ended up with, against the one
 /// rate control gave them, in the QP of a B picture (measured).
 const B_FOLLOWS: f64 = 0.3;
+/// How much coarser smooth macroblocks of B pictures are, which hardly anything is predicted from
+/// (measured).
+const SMOOTH_B: f32 = 2.0;
 
 /// Weight of the list 1 prediction in implicit weighted bi-prediction, in 64ths
 /// (clause 8.4.2.3.1).
@@ -1195,7 +1198,8 @@ impl H264Encoder {
         for (i, out) in job.qp_mb.iter_mut().enumerate() {
             let mut q = job.base_qp as f32;
             if let Some(a) = aq {
-                q += a[i] * self.p.aq_strength;
+                let b = if job.slice_type == SLICE_B { lookahead::smooth(a[i]) * SMOOTH_B } else { 0.0 };
+                q += (lookahead::applied(a[i]) + b) * self.p.aq_strength;
             }
             if let Some(t) = &job.tree {
                 q += t[i];
@@ -1818,6 +1822,47 @@ mod tests {
         (out, meta)
     }
 
+    /// The last picture of `n` with the luma samples `f(x, y, picture)`, source and reconstruction.
+    fn last_luma(n: usize, f: impl Fn(usize, usize, usize) -> usize, crf: &str) -> Vec<[i32; 2]> {
+        let (w, h) = (160, 96);
+        let source = |n: usize| {
+            let luma = (0..w * h).map(|i| (f(i % w, i / w, n) as Px) << MORE);
+            let data: Vec<u8> = luma.chain((0..w * h / 2).map(|_| MID)).flat_map(|v| v.to_le_bytes()).collect();
+            let mut v = VideoFrame::from_packed_bytes(FORMAT, w, h, &data).unwrap();
+            (v.pts, v.time_base) = (Some(n as i64), Rational::new(1, 25));
+            (v, data)
+        };
+        let name = format!("fffh264-last-{DEPTH}-{}-{crf}-{}.yuv", std::process::id(), f(w - 1, 0, 0));
+        let path = std::env::temp_dir().join(name);
+        let opts = [("crf", crf), ("threads", "1"), ("dump_recon", path.to_str().unwrap())];
+        encode_pictures(w, h, (0..n).map(|i| source(i).0), &opts);
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (a, at) = (source(n - 1).1, data.len() / n * (n - 1));
+        let sample = |d: &[u8], i: usize| (0..BYTES).map(|k| (d[i * BYTES + k] as i32) << (8 * k)).sum::<i32>() >> MORE;
+        (0..w * h).map(|i| [sample(&a, i), sample(&data[at..], i)]).collect()
+    }
+
+    /// The deblocking filter takes a hard edge three samples in front of an intra macroblock's
+    /// boundary apart, and did so again with every picture that coded it anew.
+    #[test]
+    fn hard_edges_near_a_boundary_survive() {
+        for crf in ["20", "24"] {
+            let picture = last_luma(13, |x, _, _| if x < 77 { 16 } else { 235 }, crf);
+            let most = picture.iter().map(|[a, b]| (a - b).abs()).max().unwrap();
+            assert!(most <= 12, "crf {crf}: {most} levels off");
+        }
+    }
+
+    /// The errors of one level that a gradient leaves as it moves do not add up.
+    #[test]
+    fn a_moving_gradient_does_not_drift() {
+        let picture = last_luma(24, |x, y, n| 60 + (x + 2 * y + 2 * n) / 11, "24");
+        let sum: i32 = picture.iter().map(|[a, b]| (a - b) * (a - b)).sum();
+        let mse = sum as f64 / picture.len() as f64;
+        assert!(mse < 1.0, "{mse}");
+    }
+
     /// With `verify`, the encoder decodes its own packets with the native decoder and
     /// fails unless every picture equals its reconstruction.
     #[test]
@@ -2191,14 +2236,14 @@ mod tests {
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0xd241_3120_387f_7409),
-            (&[("preset", "superfast"), ("crf", "30")], 0x7809_0570_c1d7_4090),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x6963_232e_0d9b_449c),
+            (&[("preset", "superfast"), ("crf", "30")], 0x3fa8_5c83_b3e6_a519),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x47a0_b5a8_0b86_7f1c),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0xb008_804d_11cd_c014,
+                0xbc69_3faa_abb6_2d78,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x54b6_f028_03a0_e7b6),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe837_16b8_1896_3800),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3946_b8e4_0543_3dbd),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xc08f_23ca_de66_1d28),
         ];
         let got: Vec<u64> = cases
             .iter()
@@ -2211,11 +2256,11 @@ mod tests {
             .collect();
         let deep = [
             0x725f_a452_03c2_b1eb,
-            0xa52f_a7f4_a782_bf25,
-            0x375d_3c2b_0dde_12fb,
-            0xe453_b69e_a263_d0c0,
-            0xf269_db6b_d628_7fe2,
-            0xd5e6_a119_67f9_987d,
+            0x26b7_1707_ef81_cc23,
+            0x9bde_a015_2e3f_cdf4,
+            0xfec1_c530_4053_40c9,
+            0xf20f_ae26_b880_6eec,
+            0xf27f_0e80_86fe_3f9b,
         ];
         let want: Vec<u64> = if DEPTH == 8 { cases.iter().map(|c| c.1).collect() } else { deep.to_vec() };
         assert_eq!(got, want, "{got:#x?}");
