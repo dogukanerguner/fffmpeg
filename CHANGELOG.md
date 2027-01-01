@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **VP9 decoding is faster**: with several threads columns of tiles and pictures are decoded side by side, the coefficients included. Three 1080p streams of libvpx-vp9 take 0.37 to 0.59 times the elapsed time of 1.4.0 with all
+  cores of an Apple M5 and 0.48 to 0.70 times its processor time with one thread. Against ffmpeg that is 0.61 to 0.95 times the elapsed time and, with one thread, 0.97 to 1.08 times the processor time.
+  The pictures do not depend on the number of threads, nor do those of damaged files.
+- `-xerror` also stops at errors that a decoder reports with a later packet.
+
 ## 1.4.0 — 2027-01-01
 
 - **VP9 decoder** in Rust, written from the specification: profiles 0 to 3 (8, 10 and 12 bits, 4:2:0 to 4:4:4 and RGB), scaled references, tiles,

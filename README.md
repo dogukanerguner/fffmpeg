@@ -46,6 +46,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 **Level with ffmpeg** (within ±10 %, or depending on the processor)
 
+* VP9 decoding with one thread: 0.97–1.08 times ffmpeg's processor time. With all cores it takes 0.61–0.95 times the elapsed time, for up to 1.3 times the processor time (three 1080p clips, one at two bit rates, Apple M5).
 * H.265 decoding on some x86-64 processors: with one thread on Ice Lake Xeons, and 8-bit streams on an EPYC 7763.
 * MPEG-4 part 2 decoding of Xvid-style streams on x86-64 (1.03–1.15×; one EPYC 9V45 run gave 0.96× on all cores).
 * `libfffh264 -preset superfast` against libx264 on x86-64 (0.95–1.05 times its time).
@@ -53,7 +54,6 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 **Behind**
 
-* VP9 decoding: about 1.5 times ffmpeg's processor time (one 1080p clip, one thread, Apple M5).
 * `libfffh264 -preset ultrafast` on x86-64 takes 1.4–1.6 times as long as libx264 (for about a third fewer bits), and 1.0–1.1 times on AArch64.
 * With `-b:v` or `-maxrate` the native H.264 encoder codes one picture after the other; coding several at a time cost 0.1–0.4 dB there and was taken out.
 * The AAC encoder: transients (castanets, drums) are worse than ffmpeg's at equal bit rate, by a wide margin at low sample rates; below 22 kHz
