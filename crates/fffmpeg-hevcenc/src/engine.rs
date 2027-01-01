@@ -9,6 +9,7 @@ use crate::plan::{Done, Kind, Plan, Planner, View};
 use crate::search::Effort;
 use crate::steady::{self, steady};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -112,7 +113,9 @@ impl<P: Px> Engine<P> {
     }
 
     fn run(&mut self) {
-        let most = self.flow.as_ref().map_or(1, |f| f.threads() + 2);
+        // (an anchor can begin before all pictures of the group before it are done; large ones take memory)
+        let more = if self.stream.width * self.stream.height > 1920 * 1088 { 6 } else { 18 };
+        let most = self.flow.as_ref().map_or(1, |f| f.threads() + more);
         loop {
             while self.jobs.front().is_some_and(|j| j.0.finished()) {
                 self.retire();
@@ -132,11 +135,7 @@ impl<P: Px> Engine<P> {
         // (what is waiting here does not depend on threads: plans are made in the order of coding)
         let seen = self.waiting.get(&plan.display).expect("a picture that was pushed").clone();
         let near = (-steady::SIDE..=steady::SIDE).filter(|d| *d != 0 && plan.steady > 0.0);
-        let near: Vec<_> = near.filter_map(|d| Some((d, &**self.waiting.get(&(plan.display + d))?))).collect();
-        let src = match near.is_empty() {
-            true => seen.clone(),
-            false => Arc::new(steady(&seen, &near, plan.qp, plan.steady, self.cfg.stream.depth)),
-        };
+        let near: Vec<_> = near.filter_map(|d| Some((d, self.waiting.get(&(plan.display + d))?.clone()))).collect();
         self.started.insert(plan.display);
         while self.started.remove(&self.open) {
             self.waiting.remove(&(self.open - steady::SIDE));
@@ -162,12 +161,29 @@ impl<P: Px> Engine<P> {
         }
         let shop = self.shops.pop().unwrap_or_else(|| Workshop::new(&self.stream));
         let kept: Vec<i64> = slice.kept.iter().map(|k| k.0 as i64 + plan.base).collect();
-        let job = Job::new(self.stream.clone(), slice, plan, [src, seen], refs, shop, self.cfg.effort, self.cfg.tune);
+        let job = Job::new(self.stream.clone(), slice, plan, seen.clone(), refs, shop, self.cfg.effort, self.cfg.tune);
         self.kept.retain(|p| kept.contains(&p.display));
         if job.plan.reference {
             self.kept.push(job.out.clone());
         }
         let job = Arc::new(job);
+        let (qp, strength, depth) = (job.plan.qp, job.plan.steady, self.stream.depth);
+        let filter = move |seen: &Planes<P>, near: &[(i64, Arc<Planes<P>>)]| {
+            let near: Vec<_> = near.iter().map(|(d, p)| (*d, &**p)).collect();
+            Arc::new(steady(seen, &near, qp, strength, depth))
+        };
+        match &self.flow {
+            _ if near.is_empty() => job.provide(seen),
+            // (pictures before this one go on meanwhile, and others can begin)
+            Some(_) => {
+                let job = job.clone();
+                rayon::spawn(move || {
+                    let less = catch_unwind(AssertUnwindSafe(|| filter(&seen, &near)));
+                    job.provide(less.unwrap_or(seen));
+                });
+            }
+            None => job.provide(filter(&seen, &near)),
+        }
         match &self.flow {
             Some(f) => f.add(job.clone()),
             None => job.work(true, &|| ()),
