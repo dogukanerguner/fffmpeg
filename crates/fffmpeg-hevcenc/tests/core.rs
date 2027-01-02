@@ -77,6 +77,11 @@ fn encode<P: Px>(c: &Case) -> Coded<P> {
         lossless: false,
         deblock_offsets: (0, 0),
         sets: Vec::new(),
+        ids: [0; 3],
+        room: (0, 0),
+        least: (0, 0),
+        profile: None,
+        layers: (1, true),
         vui: Vui::default(),
     };
     let cfg = Config {

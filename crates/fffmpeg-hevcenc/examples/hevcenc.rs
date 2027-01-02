@@ -135,6 +135,11 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         lossless: false,
         deblock_offsets: (num("beta", 0.0) as i8, num("tc", 0.0) as i8),
         sets: Vec::new(),
+        ids: [0; 3],
+        room: (0, 0),
+        least: (0, 0),
+        profile: None,
+        layers: (1, true),
         vui: Vui { video_format: 5, timing: Some((fps_d, fps_n)), ..Vui::default() },
     };
     let mut plan = Fixed::new(num("qp", 30.0) as f32, num("group", 16.0) as i64, num("g", 250.0) as i64);

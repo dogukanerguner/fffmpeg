@@ -114,6 +114,16 @@ pub struct Stream {
     pub vui: Vui,
     /// Sets of reference pictures that slices will often have, see [`relative`]; at most 64.
     pub sets: Vec<Vec<(i32, bool)>>,
+    /// Numbers of the VPS (up to 15), the SPS (up to 15) and the PPS (up to 63).
+    pub ids: [u8; 3],
+    /// At least so many pictures are said to be kept, and to overtake others.
+    pub room: (usize, usize),
+    /// The coded size is at least this.
+    pub least: (usize, usize),
+    /// Profile, tier and level as another stream has them, which this one goes into.
+    pub profile: Option<[u8; 12]>,
+    /// How many temporal layers there may be (this stream only has the first one), and whether they are nested.
+    pub layers: (u8, bool),
 }
 
 pub const LOG2_POC: u32 = 8;
@@ -123,7 +133,8 @@ const INIT_QP: i32 = 26;
 impl Stream {
     /// The coded size: whole coding blocks of 8x8.
     pub fn coded(&self) -> (usize, usize) {
-        (self.width.next_multiple_of(8), self.height.next_multiple_of(8))
+        let (w, h) = self.least;
+        (self.width.max(w).next_multiple_of(8), self.height.max(h).next_multiple_of(8))
     }
 
     pub fn planes(&self) -> usize {
@@ -186,6 +197,9 @@ impl Stream {
 
     /// `profile_tier_level()`
     fn profile(&self, w: &mut BitWriter) {
+        if let Some(p) = self.profile {
+            return p.iter().for_each(|b| w.put(8, *b as u32));
+        }
         let (mut level, mut high) = self.fitting_level();
         if self.level != 0 {
             (level, high) = (self.level, self.high_tier && self.level >= 120);
@@ -222,9 +236,17 @@ impl Stream {
         w.put(8, level as u32);
     }
 
+    /// Nothing is said about single temporal layers, if there are several.
+    fn no_sub_layers(&self, w: &mut BitWriter) {
+        if self.layers.0 > 1 {
+            w.put(16, 0);
+        }
+    }
+
     /// Sizes of the picture buffer, the same in the VPS and the SPS.
     fn buffers(&self, w: &mut BitWriter) {
-        w.flag(true);
+        // (the same for all temporal layers)
+        w.flag(self.layers.0 == 1);
         w.ue(self.pictures as u32 - 1);
         w.ue(self.reorder as u32);
         w.ue(0);
@@ -232,14 +254,15 @@ impl Stream {
 
     fn vps(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        // id 0, base layer there and available, one layer, one temporal layer
-        w.put(4, 0);
+        // base layer there and available, one layer
+        w.put(4, self.ids[0] as u32);
         w.put(2, 0b11);
         w.put(6, 0);
-        w.put(3, 0);
-        w.flag(true);
+        w.put(3, self.layers.0 as u32 - 1);
+        w.flag(self.layers.1);
         w.put(16, 0xffff);
         self.profile(&mut w);
+        self.no_sub_layers(&mut w);
         self.buffers(&mut w);
         w.put(6, 0);
         w.ue(0);
@@ -257,11 +280,12 @@ impl Stream {
 
     fn sps(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.put(4, 0);
-        w.put(3, 0);
-        w.flag(true);
+        w.put(4, self.ids[0] as u32);
+        w.put(3, self.layers.0 as u32 - 1);
+        w.flag(self.layers.1);
         self.profile(&mut w);
-        w.ue(0);
+        self.no_sub_layers(&mut w);
+        w.ue(self.ids[1] as u32);
         w.ue(self.format as u32);
         if self.format == 3 {
             w.flag(false);
@@ -378,8 +402,8 @@ impl Stream {
 
     fn pps(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.ue(0);
-        w.ue(0);
+        w.ue(self.ids[2] as u32);
+        w.ue(self.ids[1] as u32);
         w.flag(false);
         w.flag(false);
         w.put(3, 0);
@@ -441,8 +465,8 @@ impl Stream {
         out.extend_from_slice(&[0xf0, 0, 0xfc, 0xfc | self.format]);
         let depth = 0xf8 | (self.depth - 8) as u8;
         out.extend_from_slice(&[depth, depth, 0, 0]);
-        // one temporal layer, which is nested; sizes in four bytes
-        out.extend_from_slice(&[0b0000_1111, 3]);
+        // temporal layers; sizes in four bytes
+        out.extend_from_slice(&[self.layers.0 << 3 | (self.layers.1 as u8) << 2 | 3, 3]);
         for (s, kind) in sets.iter().zip([nal::VPS, nal::SPS, nal::PPS]) {
             out.extend_from_slice(&[0x80 | kind, 0, 1]);
             out.extend_from_slice(&(s.len() as u16).to_be_bytes());
@@ -535,7 +559,7 @@ impl Slice {
             // (pictures that were to be shown still are)
             w.flag(false);
         }
-        w.ue(0);
+        w.ue(s.ids[2] as u32);
         w.ue(match self.kind {
             SliceType::B => 0,
             SliceType::P => 1,
@@ -721,10 +745,10 @@ pub mod sei {
 
     /// The time from when a buffer begins to fill until its first picture is taken out, and what is missing
     /// to a full one, in units of 90 kHz.
-    pub fn buffering(delays: [u32; 2]) -> Vec<u8> {
+    pub fn buffering(sps: u8, delays: [u32; 2]) -> Vec<u8> {
         let mut w = BitWriter::new();
-        // parameter set 0, no other delays, nothing was cut out
-        w.ue(0);
+        // no other delays, nothing was cut out
+        w.ue(sps as u32);
         w.put(2, 0);
         w.put(Hrd::REMOVAL, 0);
         for d in delays {

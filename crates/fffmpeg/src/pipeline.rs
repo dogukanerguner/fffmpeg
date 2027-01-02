@@ -1353,7 +1353,8 @@ fn build_plan(
                 }
                 // `-c:v smart`: a copy in which the pictures at the cut points are coded anew
                 (MediaType::Video, Some("smart")) => {
-                    if !matches!(source, Source::Stream { .. }) || src_codec != Some(CodecId::H264) {
+                    let codec = src_codec.filter(|c| crate::smart::cuts(*c));
+                    let Some(codec) = codec.filter(|_| matches!(source, Source::Stream { .. })) else {
                         let c = ctx(&format!("vost#{oi}:{}", ident.index));
                         let what = match src_codec {
                             Some(id) => format!("this stream is {}", id.name()),
@@ -1361,14 +1362,14 @@ fn build_plan(
                         };
                         say(
                             format!(
-                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points \
-                                 anew; {what}. Use an encoder or -c:v copy."
+                                "{c} -c:v smart copies an H.264 or H.265 stream and codes only the pictures at the \
+                                 cut points anew; {what}. Use an encoder or -c:v copy."
                             ),
                             false,
                         );
                         return Err(Error::arg(""));
-                    }
-                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: CodecId::H264, sub_from: None })
+                    };
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: codec, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
                     let enc = reg.encoder_by_name(name).filter(|e| e.media_type() == media).ok_or_else(|| {
@@ -5669,9 +5670,7 @@ fn smart_cuts(
                 }
                 None => {
                     let window = crate::smart::Window::new(inp.seeking, inp.cut_us, inp.end_us, o.ss_us, o.end_us);
-                    let mut cut = crate::smart::SmartCut::new(&src.params, src.time_base, options, window, label)?;
-                    cut.set_filter(filter);
-                    crate::smart::Smart::Cut(Box::new(cut))
+                    crate::smart::Smart::cut(&src.params, src.time_base, options, window, label, filter)?
                 }
             };
             cuts.insert((o.index, si), cut);
@@ -6604,6 +6603,13 @@ fn run_plan(
             shared.video_copy.store(v.encoder.is_none(), Ordering::Relaxed);
         }
     }
+    let smart_files: Vec<String> = outputs
+        .iter()
+        .filter(|o| {
+            o.streams.iter().any(|st| st.media == MediaType::Video && o.fo.get_for("c", st.ident) == Some("smart"))
+        })
+        .map(|o| crate::segmux::strip_file_url(&o.url).to_string())
+        .collect();
     let first_output: Option<(String, &'static str)> = outputs.first().map(|o| (o.url.clone(), o.format.name));
 
     // True when every output asks for at most a few frames (`-frames:v 1` and friends).
@@ -6908,6 +6914,17 @@ fn run_plan(
     if failed {
         let msg = shared.error.lock().unwrap().clone().unwrap_or_else(|| "unknown error".into());
         let code = shared.exit_code.load(Ordering::SeqCst);
+        // What `-c:v smart` cannot cut may show only after the header is written: nobody can use that file.
+        if msg.contains(" -c:v smart: ") {
+            let begun = std::time::SystemTime::now().checked_sub(elapsed);
+            for path in &smart_files {
+                // (only what this run has written)
+                let ours = |m: std::fs::Metadata| m.is_file() && m.modified().ok() >= begun;
+                if std::fs::metadata(path).is_ok_and(ours) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         shared.give_up(crate::fail::Failure {
             code: if code == 0 { 1 } else { code },
             // (a muxer that refuses its streams has said it all, as in ffmpeg)

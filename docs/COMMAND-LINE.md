@@ -394,9 +394,9 @@ Sockets have only been run on macOS so far.
 fffmpeg -ss 1:23.4 -to 4:56.7 -i in.mp4 -c:v smart -c:a copy out.mp4
 ```
 
-An H.264 stream can only be copied from a keyframe on, so `-c copy` starts too early and an exact cut has
+An H.264 or H.265 stream can only be copied from a keyframe on, so `-c copy` starts too early and an exact cut has
 to encode the whole part. `-c:v smart` is as exact as an encode but copies every group of pictures it can. It decodes and encodes,
-with `libfffh264`, only the pictures between the start and the next keyframe, and the last few where a B picture in front
+with `libfffh264` or `libfffh265`, only the pictures between the start and the next keyframe, and the last few where a B picture in front
 of the end needs one behind it. ffmpeg has no counterpart.
 
 * The pictures are those of `ffmpeg -ss … -to … -i in -c:v libx264`. Their times are the source's, to about a millisecond; ffmpeg moves the first
@@ -428,6 +428,18 @@ of the end needs one behind it. ffmpeg has no counterpart.
   our own decoder, and those in 8-bit 4:2:0 also with ffmpeg's VideoToolbox decoder and with AVFoundation, which QuickTime Player uses. Browsers, televisions and set-top players have not been tried.
 * Input: H.264 in progressive frames, 8 or 10 bits, 4:2:0, 4:2:2 or 4:4:4, from MP4, MOV, Matroska, FLV or MPEG-TS. Output: MP4, MOV,
   Matroska, MPEG-TS and FLV were checked over all test streams; HLS, DASH, segments, AVI, NUT and raw H.264 with one stream each.
+* **H.265** works the same way, with the same options. What is different:
+  * `-crf` is 15 and `-preset` `superfast` unless given. In cuts of four 1080p and 720p camera clips (x265 `medium`, CRF 23; 45 to 54 new pictures each) the worst
+    new picture had 41.2 to 51.4 dB PSNR and the mean was 42.3 to 53.4 dB. `faster` gives about 0.5 dB more for 5 to 16 % more bytes.
+  * Open groups of pictures, which x265 makes by default, are copied too. Only the pictures shown just in front of the first copied keyframe are coded anew, if
+    what they refer to is not copied. Such a keyframe then says in its header that nothing in front of it is needed (BLA in place of CRA); this is the only change to copied pictures.
+  * Profile, level, picture buffer, size of the coding tree blocks, colours, mastering display and MaxCLL of the new pictures are the source's. Closed captions, HDR10+ and the
+    metadata of Dolby Vision (profiles with one layer) go along with the picture they belong to and are not computed anew. Dolby Vision with a second layer is refused.
+  * The track keeps the source's tag. Both kinds of parameter sets are in the description of the track, and also in the stream where the encoder changes. For Apple's players the tag has to be `hvc1`:
+    `-tag:v hvc1` if the source has `hev1`.
+  * Checked with ffmpeg's software decoder, our decoder and VideoToolbox's hardware decoder. Browsers, televisions and set-top players have not been tried.
+  * In MP4 and MOV the boxes with HDR10 and Dolby Vision data (`mdcv`, `clli`, `dvcC`, `dvvC`) are not written, as with `-c copy`; what is in the stream itself stays.
+  * Input and output: MP4, MOV, Matroska and MPEG-TS; 4:0:0 to 4:4:4, 8 to 12 bits, progressive.
 * Sound is a stream of its own: `-c:a copy` cuts at the audio packet, as in ffmpeg.
 * Streams that cannot be copied are encoded as a whole, with a message; see [Known limitations](LIMITATIONS.md).
 
@@ -440,6 +452,7 @@ fffmpeg -f concat -i list.txt -c:v smart -c:a copy out.mp4
 
 * The files may come from different encoders. Where their parameter sets have the same numbers, those of the later files get new ones,
   in the sets and in the headers of the copied slices; the coded pictures stay as they are.
+* H.265 files with different sizes of coding tree blocks are joined with a warning: Apple's hardware decoders do not take such a stream.
 * All files need the same picture size, sample format and depth, and at least the streams of the first. Otherwise the command ends with a message that names the
   file, before anything is written. Different colour descriptions or pixel shapes give a warning.
 * A copied audio packet belongs to the entry that its middle lies in.
@@ -452,7 +465,7 @@ fffmpeg -i in.mp4 -c:v smart -vf "movie=logo.png[l];[in][l]overlay=20:20:enable=
 fffmpeg -i in.mp4 -c:v smart -vf "fade=in:st=0:d=1,fade=out:st=58:d=2" -c:a copy out.mp4
 ```
 
-* Coded anew are the pictures from the first changed one to the next IDR picture, for they are predicted from each other. With keyframes 5 s apart, a
+* Coded anew are the pictures from the first changed one to the next IDR picture (H.265: the next keyframe), for they are predicted from each other. With keyframes 5 s apart, a
   logo for 2 s may mean 5 s of new pictures. For long ranges an encoder gives a smaller file.
 * The filters have to make one picture of one picture and know nothing of the others: `drawtext`, `drawbox`, `overlay`, `fade`, `eq`, `hue`, `negate`, `curves`, `delogo`,
   blurs and similar ones. Filters that are always on, that look at several pictures (`tmix`), change the size or go by the picture number `n` are refused.
