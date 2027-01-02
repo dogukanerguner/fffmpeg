@@ -436,6 +436,12 @@ pub fn effort(preset: usize) -> Effort {
             5 => m.heavy,
             _ => f64::MAX,
         },
+        calm: match n {
+            2 => [0.02, 0.04],
+            3 => [0.015, 0.03],
+            4 => [0.03, 0.06],
+            _ => m.calm,
+        },
         means: if n < 3 { 0.0 } else { m.means },
         quarters_near: if slow { 1.5 } else { m.quarters_near },
         both_near: if slow { 1.3 } else { m.both_near },
