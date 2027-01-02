@@ -19,7 +19,7 @@ fffprobe -v error -show_format -show_streams -of json input.mp4
 
 ## Status — read this first
 
-FFFmpeg is **version 1.5**: a working transcoder with a broad feature set, not a
+FFFmpeg is **version 1.6**: a working transcoder with a broad feature set, not a
 drop-in replacement for every ffmpeg use case. FFmpeg is twenty-five years of work by
 hundreds of people; this project covers the common paths and says where it does not.
 Every figure below is measured with ffmpeg as the referee; the sections further down have the tables.

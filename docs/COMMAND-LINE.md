@@ -760,7 +760,7 @@ with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `
 #### H.265 encoding (`libfffh265`)
 
 FFFmpeg has its own H.265 encoder, written in Rust from the public specification (no C, no code of another encoder). It is
-the default for H.265 on all systems from the version after 1.5.0 on: `-c:v hevc` selects it as it selects libx265 in an ffmpeg that has that library, and files with the ending `.hevc`, `.h265` or `.265` get it without a name.
+the default for H.265 on all systems from 1.6.0 on: `-c:v hevc` selects it as it selects libx265 in an ffmpeg that has that library, and files with the ending `.hevc`, `.h265` or `.265` get it without a name.
 `-c:v libx265` selects it as well, with a line in the log that says so, and so does `-c:v h265`, a name that ffmpeg does not know. The hardware encoder of a Mac is used where it is named: `-c:v hevc_videotoolbox`.
 It takes the options of libx265:
 
@@ -774,7 +774,8 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Presets** `ultrafast` to `placebo`, **tunes** `psnr`, `ssim`, `grain`, `fastdecode`, `zerolatency`, `animation`. `-threads`; the stream does not depend on their number.
 * **Structure:** `-g`, `-keyint_min`, `-bf`, `-refs`, `-force_key_frames`, `-flags +cgop`; and from `-x265-params` what has a counterpart here, such as `ctu`, `qg-size`, `aq-strength`, `cutree`, `deblock`, `sao`, `master-display`, `max-cll`, `mcstf`.
   Noise is taken out of the pictures that others are predicted from, which libx265 does only with `mcstf=1`; `mcstf=0` and `-tune grain` switch it off.
-  This is for noise that is hardly seen. Stronger noise stays, and counts as texture: with noise of the strengths 2 to 20 added to two clips, pictures had 97 to 108 % of the fine detail that libx265 leaves at the same size.
+  This is for noise that is hardly seen. Stronger noise and film grain stay. With both kinds added to two clips, pictures had as much fine detail as with libx265 at the same size (97 to 101 % on average), at equal quality in
+  17 % fewer bits by PSNR, 9 % by SSIM and 23 % by VMAF at `medium`, and 17, 19 and 7 % at `superfast`. **At `slow` libx265 is better on such material**: 11 % more bits by SSIM and 8 % by VMAF, and files 1.2 to 1.9 times as large at the same CRF. `-tune grain` keeps more of it.
 * **Formats:** 4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits (`yuv420p`, `yuv422p10le`, `gray12le` ...), up to 8192x4320.
 * **Lossless:** `-x265-params lossless=1`. The first 12 pictures of three clips (two from cameras, motion graphics) took 1 to 3.5 % fewer bytes than with libx265 (`medium`).
 * **Messages:** `-x265-params hash=1` (MD5; 2 CRC, 3 checksum) lets decoders check every picture, `hrd=1` with `-maxrate` and `-bufsize` describes the buffer and when pictures leave it,

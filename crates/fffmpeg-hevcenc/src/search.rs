@@ -46,8 +46,9 @@ impl<P: Px> Default for Buf<P> {
 
 /// The calmest quarter of a texture is at least so busy against the rest: none, and all of it.
 const TEXTURE: [f32; 2] = [0.25, 0.5];
-/// How much more than other texture noise counts in pictures that are full of it.
-const NOISY: f32 = 3.0;
+/// How much noise counts in pictures that are full of it, against other texture. With a half as much of it stays
+/// as libx265 leaves at the same size (film grain and white noise, `medium`); with 3 that cost 20 % and more.
+const NOISY: f32 = 0.5;
 /// Variance that a smooth area may have: as one all the way, and at all.
 const SMOOTH: [f32; 2] = [1.5, 3.0];
 

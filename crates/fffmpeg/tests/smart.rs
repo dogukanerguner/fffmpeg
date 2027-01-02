@@ -876,7 +876,10 @@ fn h265_lists_and_filters() {
     std::fs::write(&list, [entry(&a, 1.0, 2.4), entry(&b, 0.96, 2.0), entry(&a, 2.88, 4.0)].concat()).unwrap();
     for out in ["l.mp4", "l.mkv", "l.ts"] {
         let out = d.path(out);
-        ok(FFFMPEG, &["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list, "-c:v", "smart", &out]);
+        ok(
+            FFFMPEG,
+            &["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list, "-c:v", "smart", "-c:a", "copy", &out],
+        );
         let got = pictures(&out);
         let of = |f: &str, from: usize, to: usize| pictures(f)[from..to].to_vec();
         let want = [of(&a, 25, 60), of(&b, 24, 50), of(&a, 72, 100)].concat();

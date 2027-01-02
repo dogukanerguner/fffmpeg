@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — 2027-01-02
 
 - **H.265 encoder** `libfffh265` in Rust, written from the specification: `-c:v libx265` or `hevc` with its presets, `-crf`, `-qp`, `-b:v`, `-maxrate`, two passes and most of `-x265-params`;
   4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits, lossless coding. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265).
