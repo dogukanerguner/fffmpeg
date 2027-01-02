@@ -166,6 +166,10 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
     real("tree", &mut params.tree_strength);
     real("mid", &mut params.mid_cost);
     real("join", &mut params.join_cost);
+    real("flat", &mut params.flat_qp);
+    if num("calmqp", 1.0) == 0.0 {
+        params.calm_qp = None;
+    }
     let mut list = params.layer_qp.map(|v| v as f64);
     set("lqp", &mut list);
     params.layer_qp = list.map(|v| v as f32);
