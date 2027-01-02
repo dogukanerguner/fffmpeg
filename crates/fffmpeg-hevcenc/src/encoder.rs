@@ -231,7 +231,7 @@ fn load<P: Px>(p: &Plane, width: usize, height: usize, to: &mut Vec<P>, depth: u
         if P::EIGHT {
             to.extend(row[..n].iter().map(|v| P::new(*v as i32)));
         } else {
-            to.extend(row[..n].chunks_exact(2).map(|b| P::new((u16::from_le_bytes([b[0], b[1]]) as i32).min(most))));
+            to.extend(row[..n].as_chunks().0.iter().map(|b| P::new((u16::from_le_bytes(*b) as i32).min(most))));
         }
     }
     Ok(())

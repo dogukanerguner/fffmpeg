@@ -1110,7 +1110,7 @@ fn busy_any<P: Px>(rows: &[&[P; 16]; 16]) -> [i32; 16] {
         }
     }
     let mut busy = [0i32; 16];
-    for (i, busy) in busy.chunks_exact_mut(4).enumerate() {
+    for (i, busy) in busy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         // (four differences of two neighbours with 12 bits fit)
         let mut sum = [0i16; 16];
         for r in 0..4 {

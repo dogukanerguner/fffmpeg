@@ -352,7 +352,7 @@ fn threads_and_scrolling() {
     let page = |x: usize, y: usize| {
         let (cx, cy) = (x / 8, y / 12);
         let letter = (cx * 7919 + cy * 104729 + cx * cy * 31) % 64;
-        let ink = y % 12 < 9 && x % 8 < 6 && (letter * 2654435761 >> (x % 8 / 2 + y % 12 / 3 * 3)) & 1 == 1;
+        let ink = y % 12 < 9 && x % 8 < 6 && ((letter * 2654435761) >> (x % 8 / 2 + y % 12 / 3 * 3)) & 1 == 1;
         if ink && cy % 5 != 4 {
             30u8
         } else {
