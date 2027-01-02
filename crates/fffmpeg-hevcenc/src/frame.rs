@@ -380,6 +380,8 @@ impl<P: Px> Job<P> {
             };
             (0..self.refs[l].len()).map(of).collect::<Vec<_>>()
         });
+        // (noise is hard to keep: bits are saved by asking for a little less of it, unless it is to stay)
+        let less = if self.tune.noise == Tune::default().noise { 1.0 - 0.25 * plan.noise } else { 1.0 };
         Shot {
             t: self.tools,
             format: stream.format,
@@ -405,7 +407,7 @@ impl<P: Px> Job<P> {
             drawn: self.out.drawn.as_ref().map_or(0.0, |d| d.1),
             noisy: self.noisy(),
             means: if self.kind() < 2 && self.tune.psy[0] > 0.0 { self.effort.means } else { 0.0 },
-            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
+            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()] * less),
         }
     }
 

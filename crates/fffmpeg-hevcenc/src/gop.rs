@@ -48,6 +48,8 @@ pub struct Placed {
     pub cost: u64,
     /// Of the first picture of a scene: what its pictures will cost.
     pub scene: Option<u64>,
+    /// See [`Est::noise`], of this picture or the ones around it.
+    pub noise: f32,
     /// The pictures after this one that are known, with the number of pictures from the last of them to the
     /// next key picture. Only if rate control wants it.
     pub ahead: Option<(Vec<Expected>, usize)>,
@@ -325,6 +327,13 @@ impl Decider {
             first.into_iter().chain(places[1..].iter().map(|p| (p.at, p.left, Some(p.right)))).collect();
         self.prepare(&wanted);
 
+        let noise = {
+            // (the picture after it says it for one that begins a scene)
+            let known = (0..self.queue.len().min(n + 1)).filter(|k| !self.queue[*k].key && !self.cut(*k));
+            let of = known.filter_map(|k| self.queue[k].next.as_ref().map(|e| e.noise));
+            let (sum, count) = of.fold((0.0, 0), |(s, c), e| (s + e, c + 1));
+            sum / count.max(1) as f32
+        };
         let depth = depth_of(n);
         let mut out = Vec::new();
         for (i, (p, tree)) in places.iter().zip(trees).enumerate() {
@@ -354,6 +363,7 @@ impl Decider {
                 est,
                 tree,
                 scene: scene.filter(|_| i == 0),
+                noise,
                 ahead: None,
                 small,
             });

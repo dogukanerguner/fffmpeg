@@ -42,6 +42,8 @@ pub struct Params {
     pub layer_qp: [f32; 4],
     /// Moves CRF so that it means what it does with x265.
     pub crf_offset: f32,
+    /// The same for pictures full of noise.
+    pub noise_offset: f32,
 
     /// Fills up what a constant rate leaves unused.
     pub filler: bool,
@@ -117,6 +119,7 @@ impl Params {
             intra_qp: -2.9,
             layer_qp: [1.5, 2.5, 3.5, 4.5],
             crf_offset: 3.0,
+            noise_offset: 3.6,
             filler: false,
             under_way: 0,
             aq: true,
@@ -158,6 +161,7 @@ impl Params {
             adapt: n > 0,
             // (at the same CRF the presets of x265 are not equally good; the last three are not compared)
             crf_offset: [8.5, 5.8, 4.9, 5.2, 4.5, 4.6, 3.0, 3.0, 3.0, 3.0][n],
+            noise_offset: [5.2, 4.6, 4.0, 3.9, 3.7, 3.5, 3.6, 3.6, 3.6, 3.6][n],
             refs: [1, 2, 2, 3, 3, 4, 4, 4, 4, 5][n],
             b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [3, 3], [3, 3], [3, 3], [3, 3], [4, 3]][n],
             flat_qp: if n < 3 { 1.0 } else { 2.0 },
