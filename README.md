@@ -28,8 +28,8 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 * Speed, in the [benchmark tables](docs/PERFORMANCE.md) of three machines: at least 10 % faster in 85 of 88 jobs on Linux x86-64 and in
   88 of 88 on Linux AArch64 (ffmpeg 8.0.1), in 85 of 93 on an Apple M5 (ffmpeg 8.1.2). Audio jobs are 2.4–3.0× as fast, remuxing 2.5–3.9×.
-* Exact cuts of H.264 without encoding everything: [`-c:v smart`](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart) copies what it can and codes only
-  the pictures at the ends anew (these are not lossless). One minute out of a ten-minute 1080p file took 0.30 s; ffmpeg took 25.2 s with libx264 `medium`,
+* Exact cuts of H.264 and H.265 without encoding everything: [`-c:v smart`](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart) copies what it can and codes only
+  the pictures at the ends anew (these are not lossless). One minute out of a ten-minute 1080p file took 0.30 s (H.264); ffmpeg took 25.2 s with libx264 `medium`,
   3.4 s with `ultrafast` and 6.0 s with Apple's hardware encoder (Apple M5). The same option joins parts of files and applies filters to a few seconds, a logo or
   a fade, without encoding the rest: 11 and 15 times as fast as ffmpeg with `medium` in the [one example measured of each](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart), 1.3 times with `ultrafast`, whose files are 2.5 times as large.
 * Decoders written here give ffmpeg's pictures bit for bit: H.264, H.265 (all 147 conformance streams), MPEG-2, MPEG-4 part 2,
@@ -104,7 +104,7 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 
 ### Things ffmpeg does not have
 
-* **`-c:v smart`** — exact cuts, joins and filters on a few seconds of H.264 that copy every picture
+* **`-c:v smart`** — exact cuts, joins and filters on a few seconds of H.264 and H.265 that copy every picture
   they can and encode only those that change ([how it works](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart)).
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
   transcoded to, without creating any file.

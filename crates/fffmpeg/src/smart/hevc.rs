@@ -31,8 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
 pub const DEFAULT_CRF: &str = "15";
-/// Their preset. `faster` takes 20 % more time and up to twice as much for 0.5 dB and 6 % more bytes,
-/// which a lower `-crf` gives as well.
+/// Their preset. `faster` gives 0.5 dB more for 5 to 16 % more bytes, which a lower `-crf` does as well.
 pub const DEFAULT_PRESET: &str = "superfast";
 
 const RASL_N: u8 = 8;

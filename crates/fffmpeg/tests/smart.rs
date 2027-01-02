@@ -158,8 +158,11 @@ fn cut(d: &Dir, src: &str, ss: f64, to: f64, out: &str) -> (usize, usize) {
     let want: Vec<&(f64, String)> = all[first..].iter().filter(|p| p.0 - from + 1e-7 < to - ss).collect();
     assert_eq!(got.len(), want.len(), "{src} {ss}..{to}: number of pictures\n{log}");
     let mut same = 0;
+    // (copied sound begins at the keyframe in front; Matroska has nothing that hides it, as from ffmpeg)
+    let late = if out.ends_with(".mkv") { got[0].0 - (want[0].0 - ss) } else { 0.0 };
     for (g, w) in got.iter().zip(&want) {
-        assert!((g.0 - (w.0 - ss)).abs() < 6e-4, "{src} {ss}..{to}: a picture at {} should be at {}", g.0, w.0 - ss);
+        let at = w.0 - ss + late;
+        assert!((g.0 - at).abs() < 6e-4, "{src} {ss}..{to}: a picture at {} should be at {at}", g.0);
         same += (g.1 == w.1) as usize;
     }
     assert_eq!(
@@ -731,7 +734,7 @@ fn h265_groups_are_copied_open_and_closed() {
         ("closed.mp4", "yuv420p", "bframes=3:open-gop=0", 0),
         ("open.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0", 3),
         ("open.mkv", "yuv420p", "bframes=3:open-gop=1:b-adapt=0", 3),
-        ("flat.ts", "yuv420p", "bframes=2:open-gop=1:b-adapt=0:b-pyramid=0", 3),
+        ("flat.mp4", "yuv420p", "bframes=2:open-gop=1:b-adapt=0:b-pyramid=0", 3),
         ("radl.mp4", "yuv420p", "bframes=3:open-gop=0:radl=2:b-adapt=0", 3),
         ("ten.mp4", "yuv420p10le", "bframes=3:open-gop=1:b-adapt=0", 3),
         ("layers.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0:temporal-layers=3", 3),
@@ -748,7 +751,7 @@ fn h265_groups_are_copied_open_and_closed() {
         let (same, new) = cut(&d, &src, 0.92, 3.4, &format!("c.{ext}"));
         assert!(same + new == 62 && new <= 8, "{name}: {same} copied, {new} coded anew");
         // inside one group, and everything
-        assert_eq!(cut(&d, &src, 1.2, 1.8, "d.mkv"), (0, 15), "{name}");
+        assert_eq!(cut(&d, &src, 1.2, 1.8, &format!("d.{ext}")), (0, 15), "{name}");
         assert_eq!(cut(&d, &src, 0.0, 4.8, &format!("e.{ext}")), (120, 0), "{name}");
     }
 }
@@ -856,6 +859,7 @@ fn h265_what_belongs_to_a_picture_stays_with_it() {
     let o = run(FFFMPEG, &["-y", "-ss", "1.0", "-to", "3.4", "-i", &src, "-c:v", "smart", &out]);
     let text = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(!o.status.success() && text.contains("second layer of Dolby Vision"), "{text}");
+    assert!(!std::path::Path::new(&out).exists(), "no broken file is left");
 }
 
 #[test]

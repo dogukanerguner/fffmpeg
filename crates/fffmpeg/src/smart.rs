@@ -1,4 +1,4 @@
-//! `-c:v smart`: a frame-accurate cut of an H.264 stream that copies what it can.
+//! `-c:v smart`: a frame-accurate cut of an H.264 stream (H.265: see `hevc`) that copies what it can.
 //!
 //! A cut at an arbitrary picture cannot be a plain copy: the pictures behind the cut point
 //! are predicted from pictures in front of it. The usual answer is to decode and encode the

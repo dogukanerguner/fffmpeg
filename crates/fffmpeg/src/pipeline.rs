@@ -6603,6 +6603,13 @@ fn run_plan(
             shared.video_copy.store(v.encoder.is_none(), Ordering::Relaxed);
         }
     }
+    let smart_files: Vec<String> = outputs
+        .iter()
+        .filter(|o| {
+            o.streams.iter().any(|st| st.media == MediaType::Video && o.fo.get_for("c", st.ident) == Some("smart"))
+        })
+        .map(|o| crate::segmux::strip_file_url(&o.url).to_string())
+        .collect();
     let first_output: Option<(String, &'static str)> = outputs.first().map(|o| (o.url.clone(), o.format.name));
 
     // True when every output asks for at most a few frames (`-frames:v 1` and friends).
@@ -6907,6 +6914,17 @@ fn run_plan(
     if failed {
         let msg = shared.error.lock().unwrap().clone().unwrap_or_else(|| "unknown error".into());
         let code = shared.exit_code.load(Ordering::SeqCst);
+        // What `-c:v smart` cannot cut may show only after the header is written: nobody can use that file.
+        if msg.contains(" -c:v smart: ") {
+            let begun = std::time::SystemTime::now().checked_sub(elapsed);
+            for path in &smart_files {
+                // (only what this run has written)
+                let ours = |m: std::fs::Metadata| m.is_file() && m.modified().ok() >= begun;
+                if std::fs::metadata(path).is_ok_and(ours) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         shared.give_up(crate::fail::Failure {
             code: if code == 0 { 1 } else { code },
             // (a muxer that refuses its streams has said it all, as in ffmpeg)
