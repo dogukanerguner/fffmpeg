@@ -63,7 +63,7 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 
 **Missing**
 
-* No software H.265 encoder in the default build (one written here is behind the feature `hevcenc`; macOS has the hardware one), no MPEG-4 part 2 encoder, no WMV or WMA decoder, and the rest of
+* No MPEG-4 part 2 encoder, no WMV or WMA decoder, and the rest of
   [Known limitations](docs/LIMITATIONS.md). Roughly 1.5 % of the [command-line corpus](docs/TESTING.md#command-line-compatibility-corpus) differs from ffmpeg (4547 of 4612 rows pass).
 * Never tried: Low-Latency HLS in Safari and Apple's players, live ingest of YouTube, Twitch and Facebook (no account was used), real cameras,
   HTTP/2, multicast across routers or on Windows. SRTP exists for `srtp://`, not inside `rtsp://`.
@@ -93,7 +93,7 @@ From source: `cargo build --release` (needs a C/C++ compiler, and nasm on x86-64
 
 * **Containers:** MP4 / MOV, Matroska / WebM, MPEG-TS, HLS (with Low-Latency HLS), DASH, MXF, AVI, FLV, ASF, Ogg, WAV, FLAC, MP3,
   image sequences, GIF, subtitles, and more.
-* **Codecs written here in Rust:** H.264 (decoder and the encoder `libfffh264`), H.265 decoder, VP9 (decoder and the encoder `libfffvp9`),
+* **Codecs written here in Rust:** H.264 (decoder and the encoder `libfffh264`), H.265 (decoder and the encoder `libfffh265`), VP9 (decoder and the encoder `libfffvp9`),
   Apple ProRes, MPEG-2, MPEG-4 part 2 decoder, AAC, AC-3 / E-AC-3, FLAC, ALAC, WavPack, FFV1, JPEG, PNG and other pictures, PCM.
 * **Bridged:** AV1 (rav1d, rav1e, SVT-AV1), Opus, Vorbis, MP3, WebP, OpenH264, libx264 when installed, Apple's hardware codecs on macOS.
 * **More than 200 filters** in ffmpeg's syntax, with complex graphs and its expression language.

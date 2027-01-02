@@ -77,7 +77,7 @@ mimalloc = { version = "0.1", default-features = false }
 [features]
 default = ["native", "bridges", "hardware", "network", "asm"]
 # Everything implemented natively in this repository (pure Rust).
-native = ["pcm", "audio", "jpeg", "image", "mp4", "matroska", "formats", "mpegts", "vfilters", "vfx", "afilters", "aac", "ac3", "ffv1", "prores", "mpeg12", "h264", "h264enc", "hevc", "vp9", "vp9enc", "hls"]
+native = ["pcm", "audio", "jpeg", "image", "mp4", "matroska", "formats", "mpegts", "vfilters", "vfx", "afilters", "aac", "ac3", "ffv1", "prores", "mpeg12", "h264", "h264enc", "hevc", "hevcenc", "vp9", "vp9enc", "hls"]
 # Codecs bridged from the Rust ecosystem (some compile bundled C/C++).
 bridges = ["codecs-audio", "codecs-video", "svtav1", "x264"]
 # The x86-64 assembly of the AV1 codecs; needs nasm there, nothing elsewhere. Without it AV1
@@ -112,7 +112,7 @@ vp9 = ["dep:fffmpeg-vp9"]
 vp9enc = ["dep:fffmpeg-vp9enc"]
 # The native H.264 encoder (`libfffh264`).
 h264enc = ["dep:fffmpeg-h264enc"]
-# The native H.265 encoder (`libfffh265`); not in the default build yet.
+# The native H.265 encoder (`libfffh265`).
 hevcenc = ["dep:fffmpeg-hevcenc"]
 codecs-audio = ["dep:fffmpeg-codecs-audio"]
 codecs-video = ["dep:fffmpeg-codecs-video"]

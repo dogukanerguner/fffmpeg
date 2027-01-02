@@ -46,10 +46,10 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 |---|---|---|
 | macOS, Apple Silicon | macOS 11 or newer (run on 15 and 26 only) | SVT-AV1, libx264 |
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
-| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder |
-| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder |
-| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder |
+| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, and up to 1.5.0 no HEVC encoder |
+| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, and up to 1.5.0 no HEVC encoder |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, and up to 1.5.0 no HEVC encoder |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, and up to 1.5.0 no HEVC encoder |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
@@ -73,10 +73,9 @@ Two encoders are left out of the prebuilt binaries on every platform:
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
   lists the name as "accepted name, served by …". On macOS the hardware encoder
   (`-c:v h264_videotoolbox`) needs far less CPU time; releases up to 0.4.0 used it there when no encoder was named.
-* **HEVC encoding is Apple's hardware encoder, or nothing.** On macOS `-c:v libx265` and `-c:v hevc` run
-  `hevc_videotoolbox` with constant quality (`libx265` with a warning): 1.28 and 1.77 times the size of x265's default on
-  two test clips, at 0.5 dB less and 2.6 dB more. On Linux and Windows both names are an error (`Unknown encoder`): there is no HEVC
-  encoder in this project.
+* **HEVC encoding** is done by the encoder of this project, `libfffh265`, on all systems (`-c:v libx265` with a line in the log,
+  `-c:v hevc`); on macOS `-c:v hevc_videotoolbox` is Apple's hardware encoder. Releases up to 1.5.0 have only the hardware encoder,
+  which answers to all of these names there, and on Linux and Windows the names are an error (`Unknown encoder`).
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
@@ -112,7 +111,7 @@ Feature groups of the `fffmpeg` crate:
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by the native encoder (or libx264 when it is linked), HEVC is decoded by the native decoder, and there is no HEVC encoder.
+encoded by the native encoder (or libx264 when it is linked), and HEVC is decoded and encoded by the native codecs.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions

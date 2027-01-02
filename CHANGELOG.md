@@ -3,8 +3,9 @@
 ## Unreleased
 
 <<<<<<< HEAD
-- **H.265 encoder** `libfffh265` in Rust, written from the specification, for now only in builds with the Cargo feature `hevcenc`: `-c:v libx265` with its presets, `-crf`, `-qp`, `-b:v`, `-maxrate`, two passes and most of `-x265-params`;
-  4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits, lossless coding. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265-not-in-the-default-build).
+- **H.265 encoder** `libfffh265` in Rust, written from the specification: `-c:v libx265` or `hevc` with its presets, `-crf`, `-qp`, `-b:v`, `-maxrate`, two passes and most of `-x265-params`;
+  4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits, lossless coding. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265).
+- **macOS:** `-c:v hevc`, `h265` and `libx265` select this encoder and no longer the hardware, as `hevc` selects libx265 in ffmpeg. `-c:v hevc_videotoolbox` is the hardware as before: many times faster, and larger at the same quality.
 - `gradients` with three colours or more: `circular` and `spiral` go through all of them once around the point and back to the first, as in ffmpeg. They went to the last and back.
 =======
 - macOS: H.265 files **without colour** (`gray`, 8 and 10 bits) were decoded by the hardware into `yuv420p`: levels could be off, and the last row of odd heights was wrong. They go to our own decoder now, which gives ffmpeg's pictures.

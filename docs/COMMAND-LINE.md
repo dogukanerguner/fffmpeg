@@ -741,10 +741,12 @@ other, so that more threads help less than at a constant quality.
 Lossless files are between 4 % smaller and as large as libx264's at the same preset, on average of five clips (640x360 and 960x540, 4:2:0
 with 8 bits, `ultrafast` to `slow`); single clips are up to 4 % larger, and at `ultrafast` 6 %.
 
-#### H.265 encoding (`libfffh265`), not in the default build
+#### H.265 encoding (`libfffh265`)
 
-FFFmpeg has its own H.265 encoder, written in Rust from the public specification (no C, no code of another encoder). It is new and only in
-builds with `cargo build --release --features hevcenc`. There `-c:v libx265`, `-c:v hevc` and `-c:v h265` select it, with a line in the log that says so, and it takes the options of libx265:
+FFFmpeg has its own H.265 encoder, written in Rust from the public specification (no C, no code of another encoder). It is
+the default for H.265 on all systems from the version after 1.5.0 on: `-c:v hevc` selects it as it selects libx265 in an ffmpeg that has that library, and files with the ending `.hevc`, `.h265` or `.265` get it without a name.
+`-c:v libx265` selects it as well, with a line in the log that says so, and so does `-c:v h265`, a name that ffmpeg does not know. The hardware encoder of a Mac is used where it is named: `-c:v hevc_videotoolbox`.
+It takes the options of libx265:
 
 ```sh
 fffmpeg -i in.mov -c:v libx265 -preset medium -crf 26 -tag:v hvc1 -c:a aac out.mp4
