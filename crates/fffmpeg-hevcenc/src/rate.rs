@@ -71,6 +71,8 @@ pub struct Control {
     complexity: f64,
     costs: f64,
     count: f64,
+    /// Of the next picture, see [`Est::noise`](crate::look::Est::noise).
+    pub noise: f32,
     // mean bitrate
     bitrate: f64,
     started: bool,
@@ -84,6 +86,12 @@ pub struct Control {
     passes: Option<Second>,
     // buffer
     fill: f64,
+}
+
+/// What the offsets of layers are multiplied by in noise: it is coded anew in every picture, and a good
+/// reference saves little.
+pub fn closer(noise: f32) -> f32 {
+    1.0 - 0.5 * noise
 }
 
 impl Control {
@@ -110,6 +118,7 @@ impl Control {
             guess: GUESS,
             last_cost: [0; 6],
             last_qp: 26.0,
+            noise: 0.0,
             complexity: 1.0,
             costs: 0.0,
             count: 0.0,
@@ -140,7 +149,7 @@ impl Control {
         match class {
             0 => self.p.intra_qp as f64,
             1 => 0.0,
-            c => self.p.layer_qp[c - 2] as f64,
+            c => (self.p.layer_qp[c - 2] * closer(self.noise)) as f64,
         }
     }
 
@@ -171,7 +180,8 @@ impl Control {
         let base = match self.p.rate {
             Rate::Qp(q) => q as f64,
             Rate::Crf(crf) => {
-                let crf = crf as f64 + time + self.p.crf_offset as f64;
+                let (usual, noisy) = (self.p.crf_offset, self.p.noise_offset);
+                let crf = crf as f64 + time + (usual + (noisy - usual) * self.noise) as f64;
                 if self.p.tree {
                     crf
                 } else if class > 1 {

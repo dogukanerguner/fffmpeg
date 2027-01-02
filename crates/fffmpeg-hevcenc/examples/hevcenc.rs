@@ -125,7 +125,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         temporal_mvp: num("tmvp", 1.0) > 0.0,
         strong_smoothing: true,
         sign_hiding: num("sdh", 1.0) > 0.0,
-        transform_skip: effort.plain,
+        transform_skip: num("tskip", 1.0) > 0.0,
         weighted: look,
         adaptive_qp: look,
         qp_depth: if look { num("qg", 2.0) as u32 } else { 0 },

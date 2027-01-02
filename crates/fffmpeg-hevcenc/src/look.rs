@@ -390,6 +390,8 @@ pub struct Est {
     pub global: [i16; 2],
     /// The references are weighted.
     pub weighted: bool,
+    /// How much noise there is in every part of the picture, which no reference predicts: 0 to 1.
+    pub noise: f32,
     /// Towards the picture before: it does not look like that one, see [`differs`].
     pub other: bool,
 }
@@ -507,6 +509,20 @@ impl Search<'_> {
 /// Where a search begins: the vectors to list 0 of another estimate, times a factor by list.
 pub type Hint<'a> = (&'a Est, [i32; 2]);
 
+/// See [`Est::noise`]. Even where the picture is easiest to predict, much is left, and intra prediction is
+/// hardly worse there. (Water leaves much as well, but texture that is found again is in all of it.)
+fn noise_of(intra: &[u16], blocks: &[Found]) -> f32 {
+    let tenth = |mut v: Vec<u16>| {
+        let k = v.len() / 10;
+        *v.select_nth_unstable(k).1 as f32
+    };
+    let least = tenth(blocks.iter().map(|b| b.cost).collect());
+    if least <= 100.0 {
+        return 0.0;
+    }
+    ((least - 100.0) / 120.0).min(1.0) * ((least / tenth(intra.to_vec()) - 0.6) * 4.0).clamp(0.0, 1.0)
+}
+
 /// `cur` predicted from `r0`, and `r1` if any.
 fn estimate(cur: &Small, r0: &Plane, r1: Option<&Plane>, hint: Option<Hint>) -> Est {
     let (bw, n) = (cur.bw, cur.bw * cur.bh);
@@ -565,6 +581,7 @@ fn estimate(cur: &Small, r0: &Plane, r1: Option<&Plane>, hint: Option<Hint>) -> 
         }
     });
     Est {
+        noise: noise_of(&cur.intra, &blocks),
         cost: blocks.iter().map(|b| b.cost as u64).sum(),
         intra: blocks.iter().filter(|b| b.mode == 0).count() as f32 / n as f32,
         blocks,
@@ -671,7 +688,7 @@ fn global_motion(cur: &Small, r: &Plane, est: &Est) -> Option<[i16; 2]> {
 }
 
 /// Adds to `out`, by list, what a picture takes from its references: of each block its own worth and what
-/// others take from it (`taken`), as far as prediction explains it. `scaled`: the estimate is that from the
+/// others take from it (`taken`), as far as prediction explains it, and less where noise hides it. `scaled`: the estimate is that from the
 /// picture before, and stands in for one from references this many times as far away.
 pub fn propagate(
     cur: &Small,
@@ -686,7 +703,8 @@ pub fn propagate(
     for (i, b) in est.blocks.iter().enumerate().filter(|b| b.1.mode != 0) {
         let intra = cur.intra[i].max(1) as f32;
         let own = intra * worth * if weighted { cur.weight[i] } else { 1.0 };
-        let amount = (own + taken.map_or(0.0, |t| t[i])) * (1.0 - (b.cost as f32 / intra).min(1.0));
+        let amount = (own + taken.map_or(0.0, |t| t[i])) * (1.0 - (b.cost as f32 / intra).min(1.0))
+            / (1.0 + est.noise * b.cost as f32 * (2.0 / 256.0));
         if amount <= 0.0 {
             continue;
         }
@@ -821,5 +839,15 @@ mod tests {
         assert!(adapted(FLAT) < adapted(3.0) && adapted(3.0) < adapted(6.0));
         assert_eq!((smooth(3.0), smooth(0.0)), (0.0, 1.0));
         assert!(faint(0.0) == 0.0 && faint(3.2) == 1.0 && faint(7.0) == 0.0);
+    }
+
+    #[test]
+    fn noise_is_told_from_texture() {
+        let of = |t: i32, grain: bool| {
+            small(192, 128, &|x, y| scene(x + 2 * t, y) / 2 + 60 + if grain { noise(x, y, 10 + t) % 48 } else { 0 })
+        };
+        let est = |grain| predict(&of(1, grain), &of(0, grain), None, None);
+        assert_eq!(est(false).noise, 0.0);
+        assert!(est(true).noise > 0.5, "{}", est(true).noise);
     }
 }

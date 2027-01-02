@@ -407,6 +407,61 @@ fn threads_and_scrolling() {
     }
 }
 
+/// Codes gray pictures given by their luma. Returns the sizes of the packets, and the quality of what is decoded.
+fn drawn(w: usize, h: usize, frames: usize, luma: &dyn Fn(usize, usize, usize) -> u8, qp: &str) -> (Vec<usize>, f64) {
+    let c = config(YUV, w, h, &[("qp", qp), ("x265-params", "info=0:bframes=0:scenecut=0")]);
+    let mut e = fffmpeg_hevcenc::make_encoder(&c).unwrap();
+    let mut clip = Clip { source: Vec::new(), packets: Vec::new(), extradata: Vec::new() };
+    for n in 0..=frames {
+        if n < frames {
+            let mut data: Vec<u8> = (0..w * h).map(|i| luma(n, i % w, i / w)).collect();
+            data.resize(w * h * 3 / 2, 128);
+            let mut f = VideoFrame::from_packed_bytes(YUV, w, h, &data).unwrap();
+            (f.pts, f.time_base) = (Some(n as i64), Rational::new(1, 25));
+            clip.source.push(f.clone());
+            e.send_frame(&Frame::Video(f)).unwrap();
+        } else {
+            e.flush().unwrap();
+        }
+        while let Ok(p) = e.receive_packet() {
+            clip.packets.push(p);
+        }
+    }
+    (clip.packets.iter().map(|p| p.data.len()).collect(), psnr(&clip.source, &decode(&clip)))
+}
+
+/// Surfaces with hard edges cost one level each, and not more with a finer quantiser.
+#[test]
+fn squares() {
+    for (a, b, most) in [(8, 8, 7000), (16, 8, 5000), (16, 16, 2000)] {
+        let (sizes, quality) = drawn(384, 288, 1, &|_, x, y| if (x / a + y / b) % 2 == 0 { 16 } else { 235 }, "16");
+        assert!(sizes[0] < most && quality > 60.0, "{a}x{b}: {sizes:?} {quality:.1}");
+    }
+}
+
+/// A window that is dragged far is found again, and letters cost less without a transform.
+#[test]
+fn letters() {
+    let letter = |x: usize, y: usize| {
+        let n = ((x / 2) as u32).wrapping_mul(0x9e37_79b1) ^ ((y / 2) as u32).wrapping_mul(0x85eb_ca77);
+        if n.wrapping_mul(0xc2b2_ae3d) >> 30 == 0 {
+            20
+        } else {
+            235
+        }
+    };
+    let window = |n: usize, x: usize, y: usize| {
+        let (left, top) = (20 + 211 * n, 30 + 77 * n);
+        if (left..left + 256).contains(&x) && (top..top + 192).contains(&y) {
+            letter(x - left, y - top)
+        } else {
+            90
+        }
+    };
+    let (sizes, quality) = drawn(640, 360, 2, &window, "27");
+    assert!(sizes[1] * 8 < sizes[0] && quality > 40.0, "{sizes:?} {quality:.1}");
+}
+
 /// Bit for bit what ffmpeg decodes, where there is one.
 #[test]
 fn ffmpeg_agrees() {

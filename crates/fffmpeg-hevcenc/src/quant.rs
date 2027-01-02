@@ -75,7 +75,7 @@ pub struct Block {
 
 impl Block {
     /// The distance of two levels in coefficients.
-    fn step(&self) -> f32 {
+    pub fn step(&self) -> f32 {
         let down = self.depth as i32 + self.log2 as i32 - 9 - self.qp / 6;
         dsp::LEVEL_SCALE[self.qp as usize % 6] as f32 * two_to(-down)
     }

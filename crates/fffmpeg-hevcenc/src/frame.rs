@@ -2,6 +2,7 @@
 use crate::bits::nal_unit;
 use crate::cabac::{init_contexts, Coder, Contexts, Counter, Writer};
 use crate::code::{Code, Grid, Info, Order, Shared};
+use crate::copies;
 use crate::dsp::{self, Px};
 use crate::filter::{chroma_qp, Edges, Filter};
 use crate::hash::{self, Hash};
@@ -32,6 +33,8 @@ pub struct Picture<P> {
     /// How much it is noise all over, from 0 to 1, as bits of a float: as the filter of anchors found, or as the
     /// picture it is predicted from.
     noisy: AtomicU32,
+    /// What came in, where that was drawn and may be found again in others, and how much of it was.
+    drawn: Option<(Arc<Planes<P>>, f32)>,
 }
 
 impl<P: Px> Picture<P> {
@@ -47,6 +50,7 @@ impl<P: Px> Picture<P> {
             intra: true,
             refs: [[0; MAX_REFS]; 2],
             noisy: AtomicU32::new(0),
+            drawn: None,
         }
     }
 }
@@ -145,6 +149,8 @@ pub struct Job<P: Px> {
     /// What came in, for the errors.
     seen: Arc<Planes<P>>,
     refs: [Vec<Arc<Picture<P>>>; 2],
+    /// Where its blocks are in the references, by list, if that was looked for.
+    copies: OnceLock<[Vec<Vec<[i16; 2]>>; 2]>,
     shop: Workshop<P>,
     pub out: Arc<Picture<P>>,
     effort: Effort,
@@ -206,6 +212,7 @@ impl<P: Px> Job<P> {
         }
         out.finished = AtomicUsize::new(0);
         out.noisy = AtomicU32::new(0);
+        out.drawn = Some(copies::drawn(&seen, stream.depth)).filter(|d| *d > 0.0).map(|d| (seen.clone(), d));
         out.display = plan.display;
         out.refs = [0, 1].map(|l| std::array::from_fn(|i| slice.refs[l].get(i).copied().unwrap_or(0)));
         (out.poc, out.intra) = (slice.poc, !tools.inter);
@@ -249,6 +256,7 @@ impl<P: Px> Job<P> {
             src: OnceLock::new(),
             seen,
             refs,
+            copies: OnceLock::new(),
             shop,
             out: Arc::new(out),
             effort,
@@ -308,6 +316,30 @@ impl<P: Px> Job<P> {
         }
     }
 
+    /// Looks for blocks of a drawn picture in its references.
+    fn find_copies(&self) -> [Vec<Vec<[i16; 2]>>; 2] {
+        let Some((cur, _)) = &self.out.drawn else { return Default::default() };
+        let mut found: [Vec<Vec<[i16; 2]>>; 2] = Default::default();
+        let (intra, inter) = (&self.plan.intra_cost, &self.plan.inter_cost);
+        let known = |i: usize| match (inter.get(i), intra.get(i)) {
+            (Some(a), Some(b)) => *a < 32 || *a * 3 < *b,
+            _ => false,
+        };
+        for l in 0..2 {
+            for r in &self.refs[l] {
+                // (the same picture in the other list)
+                let twin = (0..found[0].len()).find(|i| l == 1 && self.refs[0][*i].poc == r.poc);
+                let v = match (twin, &r.drawn) {
+                    (Some(i), _) => found[0][i].clone(),
+                    (_, Some((from, _))) => copies::find(cur, from, known, self.stream.depth),
+                    _ => Vec::new(),
+                };
+                found[l].push(v);
+            }
+        }
+        found
+    }
+
     fn shot(&self) -> Shot<'_, P> {
         let (stream, slice, plan) = (&*self.stream, &self.slice, &self.plan);
         let past = (stream.temporal_mvp && slice.temporal_mvp && self.tools.inter).then(|| {
@@ -325,6 +357,7 @@ impl<P: Px> Job<P> {
             max_merge: slice.max_merge,
             order: Order { w: self.tools.width as i32, h: self.tools.height as i32, log2_ctb: stream.log2_ctb },
         };
+        let copies = self.copies.get_or_init(|| self.find_copies());
         let sources = [0, 1].map(|l: usize| {
             let of = |i: usize| {
                 let p = &self.refs[l][i];
@@ -341,11 +374,14 @@ impl<P: Px> Job<P> {
                     cells: &p.info.cells,
                     intra: p.intra,
                     weight,
+                    copies: copies[l].get(i).map_or(&[][..], |c| &c[..]),
                     vectors: known.map_or(&[][..], |r| &r.vectors[..]),
                 }
             };
             (0..self.refs[l].len()).map(of).collect::<Vec<_>>()
         });
+        // (noise is hard to keep: bits are saved by asking for a little less of it, unless it is to stay)
+        let less = if self.tune.noise == Tune::default().noise { 1.0 - 0.25 * plan.noise } else { 1.0 };
         Shot {
             t: self.tools,
             format: stream.format,
@@ -368,9 +404,10 @@ impl<P: Px> Job<P> {
                 [e, e.hurried()]
             },
             noise: self.tune.noise,
+            drawn: self.out.drawn.as_ref().map_or(0.0, |d| d.1),
             noisy: self.noisy(),
             means: if self.kind() < 2 && self.tune.psy[0] > 0.0 { self.effort.means } else { 0.0 },
-            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()]),
+            psy: self.tune.psy.map(|v| v * self.tune.psy_by[self.kind()] * less),
         }
     }
 

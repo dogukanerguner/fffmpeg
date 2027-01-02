@@ -192,8 +192,10 @@ impl Look {
         }
         let coding = self.coding;
         self.coding += 1;
+        self.control.noise = d.noise;
         let qp = self.control.decide((coding, s.display), d.kind, d.layer, d.cost, d.ahead.as_ref()) as f32;
-        let layer_qp = if d.layer > 0 { self.p.layer_qp[d.layer as usize - 1] } else { 0.0 };
+        let layer_qp =
+            if d.layer > 0 { self.p.layer_qp[d.layer as usize - 1] * crate::rate::closer(d.noise) } else { 0.0 };
         let weighted = d.est.as_ref().is_some_and(|e| e.weighted) && self.p.weights;
         let stats: Vec<_> = d.refs.iter().flatten().map(|r| self.stats.get(r).filter(|_| weighted)).collect();
         let weights = s.stats.weights(&stats);
@@ -245,7 +247,7 @@ impl Look {
                 d.est.as_ref().map_or(Vec::new(), |e| e.blocks.iter().map(|b| b.cost as u32).collect()),
             ),
             gradient: s.gradient,
-            noise: 0.0,
+            noise: d.noise,
             rows,
             // (pays only where several are predicted from it)
             steady: if d.reference && self.p.keyint > 1 && self.p.group > 1 {

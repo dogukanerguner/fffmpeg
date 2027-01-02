@@ -57,6 +57,7 @@ pub mod bits;
 pub mod cabac;
 pub mod code;
 pub mod config;
+mod copies;
 pub mod dsp;
 mod encoder;
 pub mod engine;
