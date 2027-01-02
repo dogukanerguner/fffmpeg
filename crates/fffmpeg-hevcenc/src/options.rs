@@ -682,7 +682,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     // (whoever asks for it wants it tried everywhere)
     asked.effort.plain &= asked.stream.transform_skip;
     beside(o, &mut asked.stream)?;
-    if asked.stream.room.0 > 0 && asked.stream.room.1 == 0 {
+    if asked.params.reorder() == 0 || (asked.stream.room.0 > 0 && asked.stream.room.1 == 0) {
         // (ffmpeg's readers take a stream with B slices for one that reorders, and make up times of decoding)
         asked.params.past_b = false;
     }
@@ -1280,6 +1280,8 @@ mod tests {
         assert!(p("keyint=-1").keyint > 1 << 40);
         let z = ask(&[("tune", "zerolatency")]).unwrap().params;
         assert_eq!((z.group, z.lookahead, z.reorder()), (1, 0, 0));
+        // (real P slices, or ffmpeg makes up times of decoding for MPEG-TS)
+        assert!(!z.past_b);
         assert_eq!((p("ref=16:lossless=1").refs, p("ref=16:lossless=1").pictures), (15, 16));
         assert!(matches!(x265("ref=16"), Err(Error::InvalidData(_))));
         // what decoders must hold follows the references, as far as the level goes

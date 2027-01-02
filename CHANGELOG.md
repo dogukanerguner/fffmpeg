@@ -5,6 +5,7 @@
 - `libfffh265` could stop for good with several threads, in very rare cases (found by reading the code; 760,000 pictures coded to provoke it went through).
 - `libfffh265` on film grain and noise: fewer bits at equal quality, and at `slow` no longer behind libx265 on the clips tried. Its files are about as large as libx265's at the same CRF.
 - `libfffh265` on slides, text and other drawn pictures: exact copies are found in earlier pictures and small blocks are coded without a transform where that is better.
+- `libfffh265` without B pictures (`-bf 0`, `-tune zerolatency`) writes P slices: ffmpeg made up equal times of decoding when it read such a stream from MPEG-TS. Files get 0.4 to 9 % larger by this.
 
 ## 1.6.0 — 2027-01-02
 
