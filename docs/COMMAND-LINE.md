@@ -437,7 +437,7 @@ of the end needs one behind it. ffmpeg has no counterpart.
     metadata of Dolby Vision (profiles with one layer) go along with the picture they belong to and are not computed anew. Dolby Vision with a second layer is refused.
   * The track keeps the source's tag. Both kinds of parameter sets are in the description of the track, and also in the stream where the encoder changes. For Apple's players the tag has to be `hvc1`:
     `-tag:v hvc1` if the source has `hev1`.
-  * 60.4 s out of 6 min, 1080p25, 3.2 Mb/s, x265 `medium` with a keyframe every 4 s or less (one clip, median of 3 runs, tools taking turns, Apple M5 in use by other work): `smart` 0.60 s, with 27 of 1510 pictures
+  * 60.4 s out of 6 min, 1080p25, 3.2 Mb/s, x265 `medium` with a keyframe every 3.6 s (one clip, median of 3 runs, tools taking turns, Apple M5 in use by other work): `smart` 0.60 s, with 27 of 1510 pictures
     coded anew; ffmpeg with libx265 `medium` CRF 23 59.6 s, with `ultrafast` 16.4 s, with `hevc_videotoolbox` and hardware decoding 6.0 s.
   * Checked with ffmpeg's software decoder, our decoder and VideoToolbox's hardware decoder. Browsers, televisions and set-top players have not been tried.
   * In MP4 and MOV the boxes with HDR10 and Dolby Vision data (`mdcv`, `clli`, `dvcC`, `dvvC`) are not written, as with `-c copy`; what is in the stream itself stays.
