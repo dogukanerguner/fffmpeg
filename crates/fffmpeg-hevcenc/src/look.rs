@@ -99,7 +99,9 @@ impl Stats {
         for c in 0..3 {
             let one = (1 << shift[(c > 0) as usize]) as f64;
             let s = (scale[c] * one).round().clamp(one - 128.0, one + 127.0).max(0.0);
-            let o = (self.mean[c] - r.mean[c] * s / one).round().clamp(-128.0, 127.0);
+            // (offsets of chroma are coded in 10 bits, as the difference to what the scale does to the middle)
+            let most = if c > 0 { 128.0 - (128.0 * s / one).floor() + 511.0 } else { 127.0 };
+            let o = (self.mean[c] - r.mean[c] * s / one).round().min(most).clamp(-128.0, 127.0);
             (w.scale[c], w.offset[c]) = (s as i16, o as i16);
             plain &= s == one && o == 0.0;
         }
@@ -779,6 +781,22 @@ mod tests {
         let (n, f) = (w[0].unwrap(), w[2].unwrap());
         assert!(n.shift == f.shift && w[1].is_none() && f.shift[0] == 5, "{w:?}");
         assert!([n, f].iter().all(|w| (-128..=127).contains(&(w.scale[0] - (1 << w.shift[0])))));
+    }
+
+    #[test]
+    fn any_weight_can_be_coded() {
+        for (from, to) in [(0.6, 300.0), (1.0, 25.0), (1.0, 40.0), (1.0, 2000.0), (900.0, 1.0)] {
+            for (a, b) in [(1.0, 250.0), (20.0, 120.0), (128.0, 128.0), (250.0, 1.0)] {
+                let of = |m: f64, v: f64| Stats { mean: [m; 3], var: [v; 3] };
+                let Some(w) = of(b, to).weight(&of(a, from)) else { continue };
+                for c in 1..3 {
+                    // (7-58)
+                    let taken = (128 * w.scale[c] as i32) >> w.shift[1];
+                    let delta = (w.offset[c] as i32 - 128 + taken).clamp(-512, 511);
+                    assert_eq!((128 + delta - taken).clamp(-128, 127), w.offset[c] as i32, "{from} {to} {a} {b}");
+                }
+            }
+        }
     }
 
     #[test]
