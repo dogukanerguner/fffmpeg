@@ -152,7 +152,8 @@ fn pairs(text: &str) -> Result<Vec<(String, String)>> {
     let wrong = || bad(format!("Error setting option x265-params to value {text}."));
     let mut out = Vec::new();
     let (mut key, mut word, mut escaped) = (None, String::new(), false);
-    for c in text.chars().chain([':']) {
+    let mut rest = text.chars().chain([':']).peekable();
+    while let Some(c) = rest.next() {
         match c {
             c if escaped => {
                 word.push(c);
@@ -160,6 +161,8 @@ fn pairs(text: &str) -> Result<Vec<(String, String)>> {
             }
             '\\' => escaped = true,
             '=' if key.is_none() => key = Some(std::mem::take(&mut word)),
+            // (a name goes on to the next '=', as in ffmpeg: `deblock=1:1:sao=0` has an option `1:sao`, which is unknown)
+            ':' if key.is_none() && !word.is_empty() && rest.peek().is_some() => word.push(c),
             ':' => {
                 let value = std::mem::take(&mut word).trim().to_string();
                 match key.take().map(|k: String| k.trim().to_string()) {
@@ -580,6 +583,9 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         (g.bframes, g.lookahead, p.tree, p.scenecut) = (0, 0, false, 0.0);
     }
 
+    // (only ours: what is asked for stands)
+    let usual = std::mem::replace(&mut g.bframes, i64::MIN);
+
     // ---- what ffmpeg itself understands
     g.crf = num(o, "crf")?.filter(|v| *v >= 0.0).map(|v| v as f32);
     g.qp = num(o, "qp")?.filter(|v| *v >= 0.0).map(|v| v as i32);
@@ -668,6 +674,9 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
             }
             _ => {}
         }
+    }
+    if g.bframes == i64::MIN {
+        g.bframes = if g.lookahead > 3 { usual.min(g.lookahead - 1) } else { usual };
     }
     let mut asked = settle(asked, g)?;
     beside(o, &mut asked.stream)?;
@@ -1241,6 +1250,9 @@ mod tests {
             assert!(x265(v).is_ok(), "{v}");
         }
         assert!(ask(&[("preset", "5"), ("tune", "grain"), ("profile", "main")]).is_ok());
+        // a name goes as far as the next '=', whatever is in it; only the last one needs a value
+        let odd = x265("deblock=1:1:sao=0").unwrap().stream;
+        assert!(odd.sao && odd.deblock_offsets == (1, 1), "{:?}", odd.deblock_offsets);
     }
 
     #[test]
@@ -1248,6 +1260,10 @@ mod tests {
         let p = |t: &str| x265(t).unwrap().params;
         assert_eq!((p("keyint=30").keyint, p("keyint=30").min_keyint), (30, 3));
         assert_eq!((p("bframes=0").group, p("bframes=3").group, p("bframes=16").group), (1, 4, 16));
+        // our own number of B pictures gives way to a short lookahead, one that is asked for does not
+        let fast = |v: &str| ask(&[("preset", "superfast"), ("x265-params", v)]);
+        assert_eq!(fast("rc-lookahead=5").unwrap().params.group, 5);
+        assert!(matches!(fast("rc-lookahead=5:bframes=5"), Err(Error::InvalidData(_))));
         let i = p("keyint=1");
         assert_eq!((i.keyint, i.group, i.tree, i.lookahead), (1, 1, false, 0));
         assert!(p("open-gop=1").open_gop && !p("no-open-gop=1").open_gop && !p("open-gop=0").open_gop);
