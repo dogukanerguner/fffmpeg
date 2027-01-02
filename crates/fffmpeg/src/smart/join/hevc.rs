@@ -159,12 +159,12 @@ pub fn join(parts: &[Part], stream: usize, tb: Rational, options: Options, label
     }
     // ---- those of the new pictures: one triple for all sources whose encoders say the same
     let mut own: Vec<([u8; 3], Vec<u8>)> = Vec::new();
-    for i in 0..sources.len() {
+    for (i, source) in sources.iter_mut().enumerate() {
         let entry = entries.iter().find(|e| e.source == i).map_or(tb, |e| e.tb);
         let probe = |ids: [u8; 3]| -> Result<Vec<u8>> {
             let place = hevc::Place { own_ids: ids, renumber: None, room: Some(room) };
             let (options, window) = (options.clone(), Window::default());
-            let cut = HevcCut::new_at(&sources[i].params, entry, options, window, label.clone(), Some(place))?;
+            let cut = HevcCut::new_at(&source.params, entry, options, window, label.clone(), Some(place))?;
             Ok(cut.own_extradata().to_vec())
         };
         let mut found = None;
@@ -192,7 +192,7 @@ pub fn join(parts: &[Part], stream: usize, tb: Rational, options: Options, label
                 ids
             }
         };
-        if let Some(p) = &mut sources[i].hevc {
+        if let Some(p) = &mut source.hevc {
             p.own_ids = ids;
         }
     }
