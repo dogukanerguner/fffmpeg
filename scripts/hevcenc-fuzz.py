@@ -316,6 +316,7 @@ def check(c, a, d):
     if code or err.strip():
         bad.append(("our decoder", "%s %s" % (code, err[:400])))
     code, theirs, err = run(["ffmpeg", "-v", "error", "-err_detect", "crccheck", *reading(path), "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+    err = "\n".join(l for l in err.splitlines() if "Last message repeated" not in l)
     wrong = len(re.findall("ismatch", err)) or bool(err.strip()) or code != 0
     if len(ours) != count * fs:
         bad.append(("count", "%.2f pictures of %d" % (len(ours) / fs, count)))
