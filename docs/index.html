@@ -262,7 +262,7 @@ footer p+p{margin-top:.8rem}
 
 <section class="cut" id="cut">
   <h2>An exact cut in 0.3 seconds.</h2>
-  <p class="lede"><code>-c copy</code> is quick but can only start at a keyframe. Encoding starts where you ask, and takes its time over every picture. <code>-c:v smart</code> copies the H.264 pictures in the middle as they are and encodes only the few at the ends.</p>
+  <p class="lede"><code>-c copy</code> is quick but can only start at a keyframe. Encoding starts where you ask, and takes its time over every picture. <code>-c:v smart</code> copies the H.264 or H.265 pictures in the middle as they are and encodes only the few at the ends.</p>
   <div class="reel rv" role="img" aria-label="A strip of pictures: the first few and the last one of the cut are encoded anew, everything between is copied"><i class="out" style="--k:0"></i><i class="out" style="--k:1"></i><i class="out" style="--k:2"></i><i class="out" style="--k:3"></i><i class="out" style="--k:4"></i><i class="new" style="--k:5"></i><i class="new" style="--k:6"></i><i class="cp" style="--k:7"></i><i class="cp" style="--k:8"></i><i class="cp" style="--k:9"></i><i class="cp" style="--k:10"></i><i class="cp" style="--k:11"></i><i class="cp" style="--k:12"></i><i class="cp" style="--k:13"></i><i class="cp" style="--k:14"></i><i class="cp" style="--k:15"></i><i class="cp" style="--k:16"></i><i class="cp" style="--k:17"></i><i class="cp" style="--k:18"></i><i class="cp" style="--k:19"></i><i class="cp" style="--k:20"></i><i class="cp" style="--k:21"></i><i class="cp" style="--k:22"></i><i class="cp" style="--k:23"></i><i class="cp" style="--k:24"></i><i class="cp" style="--k:25"></i><i class="cp" style="--k:26"></i><i class="cp" style="--k:27"></i><i class="cp" style="--k:28"></i><i class="cp" style="--k:29"></i><i class="cp" style="--k:30"></i><i class="cp" style="--k:31"></i><i class="cp" style="--k:32"></i><i class="cp" style="--k:33"></i><i class="cp" style="--k:34"></i><i class="cp" style="--k:35"></i><i class="cp" style="--k:36"></i><i class="cp" style="--k:37"></i><i class="cp" style="--k:38"></i><i class="cp" style="--k:39"></i><i class="cp" style="--k:40"></i><i class="new" style="--k:41"></i><i class="out" style="--k:42"></i><i class="out" style="--k:43"></i><i class="out" style="--k:44"></i><i class="out" style="--k:45"></i><i class="out" style="--k:46"></i><i class="out" style="--k:47"></i></div>
   <div class="legend"><span class="c">copied, bit for bit</span><span class="e">encoded anew</span><span class="o">outside the cut</span></div>
   <table>
@@ -279,7 +279,7 @@ footer p+p{margin-top:.8rem}
     <tr><td>A logo for 5 of 60 seconds</td><td>3.6 s, 47 MB</td><td>54.5 s, 48 MB</td><td>4.6 s, 116 MB</td></tr>
     <tr><td>Two parts joined, 46 seconds</td><td>2.6 s, 36 MB</td><td>28.0 s, 39 MB</td><td>3.3 s, 92 MB</td></tr>
   </table>
-  <p class="note">Apple M5, median of 3 runs; the machine was busy during the second table. The pictures encoded anew are not lossless: 46.5 dB PSNR on average over five camera clips. H.264 only; files with few keyframes or open groups of pictures gain less. <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart">How it works and what it was tested with</a>.</p>
+  <p class="note">Apple M5, median of 3 runs; the machine was busy during the second table. The pictures encoded anew are not lossless: 46.5 dB PSNR on average over five camera clips. H.264 in these tables; files with few keyframes or open groups of pictures gain less. <a href="https://github.com/dogukanerguner/fffmpeg/blob/main/docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart">How it works and what it was tested with</a>.</p>
 </section>
 
 <section class="score" id="score">
@@ -311,7 +311,7 @@ footer p+p{margin-top:.8rem}
     <div class="strip" id="strip">
       <div class="frame"><span class="n">01 containers</span><h3>Reads and writes the usual files</h3><p>MP4 and MOV, Matroska and WebM, MPEG-TS, MXF, AVI, FLV, Ogg, WAV, FLAC, MP3, image sequences, GIF, subtitles.</p></div>
       <div class="frame"><span class="n">02 H.264</span><h3>Decoder and encoder written here</h3><p>The decoder gives ffmpeg's pictures bit for bit. The encoder, <code>libfffh264</code>, needs 3 to 32 % fewer bits than libx264 at the same preset. Six clips of titles, colour bars, gradients and rendered films: 18 % fewer with <code>medium</code>. Circular gradients that turn need more.</p></div>
-      <div class="frame"><span class="n">03 H.265</span><h3>All 147 conformance streams</h3><p>4:0:0 to 4:4:4 with 8, 10 and 12 bits, and HEIC photos. Decoding only.</p></div>
+      <div class="frame"><span class="n">03 H.265</span><h3>Decoder and encoder written here</h3><p>The decoder passes all 147 conformance streams. The encoder, <code>libfffh265</code>, needs 10 to 47 % fewer bits than libx265 at <code>medium</code> on seven clips. Both do 4:0:0 to 4:4:4 with 8, 10 and 12 bits.</p></div>
       <div class="frame"><span class="n">04 older video</span><h3>MPEG-2, MPEG-4 part 2, FFV1</h3><p>Xvid and DivX files decode to the same pictures as ffmpeg. MPEG-2 and FFV1 go both ways.</p></div>
       <div class="frame"><span class="n">05 audio</span><h3>AAC, AC-3, FLAC, ALAC, Opus</h3><p>Plus E-AC-3, HE-AAC, WavPack, Vorbis, MP3 and PCM. Audio jobs run 2.4 to 3.0 times as fast as in ffmpeg.</p></div>
       <div class="frame"><span class="n">06 AV1</span><h3>rav1d, rav1e and SVT-AV1</h3><p>Bridged from their own projects. <code>-chunks auto</code> spreads an encode over all cores.</p></div>
@@ -326,7 +326,7 @@ footer p+p{margin-top:.8rem}
   <h2>Seven things ffmpeg does not have.</h2>
   <div class="extra-grid">
     <dl>
-      <div class="rv"><dt>-c:v smart</dt><dd>Exact cuts, joins, and logos or fades on a few seconds of H.264, copying every picture they can. <a href="#cut">See it above</a>.</dd></div>
+      <div class="rv"><dt>-c:v smart</dt><dd>Exact cuts, joins, and logos or fades on a few seconds of H.264 or H.265, copying every picture they can. <a href="#cut">See it above</a>.</dd></div>
       <div class="rv"><dt>-guided auto</dt><dd>Transcoding H.264 to H.264 with <code>libfffh264</code>, the encoder reuses what the source already knows about its motion. Up to a third fewer bits on low bit rate sources, little or nothing on good ones. Off by default.</dd></div>
       <div class="rv"><dt>-plan</dt><dd>A dry run. It prints the stream mapping and what each stream would become, and creates no file.</dd></div>
       <div class="rv"><dt>-chunks N|auto</dt><dd>Cuts the video into chunks, encodes them on all cores with separate encoders and joins them in order. It helps software AV1 the most.</dd></div>
@@ -350,6 +350,7 @@ footer p+p{margin-top:.8rem}
       <li>H.264, H.265, MPEG-2 and MPEG-4 decoders give the same pictures, sooner.</li>
       <li><code>libfffh264</code> from <code>veryfast</code> on: fewer bits and 0.55 to 0.86 times libx264's time.</li>
       <li>VP9 encoding for WebM: 13 to 37 % fewer bits than libvpx-vp9 at equal PSNR on six clips.</li>
+      <li>H.265 encoding at <code>medium</code>: 10 to 47 % fewer bits than libx265 on seven clips it was not tuned on, in less time on the four that were timed.</li>
       <li>ProRes encoding, 1080p: files 0 to 8 % smaller, 0.9 to 6.3 dB more PSNR, 0.3 to 0.6 times the processor time.</li>
       <li>Remuxing at 2.5 to 3.9 times the speed.</li>
     </ul></div>
@@ -364,6 +365,7 @@ footer p+p{margin-top:.8rem}
     <div class="col b rv"><h3>Behind</h3><ul>
       <li>VP9 decoding on all cores takes up to 1.4 times the processor time.</li>
       <li>H.264 encoding of circular gradients that turn, and of faint dithered backgrounds.</li>
+      <li>H.265 encoding of flat shapes with hard edges; from <code>slow</code> on, little gain on single camera clips.</li>
       <li>Nearly lossless ProRes 4444: up to 0.6 dB less PSNR.</li>
       <li><code>ultrafast</code> H.264 on x86-64 takes 1.4 to 1.6 times as long as libx264, for about a third fewer bits.</li>
       <li>AAC encoding of castanets and drums.</li>
@@ -371,7 +373,6 @@ footer p+p{margin-top:.8rem}
       <li>Error concealment in MPEG-4 part 2.</li>
     </ul></div>
     <div class="col m rv"><h3>Missing</h3><ul>
-      <li>A software H.265 encoder.</li>
       <li>An MPEG-4 part 2 encoder.</li>
       <li>WMV and WMA decoding.</li>
       <li>About 1.5 % of 4612 checked command lines differ from ffmpeg.</li>

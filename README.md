@@ -38,6 +38,8 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   processor time (Apple M5). On nearly lossless 4444 material it is up to 0.6 dB behind.
 * VP9 on every platform, written here, for WebM with and without transparency: on six clips `libfffvp9` needed 13–37 % fewer bits than libvpx-vp9 at equal PSNR (luma and chroma) and 20–43 % fewer at equal SSIM,
   for 0.63–0.86 times the processor cycles (`-deadline good -cpu-used 2`, one pass, Apple M5). Elapsed time is level, and so are transparent files.
+* H.265 on every platform, written here: on seven clips it was not tuned on, `libfffh265` needed 10–47 % fewer bits than libx265 at `-preset medium`, by PSNR, SSIM and VMAF (means 25, 26 and 28 %), in 0.82–0.88 times the elapsed time
+  on four clips (Apple M5, all cores). The gain shrinks at slower presets; flat shapes with hard edges are better with libx265 ([tables](docs/COMMAND-LINE.md#h265-encoding-libfffh265)).
 * `libfffh264 -guided auto` uses what an H.264 source already knows when it is transcoded again: up to a third fewer bits on low bit rate sources, little or nothing on good ones ([details](docs/COMMAND-LINE.md)).
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).
@@ -50,10 +52,12 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
 * H.265 decoding on some x86-64 processors: with one thread on Ice Lake Xeons, and 8-bit streams on an EPYC 7763.
 * MPEG-4 part 2 decoding of Xvid-style streams on x86-64 (1.03–1.15×; one EPYC 9V45 run gave 0.96× on all cores).
 * `libfffh264 -preset superfast` against libx264 on x86-64 (0.95–1.05 times its time).
+* `libfffh265 -preset superfast` against libx265: 0.85–1.05 times its elapsed time (Apple M5).
 * Jobs where both tools drive the same encoder (SVT-AV1, Apple's hardware encoders and AudioToolbox): 1.01–1.05×.
 
 **Behind**
 
+* `libfffh265` at `slow` and slower: little or no gain over libx265 on single camera clips by VMAF.
 * `libfffh264 -preset ultrafast` on x86-64 takes 1.4–1.6 times as long as libx264 (for about a third fewer bits), and 1.0–1.1 times on AArch64.
 * With `-b:v` or `-maxrate` the native H.264 encoder codes one picture after the other; coding several at a time cost 0.1–0.4 dB there and was taken out.
 * The AAC encoder: transients (castanets, drums) are worse than ffmpeg's at equal bit rate, by a wide margin at low sample rates; below 22 kHz

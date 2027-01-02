@@ -783,25 +783,41 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Without effect**, with a warning: among others `rd`, `subme`, `slices`, `intra-refresh`. Closed captions (`-a53cc`) and user data (`-udu_sei`) of the source are not carried over.
 * **Exit statuses** were compared with ffmpeg's for 241 sets of options; four differ: `-tag:v abcd`, `-threads -1`, `eob=1` in `-x265-params` (ffmpeg fails while it encodes), and pictures of less than 16 samples across or down, which libx265 refuses and FFFmpeg encodes.
 
-Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5. Bits at equal quality (BD-rate),
-and the difference of quality at the same CRF:
+Against libx265 4.2 in ffmpeg at the same preset, one thread, CRF 20, 25, 30 and 35: eight clips of 60 pictures (four from cameras, two films, slides, motion graphics) on an Apple M5; for `slower` and `veryslow`
+four clips of 30 pictures. Bits at equal quality (BD-rate), and processor cycles:
 
-| Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | at the same CRF: PSNR / SSIM |
+| Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | cycles |
 |---|---|---|---|---|---|
-| `ultrafast` | −37.7 % | −38.3 % | −48.4 % | −35.6 % | −0.73 / +1.00 dB |
-| `superfast` | −30.4 % | −31.7 % | −37.5 % | −28.8 % | −0.15 / +0.28 dB |
-| `veryfast` ¹ | −31.7 % | −31.5 % | −32.3 % | −33.0 % | −0.11 / −0.14 dB |
-| `faster` ¹ | −33.2 % | −32.9 % | −33.9 % | −34.7 % | −0.12 / −0.18 dB |
-| `fast` | −32.8 % | −33.2 % | −32.4 % | −33.8 % | +0.07 / −0.04 dB |
-| `medium` | −31.9 % | −31.6 % | −33.7 % | −33.6 % | +0.01 / −0.02 dB |
-| `slow` | −23.2 % | −24.3 % | −26.5 % | −20.6 % | −0.07 / −0.01 dB |
+| `ultrafast` | −36.5 % | −37.0 % | −48.6 % | −39.2 % | 0.87× |
+| `superfast` | −27.4 % | −28.2 % | −35.4 % | −26.1 % | 0.93× |
+| `veryfast` | −30.6 % | −30.0 % | −31.8 % | −31.9 % | 0.80× |
+| `faster` | −30.9 % | −30.4 % | −32.6 % | −32.5 % | 0.82× |
+| `fast` | −30.2 % | −30.4 % | −30.7 % | −30.7 % | 0.70× |
+| `medium` | −28.7 % | −28.2 % | −31.6 % | −30.5 % | 0.81× |
+| `slow` | −20.8 % | −21.7 % | −23.7 % | −17.8 % | 0.54× |
+| `slower` | −11.8 % | −13.5 % | −18.4 % | −8.3 % | 0.20× |
+| `veryslow` | −10.4 % | −12.2 % | −17.4 % | −7.1 % | 0.16× |
 
-The table was measured before texture counted and before the search was made faster. At `medium` the encoder now takes 27.8, 27.6, 30.4 and 29.8 % fewer bits, at `superfast` 27.5, 28.2, 35.6 and 26.2 %; the other presets were not measured again with these four CRFs.
+The encoder was tuned on these clips. Seven others that it was not tuned on (PSNR of all planes, SSIM, VMAF):
+`superfast` −23.8, −28.9 and −24.8 %; `medium` −24.5, −25.5 and −27.5 %; `slow` −15.0, −14.4 and −11.5 %. It was ahead on every clip by every measure; least at `medium` with 10.4 %, at `slow` with 0.8 % (water, VMAF).
+Against libx265 with `-tune psnr` or `-tune ssim` the gain is smaller, and at `slow` two of three camera clips were up to 3.2 % behind by VMAF.
+From `slow` on the gain is small for water and traffic by VMAF, and at `slower` and `veryslow` one traffic clip needs more bits than with libx265 by that measure.
 
-¹ With a CRF scale that was 0.3 lower afterwards, by which quality at the same CRF is about 0.1 dB better than here.
+Elapsed time with all ten cores, the whole command against ffmpeg's, best of three rounds in turn with little else running, CRF 26:
 
-The smallest gains were those of a camera clip by VMAF: 2.3 % at `slow` and 3.1 % at `ultrafast`. Six clips that the encoder was not tuned on, at `medium`: −37.3, −36.9, −38.7 and −37.6 %, the least 20.1 %.
-Slides come out up to 2.4 dB SSIM lower than with libx265 at the same CRF, in about half the size. The presets `slower`, `veryslow` and `placebo` were not compared. The time it takes is not settled yet, so that no figures are given.
+| Preset | traffic, 1080p | crowd, 720p50 | motion graphics, 1080p | four people, 720p |
+|---|---|---|---|---|
+| `ultrafast` | 0.86× | 0.91× | 0.97× | 0.80× |
+| `superfast` | 0.86× | 1.02× | 1.05× | 0.85× |
+| `veryfast` | 0.77× | 0.83× | 0.82× | 0.69× |
+| `medium` | 0.86× | 0.88× | 0.82× | 0.82× |
+| `slow` | 0.63× | 0.80× | 0.47× | 0.50× |
+
+**Where libx265 is better:** flat shapes with hard edges, such as a checkerboard of 8x8 squares, which it codes almost without loss in fewer bits; transform skip, which helps there, is on with `-x265-params tskip=1`.
+With a buffer of a few kilobytes or a fraction of a second, 7 of 950 random cases had pictures late where libx265's came in time or less late.
+
+**Checked** with 3650 random sets of contents, formats and options ([hevcenc-fuzz.py](../scripts/hevcenc-fuzz.py)): the pictures have the hash that the encoder wrote, and the stream is the same with one thread and with many.
+ffmpeg's own software decoder shows wrong pictures for some streams with `ctu=16` and with 12 bits near QP 51, also for those of libx265. No one but the authors has judged the pictures by eye.
 
 #### VP9 encoding (`libfffvp9`)
 
