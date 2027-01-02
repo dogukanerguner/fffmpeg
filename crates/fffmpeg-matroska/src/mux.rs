@@ -352,7 +352,7 @@ impl MatroskaMuxer {
                 if let Some(f) = tr.desc.uncompressed_fourcc {
                     ebml::put_binary(b, id::UNCOMPRESSED_FOURCC, &f);
                 }
-                let c = par.color;
+                let (c, hdr) = (par.color, par.hdr);
                 let matrix = match c.matrix {
                     ColorMatrix::Bt709 => 1,
                     ColorMatrix::Bt601 => 5,
@@ -367,7 +367,13 @@ impl MatroskaMuxer {
                     ColorRange::Full => 2,
                     ColorRange::Unspecified => 0,
                 };
-                if matrix != 2 || range != 0 || c.transfer != 2 || c.primaries != 2 {
+                if matrix != 2
+                    || range != 0
+                    || c.transfer != 2
+                    || c.primaries != 2
+                    || hdr.light.is_some()
+                    || hdr.mastering.is_some()
+                {
                     let cm = ebml::begin_master(b, id::COLOUR);
                     if matrix != 2 {
                         ebml::put_uint(b, id::MATRIX_COEFFICIENTS, matrix);
@@ -381,9 +387,40 @@ impl MatroskaMuxer {
                     if c.primaries != 2 {
                         ebml::put_uint(b, id::PRIMARIES, c.primaries as u64);
                     }
+                    if let Some((most, mean)) = hdr.light {
+                        ebml::put_uint(b, id::MAX_CLL, most as u64);
+                        ebml::put_uint(b, id::MAX_FALL, mean as u64);
+                    }
+                    if let Some(m) = hdr.mastering {
+                        let [green, blue, red] = m.primaries;
+                        let points = [red, green, blue, m.white];
+                        let values = points
+                            .iter()
+                            .flat_map(|p| [p.0 as f64 / 50000.0, p.1 as f64 / 50000.0])
+                            .chain([m.max as f64 / 10000.0, m.min as f64 / 10000.0]);
+                        ebml::put_master(b, id::MASTERING_METADATA, |b| {
+                            for (id, v) in id::MASTERING.into_iter().zip(values) {
+                                ebml::put_float(b, id, v);
+                            }
+                        });
+                    }
                     ebml::end_master(b, cm);
                 }
                 ebml::end_master(b, v);
+                if let Some(d) = hdr.dovi.filter(|_| !self.webm) {
+                    let kind = match d[2] >> 1 {
+                        0..=7 => *b"dvcC",
+                        8..=10 => *b"dvvC",
+                        _ => *b"dvwC",
+                    };
+                    let mut record = d.to_vec();
+                    record.resize(24, 0);
+                    ebml::put_master(b, id::BLOCK_ADDITION_MAPPING, |b| {
+                        ebml::put_string(b, id::BLOCK_ADD_ID_NAME, "Dolby Vision configuration");
+                        ebml::put_uint(b, id::BLOCK_ADD_ID_TYPE, u32::from_be_bytes(kind) as u64);
+                        ebml::put_binary(b, id::BLOCK_ADD_ID_EXTRA_DATA, &record);
+                    });
+                }
             }
             MediaType::Audio => {
                 let a = ebml::begin_master(b, id::AUDIO);

@@ -269,6 +269,8 @@ pub struct H264SpsInfo {
     /// (num_units_in_tick, time_scale) when VUI timing is present.
     pub timing: Option<(u32, u32)>,
     pub sar: (u32, u32),
+    /// What the stream says of its colours, if it does.
+    pub color: Option<crate::ColorInfo>,
     /// 0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4.
     pub chroma_format_idc: u8,
     pub bit_depth_luma: u8,
@@ -364,6 +366,7 @@ pub fn parse_h264_sps(nal: &[u8]) -> Result<H264SpsInfo> {
         height,
         timing: None,
         sar: (1, 1),
+        color: None,
         chroma_format_idc: chroma_format_idc.min(3) as u8,
         bit_depth_luma: bit_depth_luma as u8,
         bit_depth_chroma: bit_depth_chroma as u8,
@@ -409,10 +412,10 @@ pub fn parse_h264_sps(nal: &[u8]) -> Result<H264SpsInfo> {
             r.skip(1);
         }
         if r.read_bit()? {
-            r.skip(4);
-            if r.read_bit()? {
-                r.skip(24);
-            }
+            r.skip(3);
+            let full = r.read_bit()?;
+            let codes = if r.read_bit()? { Some(r.read(24)?) } else { None };
+            info.color = Some(crate::ColorInfo::of_signal(full, codes));
         }
         if r.read_bit()? {
             r.read_ue()?;

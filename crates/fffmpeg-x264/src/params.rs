@@ -715,6 +715,25 @@ fn video(p: &mut Params, live: &mut Live, cfg: &EncoderConfig, fmt: PixelFormat)
             live.sar = Some((w, h));
         }
     }
+    if let Some(m) = cfg.params.hdr.mastering {
+        let [(green_x, green_y), (blue_x, blue_y), (red_x, red_y)] = m.primaries.map(|(x, y)| (x.into(), y.into()));
+        p.0.mastering_display = ffi::MasteringDisplay {
+            b_mastering_display: 1,
+            i_green_x: green_x,
+            i_green_y: green_y,
+            i_blue_x: blue_x,
+            i_blue_y: blue_y,
+            i_red_x: red_x,
+            i_red_y: red_y,
+            i_white_x: m.white.0.into(),
+            i_white_y: m.white.1.into(),
+            i_display_max: m.max.into(),
+            i_display_min: m.min.into(),
+        };
+    }
+    if let Some((most, mean)) = cfg.params.hdr.light {
+        p.0.content_light_level = ffi::ContentLightLevel { b_cll: 1, i_max_cll: most.into(), i_max_fall: mean.into() };
+    }
     let color = cfg.params.color;
     let gray = matches!(fmt, PixelFormat::Gray8 | PixelFormat::Gray10le);
     p.0.vui.b_fullrange = c_int::from(gray || color.range == ColorRange::Full);

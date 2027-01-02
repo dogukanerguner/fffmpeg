@@ -9,8 +9,8 @@ use crate::slice::{parse_slice_header, SliceHeader, SliceTask};
 use crate::thread::{Job, Pool};
 use fffmpeg_core::h26x::is_mp4_extradata;
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorMatrix, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane,
-    Rational, Result, VideoFrame,
+    CodecParameters, ColorInfo, ColorMatrix, Decoder, Error, Frame, Hdr, Options, Packet, PictureType, PixelFormat,
+    Plane, Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -200,6 +200,7 @@ pub struct H264Decoder {
     /// Pictures that precede this POC are leftovers of an open GOP and are dropped.
     recovery_poc: Option<i32>,
     recovery_point_pending: bool,
+    hdr: Option<Arc<Hdr>>,
     /// The previous picture carried memory management operation 5.
     reset_pending: bool,
     eof: bool,
@@ -301,6 +302,7 @@ impl H264Decoder {
             synced: false,
             recovery_poc: None,
             recovery_point_pending: false,
+            hdr: None,
             reset_pending: false,
             eof: false,
             packet: PacketInfo { pts: None, duration: 0, time_base: Rational::MICROS },
@@ -566,6 +568,12 @@ impl H264Decoder {
             pos += 1;
             if ty == 6 {
                 self.recovery_point_pending = true;
+            }
+            if matches!(ty, 137 | 144) {
+                let mut hdr = self.hdr.as_deref().copied().unwrap_or_default();
+                if d.get(pos..pos + size).is_some_and(|b| hdr.sei(ty, b)) && self.hdr.as_deref() != Some(&hdr) {
+                    self.hdr = Some(Arc::new(hdr));
+                }
             }
             pos += size;
         }
@@ -1642,6 +1650,7 @@ impl H264Decoder {
             sar: self.sar,
             metadata: None,
             hints: None,
+            hdr: self.hdr.clone(),
         };
         // Pictures coded as fields are told apart from frames by nothing here: no hints.
         let hinted = self.hints && !p.field_coded && p.buf.is_some();

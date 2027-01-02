@@ -586,7 +586,9 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
     }
     let mut seeking = false;
     let mut seek_failed = false;
-    if ss > 0 {
+    // (`-ss 0` is a seek as well: in MP4 the samples before the position, as the first packet of AAC, are passed over)
+    let to_start = ss == 0 && fo.get("ss").is_some() && matches!(format.name, "mp4" | "mov");
+    if ss > 0 || to_start {
         seeking = fo.get("accurate_seek") != Some("0");
         // formats that seek by decode time: pictures shown at the position are decoded earlier
         let lead = if !crate::timing::seeks_by_pts(format.name)
@@ -3084,7 +3086,17 @@ fn run_decoder(
     // with the time of the packet they belong to: decoders may hold several packets.
     let mut skips: VecDeque<(Option<f64>, usize)> = VecDeque::new();
     let trimmed = |f: Frame, skips: &mut VecDeque<(Option<f64>, usize)>| {
-        let Frame::Audio(mut a) = f else { return Some(f) };
+        let mut a = match f {
+            Frame::Audio(a) => a,
+            Frame::Video(mut v) => {
+                // (what the container says counts)
+                let said = fffmpeg_core::Hdr { dovi: None, ..job.stream.params.hdr };
+                if said != Default::default() {
+                    v.hdr = Some(Arc::new(said.or(&v.hdr.as_deref().copied().unwrap_or_default())));
+                }
+                return Some(Frame::Video(v));
+            }
+        };
         while let Some((from, left)) = skips.front_mut() {
             let at = a.pts.map(|t| t as f64 * a.time_base.as_f64());
             // (the last frames of the file before may be later than this one)
@@ -3941,6 +3953,7 @@ fn create_encoder(
             p.frame_rate = known.unwrap_or(rate);
             p.sar = v.sar;
             p.color = v.color;
+            p.hdr = v.hdr.as_deref().copied().unwrap_or_default();
             if !v.format.is_yuv() {
                 // (what the frame remembers of the YUV before)
                 (p.color.matrix, p.color.range) = (ColorMatrix::Unspecified, ColorRange::Full);
@@ -4021,7 +4034,7 @@ fn create_encoder(
         _ => make(&cfg).map_err(open_err)?,
     };
     let mut stream = job.output_stream(enc.params(), tb);
-    stream.params.field_order = cfg.params.field_order;
+    (stream.params.field_order, stream.params.hdr) = (cfg.params.field_order, cfg.params.hdr);
     if let Frame::Audio(a) = frame {
         // the speakers, when the filters say which (`channelsplit`)
         let p = &mut stream.params;
@@ -5820,6 +5833,17 @@ fn run_plan(
                 mopts.set("framerate", v);
             }
         }
+        // (whether MP4 may have boxes that are not in the standard)
+        let dovi = |s: &OutStreamPlan| {
+            s.encoder.is_none()
+                && matches!(s.source, Source::Stream { file, stream }
+                    if inputs[file].streams[stream].params.hdr.dovi.is_some())
+        };
+        if o.fo.get("strict").is_some_and(|v| matches!(v, "unofficial" | "experimental" | "-1" | "-2")) {
+            mopts.set("strict", "unofficial");
+        } else if o.format.name == "mp4" && o.streams.iter().any(dovi) {
+            log_warn!("[mp4] Not writing 'dvcC'/'dvvC' box. Requires -strict unofficial.");
+        }
         if o.format.name == "ffmetadata" {
             // ffmetadata writes chapter times in the unit of the container they come from.
             let src = match o.fo.get("map_chapters").and_then(|v| v.parse::<usize>().ok()) {
@@ -6660,9 +6684,11 @@ fn run_plan(
             // stream, which behind a seek is somewhere else: the samples it would drop
             // are wanted, and those of a stream that is read from its start after all
             // lie before the seek point and go with everything else there.
-            if inp.ss_us > 0 && stream.media_type() == MediaType::Audio {
+            // (in MP4 the priming samples are before the time 0, and every seek passes over them or cuts them off)
+            let before = inp.seeking && !inp.soft_seek && matches!(inp.format.name, "mp4" | "mov");
+            if (inp.ss_us > 0 || before) && stream.media_type() == MediaType::Audio {
                 let rate = Rational::new(1, stream.params.sample_rate.max(1) as i64);
-                if rescale(inp.ss_us, Rational::MICROS, rate) >= stream.params.initial_padding as i64 {
+                if before || rescale(inp.ss_us, Rational::MICROS, rate) >= stream.params.initial_padding as i64 {
                     stream.params.initial_padding = 0;
                 }
             }

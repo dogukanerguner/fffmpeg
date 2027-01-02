@@ -917,6 +917,7 @@ impl<'a> Dec<'a> {
             sar: self.sar,
             metadata: None,
             hints: None,
+            hdr: None,
         })
     }
 }

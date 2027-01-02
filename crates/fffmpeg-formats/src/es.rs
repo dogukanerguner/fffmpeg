@@ -12,7 +12,7 @@ use crate::nalu::{
 };
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::{
-    rescale, CodecId, CodecParameters, ColorRange, Demuxer, Error, Input, MediaType, Metadata, Muxer, Options, Output,
+    rescale, CodecId, CodecParameters, ColorInfo, Demuxer, Error, Input, MediaType, Metadata, Muxer, Options, Output,
     Packet, PixelFormat, ProbeData, Rational, Result, Stream, PROBE_EXTENSION,
 };
 use std::collections::VecDeque;
@@ -187,7 +187,7 @@ struct StreamInfo {
     extradata: Vec<u8>,
     /// Reorder depth in pictures.
     delay: i64,
-    full_range: Option<bool>,
+    color: Option<ColorInfo>,
 }
 
 /// Codec specific part of the access unit splitter. A "unit" here is everything
@@ -439,7 +439,7 @@ impl EsParser for H264Parser {
             sar: core.sar,
             extradata,
             delay: sps.reorder_depth() as i64,
-            full_range: None,
+            color: core.color,
         })
     }
 }
@@ -646,7 +646,7 @@ impl EsParser for HevcParser {
             sar: sps.sar,
             extradata,
             delay: sps.num_reorder_pics as i64,
-            full_range: sps.full_range,
+            color: sps.color,
         })
     }
 }
@@ -796,7 +796,7 @@ impl EsParser for Mpeg4Parser {
             sar: vol.sar,
             extradata,
             delay: if vol.low_delay { 0 } else { 1 },
-            full_range: None,
+            color: None,
         })
     }
 }
@@ -969,7 +969,7 @@ impl EsParser for Mpeg12Parser {
             sar,
             extradata,
             delay: if s.low_delay { 0 } else { 1 },
-            full_range: None,
+            color: None,
         })
     }
 }
@@ -1491,8 +1491,8 @@ fn open_es<P: EsParser + 'static>(
     params.frame_rate = rate;
     params.sar = Rational::new(info.sar.0.max(1) as i64, info.sar.1.max(1) as i64);
     params.extradata = info.extradata;
-    if let Some(full) = info.full_range {
-        params.color.range = if full { ColorRange::Full } else { ColorRange::Limited };
+    if let Some(color) = info.color {
+        params.color = color;
     }
     d.ts = Timestamper::new(info.delay);
     let mut st = Stream::new(0, params, rate.inv());

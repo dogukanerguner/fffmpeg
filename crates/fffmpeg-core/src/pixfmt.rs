@@ -472,6 +472,23 @@ pub struct ColorInfo {
 impl ColorInfo {
     pub const UNSPECIFIED: ColorInfo =
         ColorInfo { range: ColorRange::Unspecified, matrix: ColorMatrix::Unspecified, primaries: 2, transfer: 2 };
+    /// What the video signal type of an H.264 or H.265 stream says: the flag of the range, and primaries,
+    /// transfer and matrix in 24 bits, where they are there.
+    pub fn of_signal(full: bool, codes: Option<u32>) -> ColorInfo {
+        let [_, primaries, transfer, matrix] = codes.unwrap_or(0x02_02_02).to_be_bytes();
+        ColorInfo {
+            range: if full { ColorRange::Full } else { ColorRange::Limited },
+            matrix: match matrix {
+                1 => ColorMatrix::Bt709,
+                5 => ColorMatrix::Bt601,
+                6 => ColorMatrix::Smpte170m,
+                9 | 10 => ColorMatrix::Bt2020,
+                _ => ColorMatrix::Unspecified,
+            },
+            primaries,
+            transfer,
+        }
+    }
     pub fn full_range() -> ColorInfo {
         ColorInfo { range: ColorRange::Full, ..ColorInfo::UNSPECIFIED }
     }

@@ -25,10 +25,20 @@ pub enum SideData {
     Cropping([usize; 4]),
     /// `MaxCLL`, `MaxFALL`.
     Light(u16, u16),
+    /// The screen a video was made on; whether its numbers are reduced fractions.
+    Mastering(fffmpeg_core::Mastering, bool),
+    Dovi([u8; 5]),
     /// The buffer of the decoder: most bit/s (0: not said), bits.
     BitRates(i64, i64),
     /// Any other side data: only its type is known.
     Other(String),
+}
+
+/// Version (2), profile, level, the flags of the metadata, enhancement and base layer, compatibility
+/// and compression of a Dolby Vision configuration record.
+pub fn dovi(d: &[u8; 5]) -> [u8; 9] {
+    let level = (d[2] & 1) << 5 | d[3] >> 3;
+    [d[0], d[1], d[2] >> 1, level, d[3] >> 2 & 1, d[3] >> 1 & 1, d[3] & 1, d[4] >> 4, d[4] >> 2 & 3]
 }
 
 #[derive(Clone, Debug)]

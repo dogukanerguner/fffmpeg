@@ -33,6 +33,8 @@ const ROW_SLOPE: f64 = 1.1;
 const ROOM: f64 = 0.94;
 const OVER: f64 = 1.15;
 const OVER_SHORT: f64 = 1.5;
+/// Rows of tree blocks from which on a picture is watched while it is coded.
+const LEAST_ROWS: usize = 4;
 
 fn class(kind: Kind, layer: u8) -> usize {
     if kind.intra() {
@@ -281,7 +283,9 @@ impl Control {
         // (what a wrong guess may take without harm)
         let floor = 0.1 * b.size;
         let start = self.fill_now();
-        let mut fill = start - 1.1 * size(class0, cost);
+        // (a picture of few rows cannot be held back while it is coded)
+        let margin = if self.p.height.div_ceil(self.p.ctb) < LEAST_ROWS { 1.6 } else { 1.1 };
+        let mut fill = start - margin * size(class0, cost);
         if fill < floor {
             return (false, 0.0);
         }
@@ -322,7 +326,7 @@ impl Control {
     /// Watch the picture decided last while it is coded, if a wrong guess would matter: `costs` are those
     /// of its rows of tree blocks.
     pub fn rows(&self, costs: &[u64]) -> Option<Rows> {
-        let b = self.p.buffer.filter(|_| self.buffered() && costs.len() >= 4)?;
+        let b = self.p.buffer.filter(|_| self.buffered() && costs.len() >= LEAST_ROWS)?;
         let last = self.flying.back()?;
         let all: u64 = costs.iter().sum();
         let part = |c: u64| (c as f64 + self.still / costs.len() as f64) / (all as f64 + self.still);

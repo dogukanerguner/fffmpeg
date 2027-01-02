@@ -8,9 +8,10 @@ use crate::bitstream::{self, Nal, ParamSets};
 use crate::cf::{self, check, Cf, Dict, LockedPixelBuffer};
 use crate::ffi::*;
 use crate::pixels;
+use fffmpeg_core::h26x::unescape_rbsp;
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational,
-    Result, VideoFrame,
+    CodecParameters, ColorInfo, ColorRange, Decoder, Error, Frame, Hdr, Options, Packet, PictureType, PixelFormat,
+    Rational, Result, VideoFrame,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -76,6 +77,7 @@ struct Meta {
     key: bool,
     order: Order,
     color: ColorInfo,
+    hdr: Option<Arc<Hdr>>,
     sar: Rational,
 }
 
@@ -210,6 +212,7 @@ extern "C" fn decode_callback(
                     let range = frame.color.range;
                     frame.color = meta.color;
                     frame.color.range = range;
+                    frame.hdr = meta.hdr;
                     st.decoded += 1;
                     st.ready.push(Ready { order: meta.order, seq, frame });
                 }
@@ -329,6 +332,8 @@ pub(crate) struct VtDecoder {
     nal_length_size: Option<usize>,
     params: CodecParameters,
     color: ColorInfo,
+    /// What the messages between the pictures say of the screen and the light.
+    hdr: Option<Arc<Hdr>>,
     hardware: Hardware,
     /// Hardware choice of the open session (interlaced H.264 is forced to software).
     session_hw: Hardware,
@@ -401,6 +406,7 @@ impl VtDecoder {
             nal_length_size: None,
             params: params.clone(),
             color: params.color,
+            hdr: None,
             hardware,
             session_hw: hardware,
             depth: fixed_depth.unwrap_or(0),
@@ -571,6 +577,12 @@ impl VtDecoder {
                     } else if codec.is_vcl(t) {
                         key |= codec.is_keyframe_type(t);
                         total += 4 + nal.len();
+                    } else if let Some(from) = codec.messages(t) {
+                        let mut hdr = self.hdr.as_deref().copied().unwrap_or_default();
+                        hdr.messages(&unescape_rbsp(&nal[from.min(nal.len())..]));
+                        if hdr != Hdr::default() && self.hdr.as_deref() != Some(&hdr) {
+                            self.hdr = Some(Arc::new(hdr));
+                        }
                     }
                 }
                 if (changed || self.format.is_none()) && self.sets.is_complete(codec) {
@@ -753,6 +765,7 @@ impl Decoder for VtDecoder {
             key,
             order: (self.idr_count, order),
             color: self.color,
+            hdr: self.hdr.clone(),
             sar: self.params.sar,
         };
         self.shared.lock().pending.insert(seq, meta);

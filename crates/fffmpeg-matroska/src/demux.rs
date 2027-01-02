@@ -169,6 +169,27 @@ pub struct MatroskaDemuxer {
     resume: Resume,
 }
 
+/// The screen a video was made on; `None` if not all of it is said.
+fn mastering(d: &[u8]) -> Option<fffmpeg_core::Mastering> {
+    let mut all = [None; 10];
+    for (id, v) in Elements::new(d) {
+        if let Some(i) = id::MASTERING.iter().position(|m| *m == id) {
+            all[i] = Some(get_float(v));
+        }
+    }
+    let point = |i: usize| {
+        let part = |v: f64| (v * 50000.0).round().clamp(0.0, 65535.0) as u16;
+        Some((part(all[i]?), part(all[i + 1]?)))
+    };
+    let light = |i: usize| Some((all[i]? * 10000.0).round().clamp(0.0, u32::MAX as f64) as u32);
+    Some(fffmpeg_core::Mastering {
+        primaries: [point(2)?, point(4)?, point(0)?],
+        white: point(6)?,
+        max: light(8)?,
+        min: light(9)?,
+    })
+}
+
 impl MatroskaDemuxer {
     pub fn open(mut input: Input, _opts: &Options) -> Result<MatroskaDemuxer> {
         // ---- EBML header ----
@@ -694,6 +715,7 @@ impl MatroskaDemuxer {
         let (mut interlaced, mut fields) = (false, 0u64);
         let (mut roll, mut yaw) = (0.0f64, 0.0f64);
         let mut color = ColorInfo::UNSPECIFIED;
+        let mut hdr = fffmpeg_core::Hdr::default();
         let mut raw_fourcc: Vec<u8> = Vec::new();
         let (mut sf, mut osf, mut channels, mut bits) = (8000.0f64, 0.0f64, 1u64, 0u64);
         let mut encodings: Vec<(u64, u64, Option<Encoding>)> = Vec::new(); // (order, scope, decoder)
@@ -717,6 +739,14 @@ impl MatroskaDemuxer {
                 id::FLAG_COMMENTARY => _ = flags.set("comment", get_uint(d) != 0),
                 id::FLAG_ORIGINAL => _ = flags.set(if get_uint(d) != 0 { "original" } else { "dub" }, true),
                 id::CODEC_DELAY => codec_delay = get_uint(d),
+                id::BLOCK_ADDITION_MAPPING => {
+                    let of = |id: u32| Elements::new(d).find(|e| e.0 == id).map(|e| e.1);
+                    let kind = of(id::BLOCK_ADD_ID_TYPE).map_or(0, get_uint) as u32;
+                    if [*b"dvcC", *b"dvvC", *b"dvwC"].map(u32::from_be_bytes).contains(&kind) {
+                        let record = of(id::BLOCK_ADD_ID_EXTRA_DATA).and_then(|b| b.get(..5));
+                        hdr.dovi = record.and_then(|b| b.try_into().ok());
+                    }
+                }
                 id::VIDEO => {
                     for (vid, v) in Elements::new(d) {
                         match vid {
@@ -760,6 +790,9 @@ impl MatroskaDemuxer {
                                         }
                                         id::TRANSFER_CHARACTERISTICS if val < 256 => color.transfer = val as u8,
                                         id::PRIMARIES if val < 256 => color.primaries = val as u8,
+                                        id::MAX_CLL => hdr.light.get_or_insert((0, 0)).0 = val.min(0xffff) as u16,
+                                        id::MAX_FALL => hdr.light.get_or_insert((0, 0)).1 = val.min(0xffff) as u16,
+                                        id::MASTERING_METADATA => hdr.mastering = mastering(c),
                                         _ => {}
                                     }
                                 }
@@ -860,6 +893,7 @@ impl MatroskaDemuxer {
             _ => MediaType::Data,
         };
         let mut par = CodecParameters::new(r.codec);
+        par.hdr = hdr;
         par.media_type = media;
         par.codec_tag = r.codec_tag;
         par.bit_rate = r.bit_rate;

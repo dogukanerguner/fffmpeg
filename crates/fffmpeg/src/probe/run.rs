@@ -633,6 +633,41 @@ fn show_side_data(w: &mut Writer, sec: Sec, sd: &SideData, frame: bool) {
             w.int("max_average", *average as i64);
             w.footer();
         }
+        SideData::Mastering(m, reduced) => {
+            w.header_typed(sec, "Mastering display metadata");
+            w.str("side_data_type", "Mastering display metadata");
+            let mut part = |key: &str, n: u32, d: i64| {
+                let r = fffmpeg_core::Rational::new(n as i64, d);
+                let r = if *reduced { r.reduced() } else { r };
+                w.str(key, &format!("{}/{}", r.num, r.den));
+            };
+            let [green, blue, red] = m.primaries;
+            for (name, (x, y)) in [("red", red), ("green", green), ("blue", blue), ("white_point", m.white)] {
+                part(&format!("{name}_x"), x as u32, 50000);
+                part(&format!("{name}_y"), y as u32, 50000);
+            }
+            part("min_luminance", m.min, 10000);
+            part("max_luminance", m.max, 10000);
+            w.footer();
+        }
+        SideData::Dovi(d) => {
+            w.header_typed(sec, "DOVI configuration record");
+            w.str("side_data_type", "DOVI configuration record");
+            let n = info::dovi(d);
+            let keys = [
+                "dv_version_major",
+                "dv_version_minor",
+                "dv_profile",
+                "dv_level",
+                "rpu_present_flag",
+                "el_present_flag",
+                "bl_present_flag",
+                "dv_bl_signal_compatibility_id",
+            ];
+            keys.iter().zip(n).for_each(|(key, n)| w.int(key, n as i64));
+            w.str("dv_md_compression", ["none", "limited", "reserved", "extended"][n[8] as usize]);
+            w.footer();
+        }
         SideData::BitRates(most, buffer) => {
             w.header_typed(sec, "CPB properties");
             w.str("side_data_type", "CPB properties");

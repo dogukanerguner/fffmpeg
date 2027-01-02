@@ -5,8 +5,8 @@ use crate::heif;
 use fffmpeg_core::rate::base_rate;
 use fffmpeg_core::rational::Rational;
 use fffmpeg_core::{
-    rescale, Chapter, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Demuxer, Error, Input, MediaType,
-    Metadata, Options, Packet, PixelFormat, Result, SampleFormat, Stream, TileGrid,
+    rescale, Chapter, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Demuxer, Error, Input, Mastering,
+    MediaType, Metadata, Options, Packet, PixelFormat, Result, SampleFormat, Stream, TileGrid,
 };
 
 /// Largest `moov` / `moof` box we are willing to load into memory.
@@ -1979,6 +1979,9 @@ fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
                     bitrate_known = true;
                 }
             }
+            b"mdcv" => p.hdr.mastering = Mastering::parse(b),
+            b"clli" => _ = p.hdr.sei(144, b),
+            b"dvcC" | b"dvvC" | b"dvwC" => p.hdr.dovi = b.get(..5).and_then(|b| b.try_into().ok()),
             _ => {}
         }
     }

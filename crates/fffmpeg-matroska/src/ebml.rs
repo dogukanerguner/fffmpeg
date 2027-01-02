@@ -89,6 +89,15 @@ pub mod id {
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
     pub const PRIMARIES: u32 = 0x55BB;
+    pub const MAX_CLL: u32 = 0x55BC;
+    pub const MAX_FALL: u32 = 0x55BD;
+    pub const MASTERING_METADATA: u32 = 0x55D0;
+    /// Red, green, blue and white, x before y; then the most and the least light.
+    pub const MASTERING: [u32; 10] = [0x55D1, 0x55D2, 0x55D3, 0x55D4, 0x55D5, 0x55D6, 0x55D7, 0x55D8, 0x55D9, 0x55DA];
+    pub const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+    pub const BLOCK_ADD_ID_NAME: u32 = 0x41A4;
+    pub const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+    pub const BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;

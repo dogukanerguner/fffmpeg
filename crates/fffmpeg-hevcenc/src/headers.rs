@@ -719,24 +719,8 @@ pub mod sei {
         message(5, &[&uuid[..], text].concat())
     }
 
-    /// Primaries (green, blue, red) and white in units of 0.00002, luminance in 0.0001 cd/m2.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Mastering {
-        pub primaries: [(u16, u16); 3],
-        pub white: (u16, u16),
-        pub max: u32,
-        pub min: u32,
-    }
-
-    pub fn mastering(m: &Mastering) -> Vec<u8> {
-        let mut p = Vec::new();
-        for (x, y) in m.primaries.iter().chain([&m.white]) {
-            p.extend_from_slice(&x.to_be_bytes());
-            p.extend_from_slice(&y.to_be_bytes());
-        }
-        p.extend_from_slice(&m.max.to_be_bytes());
-        p.extend_from_slice(&m.min.to_be_bytes());
-        message(137, &p)
+    pub fn mastering(m: &fffmpeg_core::Mastering) -> Vec<u8> {
+        message(137, &m.bytes())
     }
 
     /// The transfer function for displays that know it, where the VUI names one for those that do not.

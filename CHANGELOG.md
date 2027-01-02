@@ -6,6 +6,9 @@
   4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits, lossless coding. Measurements and options are in [COMMAND-LINE.md](docs/COMMAND-LINE.md#h265-encoding-libfffh265).
 - **macOS:** `-c:v hevc`, `h265` and `libx265` select this encoder and no longer the hardware, as `hevc` selects libx265 in ffmpeg. `-c:v hevc_videotoolbox` is the hardware as before: many times faster, and larger at the same quality.
 - **`-c:v smart` for H.265**: exact cuts, joins and filters on a part of the time, as for H.264. Open groups of pictures are copied, HDR10 data stays. What was checked is in [COMMAND-LINE.md](docs/COMMAND-LINE.md#exact-cuts-without-encoding-everything--cv-smart).
+- **HDR10 and Dolby Vision in containers**: the mastering display and MaxCLL/MaxFALL are read from MP4, MOV, Matroska and from H.264, H.265 and AV1 pictures, and written to MP4, MOV (`mdcv`, `clli`) and Matroska,
+  with `-c copy` and by encoders; libfffh265 and libx264 put them into the stream too. Dolby Vision's configuration goes along with `-c copy`, into MP4 with `-strict unofficial`. `ffprobe` shows all three.
+- MP4: `-ss 0` in front of an input passes over the first packet of AAC that lies before 0, as in ffmpeg.
 - macOS: streams that go from one H.265 encoder to another with other coding tree blocks no longer lose pictures in the hardware decoder.
 - `gradients` with three colours or more: `circular` and `spiral` go through all of them once around the point and back to the first, as in ffmpeg. They went to the last and back.
 - macOS: H.265 files **without colour** (`gray`, 8 and 10 bits) were decoded by the hardware into `yuv420p`: levels could be off, and the last row of odd heights was wrong. They go to our own decoder now, which gives ffmpeg's pictures.

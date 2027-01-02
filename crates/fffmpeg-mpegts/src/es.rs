@@ -362,6 +362,8 @@ pub struct VideoInfo {
     /// 0/1 when unknown.
     pub frame_rate: Rational,
     pub sar: (u32, u32),
+    /// What an H.264 or H.265 stream says of its colours, if it does.
+    pub color: Option<fffmpeg_core::ColorInfo>,
     /// As [`fffmpeg_core::CodecParameters::field_order`].
     pub field_order: u8,
     pub profile: Option<i32>,
@@ -596,10 +598,10 @@ pub fn parse_hevc_sps(nal: &[u8]) -> Result<VideoInfo> {
             r.skip(1);
         }
         if r.read_bit()? {
-            r.skip(4);
-            if r.read_bit()? {
-                r.skip(24);
-            }
+            r.skip(3);
+            let full = r.read_bit()?;
+            let codes = if r.read_bit()? { Some(r.read(24)?) } else { None };
+            info.color = Some(fffmpeg_core::ColorInfo::of_signal(full, codes));
         }
         if r.read_bit()? {
             r.read_ue()?;

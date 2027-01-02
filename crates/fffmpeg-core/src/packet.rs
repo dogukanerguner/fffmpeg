@@ -114,6 +114,89 @@ pub struct CodecParameters {
     pub field_order: u8,
     /// The demuxer saw B pictures in an MPEG-4 stream (whose header need not tell).
     pub b_pictures: bool,
+    /// What the container, or the pictures an encoder gets, say of the screen they are made for.
+    pub hdr: Hdr,
+}
+
+/// What a stream says of its brightness and of the screen it was made on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hdr {
+    pub mastering: Option<Mastering>,
+    /// The brightest sample, and the average of the brightest picture (cd/m2).
+    pub light: Option<(u16, u16)>,
+    /// The first five bytes of a Dolby Vision configuration record (no other has a meaning).
+    pub dovi: Option<[u8; 5]>,
+}
+
+impl Hdr {
+    /// With what `other` says in the places that are empty here.
+    pub fn or(self, other: &Hdr) -> Hdr {
+        Hdr {
+            mastering: self.mastering.or(other.mastering),
+            light: self.light.or(other.light),
+            dovi: self.dovi.or(other.dovi),
+        }
+    }
+
+    /// Takes over what is in the SEI messages of an H.264 or H.265 NAL unit: `data` is without the header of
+    /// the unit and without escapes.
+    pub fn messages(&mut self, data: &[u8]) {
+        let mut at = 0;
+        while at + 2 < data.len() {
+            let mut value = || {
+                let mut v = 0;
+                while data.get(at) == Some(&255) {
+                    v += 255;
+                    at += 1;
+                }
+                v += *data.get(at).unwrap_or(&0) as usize;
+                at += 1;
+                v
+            };
+            let (kind, size) = (value(), value());
+            let Some(body) = data.get(at..at + size) else { return };
+            self.sei(kind, body);
+            at += size;
+        }
+    }
+
+    /// Takes over an SEI message of H.264 or H.265. False: not one of these.
+    pub fn sei(&mut self, kind: usize, body: &[u8]) -> bool {
+        match (kind, body) {
+            (137, _) => self.mastering = Mastering::parse(body).or(self.mastering),
+            (144, [a, b, c, d, ..]) => self.light = Some((u16::from_be_bytes([*a, *b]), u16::from_be_bytes([*c, *d]))),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The colours and the brightness of the screen a video was made on (SMPTE ST 2086), in the units and
+/// the order of H.265: green, blue, red and white as (x, y) in steps of 0.00002, light in 0.0001 cd/m2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mastering {
+    pub primaries: [(u16, u16); 3],
+    pub white: (u16, u16),
+    pub max: u32,
+    pub min: u32,
+}
+
+impl Mastering {
+    /// The payload of the SEI message, which is that of the MP4 box `mdcv` too.
+    pub fn bytes(&self) -> Vec<u8> {
+        let points = self.primaries.iter().chain([&self.white]);
+        let mut p: Vec<u8> = points.flat_map(|(x, y)| [x.to_be_bytes(), y.to_be_bytes()]).flatten().collect();
+        p.extend(self.max.to_be_bytes());
+        p.extend(self.min.to_be_bytes());
+        p
+    }
+
+    pub fn parse(b: &[u8]) -> Option<Mastering> {
+        let b = b.get(..24)?;
+        let point = |i: usize| (u16::from_be_bytes([b[i], b[i + 1]]), u16::from_be_bytes([b[i + 2], b[i + 3]]));
+        let light = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        Some(Mastering { primaries: [point(0), point(4), point(8)], white: point(12), max: light(16), min: light(20) })
+    }
 }
 
 /// Where the encoder delay of a stream is stored. Decoders do not care (they drop
@@ -160,6 +243,7 @@ impl CodecParameters {
             padding_source: PaddingSource::Codec,
             field_order: 0,
             b_pictures: false,
+            hdr: Hdr::default(),
         }
     }
     pub fn video(codec_id: CodecId, width: usize, height: usize, pix_fmt: PixelFormat) -> CodecParameters {

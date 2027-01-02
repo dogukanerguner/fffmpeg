@@ -250,6 +250,7 @@ fn h26x_headers(p: &mut CodecParameters, hevc: bool, data: &[u8]) -> Option<es::
         width: sps.width,
         height: sps.height,
         sar: sps.sar,
+        color: sps.color,
         profile: Some(sps.profile as i32),
         level: Some(sps.level as i32),
         ..Default::default()
@@ -284,6 +285,9 @@ fn apply(p: &mut CodecParameters, vi: &es::VideoInfo) {
         p.frame_rate = vi.frame_rate;
     }
     p.field_order = vi.field_order;
+    if let Some(color) = vi.color {
+        p.color = color;
+    }
     if vi.sar.0 > 0 && vi.sar.1 > 0 {
         p.sar = Rational::new(vi.sar.0 as i64, vi.sar.1 as i64);
     }

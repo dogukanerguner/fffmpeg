@@ -37,6 +37,14 @@ impl Nal {
             Nal::Hevc => (16..=23).contains(&t),
         }
     }
+    /// Where the SEI messages begin in a unit of type `t`, if it has such.
+    #[inline]
+    pub fn messages(self, t: u8) -> Option<usize> {
+        match self {
+            Nal::H264 => (t == 6).then_some(1),
+            Nal::Hevc => (t == 39).then_some(2),
+        }
+    }
     /// Is this a parameter set (SPS/PPS, VPS/SPS/PPS)?
     #[inline]
     pub fn is_parameter_set(self, t: u8) -> bool {

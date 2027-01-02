@@ -177,6 +177,9 @@ pub fn apply(
     options: &fffmpeg_core::Options,
 ) {
     media.streams.iter_mut().zip(streams).for_each(display_matrix);
+    for (s, stream) in media.streams.iter_mut().zip(streams) {
+        brightness(s, stream, format.name);
+    }
     let path = url.strip_prefix("file:").unwrap_or(url);
     match format.name {
         "mp3" => {
@@ -634,6 +637,17 @@ fn display_matrix((s, stream): (&mut StreamInfo, &Stream)) {
     if let Some((most, average)) = more.light {
         s.side_data.push(SideData::Light(most, average));
     }
+}
+
+/// What the container says of the screen, in ffmpeg's order.
+fn brightness(s: &mut StreamInfo, stream: &Stream, format: &str) {
+    let hdr = &stream.params.hdr;
+    let matroska = format.starts_with("matroska");
+    let screen = hdr.mastering.map(|m| SideData::Mastering(m, matroska));
+    let light = hdr.light.map(|(most, average)| SideData::Light(most, average));
+    let dovi = hdr.dovi.map(SideData::Dovi);
+    let all = if matroska { [light, screen, dovi] } else { [dovi, screen, light] };
+    s.side_data.extend(all.into_iter().flatten());
 }
 
 fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {

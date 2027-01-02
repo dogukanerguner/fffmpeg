@@ -1,0 +1,106 @@
+# Boxes that say what screen a video was made for, and `-ss 0`.
+
+@r15-hdr-copy-hdr10-mp4 [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.mp4 -c copy $o; b $o; done
+
+@r15-hdr-x264-hdr10-mp4 [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.mp4 -c:v libx264 $o; b $o; done
+
+@r15-hdr-x265-hdr10-mp4 [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.mp4 -vf scale=128:72 -c:v libx265 o.mp4; b o.mp4
+ffmpeg -y -v error -i o.mp4 -c copy -bsf:v hevc_mp4toannexb o.hevc; ffmpeg -y -v error -i o.hevc -c:v libx264 p.mp4; b p.mp4
+
+@r15-hdr-copy-hdr10-mkv [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.mkv -c copy $o; b $o; done
+
+@r15-hdr-x264-hdr10-mkv [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.mkv -c:v libx264 $o; b $o; done
+
+@r15-hdr-x265-hdr10-mkv [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.mkv -vf scale=128:72 -c:v libx265 o.mp4; b o.mp4
+ffmpeg -y -v error -i o.mp4 -c copy -bsf:v hevc_mp4toannexb o.hevc; ffmpeg -y -v error -i o.hevc -c:v libx264 p.mp4; b p.mp4
+
+@r15-hdr-copy-hdr10-hevc [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.hevc -c copy $o; b $o; done
+
+@r15-hdr-x264-hdr10-hevc [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for o in o.mp4 o.mov; do ffmpeg -y -v error -i $IN/hdr10.hevc -c:v libx264 $o; b $o; done
+
+@r15-hdr-x265-hdr10-hevc [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.hevc -vf scale=128:72 -c:v libx265 o.mp4; b o.mp4
+ffmpeg -y -v error -i o.mp4 -c copy -bsf:v hevc_mp4toannexb o.hevc; ffmpeg -y -v error -i o.hevc -c:v libx264 p.mp4; b p.mp4
+
+@r15-hdr-other-codecs [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.mkv -c:v prores_ks o.mov; b o.mov
+ffmpeg -y -v error -i $IN/hdr10.mkv -c:v libvpx-vp9 -b:v 200k o.mp4; b o.mp4
+
+@r15-hdr-matroska [hdr] stdout
+for i in hdr10.mp4 dovi.mp4; do ffmpeg -y -v error -i $IN/$i -c copy o.mkv; ffprobe -v error -show_entries stream_side_data o.mkv; done
+
+@r15-hdr-back [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.mp4 -c copy o.mkv; ffmpeg -y -v error -i o.mkv -c copy o.mp4; b o.mp4
+
+@r15-hdr-probe [hdr] stdout
+for i in hdr10.mp4 hdr10.mkv dovi.mp4 dovi.mkv; do ffprobe -v error -show_entries stream_side_data $IN/$i; ffprobe -hide_banner $IN/$i 2>&1 | grep -A3 "Side data"; done
+
+@r15-dovi-copy [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+for i in mp4 mkv; do ffmpeg -y -v error -i $IN/dovi.$i -c copy -strict unofficial o.mp4; b o.mp4; ffmpeg -y -v error -i $IN/dovi.$i -c copy -strict unofficial o.mov; b o.mov; done
+
+@r15-dovi-not-asked [hdr] stdout stderr:Not.writing.*
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v warning -i $IN/dovi.mp4 -c copy o.mp4; b o.mp4
+
+@r15-dovi-coded [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|dv[cvw]C.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/dovi.mp4 -c:v libx264 -strict -1 o.mp4; b o.mp4
+
+@r15-lead-0 [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+for i in nob.mp4 lead.m4a src.mp4; do ffmpeg -y -v error -ss 0 -i $IN/$i -map 0:a -c copy o.mp4; p o.mp4; done
+
+@r15-lead-0-to [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+for i in nob.mp4 lead.m4a src.mp4; do ffmpeg -y -v error -ss 0 -to 1 -i $IN/$i -map 0:a -c copy o.mp4; p o.mp4; done
+
+@r15-lead-0-copyts [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+for i in nob.mp4 lead.m4a src.mp4; do ffmpeg -y -v error -ss 0 -copyts -i $IN/$i -map 0:a -c copy o.mp4; p o.mp4; done
+
+@r15-lead-0-quick [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+for i in nob.mp4 lead.m4a src.mp4; do ffmpeg -y -v error -noaccurate_seek -ss 0 -i $IN/$i -map 0:a -c copy o.mp4; p o.mp4; done
+
+@r15-lead-none [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+for i in nob.mp4 lead.m4a src.mp4; do ffmpeg -y -v error -to 1 -i $IN/$i -map 0:a -c copy o.mp4; p o.mp4; done
+
+@r15-lead-video [seek] stdout
+p() { ffprobe -v error -select_streams a -show_entries packet=pts,duration,flags,size -of csv=p=0 $1; }
+ffmpeg -y -v error -ss 0 -i $IN/nob.mp4 -c:v libx264 -c:a copy o.mp4; p o.mp4; ffprobe -v error -select_streams v -show_entries stream=start_time,nb_frames o.mp4
+
+@r15-lead-decoded [seek] pcm:o.raw:s16le:2
+ffmpeg -y -v error -ss 0 -i $IN/nob.mp4 -vn -f s16le o.raw
+
+@r15-lead-alone-decoded [seek] pcm:o.raw:s16le:2
+ffmpeg -y -v error -ss 0 -to 1 -i $IN/lead.m4a -f s16le o.raw
+
+@r15-lead-inside [seek] pcm:o.raw:s16le:2
+ffmpeg -y -v error -ss 0.01 -to 1 -i $IN/lead.m4a -f s16le o.raw
+
+@r15-hdr-raw-colours [hdr] stdout
+b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
+ffmpeg -y -v error -i $IN/hdr10.hevc -c copy a.ts; ffmpeg -y -v error -i a.ts -c copy a.mp4; b a.mp4
+ffmpeg -y -v error -i $IN/hdr10.hevc -c:v libx264 -pix_fmt yuv420p b.h264; ffmpeg -y -v error -i b.h264 -c copy b.mp4; b b.mp4
+ffmpeg -y -v error -i b.h264 -c copy b.ts; ffmpeg -y -v error -i b.ts -c copy c.mp4; b c.mp4

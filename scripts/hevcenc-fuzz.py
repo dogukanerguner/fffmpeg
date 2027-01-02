@@ -319,7 +319,8 @@ def check(c, a, d):
     wrong = len(re.findall("ismatch", err)) or bool(err.strip()) or code != 0
     if len(ours) != count * fs:
         bad.append(("count", "%.2f pictures of %d" % (len(ours) / fs, count)))
-    run(["ffmpeg", "-v", "error", "-y", *reading(path), "-c", "copy", "-f", "hevc", d + "/units.hevc"])
+    # (by itself ffmpeg takes a first NAL unit of 256 to 511 bytes in MP4 for a start code)
+    run(["ffmpeg", "-v", "error", "-y", *reading(path), "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", d + "/units.hevc"])
     code, out, _ = run([a.checker, d + "/units.hevc"])
     m = re.search(rb"hash_ok=(\d+) hash_bad=(\d+) md5=(\w+)", out)
     good = bool(m) and int(m[1]) == count and int(m[2]) == 0 and m[3].decode() == hashlib.md5(ours).hexdigest()

@@ -103,6 +103,8 @@ pub struct VideoFrame {
     /// How the source stream coded this picture, when the decoder was asked to tell
     /// (see [`crate::hints`]). A filter that builds new frames leaves this empty.
     pub hints: Option<std::sync::Arc<crate::hints::MbHints>>,
+    /// What the stream says of the screen the picture is made for.
+    pub hdr: Option<std::sync::Arc<crate::Hdr>>,
 }
 
 impl VideoFrame {
@@ -133,6 +135,7 @@ impl VideoFrame {
             sar: Rational::new(1, 1),
             metadata: None,
             hints: None,
+            hdr: None,
         }
     }
 
@@ -257,6 +260,7 @@ impl VideoFrame {
         }
         self.color = src.color;
         self.alpha = src.alpha;
+        self.hdr = src.hdr.clone();
     }
 
     /// Serialise as tightly packed planes (the rawvideo / yuv4mpeg layout).

@@ -9,7 +9,7 @@ use crate::thread::{Checked, Job, Pool, Slice, Worker};
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::h26x::{annexb_nals, is_annexb, length_prefixed_nals, unescape_rbsp};
 use fffmpeg_core::{
-    planepool, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet,
+    planepool, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Hdr, Options, Packet,
     PictureType, PixelFormat, Plane, Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
@@ -97,6 +97,7 @@ pub struct HevcDecoder {
     /// The rest of a skipped picture's slices.
     skipping: bool,
     color: ColorInfo,
+    hdr: Option<Arc<Hdr>>,
     sar: Rational,
     pts: Option<i64>,
     duration: i64,
@@ -131,6 +132,7 @@ impl HevcDecoder {
             skip_leading: true,
             skipping: false,
             color: params.color,
+            hdr: None,
             sar: params.sar,
             pts: None,
             duration: 0,
@@ -237,15 +239,16 @@ impl HevcDecoder {
                 self.fresh = true;
                 r
             }
-            40 if self.check.is_some() => {
-                self.hash_message(&unescape_rbsp(&nal[2..]));
+            // messages before and behind a picture
+            39 | 40 if kind == 39 || self.check.is_some() => {
+                self.messages(&unescape_rbsp(&nal[2..]));
                 Ok(())
             }
             _ => Ok(()),
         }
     }
 
-    fn hash_message(&mut self, data: &[u8]) {
+    fn messages(&mut self, data: &[u8]) {
         let mut at = 0;
         while at + 2 < data.len() {
             let mut value = || {
@@ -262,6 +265,12 @@ impl HevcDecoder {
             let Some(body) = data.get(at..at + size) else { return };
             if let (132, Some(c), [method, rest @ ..]) = (kind, &mut self.current, body) {
                 c.hash = Some((*method, rest.to_vec()));
+            }
+            if matches!(kind, 137 | 144) {
+                let mut hdr = self.hdr.as_deref().copied().unwrap_or_default();
+                if hdr.sei(kind, body) && self.hdr.as_deref() != Some(&hdr) {
+                    self.hdr = Some(Arc::new(hdr));
+                }
             }
             at += size;
         }
@@ -427,6 +436,7 @@ impl HevcDecoder {
             sar: self.sar,
             metadata: None,
             hints: None,
+            hdr: self.hdr.clone(),
         }
     }
 

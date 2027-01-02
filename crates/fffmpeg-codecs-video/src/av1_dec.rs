@@ -24,8 +24,8 @@ use crate::h264_sps::matrix_from_code;
 use crate::obu;
 use crate::util::opt_num;
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Plane,
-    Rational, Result, Samples, VideoFrame,
+    CodecParameters, ColorInfo, ColorRange, Decoder, Error, Frame, Hdr, Mastering, Options, Packet, PictureType,
+    PixelFormat, Plane, Rational, Result, Samples, VideoFrame,
 };
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
@@ -289,6 +289,27 @@ impl Av1Decoder {
             }
         }
         frame.color = color;
+        // SAFETY: as above, for the metadata of the picture.
+        let (light, screen) =
+            unsafe { (pic.content_light.map(|p| p.as_ref()), pic.mastering_display.map(|p| p.as_ref())) };
+        if light.is_some() || screen.is_some() {
+            // (16 bits behind the point for colours; 8 and 14 for light)
+            let xy = |p: [u16; 2]| {
+                let part = |v: u16| ((v as u64 * 50000 + (1 << 15)) >> 16) as u16;
+                (part(p[0]), part(p[1]))
+            };
+            let lum = |v: u32, bits: u32| ((v as u64 * 10000 + (1 << (bits - 1))) >> bits).min(u32::MAX as u64) as u32;
+            frame.hdr = Some(Arc::new(Hdr {
+                mastering: screen.map(|s| Mastering {
+                    primaries: [xy(s.primaries[1]), xy(s.primaries[2]), xy(s.primaries[0])],
+                    white: xy(s.white_point),
+                    max: lum(s.max_luminance, 8),
+                    min: lum(s.min_luminance, 14),
+                }),
+                light: light.map(|l| (l.max_content_light_level, l.max_frame_average_light_level)),
+                dovi: None,
+            }));
+        }
         Ok(frame)
     }
 }

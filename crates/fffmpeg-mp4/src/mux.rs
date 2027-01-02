@@ -83,6 +83,8 @@ struct Flags {
     negative_cts: bool,
     use_metadata_tags: bool,
     write_colr: bool,
+    /// Extensions outside the standards may be written (`-strict unofficial`).
+    unofficial: bool,
     hybrid: bool,
     /// Microseconds, 0 = unset.
     frag_duration: i64,
@@ -365,6 +367,7 @@ impl Mp4Muxer {
             flags.separate_moof = true;
         }
         flags.no_edit_list = opts.get("use_editlist").is_some_and(|v| matches!(v, "0" | "false" | "no" | "n" | "off"));
+        flags.unofficial = opts.get("strict") == Some("unofficial");
         if let Some(d) = opts.get_parsed::<i64>("frag_duration")? {
             flags.frag_duration = d.max(0);
         }
@@ -1920,6 +1923,27 @@ impl Mp4Muxer {
                         if !mov {
                             w.u8(if c.range == ColorRange::Full { 0x80 } else { 0 });
                         }
+                    });
+                }
+                if let Some((most, mean)) = p.hdr.light {
+                    w.bx(b"clli", |w| {
+                        w.u16(most);
+                        w.u16(mean);
+                    });
+                }
+                if let Some(m) = &p.hdr.mastering {
+                    w.bx(b"mdcv", |w| w.bytes(&m.bytes()));
+                }
+                // (ffmpeg writes it to MP4 only, and only if what is not in the standard may be)
+                if let Some(d) = p.hdr.dovi.filter(|_| self.mode == Mode::Mp4 && self.flags.unofficial) {
+                    let tag = match d[2] >> 1 {
+                        0..=7 => b"dvcC",
+                        8..=10 => b"dvvC",
+                        _ => b"dvwC",
+                    };
+                    w.bx(tag, |w| {
+                        w.bytes(&d);
+                        w.zeros(19);
                     });
                 }
                 if p.sar.num > 0 && p.sar.den > 0 {

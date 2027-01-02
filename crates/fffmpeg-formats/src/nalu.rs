@@ -2,7 +2,7 @@
 //! Annex B ⇄ MP4-form conversions shared by the muxers in this crate.
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::h26x::{self, annexb_nals, unescape_rbsp, AvcConfig};
-use fffmpeg_core::{CodecId, Error, PixelFormat, Result};
+use fffmpeg_core::{CodecId, ColorInfo, Error, PixelFormat, Result};
 
 // ---------------------------------------------------------------------------------
 // H.264
@@ -400,7 +400,8 @@ pub struct HevcSps {
     pub sar: (u32, u32),
     /// (num_units_in_tick, time_scale) from the VUI.
     pub timing: Option<(u32, u32)>,
-    pub full_range: Option<bool>,
+    /// What the stream says of its colours, if it does.
+    pub color: Option<ColorInfo>,
 }
 
 /// Skip `profile_tier_level()`; returns the 12 general bytes when `profile_present`.
@@ -623,10 +624,9 @@ impl HevcSps {
             }
             if r.read_bit()? {
                 r.read(3)?;
-                s.full_range = Some(r.read_bit()?);
-                if r.read_bit()? {
-                    r.read(24)?;
-                }
+                let full = r.read_bit()?;
+                let codes = if r.read_bit()? { Some(r.read(24)?) } else { None };
+                s.color = Some(ColorInfo::of_signal(full, codes));
             }
             if r.read_bit()? {
                 r.read_ue()?;

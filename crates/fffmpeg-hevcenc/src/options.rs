@@ -2,12 +2,11 @@
 //! `-x265-params` included. (Found out by running it.)
 use crate::config::{Buffer, Params, Rate};
 use crate::hash;
-use crate::headers::sei::Mastering;
 use crate::headers::{Hrd, Stream, Vui};
 use crate::search::Effort;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::pixfmt::{ColorMatrix, ColorRange};
-use fffmpeg_core::{EncoderConfig, Error, Options, PixelFormat, Rational, Result};
+use fffmpeg_core::{EncoderConfig, Error, Mastering, Options, PixelFormat, Rational, Result};
 
 pub const PRESETS: [&str; 10] =
     ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
@@ -679,6 +678,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         g.bframes = if g.lookahead > 3 { usual.min(g.lookahead - 1) } else { usual };
     }
     let mut asked = settle(asked, g)?;
+    // (whoever asks for it wants it tried)
+    asked.effort.plain = asked.stream.transform_skip;
     beside(o, &mut asked.stream)?;
     if asked.stream.room.0 > 0 && asked.stream.room.1 == 0 {
         // (ffmpeg's readers take a stream with B slices for one that reorders, and make up times of decoding)
@@ -877,7 +878,12 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "psy-rdoq" => v.set(&mut a.psy[1], |n| Some(n as f32)),
         "ctu" => v.set(&mut g.ctu, |n| n as u32),
         "min-cu-size" => v.set(&mut g.min_cu, |n| n as u32),
-        "max-tu-size" => v.set(&mut g.max_tu, |n| n as u32),
+        "max-tu-size" => {
+            v.set(&mut g.max_tu, |n| n as u32);
+            if g.max_tu < 32.min(g.ctu) {
+                warn_once("[libfffh265] x265 parameter 'max-tu-size' has no effect with this encoder.".into());
+            }
+        }
         "tu-intra-depth" => v.set(&mut s.depth_intra, |n| n as u32),
         "tu-inter-depth" => v.set(&mut s.depth_inter, |n| n as u32),
         "rect" => e.halves = if truth() { 3 } else { 7 },
@@ -1121,7 +1127,8 @@ fn settle(mut a: Asked, mut g: Given) -> Result<Asked> {
     }
     p.behind = (p.lookahead / 4).min(8);
     let asked_for = g.refs as usize > p.refs;
-    p.refs = g.refs as usize;
+    // (with the picture that is coded there are 16; x265 takes one less only without loss, where no level counts)
+    p.refs = (g.refs as usize).min(if a.lossless { 15 } else { 16 });
     p.pictures = pictures(s.coded(), g.level, p, asked_for);
     must(p.pictures > p.refs, "the level does not allow as many reference pictures")?;
     (s.pictures, s.reorder) = (p.pictures, p.reorder());
@@ -1272,6 +1279,8 @@ mod tests {
         assert!(p("keyint=-1").keyint > 1 << 40);
         let z = ask(&[("tune", "zerolatency")]).unwrap().params;
         assert_eq!((z.group, z.lookahead, z.reorder()), (1, 0, 0));
+        assert_eq!((p("ref=16:lossless=1").refs, p("ref=16:lossless=1").pictures), (15, 16));
+        assert!(matches!(x265("ref=16"), Err(Error::InvalidData(_))));
         // what decoders must hold follows the references, as far as the level goes
         assert!(p("ref=5").pictures >= 7 && p("ref=1").pictures < p("ref=3").pictures);
     }

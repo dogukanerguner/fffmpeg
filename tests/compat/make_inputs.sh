@@ -188,3 +188,35 @@ done
 for f in gbrp gbrp10le; do
   "${F[@]}" -f lavfi -i testsrc2=s=200x100:r=25 -frames:v 5 -vf "format=$f" "${H265[@]}" "h265-$f.mkv" || true
 done
+
+# --- The screen a video was made for: HDR10 in the pictures and in the container, Dolby Vision ----
+HDR=log-level=none:colorprim=9:transfer=16:colormatrix=9
+HDR+=":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"
+"${F[@]}" -f lavfi -i testsrc2=s=160x96:r=25 -frames:v 10 -pix_fmt yuv420p10le -c:v libx265 \
+  -x265-params "$HDR" hdr10.hevc || true
+"${F[@]}" -i hdr10.hevc -c:v libx265 -x265-params log-level=none hdr10.mp4 || true
+"${F[@]}" -i hdr10.hevc -c:v libx265 -x265-params log-level=none hdr10.mkv || true
+# (the record of profile 8.1 behind hvcC; the sample table comes last in the file, so no offset changes)
+python3 - <<'EOF_PY' || true
+import struct
+d = bytearray(open('hdr10.mp4', 'rb').read())
+at, kind, path = 0, b'', []
+ahead = {b'moov': 8, b'trak': 8, b'mdia': 8, b'minf': 8, b'stbl': 8, b'stsd': 16, b'hev1': 86}
+while kind != b'hvcC':
+    size, kind = struct.unpack('>I4s', d[at:at + 8])
+    if kind in ahead:
+        path.append(at)
+        at += ahead[kind]
+    else:
+        at += size
+for p in path:
+    d[p:p + 4] = struct.pack('>I', struct.unpack('>I', d[p:p + 4])[0] + 32)
+d[at:at] = struct.pack('>I4s', 32, b'dvvC') + bytes([1, 0, 16, 37, 16]) + bytes(19)
+open('dovi.mp4', 'wb').write(d)
+EOF_PY
+"${F[@]}" -i dovi.mp4 -c copy dovi.mkv || true
+
+# --- Sound that begins before 0, next to pictures without reordering and alone --------------------
+"${F[@]}" -f lavfi -i testsrc2=s=160x96:r=25:d=3 -f lavfi -i "sine=f=440:r=48000:d=3" -c:v libx264 -bf 0 -g 25 \
+  -pix_fmt yuv420p -c:a aac nob.mp4
+"${F[@]}" -i nob.mp4 -vn -c copy lead.m4a

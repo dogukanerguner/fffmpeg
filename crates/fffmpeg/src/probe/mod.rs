@@ -242,6 +242,26 @@ fn dump_side_data(out: &mut String, all: &[info::SideData]) {
                 info::SideData::Light(most, average) => {
                     let _ = writeln!(out, "      Content light level metadata: MaxCLL={most}, MaxFALL={average}");
                 }
+                info::SideData::Mastering(m, _) => {
+                    let xy = |(x, y): (u16, u16)| (x as f64 / 50000.0, y as f64 / 50000.0);
+                    let [(gx, gy), (bx, by), (rx, ry)] = m.primaries.map(xy);
+                    let ((wx, wy), low, high) = (xy(m.white), m.min as f64 / 10000.0, m.max as f64 / 10000.0);
+                    let _ = writeln!(
+                        out,
+                        "      Mastering display metadata: has_primaries:1 has_luminance:1 r({rx:.4},{ry:.4}) \
+                         g({gx:.4},{gy:.4}) b({bx:.4} {by:.4}) wp({wx:.4}, {wy:.4}) min_luminance={low:.6}, \
+                         max_luminance={high:.6}"
+                    );
+                }
+                info::SideData::Dovi(d) => {
+                    let n = info::dovi(d);
+                    let _ = writeln!(
+                        out,
+                        "      DOVI configuration record: version: {}.{}, profile: {}, level: {}, rpu flag: {}, \
+                         el flag: {}, bl flag: {}, compatibility id: {}, compression: {}",
+                        n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8]
+                    );
+                }
                 info::SideData::DisplayMatrix(m) => {
                     let _ = writeln!(out, "      Display Matrix: rotation of {:.2} degrees", info::display_rotation(m));
                 }

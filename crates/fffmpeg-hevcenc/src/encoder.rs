@@ -75,8 +75,9 @@ impl<P: Px> H265Encoder<P> {
             _ => 0,
         };
         let mut messages = Vec::new();
-        messages.extend(asked.mastering.as_ref().map(sei::mastering));
-        messages.extend(asked.light.map(|(most, mean)| sei::content_light(most, mean)));
+        let hdr = &cfg.params.hdr;
+        messages.extend(asked.mastering.or(hdr.mastering).as_ref().map(sei::mastering));
+        messages.extend(asked.light.or(hdr.light).map(|(most, mean)| sei::content_light(most, mean)));
         messages.extend(asked.preferred_transfer.map(sei::preferred_transfer));
         let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 {
             cfg.time_base
