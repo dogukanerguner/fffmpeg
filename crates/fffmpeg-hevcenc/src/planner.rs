@@ -3,17 +3,103 @@ use crate::config::{Params, Rate};
 use crate::dsp::Px;
 use crate::gop::{Decider, Placed};
 use crate::look::{self, Small};
+use crate::pic::Planes;
 use crate::plan::{Done, Kind, Limits, Plan, Planner, Ref, View};
 use crate::rate::{Control, First};
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 /// Raises the QP of smooth blocks in B pictures, whose errors nobody takes over (measured with libfffh264).
 const SMOOTH_B: f32 = 2.0;
 
+/// What makes a picture of the look-ahead, and whether it has to be a key picture.
+type Coming = (Box<dyn FnOnce() -> Small + Send>, bool);
+
+/// Decides what comes of each picture that is pushed, in their order.
+struct Ahead {
+    decider: Decider,
+}
+
+impl Ahead {
+    /// The next picture; none after the last one.
+    fn step(&mut self, coming: Option<Coming>) -> Vec<Placed> {
+        let end = coming.is_none();
+        if let Some((small, key)) = coming {
+            self.decider.push(small(), key);
+        }
+        let mut all = Vec::new();
+        loop {
+            let some = self.decider.next(end);
+            if some.is_empty() {
+                return all;
+            }
+            all.extend(some);
+        }
+    }
+}
+
+/// Where that is done.
+enum Place {
+    Here(Box<Ahead>, VecDeque<Vec<Placed>>),
+    /// On a thread of its own.
+    There(Option<Sender<Option<Coming>>>, Receiver<Vec<Placed>>, Option<JoinHandle<()>>),
+}
+
+impl Place {
+    fn there(mut ahead: Ahead) -> std::io::Result<Place> {
+        let (to, coming) = channel::<Option<Coming>>();
+        let (out, from) = channel();
+        let all = move || {
+            for c in coming {
+                if out.send(ahead.step(c)).is_err() {
+                    return;
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("fffh265-look".into()).spawn(all)?;
+        Ok(Place::There(Some(to), from, Some(thread)))
+    }
+
+    fn push(&mut self, coming: Option<Coming>) {
+        match self {
+            Place::Here(a, done) => done.push_back(a.step(coming)),
+            // (if the thread has failed, that is seen where its results are taken)
+            Place::There(to, ..) => drop(to.as_ref().map(|to| to.send(coming))),
+        }
+    }
+
+    /// What came of the oldest picture that was pushed and not yet taken.
+    fn take(&mut self) -> Vec<Placed> {
+        match self {
+            Place::Here(_, done) => done.pop_front().unwrap_or_default(),
+            Place::There(_, from, thread) => match from.recv() {
+                Ok(p) => p,
+                Err(_) => match thread.take().map(|t| t.join()) {
+                    Some(Err(e)) => resume_unwind(e),
+                    _ => panic!("the look-ahead has ended"),
+                },
+            },
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Place::There(to, _, thread) = self {
+            drop(to.take());
+            let _ = thread.take().map(|t| t.join());
+        }
+    }
+}
+
 pub struct Look {
     p: Arc<Params>,
-    decider: Decider,
+    place: Place,
+    /// Pictures pushed, and the end, of which nothing was taken yet.
+    under_way: usize,
     control: Control,
     ready: VecDeque<Placed>,
     /// Mean and variance of pictures that can be referred to.
@@ -30,7 +116,8 @@ impl Look {
     pub fn new(p: Params, first: Option<&First>) -> Look {
         let p = Arc::new(p);
         Look {
-            decider: Decider::new(p.clone()),
+            place: Place::Here(Box::new(Ahead { decider: Decider::new(p.clone()) }), VecDeque::new()),
+            under_way: 0,
             control: Control::new(p.clone(), first),
             ready: VecDeque::new(),
             stats: HashMap::new(),
@@ -41,6 +128,23 @@ impl Look {
             fill: p.buffer.map_or(0.0, |b| b.size * b.start),
             p,
         }
+    }
+
+    /// The same with a thread of its own for what does not depend on coding.
+    pub fn beside(p: Params, first: Option<&First>) -> Look {
+        let mut look = Look::new(p, first);
+        if look.p.behind > 0 {
+            if let Ok(there) = Place::there(Ahead { decider: Decider::new(look.p.clone()) }) {
+                look.place = there;
+            }
+        }
+        look
+    }
+
+    fn push_small(&mut self, small: Box<dyn FnOnce() -> Small + Send>, key: bool) {
+        self.place.push(Some((small, key)));
+        self.pushed += 1;
+        self.under_way += 1;
     }
 
     pub fn control(&self) -> &Control {
@@ -69,7 +173,9 @@ impl Look {
                 let smooth = if b { look::smooth(e) * SMOOTH_B } else { 0.0 };
                 let a = look::adapted(e);
                 let a = a * self.p.aq_sides[(a > 0.0) as usize];
-                q = (a + smooth - finer) * self.p.aq_strength;
+                // (there steps of errors are seen that a later picture would only repeat)
+                let flat = if b { 0.0 } else { ((3.5 - e) / 1.5).clamp(0.0, 1.0) * self.p.flat_qp };
+                q = (a + smooth - finer.max(flat)) * self.p.aq_strength;
             }
             q + d.tree.get(i).copied().unwrap_or(0.0)
         };
@@ -184,6 +290,7 @@ impl<P: Px> Planner<P> for Look {
                 scenecut: 0.0,
                 keyint: 1000,
                 lookahead: self.p.lookahead.clamp(1, 32),
+                behind: 0,
                 ..(*self.p).clone()
             };
             let mut look = Look::new(p, None);
@@ -213,12 +320,33 @@ impl<P: Px> Planner<P> for Look {
 
     fn push(&mut self, picture: View<P>, key: bool) {
         let small = Small::new(&picture, self.pushed, self.p.sparse);
-        self.pushed += 1;
-        self.decider.push(small, key);
+        self.push_small(Box::new(move || small), key);
+    }
+
+    fn push_kept(&mut self, kept: &Arc<Planes<P>>, picture: View<P>, key: bool) {
+        let (kept, display, sparse) = (kept.clone(), self.pushed, self.p.sparse);
+        let like = View { planes: [&[]; 3], ..picture };
+        let small = move || Small::new(&kept.view(&like), display, sparse);
+        if let Place::Here(..) = self.place {
+            return self.push_small(Box::new(small), key);
+        }
+        // (several pictures at the same time: only what comes after this goes from one to the next)
+        let (to, made) = channel();
+        rayon::spawn(move || drop(to.send(catch_unwind(AssertUnwindSafe(small)))));
+        let small = move || match made.recv() {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => resume_unwind(e),
+            Err(_) => panic!("a picture of the look-ahead is lost"),
+        };
+        self.push_small(Box::new(small), key);
     }
 
     fn finish(&mut self) {
-        self.end = true;
+        if !self.end {
+            self.end = true;
+            self.place.push(None);
+            self.under_way += 1;
+        }
     }
 
     fn needs(&self) -> Option<u64> {
@@ -229,8 +357,9 @@ impl<P: Px> Planner<P> for Look {
     }
 
     fn next(&mut self) -> Option<Plan> {
-        if self.ready.is_empty() {
-            self.ready.extend(self.decider.next(self.end));
+        while self.ready.is_empty() && self.under_way > if self.end { 0 } else { self.p.behind } {
+            self.ready.extend(self.place.take());
+            self.under_way -= 1;
         }
         let next = self.ready.pop_front()?;
         // what is known by chance is not used
@@ -259,12 +388,13 @@ impl<P: Px> Planner<P> for Look {
 mod tests {
     use super::*;
 
-    /// The plans are the same whether sizes are told at once or as late as is allowed.
+    /// The plans are the same whether sizes are told at once or as late as is allowed, and whether the
+    /// look-ahead has a thread of its own.
     #[test]
     fn plans_do_not_depend_on_when_sizes_are_known() {
-        let run = |hold: bool| {
-            let p = Params { rate: Rate::Average(3e5), under_way: 4, lookahead: 10, ..Params::new(96, 80) };
-            let mut l = Look::new(p, None);
+        let run = |hold: bool, beside: bool| {
+            let p = Params { rate: Rate::Average(3e5), under_way: 4, lookahead: 10, behind: 3, ..Params::new(96, 80) };
+            let mut l = if beside { Look::beside(p, None) } else { Look::new(p, None) };
             let (mut plans, mut told) = (Vec::new(), VecDeque::new());
             for t in 0..60i64 {
                 let y: Vec<u8> = (0..96 * 80i64).map(|i| (i * 7919 % 97 + (i % 96 + t) * 2 % 120) as u8).collect();
@@ -278,7 +408,9 @@ mod tests {
                     count: 3,
                     depth: 8,
                 };
-                l.push(v, false);
+                let mut kept = Planes::new(96, 80, 3, (1, 1), 0);
+                kept.load(&v);
+                l.push_kept(&Arc::new(kept), v, false);
                 if t == 59 {
                     Planner::<u8>::finish(&mut l);
                 }
@@ -294,8 +426,9 @@ mod tests {
             }
             plans
         };
-        let (a, b) = (run(false), run(true));
-        assert_eq!(a.len(), 60);
-        assert!(a == b);
+        let all = run(false, false);
+        assert_eq!(all.len(), 60);
+        assert!(all == run(true, false));
+        assert!(all == run(false, true) && all == run(true, true));
     }
 }

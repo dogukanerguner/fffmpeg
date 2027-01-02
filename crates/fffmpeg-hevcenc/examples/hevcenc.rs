@@ -79,6 +79,7 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         near: num("near", of.near),
         parts: num("parts", of.parts),
         exact: num("exact", of.exact as u8 as f64) > 0.0,
+        means: num("means", of.means as f64) as f32,
         worth,
         worth_by,
         lost,

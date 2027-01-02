@@ -55,6 +55,8 @@ pub struct Params {
     pub aq_sides: [f32; 2],
     /// How much finer blocks of a gradient are at least, and more than that.
     pub calm_qp: Option<[f32; 2]>,
+    /// How much finer smooth blocks of anchors and key pictures are at least.
+    pub flat_qp: f32,
     /// What is predicted from is quantised finer.
     pub tree: bool,
     pub tree_strength: f32,
@@ -63,6 +65,9 @@ pub struct Params {
 
     /// Pictures the look-ahead holds.
     pub lookahead: usize,
+    /// Pictures that come after these before something is decided with them: so many can be looked at while
+    /// others are coded. The same for any number of threads.
+    pub behind: usize,
     /// It looks at every other block only.
     pub sparse: bool,
     pub keyint: usize,
@@ -118,10 +123,12 @@ impl Params {
             aq_strength: 1.0,
             aq_sides: [0.8, 0.5],
             calm_qp: Some([1.2, 0.0]),
+            flat_qp: 2.0,
             tree: true,
             tree_strength: 1.0,
             worth: [1.0; 5],
             lookahead: 32,
+            behind: 0,
             sparse: false,
             keyint: 250,
             min_keyint: 25,
@@ -153,6 +160,7 @@ impl Params {
             crf_offset: [8.5, 5.8, 4.9, 5.2, 4.5, 4.6, 3.0, 3.0, 3.0, 3.0][n],
             refs: [1, 2, 2, 3, 3, 3, 4, 4, 4, 5][n],
             b_refs: [[1, 1], [1, 1], [2, 1], [2, 2], [2, 2], [2, 2], [3, 3], [3, 3], [3, 3], [4, 3]][n],
+            flat_qp: if n < 3 { 1.0 } else { 2.0 },
             steady: [if n > 5 { 1.5 } else { 1.0 }, 0.0, 0.0],
             // (flat areas have bits enough at these; SSIM gains by more of it, all else loses)
             aq_strength: if n > 5 { 0.7 } else { 1.0 },

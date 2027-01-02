@@ -46,6 +46,10 @@ impl<P: Px> Default for Buf<P> {
 
 /// The calmest quarter of a texture is at least so busy against the rest: none, and all of it.
 const TEXTURE: [f32; 2] = [0.25, 0.5];
+/// How much more than other texture noise counts in pictures that are full of it.
+const NOISY: f32 = 3.0;
+/// Variance that a smooth area may have: as one all the way, and at all.
+const SMOOTH: [f32; 2] = [1.5, 3.0];
 
 /// How hard to look.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +65,8 @@ pub struct Effort {
     /// Halves, and quarters at a side, of inter units: down to this log2 (7: never).
     pub halves: u32,
     pub quarters: u32,
+    /// How much more the errors of means count in smooth areas of anchors and key pictures.
+    pub means: f32,
     /// Intra modes that are coded, by log2 of the block - 2.
     pub intra: [usize; 4],
     /// Chroma modes that are coded.
@@ -142,6 +148,7 @@ impl Effort {
         parts: 1.04,
         halves: 3,
         quarters: 7,
+        means: 1.0,
         intra: [3, 3, 2, 2],
         chroma: 2,
         intra_inter: 1.2,
@@ -322,6 +329,10 @@ pub struct Shot<'a, P> {
     pub psy: [f32; 2],
     /// What is so even that it is noise: a little, and only that.
     pub noise: [f32; 2],
+    /// How much the picture is noise all over: then that is texture, too.
+    pub noisy: f32,
+    /// How much more the errors of means count in smooth areas.
+    pub means: f32,
 }
 
 impl<P: Px> Shot<'_, P> {
@@ -439,6 +450,9 @@ pub struct Searcher<'a, P: Px> {
     /// How much of the tree block is texture, by 16x16, and of the unit.
     texture: [f32; 16],
     grain: f32,
+    /// How smooth the source is in the same way: there errors of means and steps at edges are seen.
+    flats: [f32; 16],
+    flat: f32,
     /// Added to all quantisers, to keep to a size.
     pub step: i32,
     kept: Vec<Buf<P>>,
@@ -464,6 +478,8 @@ impl<'a, P: Px> Searcher<'a, P> {
             step: 0,
             texture: [0.0; 16],
             grain: 0.0,
+            flats: [0.0; 16],
+            flat: 0.0,
             group: (usize::MAX, 0),
             q: Quant::default(),
             tried: [false; 4],
@@ -491,6 +507,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.group = (usize::MAX, 0);
         self.motion.restart();
         self.find_texture(x, y);
+        self.find_flats(x, y);
         let cost = self.tree(x, y, self.shot.t.log2_ctb);
         // what the next row needs of the last line
         let s = self.shot;
@@ -538,16 +555,70 @@ impl<'a, P: Px> Searcher<'a, P> {
             if all > few {
                 let even = calm / all;
                 let noise = ((even - s.noise[0]) / (s.noise[1] - s.noise[0])).clamp(0.0, 1.0);
-                *out = ((even - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0) * (1.0 - noise);
+                *out = ((even - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0.0, 1.0)
+                    * (1.0 + (NOISY * s.noisy - 1.0) * noise);
             }
         }
     }
 
+    /// Looks for smooth areas, by 16x16.
+    fn find_flats(&mut self, x: usize, y: usize) {
+        let s = self.shot;
+        self.flats = [0.0; 16];
+        if s.means == 0.0 {
+            return;
+        }
+        for (i, out) in self.flats.iter_mut().enumerate() {
+            let (x, y) = (x + i % 4 * 16, y + i / 4 * 16);
+            if x + 16 > s.t.width || y + 16 > s.t.height {
+                continue;
+            }
+            let (mut sum, mut squares) = (0i32, 0i64);
+            for y in y..y + 16 {
+                // SAFETY: inside the picture.
+                for v in unsafe { s.src.planes[0].row(x, y, 16) } {
+                    sum += v.get();
+                    squares += (v.get() * v.get()) as i64;
+                }
+            }
+            let variance =
+                (squares as f32 - sum as f32 * sum as f32 / 256.0) / 256.0 / (1 << (2 * (s.t.depth - 8))) as f32;
+            *out = ((SMOOTH[1] - variance) / (SMOOTH[1] - SMOOTH[0])).clamp(0.0, 1.0);
+        }
+    }
+
+    /// The errors of the means over 8x8 samples in bits, as far as they count on top of their share.
+    unsafe fn means(&self, c: usize, a: (*const P, usize), b: (*const P, usize), w: usize, h: usize) -> f64 {
+        let k = (self.shot.means * self.flat) as f64;
+        if k == 0.0 || w < 8 || h < 8 {
+            return 0.0;
+        }
+        let mut sum = 0i64;
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                let mut d = 0i32;
+                for r in y..y + 8 {
+                    for i in x..x + 8 {
+                        // SAFETY: by the caller.
+                        d += unsafe { (*a.0.add(r * a.1 + i)).get() - (*b.0.add(r * b.1 + i)).get() };
+                    }
+                }
+                sum += (d as i64) * (d as i64);
+            }
+        }
+        k * sum as f64 / 64.0 * self.q.error[c]
+    }
+
     /// How much of a unit is texture.
     fn grain_of(&self, x: usize, y: usize, log2: u32) -> f32 {
+        self.share_of(&self.texture, x, y, log2)
+    }
+
+    /// The mean over a unit of what is known by 16x16.
+    fn share_of(&self, of: &[f32; 16], x: usize, y: usize, log2: u32) -> f32 {
         let ctb = (1usize << self.shot.t.log2_ctb) - 1;
         let (x, y, n) = ((x & ctb) / 16, (y & ctb) / 16, 1usize << log2.saturating_sub(4));
-        (0..n * n).map(|i| self.texture[(y + i / n) * 4 + x + i % n]).sum::<f32>() / (n * n) as f32
+        (0..n * n).map(|i| of[(y + i / n) * 4 + x + i % n]).sum::<f32>() / (n * n) as f32
     }
 
     fn quant(&self, x: usize, y: usize, log2: u32) -> Quant {
@@ -724,6 +795,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         let depth = (s.t.log2_ctb - log2) as usize;
         self.q = self.quant(x, y, log2);
         self.grain = self.grain_of(x, y, log2);
+        self.flat = self.share_of(&self.flats, x, y, log2);
         self.prices = Prices::new(&self.ctx);
         self.known = self.known(x, y, log2);
         self.effort = &s.efforts[0];
@@ -786,10 +858,13 @@ impl<'a, P: Px> Searcher<'a, P> {
             depth,
             hide: t.sign_hiding,
             keep,
+            mean: self.shot.means * self.flat,
             paths: self.effort.paths,
         };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
+        // SAFETY: as above.
+        let zero = zero + unsafe { self.means(c, src, pred, n, n) };
         let mut best = Coded { some: false, plain: false, cost: zero + flag[0], count: 0 };
         // (a level costs more than that)
         if zero + flag[0] - flag[1] < 4.0 {
@@ -1100,6 +1175,25 @@ impl<P: Px> Searcher<'_, P> {
 
     /// What it costs that there is less to see in a unit than there was, or more.
     fn texture_lost(&self, rec: &mut Buf<P>, x: usize, y: usize, n: usize) -> f64 {
+        self.psy_lost(rec, x, y, n) + self.steps(rec, x, y, n)
+    }
+
+    /// What is seen of errors in smooth areas.
+    fn steps(&self, rec: &mut Buf<P>, x: usize, y: usize, n: usize) -> f64 {
+        if self.flat == 0.0 {
+            return 0.0;
+        }
+        let mut bits = 0.0;
+        for c in 0..self.shot.planes() {
+            let (sx, sy) = self.shot.sub(c);
+            // SAFETY: a unit inside the picture.
+            bits +=
+                unsafe { self.means(c, self.source(c, x >> sx, y >> sy), (rec.at(c, 0, 0), STRIDE), n >> sx, n >> sy) };
+        }
+        bits
+    }
+
+    fn psy_lost(&self, rec: &mut Buf<P>, x: usize, y: usize, n: usize) -> f64 {
         let psy = (self.shot.psy[0] * self.grain) as f64;
         if psy == 0.0 {
             return 0.0;

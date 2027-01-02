@@ -122,7 +122,9 @@ impl<P: Px> H265Encoder<P> {
                 n => n.min(64),
             },
         };
-        let engine = Engine::<P>::new(config, Box::new(Look::new(p, first.as_ref())));
+        let alone = config.threads <= 1;
+        let look = if alone { Look::new(p, first.as_ref()) } else { Look::beside(p, first.as_ref()) };
+        let engine = Engine::<P>::new(config, Box::new(look));
         let s = &engine.cfg.stream;
         let reorder = s.reorder;
         params.extradata = if cfg.global_header { s.hvcc() } else { Vec::new() };

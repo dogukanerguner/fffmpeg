@@ -68,6 +68,9 @@ pub struct Block {
     /// What it is worth in bits to keep a step of what a coefficient says (not of the first one): texture
     /// that is there, where errors alone would rather have none.
     pub keep: f32,
+    /// How much more than others the errors of the lowest frequencies count, those of means over 8x8 and more:
+    /// in smooth areas they are seen.
+    pub mean: f32,
     /// Several ways to choose the levels are followed.
     pub paths: bool,
 }
@@ -280,6 +283,14 @@ fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
         let g2 = &prices.greater2[set + 4 * uv];
         let mut run = Run { count: 0, state: 1, past_first: false, rice: 0 };
         let mut left = mask;
+        let weight_of = |k: usize| {
+            let low = i == 0 && b.mean > 0.0 && (inside[k] as usize >> 2).max(inside[k] as usize & 3) < n / 8;
+            if low {
+                weight * (1.0 + b.mean)
+            } else {
+                weight
+            }
+        };
         if b.paths && mask & mask.wrapping_sub(1) != 0 {
             // what is chosen changes what the levels after it cost: of the ways that leave different states
             // behind the cheapest ones are followed
@@ -293,6 +304,7 @@ fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
                 let most = levels[p].unsigned_abs() as u32;
                 let u = c[p].unsigned_abs() as f32 * to_steps;
                 let keep = if at + k == 0 { 0.0 } else { b.keep };
+                let weight = weight_of(k);
                 let (from, many) = (paths, count);
                 count = 0;
                 for path in &from[..many] {
@@ -345,6 +357,7 @@ fn choose_any(c: &[i16], levels: &mut [i16], b: &Block, prices: &Prices, lambda:
             let u = c[p].unsigned_abs() as f32 * to_steps;
             // against a level of 0: (u - l)^2 - u^2
             let keep = if at + k == 0 { 0.0 } else { b.keep };
+            let weight = weight_of(k);
             let gain = |l: u32| (l as f32 - 2.0 * u) * l as f32 * weight - keep * u.min(l as f32);
             let one = |l: u32| gain(l) + run.price(l, g1, g2);
             let (mut best, mut l) = (one(most), most);

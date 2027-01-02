@@ -10,8 +10,7 @@ This list is long on purpose.
   input and output, `icecast://` and `-f whip` (WebRTC) for output, `-f whep` for input (see the sections above). Everything else is missing: no
   SRTP with `rtsp://`, no `rist://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC encoder in software in the default build (the feature `hevcenc` adds
-  [`libfffh265`](COMMAND-LINE.md#h265-encoding-libfffh265-not-in-the-default-build)), and of H.265 no 14 and 16 bits, no screen content and
+* Codecs: of H.265 no 14 and 16 bits, no screen content and
   scalable extensions; no VP8 decoder; no MPEG-4 part 2 video
   encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
