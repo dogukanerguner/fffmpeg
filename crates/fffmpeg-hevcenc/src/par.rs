@@ -131,8 +131,8 @@ impl Drop for Flow {
 }
 
 /// The threads for what goes on beside the coding of pictures: the look-ahead and the filter for noise.
-/// As many as there are processors would take them from the threads that code. (With a third the encoder took
-/// 0 to 2 % fewer cycles for nine of ten runs of five clips, `superfast` and `medium`, and the same stream.)
+/// As many as there are processors would take them from the threads that code: with a third of that the encoder
+/// took 0.4 to 2.3 % fewer cycles in nine of ten cases (five clips, `ultrafast` to `medium`) and 3 % more in one.
 fn crew() -> Option<&'static rayon::ThreadPool> {
     static CREW: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     CREW.get_or_init(|| {

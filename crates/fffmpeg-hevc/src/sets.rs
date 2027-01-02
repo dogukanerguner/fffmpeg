@@ -242,7 +242,8 @@ fn with_room(nal: &[u8], room: Room) -> Result<Vec<u8>> {
         if r.read_ue()? == 3 {
             r.skip(1);
         }
-        (r.read_ue()?, r.read_ue()?);
+        r.read_ue()?;
+        r.read_ue()?;
         if r.read_bit()? {
             for _ in 0..4 {
                 r.read_ue()?;
