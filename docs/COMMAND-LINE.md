@@ -814,7 +814,7 @@ Elapsed time with all ten cores, the whole command against ffmpeg's, best of thr
 | `medium` | 0.86× | 0.88× | 0.82× | 0.82× |
 | `slow` | 0.63× | 0.80× | 0.47× | 0.50× |
 
-**Where libx265 is better:** flat shapes with hard edges, such as a checkerboard of 8x8 squares, which it codes almost without loss in fewer bits; transform skip, which helps there, is on with `-x265-params tskip=1`.
+**Where libx265 is better:** pictures that alternate, such as a pattern that is inverted from picture to picture, and checkerboards of large squares, which it codes without loss in some hundred bytes fewer.
 With a buffer of a few kilobytes or a fraction of a second, 7 of 950 random cases had pictures late where libx265's came in time or less late.
 
 **Checked** with 3650 random sets of contents, formats and options ([hevcenc-fuzz.py](../scripts/hevcenc-fuzz.py)): the pictures have the hash that the encoder wrote, and the stream is the same with one thread and with many.

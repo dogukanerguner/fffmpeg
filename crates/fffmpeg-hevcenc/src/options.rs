@@ -542,7 +542,7 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         temporal_mvp: true,
         strong_smoothing: true,
         sign_hiding: level > 0,
-        transform_skip: level == 9,
+        transform_skip: true,
         weighted: true,
         adaptive_qp: true,
         qp_depth: 0,
@@ -679,8 +679,8 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         g.bframes = if g.lookahead > 3 { usual.min(g.lookahead - 1) } else { usual };
     }
     let mut asked = settle(asked, g)?;
-    // (whoever asks for it wants it tried)
-    asked.effort.plain = asked.stream.transform_skip;
+    // (whoever asks for it wants it tried everywhere)
+    asked.effort.plain &= asked.stream.transform_skip;
     beside(o, &mut asked.stream)?;
     if asked.stream.room.0 > 0 && asked.stream.room.1 == 0 {
         // (ffmpeg's readers take a stream with B slices for one that reorders, and make up times of decoding)
@@ -908,7 +908,7 @@ fn parameter(key: &str, value: &str, a: &mut Asked, g: &mut Given) {
         "temporal-mvp" => s.temporal_mvp = truth(),
         "strong-intra-smoothing" => s.strong_smoothing = truth(),
         "signhide" => s.sign_hiding = truth(),
-        "tskip" => s.transform_skip = truth(),
+        "tskip" => (s.transform_skip, e.plain) = (truth(), truth()),
         "sao" => s.sao = truth(),
         "deblock" if on == Some(false) => s.deblock = false,
         "deblock" => {

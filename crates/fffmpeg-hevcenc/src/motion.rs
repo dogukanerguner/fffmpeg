@@ -1,6 +1,7 @@
 //! The search for motion.
 use crate::cabac::*;
 use crate::code::{Motion, Mv, Pu, NO_MERGE};
+use crate::copies::NONE;
 use crate::dsp::{self, Px};
 use crate::frame::DOWN;
 use crate::mvpred::Pb;
@@ -136,9 +137,11 @@ impl<P: Px> Searcher<'_, P> {
                     }
                 }
                 let hints = s.refs[l][r].vectors;
+                let at = (pb.y + pb.h / 2) as usize / 16 * s.t.width.div_ceil(16) + (pb.x + pb.w / 2) as usize / 16;
+                if let Some(v) = s.refs[l][r].copies.get(at).filter(|v| **v != NONE) {
+                    add(Mv { x: v[0], y: v[1] });
+                }
                 if !hints.is_empty() {
-                    let w = s.t.width.div_ceil(16);
-                    let at = (pb.y + pb.h / 2) as usize / 16 * w + (pb.x + pb.w / 2) as usize / 16;
                     if let Some(v) = hints.get(at) {
                         add(Mv { x: v[0], y: v[1] });
                     }

@@ -4,6 +4,7 @@
 //! the picture have a lambda that goes with them, so that a bit is worth the same everywhere.
 use crate::cabac::*;
 use crate::code::{Code, Cu, Info, Motion, Mv, Node, Part, Pu, NO_MERGE};
+use crate::copies;
 use crate::dsp::{self, Coeffs, Px, Residual, Transform};
 use crate::filter::chroma_qp;
 use crate::guess;
@@ -50,6 +51,11 @@ const TEXTURE: [f32; 2] = [0.25, 0.5];
 /// as libx265 leaves at the same size (film grain and white noise, `medium`); with 3 that cost 20 % and more.
 const NOISY: f32 = 0.5;
 /// Variance that a smooth area may have: as one all the way, and at all.
+/// What was drawn and costs more than so many bits for each sample is always tried in smaller units.
+const DEAR: f32 = 0.5;
+/// For sums of squares.
+static NOTHING: [i16; 1024] = [0; 1024];
+
 const SMOOTH: [f32; 2] = [1.5, 3.0];
 
 /// How hard to look.
@@ -220,6 +226,8 @@ pub struct Source<'a, P> {
     pub weight: Option<[(u32, i32, i32); 3]>,
     /// Vectors to begin with, by 16x16.
     pub vectors: &'a [[i16; 2]],
+    /// And where the same block is, in quarters of samples ([`crate::copies::NONE`]: nowhere).
+    pub copies: &'a [[i16; 2]],
 }
 
 /// Samples of a reference at a place in quarters: where they are, or the mean of two of its planes in `to`.
@@ -327,6 +335,8 @@ pub struct Shot<'a, P> {
     pub psy: [f32; 2],
     /// What is so even that it is noise: a little, and only that.
     pub noise: [f32; 2],
+    /// How much of the picture was drawn and not filmed.
+    pub drawn: f32,
     /// How much the picture is noise all over: then that is texture, too.
     pub noisy: f32,
     /// How much more the errors of means count in smooth areas.
@@ -450,6 +460,9 @@ pub struct Searcher<'a, P: Px> {
     grain: f32,
     /// How smooth the source is in the same way: there errors of means and steps at edges are seen.
     flats: [f32; 16],
+    /// Where there are letters, lines and surfaces of one colour, by 16x16; and in the unit.
+    drawn: [f32; 16],
+    hard: f32,
     flat: f32,
     /// Added to all quantisers, to keep to a size.
     pub step: i32,
@@ -477,6 +490,8 @@ impl<'a, P: Px> Searcher<'a, P> {
             texture: [0.0; 16],
             grain: 0.0,
             flats: [0.0; 16],
+            drawn: [0.0; 16],
+            hard: 0.0,
             flat: 0.0,
             group: (usize::MAX, 0),
             q: Quant::default(),
@@ -506,6 +521,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.motion.restart();
         self.find_texture(x, y);
         self.find_flats(x, y);
+        self.find_drawn(x, y);
         let cost = self.tree(x, y, self.shot.t.log2_ctb);
         // what the next row needs of the last line
         let s = self.shot;
@@ -582,6 +598,24 @@ impl<'a, P: Px> Searcher<'a, P> {
             let variance =
                 (squares as f32 - sum as f32 * sum as f32 / 256.0) / 256.0 / (1 << (2 * (s.t.depth - 8))) as f32;
             *out = ((SMOOTH[1] - variance) / (SMOOTH[1] - SMOOTH[0])).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Looks for what was drawn and not filmed, by 16x16: most samples are as their neighbours, and others quite
+    /// different.
+    fn find_drawn(&mut self, x: usize, y: usize) {
+        let s = self.shot;
+        self.drawn = [0.0; 16];
+        if s.drawn == 0.0 {
+            return;
+        }
+        for (i, out) in self.drawn.iter_mut().enumerate() {
+            let (x, y) = (x + i % 4 * 16, y + i / 4 * 16);
+            if x + 16 > s.t.width || y + 16 > s.t.height {
+                continue;
+            }
+            // SAFETY: inside the picture, to which nobody writes.
+            *out = unsafe { copies::hard(&s.src.planes[0], x, y, s.t.depth) } as u8 as f32;
         }
     }
 
@@ -710,7 +744,11 @@ impl<'a, P: Px> Searcher<'a, P> {
         if guess::TRACE {
             self.asked = guess::Asked { kind, log2, f, before: best.cost };
         }
-        guess::ask(kind, log2, &f) > self.effort.worth[kind]
+        // (the networks have learned from what was filmed)
+        if kind >= guess::SPLIT && best.cost as f32 * self.hard > DEAR * (1 << (2 * log2)) as f32 {
+            return true;
+        }
+        guess::ask(kind, log2, &f) > self.effort.worth[kind] * (1.0 - 0.5 * self.hard)
     }
 
     /// The best unit of this depth becomes part of the code.
@@ -794,6 +832,7 @@ impl<'a, P: Px> Searcher<'a, P> {
         self.q = self.quant(x, y, log2);
         self.grain = self.grain_of(x, y, log2);
         self.flat = self.share_of(&self.flats, x, y, log2);
+        self.hard = self.share_of(&self.drawn, x, y, log2);
         self.prices = Prices::new(&self.ctx);
         self.known = self.known(x, y, log2);
         self.effort = &s.efforts[0];
@@ -859,9 +898,9 @@ impl<'a, P: Px> Searcher<'a, P> {
             mean: self.shot.means * self.flat,
         };
         // SAFETY (all): blocks of this size, by the caller.
-        let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
+        let alone = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];
         // SAFETY: as above.
-        let zero = zero + unsafe { self.means(c, src, pred, n, n) };
+        let zero = alone + unsafe { self.means(c, src, pred, n, n) };
         let mut best = Coded { some: false, plain: false, cost: zero + flag[0], count: 0 };
         // (a level costs more than that)
         if zero + flag[0] - flag[1] < 4.0 {
@@ -881,11 +920,19 @@ impl<'a, P: Px> Searcher<'a, P> {
             self.q.lambda[c],
             &mut self.work,
         );
-        let cost = zero + flag[1] + cost as f64;
+        // (the rows of the transforms are not quite of one length. What the levels take away is measured in
+        // coefficients, so what there was has to be as well, where a part in a thousand of it is many bits)
+        let there = if alone > 64.0 {
+            let sum = dsp::sse_i16(&self.coeffs[..n * n], &NOTHING[..n * n]);
+            zero - alone + sum as f64 * b.energy() as f64 * self.q.error[c]
+        } else {
+            zero
+        };
+        let cost = there + flag[1] + cost as f64;
         if count > 0 && cost < best.cost {
             best = Coded { some: true, plain: false, cost, count };
         }
-        if t.transform_skip && log2 == 2 && self.effort.plain {
+        if t.transform_skip && log2 == 2 && (self.effort.plain || self.sparse(&b)) {
             let up = 13 - depth;
             for i in 0..16 {
                 self.coeffs[i] = self.residual[i] << up;
@@ -905,6 +952,18 @@ impl<'a, P: Px> Searcher<'a, P> {
             }
         }
         best
+    }
+
+    /// Are there fewer differences in a block of 4x4 than its transform has levels? Then it is likely to be
+    /// letters or lines, which cost less without a transform.
+    #[inline(always)]
+    fn sparse(&self, b: &Block) -> bool {
+        // (what would be a level, rounded as [`quant::choose`] does)
+        let least = (b.step() * 0.5) as i32 >> (13 - b.depth);
+        let here: u32 = self.residual[..16].iter().map(|r| ((*r as i32).abs() > least) as u32).sum();
+        let least = (b.step() * 0.5) as i32;
+        let there: u32 = self.coeffs[..16].iter().map(|r| ((*r as i32).abs() > least) as u32).sum();
+        here > 0 && here <= there + 1
     }
 
     /// [`Searcher::block`] without loss: the levels are the differences themselves.
