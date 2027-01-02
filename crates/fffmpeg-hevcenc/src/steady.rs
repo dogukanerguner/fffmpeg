@@ -262,8 +262,10 @@ fn noise<P: Px>(cur: &Planes<P>, others: &[(i64, &Planes<P>)], coarse: &[Vec<Mv>
     let n = errors.len();
     let mut at = |i: usize| *errors.select_nth_unstable_by(i, |a, b| a.total_cmp(b)).1;
     let (calm, busy) = (at(n / 4), at(n * 3 / 4));
-    // (what moves in ways that are not found differs here and there, noise everywhere)
-    calm * ((calm / busy.max(1e-3) - 0.3) * 8.0).clamp(0.0, 1.0)
+    // (what moves in ways that are not found, like water, differs here and there, noise everywhere: the more
+    // there is, the less the rest of the picture adds to it)
+    let least = (0.28 + 0.015 * calm).min(0.55);
+    calm * ((calm / busy.max(1e-3) - least) * 12.0).clamp(0.0, 1.0)
 }
 
 /// Squared differences of noise that does not matter, and that is part of what is seen.
