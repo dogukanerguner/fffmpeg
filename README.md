@@ -38,8 +38,8 @@ Every figure below is measured with ffmpeg as the referee; the sections further 
   processor time (Apple M5). On nearly lossless 4444 material it is up to 0.6 dB behind.
 * VP9 on every platform, written here, for WebM with and without transparency: on six clips `libfffvp9` needed 13–37 % fewer bits than libvpx-vp9 at equal PSNR (luma and chroma) and 20–43 % fewer at equal SSIM,
   for 0.63–0.86 times the processor cycles (`-deadline good -cpu-used 2`, one pass, Apple M5). Elapsed time is level, and so are transparent files.
-* H.265 on every platform, written here: on seven clips it was not tuned on, `libfffh265` needed 10–47 % fewer bits than libx265 at `-preset medium`, by PSNR, SSIM and VMAF (means 25, 26 and 28 %), in 0.82–0.88 times the elapsed time
-  on four clips (Apple M5, all cores). The gain shrinks at slower presets; flat shapes with hard edges are better with libx265 ([tables](docs/COMMAND-LINE.md#h265-encoding-libfffh265)).
+* H.265 on every platform, written here: on seven clips it was not tuned on, `libfffh265` needed 10–48 % fewer bits than libx265 at `-preset medium`, by PSNR, SSIM and VMAF (means 26, 26 and 28 %), in 0.82–0.88 times the elapsed time
+  on four clips (Apple M5, all cores). The gain shrinks at slower presets; flashing pictures are better with libx265 ([tables](docs/COMMAND-LINE.md#h265-encoding-libfffh265)).
 * `libfffh264 -guided auto` uses what an H.264 source already knows when it is transcoded again: up to a third fewer bits on low bit rate sources, little or nothing on good ones ([details](docs/COMMAND-LINE.md)).
 * The native H.264 encoder `libfffh264` needs 3–32 % fewer bits than libx264 at equal quality and the same preset, both at their defaults
   (with the same `-tune` on both sides it is level at `medium` and `slow`), and from `veryfast` on takes 0.55–0.86 times libx264's time ([tables](docs/COMMAND-LINE.md)).

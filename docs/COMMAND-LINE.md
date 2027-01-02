@@ -774,8 +774,8 @@ fffmpeg -i in.mov -c:v libx265 -b:v 3M -maxrate 4M -bufsize 6M -x265-params keyi
 * **Presets** `ultrafast` to `placebo`, **tunes** `psnr`, `ssim`, `grain`, `fastdecode`, `zerolatency`, `animation`. `-threads`; the stream does not depend on their number.
 * **Structure:** `-g`, `-keyint_min`, `-bf`, `-refs`, `-force_key_frames`, `-flags +cgop`; and from `-x265-params` what has a counterpart here, such as `ctu`, `qg-size`, `aq-strength`, `cutree`, `deblock`, `sao`, `master-display`, `max-cll`, `mcstf`.
   Noise is taken out of the pictures that others are predicted from, which libx265 does only with `mcstf=1`; `mcstf=0` and `-tune grain` switch it off.
-  This is for noise that is hardly seen. Stronger noise and film grain stay. With both kinds added to two clips, pictures had as much fine detail as with libx265 at the same size (97 to 101 % on average), at equal quality in
-  17 % fewer bits by PSNR, 9 % by SSIM and 23 % by VMAF at `medium`, and 17, 19 and 7 % at `superfast`. **At `slow` libx265 is better on such material**: 11 % more bits by SSIM and 8 % by VMAF, and files 1.2 to 1.9 times as large at the same CRF. `-tune grain` keeps more of it.
+  This is for noise that is hardly seen. Stronger noise and film grain stay. With both kinds added to two clips that the encoder was not tuned on, pictures had about as much fine detail as with libx265 at the same size (91 to 102 % at `slow`, 97 to 98 % on
+  average), in fewer bits at equal quality by PSNR, SSIM and VMAF: 25, 26 and 29 % at `medium`, 16, 13 and 10 % at `slow`. That takes 1.1 to 1.5 times libx265's processor cycles. `-tune grain` keeps more of it.
 * **Formats:** 4:2:0, 4:2:2, 4:4:4 and gray with 8, 10 and 12 bits (`yuv420p`, `yuv422p10le`, `gray12le` ...), up to 8192x4320.
 * **Lossless:** `-x265-params lossless=1`. The first 12 pictures of three clips (two from cameras, motion graphics) took 1 to 3.5 % fewer bytes than with libx265 (`medium`).
 * **Messages:** `-x265-params hash=1` (MD5; 2 CRC, 3 checksum) lets decoders check every picture, `hrd=1` with `-maxrate` and `-bufsize` describes the buffer and when pictures leave it,
@@ -789,22 +789,24 @@ four clips of 30 pictures. Bits at equal quality (BD-rate), and processor cycles
 
 | Preset | PSNR, luma | PSNR, all planes | SSIM | VMAF | cycles |
 |---|---|---|---|---|---|
-| `ultrafast` | −36.5 % | −37.0 % | −48.6 % | −39.2 % | 0.87× |
-| `superfast` | −27.4 % | −28.2 % | −35.4 % | −26.1 % | 0.93× |
-| `veryfast` | −30.6 % | −30.0 % | −31.8 % | −31.9 % | 0.80× |
-| `faster` | −30.9 % | −30.4 % | −32.6 % | −32.5 % | 0.82× |
-| `fast` | −30.2 % | −30.4 % | −30.7 % | −30.7 % | 0.70× |
-| `medium` | −28.7 % | −28.2 % | −31.6 % | −30.5 % | 0.81× |
-| `slow` | −20.8 % | −21.7 % | −23.7 % | −17.8 % | 0.54× |
-| `slower` | −11.8 % | −13.5 % | −18.4 % | −8.3 % | 0.20× |
-| `veryslow` | −10.4 % | −12.2 % | −17.4 % | −7.1 % | 0.16× |
+| `ultrafast` | −37.2 % | −37.6 % | −49.2 % | −39.3 % | 0.91× |
+| `superfast` | −27.9 % | −28.7 % | −36.4 % | −27.0 % | 0.97× |
+| `veryfast` | −31.6 % | −31.0 % | −33.4 % | −33.5 % | 0.81× |
+| `faster` | −31.7 % | −31.1 % | −33.9 % | −33.5 % | 0.87× |
+| `fast` | −31.2 % | −31.3 % | −32.3 % | −32.0 % | 0.76× |
+| `medium` | −29.4 % | −28.9 % | −32.7 % | −31.3 % | 0.84× |
+| `slow` | −22.0 % | −22.7 % | −25.3 % | −19.1 % | 0.60× |
+| `slower` ¹ | −11.8 % | −13.5 % | −18.4 % | −8.3 % | 0.20× |
+| `veryslow` ¹ | −10.4 % | −12.2 % | −17.4 % | −7.1 % | 0.16× |
+
+¹ Measured with version 1.6.0.
 
 The encoder was tuned on these clips. Seven others that it was not tuned on (PSNR of all planes, SSIM, VMAF):
-`superfast` −23.8, −28.9 and −24.8 %; `medium` −24.5, −25.5 and −27.5 %; `slow` −15.0, −14.4 and −11.5 %. It was ahead on every clip by every measure; least at `medium` with 10.4 %, at `slow` with 0.8 % (water, VMAF).
+`superfast` −23.8, −28.9 and −24.8 % (1.6.0); `medium` −25.5, −25.9 and −27.7 %; `slow` −16.5, −15.3 and −12.0 %. It was ahead on every clip by every measure; least at `medium` with 10.3 %, at `slow` with about 1 % (water, VMAF).
 Against libx265 with `-tune psnr` or `-tune ssim` the gain is smaller, and at `slow` two of three camera clips were up to 3.2 % behind by VMAF.
 From `slow` on the gain is small for water and traffic by VMAF, and at `slower` and `veryslow` one traffic clip needs more bits than with libx265 by that measure.
 
-Elapsed time with all ten cores, the whole command against ffmpeg's, best of three rounds in turn with little else running, CRF 26:
+Elapsed time with all ten cores, the whole command against ffmpeg's, best of three rounds in turn with little else running, CRF 26, version 1.6.0:
 
 | Preset | traffic, 1080p | crowd, 720p50 | motion graphics, 1080p | four people, 720p |
 |---|---|---|---|---|

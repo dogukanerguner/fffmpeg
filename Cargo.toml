@@ -3,13 +3,13 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dogukanerguner/fffmpeg"
 
 [workspace.dependencies]
-fffmpeg-core = { path = "crates/fffmpeg-core", version = "1.6.0" }
+fffmpeg-core = { path = "crates/fffmpeg-core", version = "1.6.1" }
 rayon = "1.10"
 
 [profile.release]

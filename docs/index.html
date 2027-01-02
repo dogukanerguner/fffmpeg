@@ -311,7 +311,7 @@ footer p+p{margin-top:.8rem}
     <div class="strip" id="strip">
       <div class="frame"><span class="n">01 containers</span><h3>Reads and writes the usual files</h3><p>MP4 and MOV, Matroska and WebM, MPEG-TS, MXF, AVI, FLV, Ogg, WAV, FLAC, MP3, image sequences, GIF, subtitles.</p></div>
       <div class="frame"><span class="n">02 H.264</span><h3>Decoder and encoder written here</h3><p>The decoder gives ffmpeg's pictures bit for bit. The encoder, <code>libfffh264</code>, needs 3 to 32 % fewer bits than libx264 at the same preset. Six clips of titles, colour bars, gradients and rendered films: 18 % fewer with <code>medium</code>. Circular gradients that turn need more.</p></div>
-      <div class="frame"><span class="n">03 H.265</span><h3>Decoder and encoder written here</h3><p>The decoder passes all 147 conformance streams. The encoder, <code>libfffh265</code>, needs 10 to 47 % fewer bits than libx265 at <code>medium</code> on seven clips. Both do 4:0:0 to 4:4:4 with 8, 10 and 12 bits.</p></div>
+      <div class="frame"><span class="n">03 H.265</span><h3>Decoder and encoder written here</h3><p>The decoder passes all 147 conformance streams. The encoder, <code>libfffh265</code>, needs 10 to 48 % fewer bits than libx265 at <code>medium</code> on seven clips. Both do 4:0:0 to 4:4:4 with 8, 10 and 12 bits.</p></div>
       <div class="frame"><span class="n">04 older video</span><h3>MPEG-2, MPEG-4 part 2, FFV1</h3><p>Xvid and DivX files decode to the same pictures as ffmpeg. MPEG-2 and FFV1 go both ways.</p></div>
       <div class="frame"><span class="n">05 audio</span><h3>AAC, AC-3, FLAC, ALAC, Opus</h3><p>Plus E-AC-3, HE-AAC, WavPack, Vorbis, MP3 and PCM. Audio jobs run 2.4 to 3.0 times as fast as in ffmpeg.</p></div>
       <div class="frame"><span class="n">06 AV1</span><h3>rav1d, rav1e and SVT-AV1</h3><p>Bridged from their own projects. <code>-chunks auto</code> spreads an encode over all cores.</p></div>
@@ -350,7 +350,7 @@ footer p+p{margin-top:.8rem}
       <li>H.264, H.265, MPEG-2 and MPEG-4 decoders give the same pictures, sooner.</li>
       <li><code>libfffh264</code> from <code>veryfast</code> on: fewer bits and 0.55 to 0.86 times libx264's time.</li>
       <li>VP9 encoding for WebM: 13 to 37 % fewer bits than libvpx-vp9 at equal PSNR on six clips.</li>
-      <li>H.265 encoding at <code>medium</code>: 10 to 47 % fewer bits than libx265 on seven clips it was not tuned on, in less time on the four that were timed.</li>
+      <li>H.265 encoding at <code>medium</code>: 10 to 48 % fewer bits than libx265 on seven clips it was not tuned on, in less time on the four that were timed.</li>
       <li>ProRes encoding, 1080p: files 0 to 8 % smaller, 0.9 to 6.3 dB more PSNR, 0.3 to 0.6 times the processor time.</li>
       <li>Remuxing at 2.5 to 3.9 times the speed.</li>
     </ul></div>
@@ -365,7 +365,7 @@ footer p+p{margin-top:.8rem}
     <div class="col b rv"><h3>Behind</h3><ul>
       <li>VP9 decoding on all cores takes up to 1.4 times the processor time.</li>
       <li>H.264 encoding of circular gradients that turn, and of faint dithered backgrounds.</li>
-      <li>H.265 encoding of flat shapes with hard edges; from <code>slow</code> on, little gain on single camera clips.</li>
+      <li>H.265 encoding of pictures that alternate or flash; from <code>slow</code> on, little gain on single camera clips.</li>
       <li>Nearly lossless ProRes 4444: up to 0.6 dB less PSNR.</li>
       <li><code>ultrafast</code> H.264 on x86-64 takes 1.4 to 1.6 times as long as libx264, for about a third fewer bits.</li>
       <li>AAC encoding of castanets and drums.</li>
