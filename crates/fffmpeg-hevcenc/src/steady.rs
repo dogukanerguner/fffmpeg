@@ -238,8 +238,8 @@ fn fetch<P: Px>(
     true
 }
 
-/// Gives a block that is the same but for its brightness the mean of the picture there, in whole steps. In a fade, or where light changes, all of the
-/// block is brighter or darker: that is no noise, and areas without texture would take on the past's colour.
+/// Gives a block that differs in brightness only the mean of the picture there, in whole steps. In a fade, or
+/// where light changes, that is no noise, and areas without texture would take on the past's colour.
 fn level<P: Px>(p: &Plane<P>, (x, y): (usize, usize), (w, h): (usize, usize), block: &mut [P; N * N], depth: u32) {
     let (mut sum, mut squares) = (0, 0i64);
     for (r, row) in block.chunks(N).enumerate().take(h) {
@@ -426,12 +426,20 @@ mod tests {
     /// What is flat keeps its colour while the light changes.
     #[test]
     fn fades_leave_no_trail() {
-        let of = |t: i32| picture(144, 80, &|x, _| if x < 70 { 60 + t } else { 200 - t });
-        let (p, others) = (of(5), [3, 4].map(|t| (t as i64 - 5, of(t))));
+        let of = |t: i32| {
+            let p = picture(144, 80, &|x, _| x);
+            for (c, v) in [(1, 120 + t), (2, 90 - t)] {
+                let plane = &p.planes[c];
+                // SAFETY: nobody else has this picture.
+                (0..plane.h).for_each(|y| unsafe { plane.row_mut(0, y, plane.w) }.fill(v as u8));
+            }
+            p
+        };
+        let (p, others) = (of(6), [0, 3].map(|t| (t as i64 / 3 - 2, of(t))));
         let others: Vec<_> = others.iter().map(|(d, p)| (*d, p)).collect();
         let out = steady(&p, &others, 32.0, 1.0, 8).0;
-        for y in 0..80 {
-            assert!((0..56).chain(88..144).all(|x| out.planes[0].row_at(x, y) == p.planes[0].row_at(x, y)));
+        for (c, v) in [(1, 126), (2, 84)] {
+            assert!((0..40).all(|y| (0..72).all(|x| out.planes[c].row_at(x, y) == v)), "plane {c}");
         }
     }
 
