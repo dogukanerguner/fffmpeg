@@ -534,8 +534,9 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         pictures: 1,
         reorder: 0,
         log2_ctb: 6,
-        depth_inter: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
-        depth_intra: [1, 1, 1, 1, 1, 1, 1, 3, 3, 4][level],
+        // (more gains nothing at any preset, and flat shapes with hard edges got several times larger)
+        depth_inter: 1,
+        depth_intra: 1,
         amp: effort.quarters < 7,
         sao: level > 0,
         temporal_mvp: true,
