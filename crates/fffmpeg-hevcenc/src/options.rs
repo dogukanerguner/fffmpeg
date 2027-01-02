@@ -440,6 +440,7 @@ pub fn effort(preset: usize) -> Effort {
             2 => [0.02, 0.04],
             3 => [0.015, 0.03],
             4 => [0.03, 0.06],
+            5 => [0.015, 0.04],
             _ => m.calm,
         },
         means: if n < 3 { 0.0 } else { m.means },
