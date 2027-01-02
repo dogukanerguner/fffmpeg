@@ -344,6 +344,56 @@ fn threads() {
     }
 }
 
+/// A page of text that scrolls up and down by so much that blocks look as far into pictures under way as they
+/// may: nothing may be read there before it is finished, whatever the size of tree blocks is.
+#[test]
+fn threads_and_scrolling() {
+    let (w, h) = (640, 720);
+    let page = |x: usize, y: usize| {
+        let (cx, cy) = (x / 8, y / 12);
+        let letter = (cx * 7919 + cy * 104729 + cx * cy * 31) % 64;
+        let ink = y % 12 < 9 && x % 8 < 6 && (letter * 2654435761 >> (x % 8 / 2 + y % 12 / 3 * 3)) & 1 == 1;
+        if ink && cy % 5 != 4 {
+            30u8
+        } else {
+            225
+        }
+    };
+    let frames: Vec<VideoFrame> = (0..24usize)
+        .map(|n| {
+            let at = [0, 52, 104, 30, 96, 8][n % 6] + n * 3;
+            let mut data: Vec<u8> = (0..w * h).map(|i| page(i % w, i / w + at)).collect();
+            data.resize(w * h * 3 / 2, 128);
+            let mut f = VideoFrame::from_packed_bytes(YUV, w, h, &data).unwrap();
+            (f.pts, f.time_base) = (Some(n as i64), Rational::new(1, 25));
+            f
+        })
+        .collect();
+    let run = |threads, more: (&str, &str)| {
+        let c = config(YUV, w, h, &[("crf", "28"), ("threads", threads), more]);
+        let mut e = fffmpeg_hevcenc::make_encoder(&c).unwrap();
+        let mut out = Vec::new();
+        for f in frames.iter().map(Some).chain([None]) {
+            match f {
+                Some(f) => e.send_frame(&Frame::Video(f.clone())).unwrap(),
+                None => e.flush().unwrap(),
+            }
+            while let Ok(p) = e.receive_packet() {
+                out.push(p.data.to_vec());
+            }
+        }
+        out
+    };
+    let presets = ["0", "1", "2", "3", "4"].map(|p| ("preset", p));
+    for o in presets.into_iter().chain([("x265-params", "ctu=32"), ("x265-params", "ctu=16")]) {
+        let one = run("1", o);
+        assert_eq!(one.len(), frames.len());
+        for i in 0..4 {
+            assert!(run("10", o) == one, "{o:?}, run {i}");
+        }
+    }
+}
+
 /// Bit for bit what ffmpeg decodes, where there is one.
 #[test]
 fn ffmpeg_agrees() {

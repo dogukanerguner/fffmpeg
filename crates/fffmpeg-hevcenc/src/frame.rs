@@ -109,10 +109,11 @@ pub struct Coded {
     pub hash: Option<Vec<u8>>,
 }
 
-/// How far vectors lead down at most: rows of references may still be under way.
-const LEAD: usize = 2;
-/// The same in samples. (Filters read some more, and those of the planes of halves as well.)
-pub const DOWN: i32 = 64 * LEAD as i32 - 20;
+/// A row waits until its references are finished so many samples below it: that is how far its blocks may
+/// look, whatever the size of tree blocks is.
+const LEAD: usize = 128;
+/// How far vectors lead down at most. (Filters read some more, and those of the planes of halves as well.)
+pub const DOWN: i32 = LEAD as i32 - 20;
 
 /// What a row of tree blocks needs to go on where it was left.
 #[derive(Clone)]
@@ -375,7 +376,7 @@ impl<P: Px> Job<P> {
 
     /// May a row begin, as far as references and rate control are concerned?
     fn may(&self, y: usize) -> bool {
-        let need = (y + 1 + LEAD).min(self.rows());
+        let need = (y + 1 + (LEAD >> self.stream.log2_ctb)).min(self.rows());
         y < self.known.load(Ordering::Acquire)
             && self.src.get().is_some()
             && self.refs.iter().flatten().all(|r| r.finished.load(Ordering::Acquire) >= need)
