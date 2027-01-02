@@ -312,8 +312,9 @@ impl Stream {
         w.ue(self.log2_ctb - 3);
         w.ue(0);
         w.ue(self.log2_ctb.min(5) - 2);
-        w.ue(self.depth_inter);
-        w.ue(self.depth_intra);
+        // (no deeper than from the tree block to 4x4, 7.4.3.2.1, which no transform is either)
+        w.ue(self.depth_inter.min(self.log2_ctb - 2));
+        w.ue(self.depth_intra.min(self.log2_ctb - 2));
         w.flag(false);
         w.flag(self.amp);
         w.flag(self.sao);

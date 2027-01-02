@@ -344,6 +344,19 @@ fn threads() {
     }
 }
 
+/// The slow presets ask for more steps of smaller transforms than there are in a small tree block.
+#[test]
+fn small_tree_blocks() {
+    for preset in ["slower", "placebo"] {
+        for params in ["ctu=16", "ctu=32", "ctu=16:tu-intra-depth=4:tu-inter-depth=4", "ctu=32:lossless=1"] {
+            let clip = encode(YUV, (80, 48), 4, &[("preset", preset), ("crf", "24"), ("x265-params", params)]);
+            let seen = decode(&clip);
+            assert_eq!(seen.len(), 4, "{preset} {params}");
+            assert!(psnr(&clip.source, &seen) > 30.0, "{preset} {params}");
+        }
+    }
+}
+
 /// A page of text that scrolls up and down by so much that blocks look as far into pictures under way as they
 /// may: nothing may be read there before it is finished, whatever the size of tree blocks is.
 #[test]
