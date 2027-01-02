@@ -101,6 +101,6 @@ ffmpeg -y -v error -ss 0.01 -to 1 -i $IN/lead.m4a -f s16le o.raw
 
 @r15-hdr-raw-colours [hdr] stdout
 b() { python3 -c "import re,sys; d=open(sys.argv[1],'rb').read(); print(sys.argv[1], [m.group().hex() for m in re.finditer(b'(?s)colr....|clli.{4}|mdcv.{24}|pasp', d[d.find(b'stsd'):d.find(b'stts')])])" $1; }
-ffmpeg -y -v error -i $IN/hdr10.hevc -c copy a.ts; ffmpeg -y -v error -i a.ts -c copy a.mp4; b a.mp4
+ffmpeg -y -v error -i $IN/hdr10.mp4 -c copy a.ts; ffmpeg -y -v error -i a.ts -c copy a.mp4; b a.mp4
 ffmpeg -y -v error -i $IN/hdr10.hevc -c:v libx264 -pix_fmt yuv420p b.h264; ffmpeg -y -v error -i b.h264 -c copy b.mp4; b b.mp4
-ffmpeg -y -v error -i b.h264 -c copy b.ts; ffmpeg -y -v error -i b.ts -c copy c.mp4; b c.mp4
+ffmpeg -y -v error -i b.mp4 -c copy b.ts; ffmpeg -y -v error -i b.ts -c copy c.mp4; b c.mp4

@@ -1,8 +1,8 @@
 //! Mux → demux round trips that need no external tools.
 use fffmpeg_core::rational::Rational;
 use fffmpeg_core::{
-    Chapter, CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, PixelFormat,
-    SampleFormat, Stream,
+    Chapter, CodecId, CodecParameters, Demuxer, Error, Hdr, Input, Mastering, Metadata, Muxer, Options, Output, Packet,
+    PixelFormat, SampleFormat, Stream,
 };
 use fffmpeg_mp4::{Mp4Demuxer, Mp4Muxer};
 
@@ -798,4 +798,37 @@ fn colour_and_aspect_ratio() {
         }
         assert!(p.bit_rate > 0);
     }
+}
+
+/// What an HDR10 and Dolby Vision (profile 8.1) stream says of itself.
+fn hdr() -> Hdr {
+    Hdr {
+        mastering: Some(Mastering {
+            primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+            white: (15635, 16450),
+            max: 10_000_000,
+            min: 1,
+        }),
+        light: Some((1000, 400)),
+        dovi: Some([1, 0, 0x10, 0x15, 0x10]),
+    }
+}
+
+#[test]
+fn hdr_boxes() {
+    let mut v = video_stream(0);
+    v.params.hdr = hdr();
+    let packets: Vec<Packet> = av_packets().into_iter().filter(|p| p.stream_index == 0).collect();
+    for strict in [false, true] {
+        let opts: &[(&str, &str)] = if strict { &[("strict", "unofficial")] } else { &[] };
+        let file = mux(&[v.clone()], &packets, "a.mp4", opts, &Metadata::default(), &[]);
+        let (d, got) = demux(file);
+        // Dolby Vision is not in the standard of MP4: only when it is asked for
+        let want = if strict { hdr() } else { Hdr { dovi: None, ..hdr() } };
+        assert_eq!(d.streams()[0].params.hdr, want);
+        assert_eq!(got.len(), packets.len());
+    }
+    // nothing said: no boxes
+    let file = mux(&[video_stream(0)], &packets, "a.mp4", &[], &Metadata::default(), &[]);
+    assert!(!file.windows(4).any(|w| w == b"mdcv" || w == b"clli" || w == b"dvvC"));
 }

@@ -4,8 +4,8 @@
 mod common;
 use common::*;
 use fffmpeg_core::{
-    Chapter, CodecId, CodecParameters, ColorMatrix, ColorRange, Demuxer, Input, MediaType, Metadata, Muxer, Options,
-    Output, Packet, PixelFormat, Rational, SampleFormat, Stream,
+    Chapter, CodecId, CodecParameters, ColorMatrix, ColorRange, Demuxer, Hdr, Input, Mastering, MediaType, Metadata,
+    Muxer, Options, Output, Packet, PixelFormat, Rational, SampleFormat, Stream,
 };
 use fffmpeg_matroska::ebml::{self, id};
 use fffmpeg_matroska::{MatroskaDemuxer, MatroskaMuxer};
@@ -1203,4 +1203,34 @@ fn start_times_and_tick_rounding() {
     let audio_pts: Vec<i64> = got.iter().filter(|p| p.stream_index == 1).filter_map(|p| p.pts).collect();
     let expect: Vec<i64> = (0..6i64).map(|i| ((3087 + i * 1024) * 1000 + 22_050) / 44_100).collect();
     assert_eq!(audio_pts, expect);
+}
+
+/// What an HDR10 and Dolby Vision (profile 8.1) stream says of itself.
+fn hdr() -> Hdr {
+    Hdr {
+        mastering: Some(Mastering {
+            primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+            white: (15635, 16450),
+            max: 10_000_000,
+            min: 1,
+        }),
+        light: Some((1000, 400)),
+        dovi: Some([1, 0, 0x10, 0x15, 0x10]),
+    }
+}
+
+#[test]
+fn hdr_elements() {
+    for (webm, want) in [(false, hdr()), (true, Hdr { dovi: None, ..hdr() })] {
+        let mut p = CodecParameters::video(CodecId::Vp9, 320, 240, PixelFormat::Yuv420p);
+        p.hdr = hdr();
+        let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), webm).unwrap();
+        m.write_header(&[Stream::new(0, p, Rational::new(1, 25))], &Metadata::default()).unwrap();
+        let (pts, time_base) = (Some(0), Rational::new(1, 25));
+        m.write_packet(&Packet { data: vec![1, 2, 3], pts, dts: pts, time_base, key: true, ..Default::default() })
+            .unwrap();
+        m.write_trailer().unwrap();
+        let d = open_mem(m.into_output().into_memory().unwrap());
+        assert_eq!(d.streams()[0].params.hdr, want, "webm {webm}");
+    }
 }

@@ -9,6 +9,8 @@
 - **HDR10 and Dolby Vision in containers**: the mastering display and MaxCLL/MaxFALL are read from MP4, MOV, Matroska and from H.264, H.265 and AV1 pictures, and written to MP4, MOV (`mdcv`, `clli`) and Matroska,
   with `-c copy` and by encoders; libfffh265 and libx264 put them into the stream too. Dolby Vision's configuration goes along with `-c copy`, into MP4 with `-strict unofficial`. `ffprobe` shows all three.
 - MP4: `-ss 0` in front of an input passes over the first packet of AAC that lies before 0, as in ffmpeg.
+  Positions within the first packet (`-ss 0.01`) lost up to 21 ms of sound at the start (one packet at 48 kHz).
+- The colours that raw H.264 and H.265 streams and MPEG-TS name are kept with `-c copy` (`colr` in MP4), as by ffmpeg.
 - macOS: streams that go from one H.265 encoder to another with other coding tree blocks no longer lose pictures in the hardware decoder.
 - `gradients` with three colours or more: `circular` and `spiral` go through all of them once around the point and back to the first, as in ffmpeg. They went to the last and back.
 - macOS: H.265 files **without colour** (`gray`, 8 and 10 bits) were decoded by the hardware into `yuv420p`: levels could be off, and the last row of odd heights was wrong. They go to our own decoder now, which gives ffmpeg's pictures.
