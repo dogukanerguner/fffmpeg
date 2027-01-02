@@ -110,8 +110,6 @@ pub struct Effort {
     /// the look-ahead finds in a sample, in steps of the quantiser: below the first it is little, and from
     /// the second on it is not.
     pub calm: [f64; 2],
-    /// Levels are chosen with an eye on those after them.
-    pub paths: bool,
     /// From this height on the search for motion looks at every other row.
     pub sparse: usize,
     /// Only the best form of a unit is tried with smaller transforms.
@@ -168,7 +166,6 @@ impl Effort {
         heavy: 0.0,
         sure: 8.0,
         calm: [0.0; 2],
-        paths: false,
         exact: false,
         sparse: 32,
         around: 1,
@@ -859,7 +856,6 @@ impl<'a, P: Px> Searcher<'a, P> {
             hide: t.sign_hiding,
             keep,
             mean: self.shot.means * self.flat,
-            paths: self.effort.paths,
         };
         // SAFETY (all): blocks of this size, by the caller.
         let zero = unsafe { dsp::sse(src.0, src.1, pred.0, pred.1, n, n) } as f64 * self.q.error[c];

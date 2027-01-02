@@ -73,7 +73,6 @@ fn run<P: Px>(args: &[String], mut input: impl BufRead, head: &str, depth: u32) 
         heavy: num("heavy", of.heavy),
         sure: num("sure", of.sure),
         calm: [num("calm0", of.calm[0]), num("calm1", of.calm[1])],
-        paths: num("paths", of.paths as u8 as f64) > 0.0,
         both: num("both", of.both as f64) as usize,
         tries: num("tries", of.tries as f64) as usize,
         near: num("near", of.near),
