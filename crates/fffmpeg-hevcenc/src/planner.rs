@@ -25,10 +25,10 @@ struct Ahead {
 
 impl Ahead {
     /// The next picture; none after the last one.
-    fn step(&mut self, coming: Option<Coming>) -> Vec<Placed> {
+    fn step(&mut self, coming: Option<(Small, bool)>) -> Vec<Placed> {
         let end = coming.is_none();
         if let Some((small, key)) = coming {
-            self.decider.push(small(), key);
+            self.decider.push(small, key);
         }
         let mut all = Vec::new();
         loop {
@@ -54,7 +54,10 @@ impl Place {
         let (out, from) = channel();
         let all = move || {
             for c in coming {
-                if out.send(ahead.step(c)).is_err() {
+                // (waited for here: a thread of those could come to wait for what it has begun itself)
+                let c = c.map(|(small, key)| (small(), key));
+                let done = crate::par::beside(|| ahead.step(c));
+                if out.send(done).is_err() {
                     return;
                 }
             }
@@ -65,7 +68,7 @@ impl Place {
 
     fn push(&mut self, coming: Option<Coming>) {
         match self {
-            Place::Here(a, done) => done.push_back(a.step(coming)),
+            Place::Here(a, done) => done.push_back(a.step(coming.map(|(small, key)| (small(), key)))),
             // (if the thread has failed, that is seen where its results are taken)
             Place::There(to, ..) => drop(to.as_ref().map(|to| to.send(coming))),
         }
@@ -332,7 +335,7 @@ impl<P: Px> Planner<P> for Look {
         }
         // (several pictures at the same time: only what comes after this goes from one to the next)
         let (to, made) = channel();
-        rayon::spawn(move || drop(to.send(catch_unwind(AssertUnwindSafe(small)))));
+        crate::par::spawn(move || drop(to.send(catch_unwind(AssertUnwindSafe(small)))));
         let small = move || match made.recv() {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => resume_unwind(e),
