@@ -14,7 +14,7 @@ use crate::plan::Plan;
 use crate::rate::Watch;
 use crate::search::{Above, Effort, Searcher, Shot, Source};
 use crate::syntax::{settle_qp, tree_block, Sao, Tools};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A finished picture, which others may be predicted from.
@@ -455,11 +455,14 @@ impl<P: Px> Job<P> {
     /// Filters and writes the rows that are complete, one thread at a time.
     fn follow(&self, nudge: &dyn Fn()) {
         loop {
+            // (without these a thread could miss that the lock is free, and the other one that the row is complete)
+            fence(Ordering::SeqCst);
             let Ok(mut tail) = self.tail.try_lock() else { return };
             let row = tail.next;
             if row == self.rows() || !self.wave.complete(row) {
                 // (who completes the row after this look finds the lock free, or comes back)
                 drop(tail);
+                fence(Ordering::SeqCst);
                 if row == self.rows() || !self.wave.complete(row) {
                     return;
                 }
