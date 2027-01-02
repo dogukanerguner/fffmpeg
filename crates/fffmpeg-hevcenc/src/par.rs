@@ -130,6 +130,34 @@ impl Drop for Flow {
     }
 }
 
+/// The threads for what goes on beside the coding of pictures: the look-ahead and the filter for noise.
+/// As many as there are processors would take them from the threads that code. (With a third the encoder took
+/// 0 to 2 % fewer cycles for nine of ten runs of five clips, `superfast` and `medium`, and the same stream.)
+fn crew() -> Option<&'static rayon::ThreadPool> {
+    static CREW: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    CREW.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(3);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("fffh265-beside-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+/// Runs `f`; what is parallel in it, by those threads.
+pub fn beside<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match crew() {
+        Some(c) => c.install(f),
+        None => f(),
+    }
+}
+
+/// Runs `f` on one of them, some time.
+pub fn spawn(f: impl FnOnce() + Send + 'static) {
+    match crew() {
+        Some(c) => c.spawn(f),
+        None => rayon::spawn(f),
+    }
+}
+
 /// How long a worker without a row keeps looking before it goes to sleep. Work
 /// normally turns up within a few macroblocks' time; when it does not, the rows are
 /// with threads that lost their processors, and then sleeping is right: a thread that

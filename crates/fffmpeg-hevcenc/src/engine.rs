@@ -205,7 +205,7 @@ impl<P: Px> Engine<P> {
             // (pictures before this one go on meanwhile, and others can begin)
             Some(_) => {
                 let job = job.clone();
-                rayon::spawn(move || {
+                crate::par::spawn(move || {
                     let less = catch_unwind(AssertUnwindSafe(|| filter(&seen, &near)));
                     let (less, noisy) = less.unwrap_or((seen, 0.0));
                     job.provide(less, noisy);
