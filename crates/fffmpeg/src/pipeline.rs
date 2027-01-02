@@ -1353,7 +1353,8 @@ fn build_plan(
                 }
                 // `-c:v smart`: a copy in which the pictures at the cut points are coded anew
                 (MediaType::Video, Some("smart")) => {
-                    if !matches!(source, Source::Stream { .. }) || src_codec != Some(CodecId::H264) {
+                    let codec = src_codec.filter(|c| crate::smart::cuts(*c));
+                    let Some(codec) = codec.filter(|_| matches!(source, Source::Stream { .. })) else {
                         let c = ctx(&format!("vost#{oi}:{}", ident.index));
                         let what = match src_codec {
                             Some(id) => format!("this stream is {}", id.name()),
@@ -1361,14 +1362,14 @@ fn build_plan(
                         };
                         say(
                             format!(
-                                "{c} -c:v smart copies an H.264 stream and codes only the pictures at the cut points \
-                                 anew; {what}. Use an encoder or -c:v copy."
+                                "{c} -c:v smart copies an H.264 or H.265 stream and codes only the pictures at the \
+                                 cut points anew; {what}. Use an encoder or -c:v copy."
                             ),
                             false,
                         );
                         return Err(Error::arg(""));
-                    }
-                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: CodecId::H264, sub_from: None })
+                    };
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: codec, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
                     let enc = reg.encoder_by_name(name).filter(|e| e.media_type() == media).ok_or_else(|| {
@@ -5669,9 +5670,7 @@ fn smart_cuts(
                 }
                 None => {
                     let window = crate::smart::Window::new(inp.seeking, inp.cut_us, inp.end_us, o.ss_us, o.end_us);
-                    let mut cut = crate::smart::SmartCut::new(&src.params, src.time_base, options, window, label)?;
-                    cut.set_filter(filter);
-                    crate::smart::Smart::Cut(Box::new(cut))
+                    crate::smart::Smart::cut(&src.params, src.time_base, options, window, label, filter)?
                 }
             };
             cuts.insert((o.index, si), cut);

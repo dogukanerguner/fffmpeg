@@ -546,6 +546,11 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
         deblock: true,
         lossless: false,
         sets: Vec::new(),
+        ids: [0; 3],
+        room: (0, 0),
+        least: (0, 0),
+        profile: None,
+        layers: (1, true),
         deblock_offsets: (0, 0),
         vui: vui(cfg, fps),
     };
@@ -663,7 +668,63 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
             _ => {}
         }
     }
-    settle(asked, g)
+    let mut asked = settle(asked, g)?;
+    beside(o, &mut asked.stream)?;
+    Ok(asked)
+}
+
+/// What a stream has to say that goes into one with another encoder's (`-c:v smart`): numbers that
+/// are free there, and the same words about the buffers, the level and the colours.
+fn beside(o: &Options, s: &mut Stream) -> Result<()> {
+    let list = |name: &str| -> Result<Option<Vec<u32>>> {
+        let Some(v) = opt(o, name) else { return Ok(None) };
+        let all: Option<Vec<u32>> = v.split(':').map(|n| n.parse().ok()).collect();
+        all.map(Some).ok_or_else(|| bad(format!("invalid value '{v}' for option '{name}'")))
+    };
+    for (i, (name, most)) in [("vps-id", 15), ("sps-id", 15), ("pps-id", 63)].into_iter().enumerate() {
+        match list(name)?.as_deref() {
+            None => {}
+            Some([n]) if *n <= most => s.ids[i] = *n as u8,
+            Some(_) => return Err(bad(format!("'{name}' goes from 0 to {most}"))),
+        }
+    }
+    match list("buffer-room")?.as_deref() {
+        None => {}
+        Some([kept, late]) if (1..=16).contains(kept) && late < kept => s.room = (*kept as usize, *late as usize),
+        Some(_) => return Err(bad("'buffer-room' is pictures:reorder, up to 16:15".into())),
+    }
+    match list("coded-size")?.as_deref() {
+        None => {}
+        Some([w, h]) if *w as usize <= s.width + 64 && *h as usize <= s.height + 64 => {
+            s.least = (*w as usize, *h as usize);
+        }
+        Some(_) => return Err(bad("'coded-size' is width:height, up to 64 more than is seen".into())),
+    }
+    match list("temporal-room")?.as_deref() {
+        None => {}
+        Some([n @ 1..=7, nested]) => s.layers = (*n as u8, *nested != 0 || *n == 1),
+        Some(_) => return Err(bad("'temporal-room' is layers:nested, up to 7:1".into())),
+    }
+    // the twelve bytes of `general_profile_space` to `general_level_idc`, without any limit that would go with them
+    if let Some(all) = list("profile-tier-level")? {
+        let bytes: Vec<u8> = all.iter().filter_map(|b| u8::try_from(*b).ok()).collect();
+        let bytes = <[u8; 12]>::try_from(bytes).map_err(|_| bad("'profile-tier-level' is twelve bytes".into()))?;
+        s.profile = Some(bytes);
+    }
+    // video_format:full_range[:primaries:transfer:matrix], as the VUI has them; 0: nothing is said
+    match list("vui-signal")?.as_deref() {
+        None => {}
+        Some([0]) => (s.vui.video_format, s.vui.full_range, s.vui.colour) = (5, None, None),
+        Some([f, r, rest @ ..]) if *f < 8 && matches!(rest.len(), 0 | 3) && rest.iter().all(|c| *c < 256) => {
+            (s.vui.video_format, s.vui.full_range) = (*f as u8, Some(*r != 0));
+            s.vui.colour = rest.first().map(|_| (rest[0] as u8, rest[1] as u8, rest[2] as u8));
+        }
+        Some(_) => return Err(bad("'vui-signal' is format:range or format:range:primaries:transfer:matrix".into())),
+    }
+    if let Some([at]) = list("vui-chroma-loc")?.as_deref() {
+        s.vui.chroma_loc = Some(*at as u8).filter(|n| *n <= 5);
+    }
+    Ok(())
 }
 
 /// A stream is of the profile its samples need; names that do not go with them, or are none, are refused.

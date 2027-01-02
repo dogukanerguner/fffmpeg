@@ -24,6 +24,8 @@
 //! picture (open groups of pictures, recovery points) does not start a copy, and neither do
 //! field pictures, slices of sets that are not known, or a stream that comes without a
 //! record of its sets.
+#[cfg(all(feature = "hevc", feature = "hevcenc"))]
+pub mod hevc;
 pub mod join;
 pub mod range;
 
@@ -180,19 +182,49 @@ pub fn copy_prefix(pts: &[i64], bound: Option<i64>) -> usize {
 /// A cut, or several that make up one stream.
 pub enum Smart {
     Cut(Box<SmartCut>),
+    #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+    Hevc(Box<hevc::HevcCut>),
     Join(Box<join::SmartJoin>),
 }
 
+/// Can streams of this codec be cut?
+pub fn cuts(codec: CodecId) -> bool {
+    codec == CodecId::H264 || codec == CodecId::Hevc && cfg!(all(feature = "hevc", feature = "hevcenc"))
+}
+
 impl Smart {
+    /// A cut of one stream; `filter` is on for a part of the time.
+    pub fn cut(
+        params: &CodecParameters,
+        tb: Rational,
+        options: Options,
+        window: Window,
+        label: String,
+        filter: Option<range::RangeFilter>,
+    ) -> Result<Smart> {
+        #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+        if params.codec_id == CodecId::Hevc {
+            let mut cut = hevc::HevcCut::new(params, tb, options, window, label)?;
+            cut.set_filter(filter);
+            return Ok(Smart::Hevc(Box::new(cut)));
+        }
+        let mut cut = SmartCut::new(params, tb, options, window, label)?;
+        cut.set_filter(filter);
+        Ok(Smart::Cut(Box::new(cut)))
+    }
     pub fn extradata(&self) -> &[u8] {
         match self {
             Smart::Cut(c) => c.extradata(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.extradata(),
             Smart::Join(j) => j.extradata(),
         }
     }
     pub fn take_output(&mut self) -> Vec<Packet> {
         match self {
             Smart::Cut(c) => c.take_output(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.take_output(),
             Smart::Join(j) => j.take_output(),
         }
     }
@@ -200,18 +232,24 @@ impl Smart {
     pub fn push(&mut self, p: Packet, stored_dts: bool, part: (usize, i64)) -> Result<bool> {
         match self {
             Smart::Cut(c) => c.push(p, stored_dts),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.push(p, stored_dts),
             Smart::Join(j) => j.push(p, stored_dts, part),
         }
     }
     pub fn finish(&mut self) -> Result<()> {
         match self {
             Smart::Cut(c) => c.finish(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.finish(),
             Smart::Join(j) => j.finish(),
         }
     }
     pub fn summary(&self) -> String {
         match self {
             Smart::Cut(c) => c.summary(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.summary(),
             Smart::Join(j) => j.summary(),
         }
     }

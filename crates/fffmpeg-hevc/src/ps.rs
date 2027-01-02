@@ -45,6 +45,10 @@ pub struct RangeTools {
 #[derive(Clone, Debug)]
 pub struct Sps {
     pub id: u8,
+    pub vps_id: u8,
+    /// `general_level_idc`, and the high tier.
+    pub level: u8,
+    pub high_tier: bool,
     pub chroma_format_idc: u8,
     /// `separate_colour_plane_flag`
     pub separate_planes: bool,
@@ -75,6 +79,8 @@ pub struct Sps {
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
     pub sar: (u32, u32),
+    /// `video_format` (5: not said).
+    pub video_format: u8,
     pub full_range: Option<bool>,
     /// Primaries, transfer characteristics, matrix coefficients.
     pub colour: Option<(u8, u8, u8)>,
@@ -176,7 +182,7 @@ fn se(r: &mut BitReader, min: i32, max: i32, what: &str) -> Result<i32> {
 }
 
 /// `profile_tier_level()`
-fn skip_ptl(r: &mut BitReader, sub_layers: u32) -> Result<()> {
+pub(crate) fn skip_ptl(r: &mut BitReader, sub_layers: u32) -> Result<()> {
     if r.bits_left() < 96 {
         return Err(invalid("short profile"));
     }
@@ -415,12 +421,13 @@ impl Sps {
     /// From the RBSP behind the two bytes of the NAL unit header.
     pub fn parse(data: &[u8]) -> Result<Sps> {
         let r = &mut BitReader::new(data);
-        r.read(4)?;
+        let vps_id = r.read(4)? as u8;
         let sub_layers = r.read(3)? + 1;
         if sub_layers > 7 {
             return Err(invalid("number of sub-layers"));
         }
         r.read_bit()?;
+        let (high_tier, level) = (data.get(1).is_some_and(|b| b & 0x20 != 0), data.get(12).copied().unwrap_or(0));
         skip_ptl(r, sub_layers)?;
         let id = ue(r, 15, "SPS id")? as u8;
         let chroma_format_idc = ue(r, 3, "chroma format")? as u8;
@@ -495,6 +502,9 @@ impl Sps {
         let strong_intra_smoothing = r.read_bit()?;
         let mut s = Sps {
             id,
+            vps_id,
+            level,
+            high_tier,
             chroma_format_idc,
             separate_planes,
             width,
@@ -522,6 +532,7 @@ impl Sps {
             temporal_mvp,
             strong_intra_smoothing,
             sar: (0, 1),
+            video_format: 5,
             full_range: None,
             colour: None,
             chroma_loc: None,
@@ -628,7 +639,7 @@ impl Sps {
             r.read_bit()?;
         }
         if r.read_bit()? {
-            r.read(3)?;
+            self.video_format = r.read(3)? as u8;
             self.full_range = Some(r.read_bit()?);
             if r.read_bit()? {
                 self.colour = Some((r.read(8)? as u8, r.read(8)? as u8, r.read(8)? as u8));

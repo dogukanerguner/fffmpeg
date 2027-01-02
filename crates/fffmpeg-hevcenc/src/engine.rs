@@ -81,7 +81,8 @@ pub struct Engine<P: Px> {
 impl<P: Px> Engine<P> {
     pub fn new(mut cfg: Config, planner: Box<dyn Planner<P>>) -> Engine<P> {
         let limits = planner.limits();
-        (cfg.stream.pictures, cfg.stream.reorder) = (limits.pictures, limits.reorder);
+        let room = cfg.stream.room;
+        (cfg.stream.pictures, cfg.stream.reorder) = (limits.pictures.max(room.0), limits.reorder.max(room.1));
         cfg.stream.sets = planner.sets();
         // (without threads one does all the work)
         let flow = (cfg.threads > 1).then(|| Flow::new(cfg.threads).ok()).flatten();
@@ -244,7 +245,11 @@ impl<P: Px> Engine<P> {
         if let Some(h) = hrd.filter(|_| plan.kind.key()) {
             let of = |bits: f64| 90000.0 * bits / h.rate();
             let now = of(self.fill).clamp(1.0, of(h.size()).max(1.0)).floor();
-            append(&mut data, &sei::buffering([now as u32, (of(h.size()) - now).max(0.0) as u32]), annexb);
+            append(
+                &mut data,
+                &sei::buffering(self.stream.ids[1], [now as u32, (of(h.size()) - now).max(0.0) as u32]),
+                annexb,
+            );
         }
         if hrd.is_some() || fields.is_some() {
             let shown = (plan.display + self.stream.reorder as i64 - plan.coding as i64).max(0) as u32;
