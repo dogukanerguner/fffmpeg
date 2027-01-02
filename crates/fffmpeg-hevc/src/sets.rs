@@ -28,14 +28,26 @@ pub fn layer(nal: &[u8]) -> u8 {
     }
 }
 
-/// How many pictures decoders keep, and how many overtake others at most, for the highest sub-layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the sets of one stream should say alike: how many pictures decoders keep and how many
+/// overtake others at most, for the highest sub-layer, and the twelve bytes of the general profile,
+/// tier and level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Room {
     pub pictures: usize,
     pub reorder: usize,
-    /// `general_level_idc`
-    pub level: u8,
-    pub high_tier: bool,
+    pub profile: [u8; 12],
+}
+
+impl Room {
+    /// What holds for streams with either.
+    pub fn join(self, o: Room) -> Room {
+        let (a, b) = (self.profile, o.profile);
+        // what each of them keeps to; the profile with more, the high tier if one has it, the higher level
+        let mut profile: [u8; 12] = std::array::from_fn(|i| a[i] & b[i]);
+        profile[0] = (a[0] | b[0]) & 0x20 | (a[0] & 31).max(b[0] & 31);
+        profile[11] = a[11].max(b[11]);
+        Room { pictures: self.pictures.max(o.pictures), reorder: self.reorder.max(o.reorder), profile }
+    }
 }
 
 /// The type and the number of a parameter set.
@@ -91,6 +103,17 @@ impl Sets {
 
     pub fn has(&self, kind: u8, number: u8) -> bool {
         self.0.contains_key(&(kind, number))
+    }
+
+    /// What the sets of sequences say, together.
+    pub fn room(&self) -> Option<Room> {
+        let of = |n: &Vec<u8>| {
+            let data = unescape_rbsp(&n[2..]);
+            let s = Sps::parse(&data).ok()?;
+            let profile = data.get(1..13)?.try_into().ok()?;
+            Some(Room { pictures: s.max_dec_pic_buffering, reorder: s.max_num_reorder, profile })
+        };
+        self.0.iter().filter(|(k, _)| k.0 == SPS).filter_map(|(_, n)| of(n)).reduce(Room::join)
     }
 
     pub fn all_sps(&self) -> impl Iterator<Item = Sps> + '_ {
@@ -201,15 +224,14 @@ pub fn messages(nal: &[u8], keep: &dyn Fn(u32, &[u8]) -> bool) -> Option<Vec<u8>
     Some(out)
 }
 
-/// A VPS or an SPS that asks for at least this much room, and says at least this level.
+/// A VPS or an SPS that asks for at least this much room, and says this profile and level.
 fn with_room(nal: &[u8], room: Room) -> Result<Vec<u8>> {
     let mut data = unescape_rbsp(&nal[2..]);
     // the fixed part, and where the highest number of sub-layers is
     let (fixed, at) = if kind(nal) == VPS { (32, 12) } else { (8, 4) };
     let short = || Error::invalid("hevc: truncated parameter set");
     let ptl = data.get_mut(fixed / 8..fixed / 8 + 12).ok_or_else(short)?;
-    ptl[11] = ptl[11].max(room.level);
-    ptl[0] |= (room.high_tier as u8) << 5;
+    ptl.copy_from_slice(&room.profile);
     let r = &mut BitReader::new(&data);
     r.seek_bits(at);
     let sub_layers = r.read(3)? + 1;
@@ -273,6 +295,12 @@ impl Renumber {
     /// A NAL unit of the stream with the new numbers. `None`: it goes (a message that is about sets by
     /// their numbers and nothing else).
     pub fn nal(&mut self, nal: &[u8]) -> Result<Option<Vec<u8>>> {
+        let keeps = self.vps.iter().all(|v| v.0 == v.1)
+            && self.sps.iter().all(|s| *s.0 == s.1 .0)
+            && self.pps.iter().all(|p| *p.0 == p.1 .0);
+        if keeps && !matches!(kind(nal), VPS | SPS) {
+            return Ok(Some(nal.to_vec()));
+        }
         let unknown = || Error::invalid("H.265: a slice or set names a parameter set that is not known");
         Ok(Some(match kind(nal) {
             0..=31 => self.slice(nal)?,

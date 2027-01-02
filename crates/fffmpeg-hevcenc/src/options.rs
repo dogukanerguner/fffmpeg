@@ -670,6 +670,10 @@ pub fn parse(cfg: &EncoderConfig) -> Result<Asked> {
     }
     let mut asked = settle(asked, g)?;
     beside(o, &mut asked.stream)?;
+    if asked.stream.room.0 > 0 && asked.stream.room.1 == 0 {
+        // (ffmpeg's readers take a stream with B slices for one that reorders, and make up times of decoding)
+        asked.params.past_b = false;
+    }
     Ok(asked)
 }
 

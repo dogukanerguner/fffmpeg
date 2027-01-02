@@ -30,9 +30,10 @@ use fffmpeg_hevc::sets::{kind, layer, messages, pps_of_slice, Renumber, Room, Se
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The constant rate factor of the pictures that are coded anew, unless `-crf` says otherwise.
-pub const DEFAULT_CRF: &str = "13";
-/// Their preset.
-pub const DEFAULT_PRESET: &str = "faster";
+pub const DEFAULT_CRF: &str = "15";
+/// Their preset. `faster` takes 20 % more time and up to twice as much for 0.5 dB and 6 % more bytes,
+/// which a lower `-crf` gives as well.
+pub const DEFAULT_PRESET: &str = "superfast";
 
 const RASL_N: u8 = 8;
 const RASL_R: u8 = 9;
@@ -143,8 +144,9 @@ pub struct HevcCut {
     /// Durations, and what goes with the new pictures, by presentation time.
     durations: BTreeMap<i64, i64>,
     beside: BTreeMap<i64, [Vec<Vec<u8>>; 2]>,
-    /// The last messages for the whole stream.
+    /// The last messages for the whole stream, and those of the record.
     lasting: Vec<Vec<u8>>,
+    recorded: Vec<Vec<u8>>,
     fed: VecDeque<i64>,
     under_way: BTreeSet<i64>,
     /// How long pictures are decoded before they are shown.
@@ -286,17 +288,6 @@ impl Record {
     }
 }
 
-/// The room that all sets ask for.
-pub fn room_of(sets: &Sets) -> Room {
-    let start = Room { pictures: 1, reorder: 0, level: 0, high_tier: false };
-    sets.all_sps().fold(start, |r, s| Room {
-        pictures: r.pictures.max(s.max_dec_pic_buffering),
-        reorder: r.reorder.max(s.max_num_reorder),
-        level: r.level.max(s.level),
-        high_tier: r.high_tier | s.high_tier,
-    })
-}
-
 fn push_nal(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
     out.extend_from_slice(nal);
@@ -381,7 +372,7 @@ impl HevcCut {
         if !options.contains("preset") {
             options.set("preset", DEFAULT_PRESET);
         }
-        let room = room.unwrap_or_else(|| room_of(&sets));
+        let room = room.or_else(|| sets.room()).ok_or_else(none)?;
         // Nothing may wait longer for its turn than in the source.
         let wanted = options.get("bf").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0) > 0;
         let bf = if wanted { (1 << room.reorder.min(3)) - 1 } else { 0 };
@@ -391,20 +382,19 @@ impl HevcCut {
             options.set("refs", room.pictures.saturating_sub(others).clamp(1, 3).to_string());
         }
         options.set("g", "1000000");
-        // (the pictures are to be like those of the source, not better)
+        // (the pictures are to be like those of the source, not better; and Apple's hardware takes no stream
+        // whose sets differ in the size of the coding tree blocks)
         let more = options.get("x265-params").map_or(String::new(), |p| format!(":{p}"));
-        options.set("x265-params", format!("mcstf=0{more}"));
+        let ctu = sets.all_sps().next().map_or(64, |s| 1 << s.log2_ctb);
+        options.set("x265-params", format!("mcstf=0:ctu={ctu}{more}"));
         for (name, id) in ["vps-id", "sps-id", "pps-id"].into_iter().zip(own_ids) {
             options.set(name, id.to_string());
         }
         options.set("buffer-room", format!("{}:{}", room.pictures, room.reorder));
-        // (Apple's decoders want the sets of a stream to say the same here, to the last flag)
-        let ptl = source.nals(SPS).next().map_or(Vec::new(), |n| unescape_rbsp(&n[2..]));
-        let layers = ptl.first().map_or(1, |b| b >> 1 & 7);
-        options.set("temporal-room", format!("{}:{}", layers + 1, ptl.first().map_or(1, |b| b & 1)));
-        let mut ptl = ptl.get(1..13).ok_or_else(none)?.to_vec();
-        ptl[0] |= (room.high_tier as u8) << 5;
-        ptl[11] = ptl[11].max(room.level);
+        // Apple's decoders want the sets of a stream to say the same here, to the last flag.
+        let layers = (source.head[21] >> 3 & 7).max(1);
+        options.set("temporal-room", format!("{layers}:{}", source.head[21] >> 2 & 1));
+        let ptl = room.profile;
         options.set("profile-tier-level", ptl.iter().map(u8::to_string).collect::<Vec<_>>().join(":"));
         // (`general_intra_constraint_flag` of the range extensions)
         if ptl[0] & 31 >= 4 && ptl[6] & 0x20 != 0 {
@@ -420,7 +410,8 @@ impl HevcCut {
         if let Some(at) = first.chroma_loc {
             options.set("vui-chroma-loc", at.to_string());
         }
-        let lasting = source.nals(SEI).filter_map(|n| messages(n, &|k, _| LASTING.contains(&k))).collect();
+        let lasting: Vec<Vec<u8>> =
+            source.nals(SEI).filter_map(|n| messages(n, &|k, _| LASTING.contains(&k))).collect();
         let mut cut = HevcCut {
             params,
             tb,
@@ -449,6 +440,7 @@ impl HevcCut {
             wanted: BTreeSet::new(),
             durations: BTreeMap::new(),
             beside: BTreeMap::new(),
+            recorded: lasting.clone(),
             lasting,
             fed: VecDeque::new(),
             under_way: BTreeSet::new(),
@@ -830,6 +822,10 @@ impl HevcCut {
             // (at the very front, muxers of streams with start codes add the sets themselves, but in
             // front of an access unit delimiter they would belong to nothing)
             let front = first && (self.joined || has_nal(&p.data, AUD));
+            if first && self.joined && !self.recorded.is_empty() && !has_nal(&p.data, SEI) {
+                // (the record of the joined stream does not have them)
+                put_front(&mut p.data, &self.recorded);
+            }
             if (self.last_own || self.told != *sets || front) && !has_nal(&p.data, SPS) {
                 put_front(&mut p.data, sets.nals());
             }

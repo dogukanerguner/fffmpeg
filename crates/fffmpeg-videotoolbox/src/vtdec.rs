@@ -574,7 +574,19 @@ impl VtDecoder {
                     }
                 }
                 if (changed || self.format.is_none()) && self.sets.is_complete(codec) {
-                    self.configure_nal()?;
+                    if let Err(e) = self.configure_nal() {
+                        // Sets of several encoders side by side are refused when they differ in the profile
+                        // or the size of the coding tree blocks: go on with those of this packet.
+                        let mut own = ParamSets::default();
+                        nals.iter().filter(|n| codec.is_parameter_set(codec.unit_type(n))).for_each(|n| {
+                            own.insert(codec, n);
+                        });
+                        if !own.is_complete(codec) || own.sets == self.sets.sets {
+                            return Err(e);
+                        }
+                        self.sets = own;
+                        self.configure_nal()?;
+                    }
                 }
                 if total == 0 || self.format.is_none() {
                     return Ok(None);

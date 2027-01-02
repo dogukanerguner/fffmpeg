@@ -245,6 +245,39 @@ impl Smart {
             Smart::Join(j) => j.finish(),
         }
     }
+    /// How long pictures are decoded before they are shown.
+    fn delay(&self) -> i64 {
+        match self {
+            Smart::Cut(c) => c.delay(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.delay(),
+            Smart::Join(_) => 0,
+        }
+    }
+    fn stats(&self) -> Stats {
+        match self {
+            Smart::Cut(c) => c.stats,
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.stats,
+            Smart::Join(_) => Stats::default(),
+        }
+    }
+    fn take_filter(&mut self) -> Option<range::RangeFilter> {
+        match self {
+            Smart::Cut(c) => c.take_filter(),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.take_filter(),
+            Smart::Join(_) => None,
+        }
+    }
+    fn set_filter(&mut self, filter: Option<range::RangeFilter>) {
+        match self {
+            Smart::Cut(c) => c.set_filter(filter),
+            #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+            Smart::Hevc(c) => c.set_filter(filter),
+            Smart::Join(j) => j.set_filter(filter),
+        }
+    }
     pub fn summary(&self) -> String {
         match self {
             Smart::Cut(c) => c.summary(),

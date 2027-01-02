@@ -46,9 +46,6 @@ pub struct RangeTools {
 pub struct Sps {
     pub id: u8,
     pub vps_id: u8,
-    /// `general_level_idc`, and the high tier.
-    pub level: u8,
-    pub high_tier: bool,
     pub chroma_format_idc: u8,
     /// `separate_colour_plane_flag`
     pub separate_planes: bool,
@@ -427,7 +424,6 @@ impl Sps {
             return Err(invalid("number of sub-layers"));
         }
         r.read_bit()?;
-        let (high_tier, level) = (data.get(1).is_some_and(|b| b & 0x20 != 0), data.get(12).copied().unwrap_or(0));
         skip_ptl(r, sub_layers)?;
         let id = ue(r, 15, "SPS id")? as u8;
         let chroma_format_idc = ue(r, 3, "chroma format")? as u8;
@@ -503,8 +499,6 @@ impl Sps {
         let mut s = Sps {
             id,
             vps_id,
-            level,
-            high_tier,
             chroma_format_idc,
             separate_planes,
             width,
