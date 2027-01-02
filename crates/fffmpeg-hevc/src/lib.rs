@@ -19,6 +19,7 @@ pub mod kernels;
 mod mvpred;
 mod pic;
 pub mod ps;
+pub mod sets;
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 mod simd;
 pub mod slice;

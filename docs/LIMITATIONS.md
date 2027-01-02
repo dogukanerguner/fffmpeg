@@ -24,7 +24,8 @@ This list is long on purpose.
   use VideoToolbox; the "Stream mapping" lines name the decoder. ProRes is decoded in software; `-hwaccel videotoolbox` or `-c:v prores_videotoolbox`
   takes the hardware, which needs next to no CPU time, but leaves out the alpha channel and is up to one step off. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
-* `-c:v smart` (exact cuts that copy what they can) knows H.264 only, and copies from IDR pictures only. Encoded as a whole, with a message, are
+* `-c:v smart` (exact cuts that copy what they can) knows H.264 and H.265 only. H.265 streams with fields, several layers, a second layer of Dolby Vision or without parameter sets in front are refused.
+  H.264 is copied from IDR pictures only. Encoded as a whole, with a message, are
   interlaced and monochrome streams, and MP4 files whose NAL unit lengths do not have 4 bytes. Streams with open
   groups of pictures are encoded up to the next IDR picture, which may be the whole cut. Refused are streams with intra refresh when `-ss` is in front of `-i`,
   bit depths other than 8 and 10, `-r`, `-frames`, `-filter_complex`, filters that are on all the time or look at several pictures, and lists of `-f concat` whose files

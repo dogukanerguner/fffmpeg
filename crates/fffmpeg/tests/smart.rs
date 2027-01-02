@@ -158,8 +158,11 @@ fn cut(d: &Dir, src: &str, ss: f64, to: f64, out: &str) -> (usize, usize) {
     let want: Vec<&(f64, String)> = all[first..].iter().filter(|p| p.0 - from + 1e-7 < to - ss).collect();
     assert_eq!(got.len(), want.len(), "{src} {ss}..{to}: number of pictures\n{log}");
     let mut same = 0;
+    // (copied sound begins at the keyframe in front; Matroska has nothing that hides it, as from ffmpeg)
+    let late = if out.ends_with(".mkv") { got[0].0 - (want[0].0 - ss) } else { 0.0 };
     for (g, w) in got.iter().zip(&want) {
-        assert!((g.0 - (w.0 - ss)).abs() < 6e-4, "{src} {ss}..{to}: a picture at {} should be at {}", g.0, w.0 - ss);
+        let at = w.0 - ss + late;
+        assert!((g.0 - at).abs() < 6e-4, "{src} {ss}..{to}: a picture at {} should be at {at}", g.0);
         same += (g.1 == w.1) as usize;
     }
     assert_eq!(
@@ -660,4 +663,236 @@ fn a_plain_list_keeps_the_parameter_sets_of_every_file() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------- H.265
+
+fn ready_hevc() -> bool {
+    let has = |bin: &str, name: &str| {
+        stdout_of(bin, &["-hide_banner", "-encoders"])
+            .is_some_and(|t| t.lines().any(|l| l.split_whitespace().any(|w| w == name)))
+    };
+    let all = has(FFFMPEG, "libfffh265") && has("ffmpeg", "libx265") && stdout_of("ffprobe", &["-version"]).is_some();
+    if !all {
+        eprintln!("no libfffh265, or no system ffmpeg with libx265: skipping");
+    }
+    all
+}
+
+/// As [`source`], by libx265 with these parameters.
+fn source265(d: &Dir, name: &str, format: &str, params: &str) -> String {
+    let path = d.path(name);
+    let params = format!("log-level=error:keyint=24:min-keyint=24:scenecut=0:{params}");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=192x108:r=25:d=4.8",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:sample_rate=48000:d=4.8",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        format,
+        "-x265-params",
+        &params,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        &path,
+    ]);
+    path
+}
+
+/// NAL units of the video stream of a file.
+fn units(d: &Dir, file: &str) -> Vec<Vec<u8>> {
+    let raw = d.path("units.h265");
+    ffmpeg(&["-i", file, "-map", "0:v:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", &raw]);
+    let data = std::fs::read(&raw).unwrap();
+    fffmpeg::core::h26x::annexb_nals(&data).into_iter().map(<[u8]>::to_vec).collect()
+}
+
+fn unit_type(nal: &[u8]) -> u8 {
+    nal[0] >> 1 & 63
+}
+
+#[test]
+fn h265_groups_are_copied_open_and_closed() {
+    if !ready_hevc() {
+        return;
+    }
+    let d = Dir::new("hevc");
+    for (name, format, params, leading) in [
+        ("plain.mp4", "yuv420p", "bframes=0:open-gop=0", 0),
+        ("closed.mp4", "yuv420p", "bframes=3:open-gop=0", 0),
+        ("open.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0", 3),
+        ("open.mkv", "yuv420p", "bframes=3:open-gop=1:b-adapt=0", 3),
+        ("flat.mp4", "yuv420p", "bframes=2:open-gop=1:b-adapt=0:b-pyramid=0", 3),
+        ("radl.mp4", "yuv420p", "bframes=3:open-gop=0:radl=2:b-adapt=0", 3),
+        ("ten.mp4", "yuv420p10le", "bframes=3:open-gop=1:b-adapt=0", 3),
+        ("layers.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0:temporal-layers=3", 3),
+    ] {
+        let src = source265(&d, name, format, params);
+        let ext = name.rsplit('.').next().unwrap();
+        // from a keyframe to a keyframe: at most the pictures shown just before the last one are coded anew
+        let (same, new) = cut(&d, &src, 0.96, 2.88, &format!("a.{ext}"));
+        assert!(same + new == 48 && new <= leading, "{name}: {same} copied, {new} coded anew");
+        // one picture behind a keyframe
+        let (same, new) = cut(&d, &src, 1.0, 2.88, &format!("b.{ext}"));
+        assert!(same + new == 47 && new <= 23 + leading, "{name}: {same} copied, {new} coded anew");
+        // the end inside a group
+        let (same, new) = cut(&d, &src, 0.92, 3.4, &format!("c.{ext}"));
+        assert!(same + new == 62 && new <= 8, "{name}: {same} copied, {new} coded anew");
+        // inside one group, and everything
+        assert_eq!(cut(&d, &src, 1.2, 1.8, &format!("d.{ext}")), (0, 15), "{name}");
+        assert_eq!(cut(&d, &src, 0.0, 4.8, &format!("e.{ext}")), (120, 0), "{name}");
+    }
+}
+
+/// The sets say the same but for what an encoder does, and a CRA picture behind new pictures says that
+/// it does not go on from them.
+#[test]
+fn h265_seams_are_what_decoders_want() {
+    if !ready_hevc() {
+        return;
+    }
+    let d = Dir::new("hevc-seams");
+    let src = source265(&d, "s.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0:min-cu-size=16");
+    cut(&d, &src, 1.0, 4.0, "o.mp4");
+    let units = units(&d, &d.path("o.mp4"));
+    let keys: Vec<u8> = units.iter().map(|n| unit_type(n)).filter(|t| (16..24).contains(t)).collect();
+    assert_eq!(keys.iter().filter(|t| **t == 18).count(), 1, "{keys:?}");
+    assert!(matches!(keys[0], 19 | 20) && keys[1] == 18, "{keys:?}");
+    let sets: Vec<_> =
+        units.iter().filter(|n| unit_type(n) == 33).map(|n| fffmpeg::core::h26x::unescape_rbsp(&n[2..])).collect();
+    assert!(sets.len() >= 2);
+    let (a, b) = (&sets[0], sets.iter().find(|s| **s != sets[0]).expect("two kinds of sets"));
+    // sub-layers, profile, tier and level
+    assert_eq!((a[0] & 15, &a[1..13]), (b[0] & 15, &b[1..13]));
+}
+
+#[test]
+fn h265_new_pictures_are_described_like_the_copied_ones() {
+    if !ready_hevc() {
+        return;
+    }
+    let d = Dir::new("hevc-hdr");
+    let src = source265(
+        &d,
+        "h.mp4",
+        "yuv420p10le",
+        "hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:chromaloc=2:sar=4:max-cll=1000,400:\
+         master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
+    );
+    let (same, new) = cut(&d, &src, 1.0, 3.3, "o.mp4");
+    assert!(same > 20 && new > 20);
+    let entries = "frame=color_range,color_space,color_primaries,color_transfer,chroma_location,sample_aspect_ratio:\
+                   side_data=red_x,white_point_y,min_luminance,max_luminance,max_content,max_average";
+    let o = ok(
+        "ffprobe",
+        &["-v", "error", "-select_streams", "v", "-show_entries", entries, "-of", "json=c=1", &d.path("o.mp4")],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let count = |t: &str| text.matches(t).count();
+    for t in ["smpte2084", "\"bt2020nc\"", "\"max_content\": 1000", "\"red_x\": \"34000/50000\"", "topleft"] {
+        assert_eq!(count(t), same + new, "{t}\n{text}");
+    }
+}
+
+/// Closed captions and the metadata of Dolby Vision belong to single pictures: new ones have those of
+/// the pictures they are made from. A second layer cannot be made anew.
+#[test]
+fn h265_what_belongs_to_a_picture_stays_with_it() {
+    if !ready_hevc() {
+        return;
+    }
+    let d = Dir::new("hevc-beside");
+    let plain = source265(&d, "p.mp4", "yuv420p", "bframes=0:open-gop=0");
+    let with = |name: &str, layer: bool| {
+        let mut raw = Vec::new();
+        let mut put = |nal: &[u8]| {
+            raw.extend_from_slice(&[0, 0, 0, 1]);
+            raw.extend_from_slice(nal);
+        };
+        let mut n = 0u8;
+        for nal in units(&d, &plain) {
+            let slice = unit_type(&nal) < 32;
+            if slice {
+                n += 1;
+                put(&[78, 1, 4, 4, 0xb5, 0x80 | n >> 4, 0x80 | n & 15, 9, 0x80]);
+            }
+            put(&nal);
+            if slice {
+                put(&[62 << 1, 1, 0x19, 0x80 | n >> 4, 0x80 | n & 15, 0x80]);
+                if layer {
+                    put(&[63 << 1, 1, 0x19, 0x80 | n >> 4, 0x80 | n & 15, 0x80]);
+                }
+            }
+        }
+        std::fs::write(d.path("with.h265"), raw).unwrap();
+        let out = d.path(name);
+        ffmpeg(&["-r", "25", "-i", &d.path("with.h265"), "-c", "copy", &out]);
+        out
+    };
+    let src = with("one.mp4", false);
+    let out = d.path("o.mp4");
+    // (ffmpeg has something to say about such metadata, so the pictures are not looked at here)
+    ok(FFFMPEG, &["-v", "error", "-y", "-ss", "1.0", "-to", "3.4", "-i", &src, "-c:v", "smart", &out]);
+    let found = units(&d, &out);
+    let number = |n: &[u8], at: usize| (n[at] & 15) << 4 | n[at + 1] & 15;
+    let captions: Vec<u8> =
+        found.iter().filter(|n| unit_type(n) == 39 && n[2..4] == [4, 4]).map(|n| number(n, 5)).collect();
+    let metadata: Vec<u8> = found.iter().filter(|n| unit_type(n) == 62).map(|n| number(n, 3)).collect();
+    let want: Vec<u8> = (26..=85).collect();
+    assert_eq!(captions, want);
+    assert_eq!(metadata, want);
+
+    let src = with("two.mp4", true);
+    let out = d.path("refused.mp4");
+    let o = run(FFFMPEG, &["-y", "-ss", "1.0", "-to", "3.4", "-i", &src, "-c:v", "smart", &out]);
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && text.contains("second layer of Dolby Vision"), "{text}");
+    assert!(!std::path::Path::new(&out).exists(), "no broken file is left");
+}
+
+#[test]
+fn h265_lists_and_filters() {
+    if !ready_hevc() {
+        return;
+    }
+    let d = Dir::new("hevc-list");
+    let a = source265(&d, "a.mp4", "yuv420p", "bframes=3:open-gop=1:b-adapt=0");
+    // other sets with the same numbers, and another depth of reordering
+    let b = source265(&d, "b.mp4", "yuv420p", "bframes=0:open-gop=0:ctu=32:aud=1:repeat-headers=1");
+    let list = d.path("list.txt");
+    let entry = |f: &str, from: f64, to: f64| format!("file '{f}'\ninpoint {from}\noutpoint {to}\n");
+    std::fs::write(&list, [entry(&a, 1.0, 2.4), entry(&b, 0.96, 2.0), entry(&a, 2.88, 4.0)].concat()).unwrap();
+    for out in ["l.mp4", "l.mkv", "l.ts"] {
+        let out = d.path(out);
+        ok(FFFMPEG, &["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", &list, "-c:v", "smart", &out]);
+        let got = pictures(&out);
+        let of = |f: &str, from: usize, to: usize| pictures(f)[from..to].to_vec();
+        let want = [of(&a, 25, 60), of(&b, 24, 50), of(&a, 72, 100)].concat();
+        assert_eq!(got.len(), want.len(), "{out}");
+        let same: Vec<bool> = got.iter().zip(&want).map(|(g, w)| g.1 == w.1).collect();
+        // (b.mp4 from its keyframe on has no B pictures: all of it is copied)
+        assert!(same[35..61].iter().all(|s| *s), "{out}: {same:?}");
+        assert!(same.iter().filter(|s| **s).count() > 55, "{out}: {same:?}");
+        assert_eq!(own_pictures(&out), got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "{out}");
+    }
+    let out = d.path("f.mp4");
+    let filter = "drawbox=x=5:y=5:w=40:h=40:color=red:t=fill:enable='between(t,2.2,2.4)'";
+    ok(FFFMPEG, &["-v", "error", "-y", "-i", &a, "-vf", filter, "-c:v", "smart", "-c:a", "copy", &out]);
+    let (got, want) = (pictures(&out), pictures(&a));
+    assert_eq!(got.len(), want.len());
+    let same: Vec<bool> = got.iter().zip(&want).map(|(g, w)| g.1 == w.1).collect();
+    assert!(same[..52].iter().all(|s| *s) && same[72..].iter().all(|s| *s), "{same:?}");
+    assert!(!same[55..=60].iter().any(|s| *s), "{same:?}");
 }

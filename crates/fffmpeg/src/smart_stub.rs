@@ -20,16 +20,26 @@ impl SmartCut {
     }
 }
 
-impl SmartCut {
-    pub fn set_filter(&mut self, _: Option<range::RangeFilter>) {}
-}
-
 pub enum Smart {
     Cut(Box<SmartCut>),
     Join(Box<join::SmartJoin>),
 }
 
+pub fn cuts(codec: fffmpeg_core::CodecId) -> bool {
+    codec == fffmpeg_core::CodecId::H264
+}
+
 impl Smart {
+    pub fn cut(
+        params: &CodecParameters,
+        tb: Rational,
+        options: Options,
+        window: Window,
+        label: String,
+        _: Option<range::RangeFilter>,
+    ) -> Result<Smart> {
+        SmartCut::new(params, tb, options, window, label).map(|c| Smart::Cut(Box::new(c)))
+    }
     pub fn extradata(&self) -> &[u8] {
         &[]
     }

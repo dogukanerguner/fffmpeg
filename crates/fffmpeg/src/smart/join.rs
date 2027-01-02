@@ -10,7 +10,7 @@
 //! The decoding times of the entries are moved so that all of them are decoded equally long
 //! before they are shown.
 use super::range::RangeFilter;
-use super::{Place, SmartCut, Stats, Window};
+use super::{Place, Smart, SmartCut, Stats, Window};
 use crate::log_warn;
 use fffmpeg_core::h26x::{is_annexb, AvcConfig};
 use fffmpeg_core::rational::rescale;
@@ -21,6 +21,9 @@ use fffmpeg_h264::ps::Sps;
 use fffmpeg_h264::renumber::{with_room, Renumber, Room};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+
+#[cfg(all(feature = "hevc", feature = "hevcenc"))]
+mod hevc;
 
 /// Sets (NAL units with their header bytes) and the numbers they get.
 type Numbers = Vec<(Vec<u8>, u32)>;
@@ -35,6 +38,8 @@ struct Source {
     reorder: u32,
     /// Those of the sets of its new pictures.
     own_ids: (u32, u32),
+    #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+    hevc: Option<hevc::Place>,
 }
 
 struct Entry {
@@ -56,7 +61,7 @@ pub struct SmartJoin {
     at: Option<usize>,
     /// Ticks (of the entry's clock) that the list has added to its times.
     shift: i64,
-    cut: Option<SmartCut>,
+    cut: Option<Smart>,
     idr: (u32, Option<u32>),
     /// How many of the sources have sets with new numbers.
     new_numbers: usize,
@@ -113,6 +118,10 @@ fn describe(s: &Sps) -> String {
 impl SmartJoin {
     /// `stream`: the video stream, the same in every entry. `tb`: the clock of the output.
     pub fn new(parts: &[Part], stream: usize, tb: Rational, options: Options, label: String) -> Result<SmartJoin> {
+        #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+        if parts.iter().any(|p| p.streams.get(stream).is_some_and(|s| s.params.codec_id == CodecId::Hevc)) {
+            return hevc::join(parts, stream, tb, options, label);
+        }
         let mut sources: Vec<Source> = Vec::new();
         let mut entries = Vec::new();
         let mut first: Option<(String, String)> = None;
@@ -177,6 +186,8 @@ impl SmartJoin {
                         room: None,
                         reorder,
                         own_ids: (0, 0),
+                        #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+                        hevc: None,
                     });
                     records.push(avc);
                     sources.len() - 1
@@ -353,15 +364,7 @@ impl SmartJoin {
                 return Err(Error::invalid(format!("{} -c:v smart: an entry nobody announced", self.label)));
             };
             let s = &self.sources[e.source];
-            let renumber = match &s.renumber {
-                Some((sps, pps)) => Some(Renumber::new(sps, pps)?.with_room(s.room)),
-                None => None,
-            };
-            let place =
-                Place { own_ids: s.own_ids, renumber, idr_count: self.idr.0, last_idr: self.idr.1, room: s.room };
-            let window = Window::range(e.from_us, e.until_us);
-            let label = self.label.clone();
-            self.cut = Some(SmartCut::new_at(&s.params, e.tb, self.options.clone(), window, label, Some(place))?);
+            self.cut = Some(self.open(s, e)?);
             self.at = Some(part.0);
             self.clock = Clock { reorder: s.reorder as usize, ..Clock::default() };
             self.shift = rescale(part.1, Rational::MICROS, e.tb);
@@ -377,13 +380,28 @@ impl SmartJoin {
             if !stored_dts {
                 p.dts = p.pts.map(|t| self.clock.next(t, p.duration));
             }
-            let more = cut.push(p, stored_dts)?;
+            let more = cut.push(p, stored_dts, part)?;
             self.collect()?;
             if !more {
                 self.end_entry()?;
             }
         }
         Ok(true)
+    }
+
+    /// The cut that an entry is.
+    fn open(&self, s: &Source, e: &Entry) -> Result<Smart> {
+        let (window, options, label) = (Window::range(e.from_us, e.until_us), self.options.clone(), self.label.clone());
+        #[cfg(all(feature = "hevc", feature = "hevcenc"))]
+        if let Some(place) = &s.hevc {
+            return place.open(&s.params, e.tb, options, window, label);
+        }
+        let renumber = match &s.renumber {
+            Some((sps, pps)) => Some(Renumber::new(sps, pps)?.with_room(s.room)),
+            None => None,
+        };
+        let place = Place { own_ids: s.own_ids, renumber, idr_count: self.idr.0, last_idr: self.idr.1, room: s.room };
+        Ok(Smart::Cut(Box::new(SmartCut::new_at(&s.params, e.tb, options, window, label, Some(place))?)))
     }
 
     /// Take over what the cut of the current entry has written.
@@ -420,8 +438,10 @@ impl SmartJoin {
         }
         if let Some(mut cut) = self.cut.take() {
             self.filter = cut.take_filter().or(self.filter.take());
-            self.idr = cut.idr_state();
-            let s = &cut.stats;
+            if let Smart::Cut(c) = &cut {
+                self.idr = c.idr_state();
+            }
+            let s = cut.stats();
             self.stats.copied += s.copied;
             self.stats.copied_bytes += s.copied_bytes;
             self.stats.encoded += s.encoded;
